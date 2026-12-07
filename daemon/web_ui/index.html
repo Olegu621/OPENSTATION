@@ -990,6 +990,19 @@
           <p class="hint" id="zbEmptyHint" style="margin-top:10px;">Нажмите «Поиск устройств» и переведите Zigbee-лампу, розетку или датчик в режим сопряжения.</p>
         </div>
 
+        <div class="card" id="haLocalCard" hidden>
+          <h2>Home Assistant на колонке</h2>
+          <p class="hint" id="haLocalStatus" role="status"></p>
+          <p class="hint" id="haLocalVersion"></p>
+          <p class="hint" id="haLocalError" role="alert"></p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" id="haLocalAction" hidden></button>
+            <button type="button" class="btn btn-sm" id="haLocalCheck" data-action="check" hidden>Проверить обновления</button>
+            <button type="button" class="btn btn-sm" id="haLocalUpdate" data-action="update" hidden>Обновить</button>
+            <a class="btn btn-sm" id="haLocalSetup" target="_blank" rel="noopener" hidden>Открыть Home Assistant</a>
+          </div>
+        </div>
+
         <div class="card" id="haSetupCard" hidden>
           <h2>Подключите Home Assistant</h2>
           <p class="hint">Адрес сервера и долгоживущий токен (Профиль → Безопасность → Долгоживущие токены). Токен хранится только на станции и не возвращается обратно.</p>

@@ -58,6 +58,7 @@ if(ANDROID)
         src/wyoming/wyoming_server.cpp
         src/net/adb_manager.cpp
         src/net/mdns_responder.cpp
+        src/net/local_home_assistant.cpp
         src/net/media_receivers.cpp
         src/net/mqtt_client.cpp
         src/net/http_client.cpp
@@ -79,6 +80,29 @@ if(ANDROID)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
+
+    find_program(OPENSTATION_HA_GO go)
+    if(ANDROID_ABI STREQUAL "arm64-v8a" AND OPENSTATION_HA_GO)
+        set(HA_INSTALLER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tools/home_assistant")
+        set(HA_INSTALLER_OBJ "${CMAKE_CURRENT_BINARY_DIR}/openstation_ha_installer.o")
+        add_custom_command(
+            OUTPUT "${HA_INSTALLER_OBJ}"
+            COMMAND ${CMAKE_COMMAND} -E env GOOS=android GOARCH=arm64 CGO_ENABLED=1
+                    "CC=${CMAKE_C_COMPILER} --target=${CMAKE_C_COMPILER_TARGET}"
+                    ${OPENSTATION_HA_GO} -C "${HA_INSTALLER_DIR}" build -tags netcgo -trimpath
+                    -ldflags "-s -w" -o "${CMAKE_CURRENT_BINARY_DIR}/openstation_ha_installer" .
+            COMMAND ${CMAKE_OBJCOPY} -I binary -O elf64-littleaarch64 -B aarch64
+                    --rename-section .data=.rodata,alloc,load,readonly,data,contents
+                    openstation_ha_installer openstation_ha_installer.o
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+            DEPENDS "${HA_INSTALLER_DIR}/main.go" "${HA_INSTALLER_DIR}/go.mod" "${HA_INSTALLER_DIR}/go.sum"
+            COMMENT "Building the Android Home Assistant installer"
+            VERBATIM
+        )
+        set_source_files_properties("${HA_INSTALLER_OBJ}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        target_sources(openstationd PRIVATE "${HA_INSTALLER_OBJ}")
+        target_compile_definitions(openstationd PRIVATE OPENSTATION_HAVE_HA_INSTALLER=1)
+    endif()
 
     target_compile_options(openstationd PRIVATE
         -O2

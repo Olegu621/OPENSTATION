@@ -3791,7 +3791,110 @@
     if (show && reason && reason !== "not_configured") showToast("Home Assistant: " + reason, true);
   }
 
+  let localHaTimer;
+  let localHaRequest = false;
+
+  function renderLocalHa(result) {
+    $("haLocalCard").hidden = false;
+    const texts = {
+      not_installed: "Home Assistant можно установить на колонку.",
+      stopped: "Home Assistant остановлен.",
+      starting: "Home Assistant запускается…",
+      stopping: "Home Assistant останавливается…",
+      start_failed: "Home Assistant завершился при запуске.",
+      running: result.managed ? "Home Assistant работает." : "Home Assistant запущен отдельно.",
+    };
+    const operations = {
+      checking: "Проверяем последнюю стабильную версию…",
+      downloading: "Скачиваем и распаковываем официальный ARM64-образ…",
+      switching: "Переключаем версию Home Assistant и проверяем запуск…",
+      rolling_back: "Возвращаем предыдущую версию и её настройки…",
+      starting: "Home Assistant запускается…",
+    };
+    const errors = {
+      installer_unavailable: "Загрузчик Home Assistant недоступен в этой сборке.",
+      directory_failed: "Не удалось открыть каталог Home Assistant.",
+      disk_full: "Для установки или обновления требуется 4 ГиБ свободного места.",
+      check_failed: "Не удалось проверить последнюю версию.",
+      download_failed: "Не удалось скачать или распаковать образ.",
+      version_unknown: "Не удалось определить версию Home Assistant.",
+      stop_failed: "Не удалось остановить текущий Home Assistant. Обновление не применено.",
+      start_failed: "Не удалось запустить Home Assistant.",
+      reverted: "Новая версия не запустилась. Возвращены предыдущая версия и настройки.",
+      recovery_failed: "Не удалось восстановить предыдущий запуск.",
+      cleanup_failed: "Home Assistant запущен. Не удалось завершить очистку файлов обновления.",
+      external_instance: "Сначала остановите отдельно запущенный Home Assistant.",
+    };
+    const actions = {
+      not_installed: result.installerAvailable ? ["install", "Установить"] : null,
+      stopped: ["start", "Запустить"],
+      start_failed: ["start", "Повторить запуск"],
+      running: result.managed ? ["stop", "Остановить"] : null,
+    };
+    const busy = localHaRequest || !!result.operation || ["starting", "stopping"].includes(result.state);
+    $("haLocalStatus").textContent = operations[result.operation] || texts[result.state] || "";
+    $("haLocalError").textContent = errors[result.error] || "";
+    const versions = [];
+    if (result.installedVersion) versions.push("Установлена " + result.installedVersion);
+    if (result.latestVersion) {
+      versions.push(result.installedVersion === result.latestVersion ?
+        "Последняя стабильная версия" : "Последняя стабильная " + result.latestVersion);
+    }
+    $("haLocalVersion").textContent = versions.join(" · ");
+
+    const button = $("haLocalAction");
+    const action = actions[result.state];
+    button.hidden = !action;
+    button.disabled = busy;
+    if (action) {
+      button.dataset.action = action[0];
+      button.textContent = action[1];
+    }
+    $("haLocalCheck").hidden = !result.installerAvailable;
+    $("haLocalCheck").disabled = busy;
+    $("haLocalUpdate").hidden = !result.installerAvailable || !result.installedVersion;
+    $("haLocalUpdate").disabled = busy || !result.updateAvailable;
+    const setup = $("haLocalSetup");
+    const setupUrl = new URL("/", location.href);
+    setupUrl.protocol = "http:";
+    setupUrl.port = "8123";
+    setup.href = setupUrl.href;
+    setup.hidden = result.state !== "running";
+  }
+
+  function displayLocalHa(result) {
+    renderLocalHa(result);
+    clearTimeout(localHaTimer);
+    if (result.operation || ["starting", "stopping"].includes(result.state)) {
+      localHaTimer = setTimeout(() => loadLocalHa().catch(() => {}), 2500);
+    }
+  }
+
+  async function loadLocalHa() {
+    displayLocalHa(await api("/api/ha/local"));
+  }
+
+  for (const id of ["haLocalAction", "haLocalCheck", "haLocalUpdate"]) {
+    $(id)?.addEventListener("click", async (event) => {
+      if (localHaRequest) return;
+      localHaRequest = true;
+      const button = event.currentTarget;
+      button.disabled = true;
+      clearTimeout(localHaTimer);
+      try {
+        const result = await api("/api/ha/local", "POST", { action: button.dataset.action });
+        localHaRequest = false;
+        displayLocalHa(result);
+      } catch (error) {
+        localHaRequest = false;
+        button.disabled = false;
+        showToast(error.message, true);
+      }
+    });
+  }
+
   async function loadHome() {
+    loadLocalHa().catch(() => {});
     api("/api/zigbee/status").then((zb) => {
       if (state) state.zigbee = zb;
       applyZigbeeState(zb);

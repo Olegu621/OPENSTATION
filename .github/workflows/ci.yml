@@ -50,6 +50,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: daemon/tools/home_assistant/go.mod
+          cache-dependency-path: daemon/tools/home_assistant/go.sum
+
+      - name: Test Home Assistant installer
+        working-directory: daemon/tools/home_assistant
+        run: go test ./...
+
       - name: Locate preinstalled Android NDK
         run: |
           NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
