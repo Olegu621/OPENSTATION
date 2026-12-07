@@ -71,7 +71,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.69";
+constexpr const char* kFirmwareVersion = "1.6.70";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1193,6 +1193,13 @@ int main(int argc, char** argv) {
         }
     };
 
+    // Set while Android boots and the launcher cannot take the volume over UDP.
+    std::atomic<bool> android_volume_sync_pending{false};
+    auto android_boot_done = []() {
+        char boot[PROP_VALUE_MAX] {};
+        __system_property_get("sys.boot_completed", boot);
+        return strcmp(boot, "1") == 0;
+    };
     auto set_android_volume_pct = [&](int pct,
                                       bool show_osd,
                                       int* out_woo = nullptr,
@@ -1222,12 +1229,19 @@ int main(int argc, char** argv) {
             leds.trigger_volume_osd(clamped);
         }
         if (!sent_udp) {
-            int max_s = std::max(1, android_vol_max.load());
-            int cur_step = (prev * max_s + 50) / 100;
-            int tgt_step = (clamped * max_s + 50) / 100;
-            int diff = tgt_step - cur_step;
-            for (int s = 0; s < std::abs(diff); ++s) {
-                uinput.send_key(diff > 0 ? 115 : 114);
+            if (!android_boot_done()) {
+                // No launcher yet and Android still booting: volume keys now could put the
+                // station into safe mode. The amplifier already plays at the new level; Android's
+                // own index is synced once boot completes (boot_volume_sync_thread).
+                android_volume_sync_pending.store(true);
+            } else {
+                int max_s = std::max(1, android_vol_max.load());
+                int cur_step = (prev * max_s + 50) / 100;
+                int tgt_step = (clamped * max_s + 50) / 100;
+                int diff = tgt_step - cur_step;
+                for (int s = 0; s < std::abs(diff); ++s) {
+                    uinput.send_key(diff > 0 ? 115 : 114);
+                }
             }
             last_daemon_vol_cmd_ms.store(steady_ms_now());
         }
@@ -1264,12 +1278,19 @@ int main(int argc, char** argv) {
             leds.trigger_volume_osd(clamped);
         }
         if (!sent_udp) {
-            int max_s = std::max(1, android_vol_max.load());
-            int cur_step = (prev * max_s + 50) / 100;
-            int tgt_step = (clamped * max_s + 50) / 100;
-            int diff = tgt_step - cur_step;
-            for (int s = 0; s < std::abs(diff); ++s) {
-                uinput.send_key(diff > 0 ? 115 : 114);
+            if (!android_boot_done()) {
+                // No launcher yet and Android still booting: volume keys now could put the
+                // station into safe mode. The amplifier already plays at the new level; Android's
+                // own index is synced once boot completes (boot_volume_sync_thread).
+                android_volume_sync_pending.store(true);
+            } else {
+                int max_s = std::max(1, android_vol_max.load());
+                int cur_step = (prev * max_s + 50) / 100;
+                int tgt_step = (clamped * max_s + 50) / 100;
+                int diff = tgt_step - cur_step;
+                for (int s = 0; s < std::abs(diff); ++s) {
+                    uinput.send_key(diff > 0 ? 115 : 114);
+                }
             }
             last_daemon_vol_cmd_ms.store(steady_ms_now());
         }
@@ -1329,6 +1350,36 @@ int main(int argc, char** argv) {
             LOGI("Audio", "Startup volume %d%% (last %d%%, power-on cap %d%%)", target, last, startup_max_pct.load());
         }
     }
+
+    // Volume changes made while Android booted (power-on volume, rotary) only reached the
+    // amplifier. Once boot completes, bring Android's STREAM_MUSIC index to the same level: over
+    // UDP when the launcher is up, otherwise with volume keys counted from Android's real index.
+    std::thread boot_volume_sync_thread([&]() {
+        while (!g_stop.load() && !android_boot_done()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        for (int i = 0; i < 20 && !g_stop.load() && !is_udp_port_bound(8086); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+        if (g_stop.load() || !android_volume_sync_pending.exchange(false)) return;
+        std::string route;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            route = cfg.audio.output_route;
+        }
+        bool hp = false;
+        mixer.get_bool("Headphones Jack", hp);
+        int android_pct = volume_osd_pct.load();
+        int android_max = android_vol_max.load();
+        probe_android_stream_music(route, hp, android_pct, android_max);
+        const int want = volume_osd_pct.load();
+        {
+            std::lock_guard<std::mutex> lk(vol_apply_mu);
+            volume_osd_pct.store(android_pct);  // key steps are counted from Android's real index
+        }
+        set_android_volume_pct(want, false, nullptr, nullptr, nullptr, /*from_ramp=*/true);
+        LOGI("Audio", "Post-boot Android volume sync: %d%% -> %d%%", android_pct, want);
+    });
 
     std::atomic<bool> remote_voice_available{false};
     std::atomic<int64_t> remote_voice_stop_deadline{0};
@@ -7127,6 +7178,7 @@ fi
     ota.stop();
     plugins.stop();
     hdmi_route_worker.stop();
+    if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
     if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     if (misc_late_thread.joinable()) misc_late_thread.join();

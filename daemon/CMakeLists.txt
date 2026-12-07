@@ -171,6 +171,7 @@ if(OPENSTATION_BUILD_TESTS)
         quick_media_commands_test
         remote_keys_test
         rtw_sdio_heal_test
+        safe_mode_keys_test
         screen_animation_policy_test
         smart_dns_test
         spotify_track_match_test
