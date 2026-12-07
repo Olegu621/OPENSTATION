@@ -1,5 +1,6 @@
 package com.openstation.mobile
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
@@ -75,6 +76,21 @@ class MainActivity : Activity() {
         bindViews()
         setupWebView()
         loadStation(currentBaseUrl)
+
+        requestNotificationPermission()
+        PlaybackService.start(this, currentBaseUrl)
+    }
+
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQUEST_NOTIFICATION_PERMISSION,
+            )
+        }
     }
 
     private fun bindViews() {
@@ -281,16 +297,18 @@ class MainActivity : Activity() {
                   style.textContent = `
                     html,body{overscroll-behavior-y:contain}
                     #musicLoginCard[hidden],#tmTimerFields[hidden]{display:none!important}
-                    #playerTrackTitle,#playerTrackArtist,.mini-title,.mini-artist,.player__legend__title,.player__legend__sub-title{display:block!important;width:100%;white-space:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;text-overflow:clip!important;overflow-wrap:normal!important;word-break:normal!important;scrollbar-width:none;-ms-overflow-style:none}
+                    #playerTrackTitle,#playerTrackArtist,.mini-title,.mini-artist,.player__legend__title,.player__legend__sub-title{display:block!important;width:auto!important;max-width:100%!important;min-width:0!important;white-space:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;text-overflow:clip!important;overflow-wrap:normal!important;word-break:normal!important;scrollbar-width:none;-ms-overflow-style:none}
                     .appbar{flex-wrap:nowrap!important;min-width:0}
                     .badges{flex:0 1 auto;min-width:0;max-width:100%;flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;overscroll-behavior-x:contain;touch-action:pan-x;-webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;scroll-snap-type:x proximity;padding-bottom:2px}
                     .badges::-webkit-scrollbar{display:none}
                     .badges>*{flex:0 0 auto!important}
-                    .player__thumb,.player__legend{min-width:0}
-                    .player__thumb{flex:1 1 auto;justify-content:flex-start!important}
-                    .player__legend{flex:1 1 auto}
+                    .glass-content--inline{min-width:0!important;width:100%!important}
+                    .player{min-width:0!important;max-width:100%!important;overflow:hidden!important}
+                    .player__thumb,.player__legend{min-width:0!important;max-width:100%!important}
+                    .player__thumb{flex:1 1 0!important;justify-content:flex-start!important;overflow:hidden!important}
+                    .player__legend{flex:1 1 0!important;overflow:hidden!important}
                     .player__img{flex:0 0 auto}
-                    .player__controls{flex:0 0 auto}
+                    .player__controls{flex:0 0 auto!important}
                     #playerTrackTitle::-webkit-scrollbar,#playerTrackArtist::-webkit-scrollbar,.mini-title::-webkit-scrollbar,.mini-artist::-webkit-scrollbar,.player__legend__title::-webkit-scrollbar,.player__legend__sub-title::-webkit-scrollbar{display:none}
                     @media (max-width:760px){
                       input,select,textarea{font-size:16px!important}
@@ -301,9 +319,9 @@ class MainActivity : Activity() {
                       .bottom-nav .pill{width:42px;height:28px;flex:0 0 auto}
                       .bottom-nav .pill svg,.bottom-nav .pill .ico{width:20px;height:20px}
                       .mini-bottom{max-width:calc(100vw - 20px);box-sizing:border-box;overflow:hidden}
-                      .mini-bottom .mini-meta{min-width:0}
-                      .mini-bottom .mini-ctrls{flex:0 0 auto}
-                      .player__legend{min-width:0;flex:1 1 auto}
+                      .mini-bottom .mini-meta{min-width:0!important;flex:1 1 0!important;overflow:hidden!important}
+                      .mini-bottom .mini-ctrls{flex:0 0 auto!important}
+                      .player__legend{min-width:0!important;flex:1 1 0!important}
                       .player__legend__title,.player__legend__sub-title{overflow-wrap:anywhere;word-break:break-word}
                     }
                     @media (max-width:420px){
@@ -334,6 +352,13 @@ class MainActivity : Activity() {
                       .mini-bottom .mini-play{width:34px;height:34px}
                       .mini-bottom .mini-title{font-size:.76rem}
                       .mini-bottom .mini-artist{font-size:.64rem}
+                    }
+                    @media (max-width:640px){
+                      /* The station turns .player into a column here. Keep the
+                         thumb at its natural height and the controls fixed. */
+                      .player__thumb{flex:0 0 auto!important;width:100%!important;height:auto!important}
+                      .player__controls{flex:0 0 auto!important;width:100%!important}
+                      .player__legend{flex:1 1 0!important;min-width:0!important}
                     }
                   `;
                   document.head.appendChild(style);
@@ -684,6 +709,9 @@ class MainActivity : Activity() {
         if (this::webView.isInitialized) {
             webView.onResume()
         }
+        if (currentBaseUrl.isNotBlank()) {
+            PlaybackService.start(this, currentBaseUrl)
+        }
     }
 
     override fun onPause() {
@@ -705,5 +733,6 @@ class MainActivity : Activity() {
         private const val REQUEST_CHANGE = 1001
         private const val REQUEST_FILE = 1002
         private const val REQUEST_STORAGE = 1003
+        private const val REQUEST_NOTIFICATION_PERMISSION = 1004
     }
 }

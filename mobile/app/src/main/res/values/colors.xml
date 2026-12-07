@@ -17,7 +17,7 @@
     <color name="success">#10D281</color>
     <color name="warning">#F5B544</color>
     <color name="button_text">#FFFFFF</color>
-    <color name="ic_launcher_background">#05070F</color>
+    <color name="ic_launcher_background">#00000000</color>
     <color name="scrim">#F205070F</color>
     <color name="row_pressed">#1A2540</color>
 </resources>
