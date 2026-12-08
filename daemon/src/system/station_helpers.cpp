@@ -9,6 +9,8 @@
 
 #include <algorithm>
 #include <arpa/inet.h>
+#include <csignal>
+#include <dirent.h>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -251,6 +253,74 @@ bool write_text_file_atomic(const char* path, const std::string& content) {
     }
     ::chmod(path, 0644);
     return true;
+}
+
+namespace {
+// Bump the version when the script changes: an older watchdog is replaced on the next start.
+constexpr char kWatchdogTag[] = "openstation-daemon-watchdog";
+constexpr char kWatchdogVersion[] = "openstation-daemon-watchdog v1";
+constexpr char kWatchdogScript[] = R"SH(
+D=/data/local/openstation
+miss=0
+alive=0
+pause=60
+while true; do
+  sleep 20
+  # Running, an OTA is being applied, or OpenStation was removed: nothing to do.
+  if pidof openstationd >/dev/null 2>&1 || [ -e $D/ota_apply.sh ] || [ ! -x $D/openstationd ]; then
+    miss=0
+    alive=$((alive+1))
+    # Healthy for 10 minutes again: forget earlier crashes.
+    [ $alive -ge 30 ] && pause=60
+    continue
+  fi
+  alive=0
+  miss=$((miss+1))
+  # Restarts (OTA, panel, assistant) leave a gap of seconds; only a minute of absence is a crash.
+  [ $miss -lt 3 ] && continue
+  miss=0
+  if [ -f $D/watchdog.log ] && [ "$(wc -c < $D/watchdog.log)" -gt 65536 ]; then
+    tail -n 200 $D/watchdog.log > $D/watchdog.log.tmp && mv -f $D/watchdog.log.tmp $D/watchdog.log
+  fi
+  echo "$(date '+%F %T') openstationd was not running for a minute; restarting" >> $D/watchdog.log
+  LD_LIBRARY_PATH=$D/lib:/vendor/lib64:/system/lib64 $D/openstationd --daemon </dev/null >>$D/boot.log 2>&1
+  # A crash loop backs off: 1, 2, 4 ... 10 min between restarts.
+  sleep $pause
+  [ $pause -lt 600 ] && pause=$((pause*2))
+done
+)SH";
+}  // namespace
+
+bool ensure_daemon_watchdog() {
+    // One watchdog at a time; replace one left by an older firmware version.
+    bool current_running = false;
+    if (DIR* dir = opendir("/proc")) {
+        while (dirent* ent = readdir(dir)) {
+            const char* name = ent->d_name;
+            if (!name[0] || !std::isdigit(static_cast<unsigned char>(name[0]))) continue;
+            const pid_t pid = static_cast<pid_t>(std::atol(name));
+            if (pid <= 1 || pid == getpid()) continue;
+            std::string path = std::string("/proc/") + name + "/cmdline";
+            FILE* f = std::fopen(path.c_str(), "rb");
+            if (!f) continue;
+            char buf[512];
+            const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+            std::fclose(f);
+            std::string cmd(buf, n);
+            if (cmd.find(kWatchdogTag) == std::string::npos) continue;
+            if (cmd.find(kWatchdogVersion) != std::string::npos && !current_running) {
+                current_running = true;
+            } else {
+                ::kill(pid, SIGTERM);  // outdated or duplicate
+            }
+        }
+        closedir(dir);
+    }
+    if (current_running) return true;
+    const std::string script = std::string("# ") + kWatchdogVersion + "\n" + kWatchdogScript;
+    const bool ok = spawn_detached({"/system/bin/sh", "-c", script});
+    LOGI("Main", "Daemon watchdog %s", ok ? "started" : "could not be started");
+    return ok;
 }
 
 bool schedule_daemon_restart(int delay_ms) {

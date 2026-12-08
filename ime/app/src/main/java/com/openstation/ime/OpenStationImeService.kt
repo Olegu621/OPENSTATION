@@ -297,8 +297,23 @@ class OpenStationImeService : InputMethodService() {
         }
     }
 
+    private fun isPasswordField(info: EditorInfo?): Boolean {
+        val type = info?.inputType ?: return false
+        val cls = type and InputType.TYPE_MASK_CLASS
+        val variation = type and InputType.TYPE_MASK_VARIATION
+        return (cls == InputType.TYPE_CLASS_TEXT && (variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD)) ||
+            (cls == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+    }
+
     private fun startDictation() {
         val ic = currentInputConnection ?: return
+        // Never dictate passwords: they would be spoken aloud and shown in the keyboard header.
+        if (isPasswordField(currentInputEditorInfo)) {
+            flashStatus("Голосовой ввод недоступен в поле пароля", isError = true)
+            return
+        }
         val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
         dictPrefix = if (before.isNotEmpty() && !before.last().isWhitespace()) " " else ""
         val inputType = currentInputEditorInfo?.inputType ?: 0

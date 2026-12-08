@@ -16,6 +16,8 @@ void on_signal(int);
 bool is_udp_port_bound(int port);
 bool send_udp_json(int port, const std::string& payload);
 bool spawn_detached(const std::vector<std::string>& args);
+// Starts (once) a detached shell loop that relaunches openstationd after a crash.
+bool ensure_daemon_watchdog();
 bool ensure_launcher_service_udp(int port = 8086);
 
 struct MusicPlaybackState {

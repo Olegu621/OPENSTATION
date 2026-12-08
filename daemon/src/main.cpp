@@ -31,6 +31,7 @@
 #include "plugins/dsp_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
+#include "system/alarm_schedule.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "system/apps_catalog_policy.hpp"
 #include "system/station_helpers.hpp"
@@ -76,6 +77,7 @@ constexpr const char* kFirmwareVersion = "1.6.72";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
+constexpr const char* kAlarmFiredPath = "/data/local/openstation/.alarm_fired";
 constexpr const char* kStockAgentMigratedPath = "/data/local/openstation/.stock_agent_162";
 constexpr const char* kVoiceTimeoutMigratedPath = "/data/local/openstation/.voice_timeout_164";
 constexpr const char* kSmartProxyMigratedPath = "/data/local/openstation/.smart_proxy_1625";
@@ -475,6 +477,7 @@ int main(int argc, char** argv) {
         private_dns_host_cache = std::move(h);
     };
     std::thread dns_init_thread;
+    std::thread power_sync_thread;
 
     AlsaMixer mixer;
     FramebufferHw leds;
@@ -1887,6 +1890,10 @@ int main(int argc, char** argv) {
     RingingAlarm ringing_alarm;
     std::vector<SnoozedAlarm> snoozed_alarms; // in-memory only
     int64_t last_alarm_minute = -1;
+    // Alarms already rung (id + due minute), persisted so a restarted daemon does not ring them again
+    // while it looks back over the catch-up window.
+    std::vector<openstation::AlarmFired> alarm_fired =
+        openstation::alarm_fired_parse(openstation::alarm_fired_read(kAlarmFiredPath));
 
     auto ringing_alarm_json = [&]() -> json::Value {
         std::lock_guard<std::mutex> lk(alarm_mu);
@@ -2037,26 +2044,35 @@ int main(int argc, char** argv) {
         }
         int64_t minute = static_cast<int64_t>(now) / 60;
         if (minute == last_alarm_minute) return;
-        last_alarm_minute = minute;
-        struct tm lt {};
-        localtime_r(&now, &lt);
-        char hhmm[8];
-        snprintf(hhmm, sizeof(hhmm), "%02d:%02d", lt.tm_hour, lt.tm_min);
-        int dow = (lt.tm_wday + 6) % 7; // Mon=0..Sun=6
+        // Examine every minute since the last check (within the catch-up window): a stalled loop
+        // or a daemon restart (OTA) spanning the alarm minute must not swallow the alarm.
         AlarmEntry due;
         bool has_due = false;
-        {
+        int64_t due_minute = 0;
+        for (int64_t m = openstation::alarm_scan_from(last_alarm_minute, minute); m <= minute && !has_due; ++m) {
+            const time_t at = static_cast<time_t>(m * 60);
+            struct tm lt {};
+            localtime_r(&at, &lt);
             std::lock_guard<std::mutex> lk(cfg_mu);
             for (const auto& a : cfg.alarms) {
-                if (!a.enabled || a.time != hhmm) continue;
-                bool one_shot = std::none_of(a.days.begin(), a.days.end(), [](bool b) { return b; });
-                if (!one_shot && !a.days[dow]) continue;
+                if (!openstation::alarm_matches(a, lt) ||
+                    openstation::alarm_already_fired(alarm_fired, a.id, m)) continue;
                 due = a;
+                due_minute = m;
                 has_due = true;
                 break;
             }
         }
+        // Fire at most one alarm per tick; the next tick continues after the minute just handled.
+        last_alarm_minute = has_due ? due_minute : minute;
         if (!has_due) return;
+        if (due_minute < minute) {
+            LOGW("Alarm", "Alarm %d (%s) fired %lld min late after a missed check", due.id, due.time.c_str(),
+                 static_cast<long long>(minute - due_minute));
+        }
+        alarm_fired.push_back({due.id, due_minute});
+        openstation::alarm_prune_fired(alarm_fired, minute);
+        write_text_file_atomic(kAlarmFiredPath, openstation::alarm_fired_serialize(alarm_fired));
         const bool due_one_shot = std::none_of(due.days.begin(), due.days.end(), [](bool b) { return b; });
         if (due_one_shot) {
             std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -4460,15 +4476,19 @@ fi
                 dictation.feed(pcm, count, rms, audio.processed_noise_level());
                 return;
             }
-            DaemonConfig c_snap;
+            // Runs every 20 ms: read the two routing flags only (copying the whole DaemonConfig,
+            // with its prompts, notes and alarms, 50 times a second was pure overhead).
+            bool to_assistant = false;
+            bool to_wyoming = false;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                c_snap = cfg;
+                to_assistant = cfg.assistant.enabled && cfg.assistant.mode == "gemini";
+                to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
-            if (c_snap.assistant.enabled && c_snap.assistant.mode == "gemini") {
+            if (to_assistant) {
                 assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input);
             }
-            if (c_snap.wyoming.enabled && (c_snap.assistant.mode == "wyoming" || !c_snap.assistant.enabled)) {
+            if (to_wyoming) {
                 wyoming.feed_audio_16k(pcm, count, rms);
             }
         },
@@ -6934,8 +6954,11 @@ fi
         const std::string ready_marker =
             openstation::format_daemon_ready_marker(static_cast<long>(getpid()), kFirmwareVersion);
         write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
+        // From here on a crash no longer leaves the station without OpenStation until a reboot.
+        openstation::ensure_daemon_watchdog();
         dns_init_thread = std::thread([&]() { refresh_private_dns_cache(); });
-        std::thread([&] {
+        // Joined at shutdown: it touches leds/power_tracker, which a detached thread could outlive.
+        power_sync_thread = std::thread([&] {
             ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
             if (pw.exit_code == 0 && pw.output.find("mWakefulness=Asleep") != std::string::npos) {
                 {
@@ -6945,7 +6968,7 @@ fi
                 leds.set_sleep_mode(true);
                 LOGI("Power", "Initial state sync: display is Asleep");
             }
-        }).detach();
+        });
 
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -7205,6 +7228,7 @@ fi
     plugins.stop();
     hdmi_route_worker.stop();
     if (boot_volume_sync_thread.joinable()) boot_volume_sync_thread.join();
+    if (power_sync_thread.joinable()) power_sync_thread.join();
     if (dns_init_thread.joinable()) dns_init_thread.join();
     if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
     if (misc_late_thread.joinable()) misc_late_thread.join();
