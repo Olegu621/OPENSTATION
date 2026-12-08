@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "1.6.70",
+  "version": "1.6.71",
   "autonomous": true,
-  "changelog": "Исправлено: станция могла загрузиться в «безопасный режим» (надпись внизу экрана, не запускается OpenStation). Причина — при включении служба выставляла громкость нажатиями «громкость −» через виртуальный пульт, пока Android ещё загружался. Теперь до окончания загрузки служба не нажимает такие клавиши, а громкость Android выравнивает после старта.",
-  "buildTimeUtc": "2026-12-07T10:07:46Z",
+  "changelog": "Home Assistant на колонке (вклад DmitryOkunev): установка, запуск и обновления из веб-панели, раздел «Умный дом». Home Assistant работает на самой станции, переживает обновления OpenStation, запускается сам после включения и после сбоев; без учётной записи владельца панель предупреждает об этом.",
+  "buildTimeUtc": "2026-12-08T17:34:46Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 4857344,
-      "sha256": "d3cc344d631bbcaa6e682a2ad7d83612d13009ca73b43021200252b8e605ed8b",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/openstationd"
+      "size": 4899688,
+      "sha256": "9ba49d0f85a62b4ae743fa8b2d22013f0065f90077e50cf989ef73e52f958805",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 658240,
       "sha256": "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30332112,
-      "sha256": "f71b9d8fb9d86c56ca71339e432006c4a8cb192ca111065dfd9f776200b9a80d",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/OpenStationLauncher.apk"
+      "size": 30332108,
+      "sha256": "56b79ed5e0d70473242ed4b2370bed389a6efa92e7ce0611c226290130f52a56",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 841219,
       "sha256": "f138de4858943ccde924fee249739dc2a0e7b99856ebb7caf946c6069c9bbdf6",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6708019,
       "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.70/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.71/logo.img"
     }
   }
 }
