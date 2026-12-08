@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "utils/json_min.hpp"
+#include "utils/text.hpp"
 
 namespace openstation {
 namespace personas {
@@ -65,20 +66,8 @@ inline std::string lower_ascii(std::string s) {
 }
 
 inline std::string normalize_text(const std::string& text) {
-    std::string s = text;
-    // Cyrillic lower-case (А-Я -> а-я, Ё -> ё) byte-wise.
-    for (size_t i = 0; i + 1 < s.size(); ++i) {
-        const uint8_t b0 = static_cast<uint8_t>(s[i]);
-        const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
-        if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0xAF) {
-            s[i + 1] = static_cast<char>(b1 + 0x20);
-            ++i;
-        } else if (b0 == 0xD0 && b1 == 0x81) {
-            s[i] = static_cast<char>(0xD1);
-            s[i + 1] = static_cast<char>(0x91);
-            ++i;
-        }
-    }
+    // ASCII + Russian lower-case (Р..Я are in the D1 block; ё folds to е).
+    const std::string s = ascii_and_ru_lower(text);
     std::string out;
     out.reserve(s.size());
     bool prev_space = true;
@@ -122,7 +111,7 @@ inline std::string voice_from_hint(const std::string& hint) {
         {"свойск", "Zubenelgenubi"}, {"пацан", "Zubenelgenubi"}, {"нежн", "Sulafat"},
         {"мягк", "Aoede"},        {"энергич", "Puck"},      {"весел", "Puck"},
         {"шут", "Puck"},          {"спокой", "Sadachbia"},  {"тих", "Erinome"},
-        {"женствен", "Leda"},     {"тёпл", "Gacrux"},       {"теплый", "Gacrux"},
+        {"женствен", "Leda"},     {"тепл", "Gacrux"},        {"теплый", "Gacrux"},
         {"звонк", "Kore"},        {"загадоч", "Umbriel"},   {"холодн", "Charon"},
         {"мощн", "Fenrir"},       {"низк", "Fenrir"},       {"дружелюб", "Achird"},
         {"уверен", "Algieba"},    {"певуч", "Laomedeia"},   {"игрив", "Despina"},
@@ -291,10 +280,12 @@ inline bool persona_from_json(const json::Value& o, Persona& out, std::string& e
         return false;
     }
     out = Persona{};
+    // Byte limits are twice the UI character limits (a Russian letter is 2 bytes) and
+    // never split a UTF-8 sequence: Gemini closes the session on invalid UTF-8 (1007).
     out.id = id->as_str();
-    out.name = name->as_str().substr(0, 48);
-    if (const auto* v = o.get("icon"); v && v->is_str()) out.icon = v->as_str().substr(0, 8);
-    if (const auto* v = o.get("tagline"); v && v->is_str()) out.tagline = v->as_str().substr(0, 80);
+    out.name = utf8_prefix(name->as_str(), 96);
+    if (const auto* v = o.get("icon"); v && v->is_str()) out.icon = utf8_prefix(v->as_str(), 16);
+    if (const auto* v = o.get("tagline"); v && v->is_str()) out.tagline = utf8_prefix(v->as_str(), 160);
     out.voice_name = canonical_voice(o.get("voiceName") && o.get("voiceName")->is_str()
                                          ? o.get("voiceName")->as_str()
                                          : std::string("Leda"));
@@ -302,10 +293,10 @@ inline bool persona_from_json(const json::Value& o, Persona& out, std::string& e
         const std::string f = v->as_str();
         if (f == "classic" || f == "humanoid" || f == "cyber_demon") out.face_style = f;
     }
-    if (const auto* v = o.get("ringColor"); v && v->is_str()) out.ring_color = v->as_str().substr(0, 16);
-    if (const auto* v = o.get("speechStyle"); v && v->is_str()) out.speech_style = v->as_str().substr(0, 80);
-    if (const auto* v = o.get("characterPrompt"); v && v->is_str()) out.character_prompt = v->as_str().substr(0, 600);
-    if (const auto* v = o.get("greeting"); v && v->is_str()) out.greeting = v->as_str().substr(0, 200);
+    if (const auto* v = o.get("ringColor"); v && v->is_str()) out.ring_color = utf8_prefix(v->as_str(), 16);
+    if (const auto* v = o.get("speechStyle"); v && v->is_str()) out.speech_style = utf8_prefix(v->as_str(), 160);
+    if (const auto* v = o.get("characterPrompt"); v && v->is_str()) out.character_prompt = utf8_prefix(v->as_str(), 1200);
+    if (const auto* v = o.get("greeting"); v && v->is_str()) out.greeting = utf8_prefix(v->as_str(), 400);
     out.expressiveness = clamp_pct(o.get("expressiveness") ? o.get("expressiveness")->as_int(50) : 50);
     out.humor = clamp_pct(o.get("humor") ? o.get("humor")->as_int(50) : 50);
     out.talkativeness = clamp_pct(o.get("talkativeness") ? o.get("talkativeness")->as_int(50) : 50);

@@ -136,6 +136,23 @@ int main() {
     assert(me.priority == 2);
     json::Value flat = parse(R"JSON({"hourly":{"wave_height":[0.2,0.4]}})JSON");
     assert(evaluate_marine(flat, m).kind.empty());
+    assert(me.detail == "Волна до 2,2 м");
+    json::Value two = parse(R"JSON({"hourly":{"wave_height":[2.0]}})JSON");
+    assert(evaluate_marine(two, m).detail == "Волна до 2 м");
+
+    // Case-insensitive place matching across the whole alphabet (С, Т, Ш are Р..Я).
+    assert(place_matches("Севастополь", "севастополь"));
+    assert(place_matches("г. Ростов-на-Дону", "ростов"));
+    assert(place_matches("Орёл", "Орел"));
+    assert(lower_utf8("ШТОРМ") == "шторм");
+
+    // "Отбой" must be in the same RSS item as our place.
+    const std::string feed =
+        "<rss><channel><item><title>Курск — отбой опасности</title></item>"
+        "<item><title>Воронеж — опасность БПЛА</title></item></channel></rss>";
+    assert(!rss_has_otboy(feed, "Воронеж"));
+    assert(rss_has_otboy(feed, "Курск"));
+    assert(rss_has_otboy("Воронеж: отбой", "воронеж"));
 
     // --- Announcement policy ---
     assert(should_alert("", "bpla", "", 0, 1000, 5));

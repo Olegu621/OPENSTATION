@@ -861,7 +861,7 @@
         <button type="button" class="btn btn-sm js-alerts-act" data-act="test_wind">Тест ветра</button>
         <button type="button" class="btn btn-sm js-alerts-act" data-act="test_storm">Тест шторма</button>
       </div>
-      <div class="hint">Webhook: <code>${esc(location.origin)}/api/plugins/alerts/webhook</code> · JSON <code>{"type":"bpla","text":"...","place":"..."}</code>${rt.webhook ? "" : " · маршрут не зарегистрирован"}</div>`;
+      <div class="hint">Webhook: <code>${esc(location.origin)}/api/plugins/alerts/webhook</code> · JSON <code>{"type":"bpla","text":"...","place":"...","token":"..."}</code>${rt.webhook ? "" : " · маршрут не зарегистрирован"}${s.webhookToken ? "" : " · <strong>задайте токен</strong>: без него webhook отключён"}</div>`;
 
     card.querySelector(".js-alerts-toggle")?.addEventListener("change", async (e) => {
       const next = Boolean(e.target.checked);

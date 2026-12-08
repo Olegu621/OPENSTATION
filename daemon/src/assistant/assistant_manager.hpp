@@ -212,6 +212,10 @@ private:
     bool profile_override_active_ = false;
     std::atomic<bool> affective_dialog_disabled_{false};
     std::string preview_voice_name_;
+    // A profile change made from inside a tool call reconnects the current session
+    // (like a voice change) instead of stopping it or starting a second one.
+    std::atomic<bool> profile_reload_requested_{false};
+    std::string pending_persona_greeting_; // guarded by profile_mu_
 
     std::mutex announce_mu_;
     std::condition_variable announce_cv_;

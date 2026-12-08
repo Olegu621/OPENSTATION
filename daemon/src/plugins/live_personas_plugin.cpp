@@ -1,8 +1,10 @@
 #include "plugins/live_personas_plugin.hpp"
 
 #include "utils/logger.hpp"
+#include "utils/text.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <ctime>
 
@@ -29,7 +31,9 @@ int setting_int(const std::map<std::string, json::Value>& s, const char* key, in
 }
 
 int64_t now_ms() {
-    return static_cast<int64_t>(std::time(nullptr)) * 1000;
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
 }
 
 Value persona_list_json(const std::vector<personas::Persona>& list) {
@@ -159,16 +163,16 @@ json::Value LivePersonasPlugin::manifest_json() const {
         o["args"] = std::move(a);
         return o;
     };
-    vcs.push(vc({"алиса", "алису", "включи алису", "смени персонажа на алису", "позови алису"}, "alice_live", true));
-    vcs.push(vc({"джарвис", "джарвиса", "включи джарвиса", "смени персонажа на джарвиса", "позови джарвиса"}, "jarvis", true));
-    vcs.push(vc({"демон", "демона", "кибер демон", "включи демона", "позови демона"}, "cyber_demon", true));
-    vcs.push(vc({"макс", "макса", "включи макса", "позови макса"}, "bro_max", true));
-    vcs.push(vc({"лиза", "лизу", "включи лизу", "позови лизу"}, "liza_soul", true));
-    vcs.push(vc({"комик", "комика", "включи комика", "позови комика"}, "standup", true));
+    vcs.push(vc({"смени персонажа на алису", "позови алису"}, "alice_live", true));
+    vcs.push(vc({"включи джарвиса", "смени персонажа на джарвиса", "позови джарвиса"}, "jarvis", true));
+    vcs.push(vc({"включи кибер демона", "смени персонажа на демона", "позови демона"}, "cyber_demon", true));
+    vcs.push(vc({"смени персонажа на макса", "позови макса"}, "bro_max", true));
+    vcs.push(vc({"смени персонажа на лизу", "позови лизу"}, "liza_soul", true));
+    vcs.push(vc({"включи комика", "смени персонажа на комика", "позови комика"}, "standup", true));
     {
         Value o = Value::make_obj();
         Value ph = Value::make_arr();
-        for (const char* p : {"следующий", "следующий персонаж", "другой персонаж", "смени персонажа"}) {
+        for (const char* p : {"следующий персонаж", "другой персонаж", "смени персонажа"}) {
             ph.push(Value::make_str(p));
         }
         o["phrases"] = std::move(ph);
@@ -231,8 +235,7 @@ std::string LivePersonasPlugin::memory_text_locked() const {
         if (!out.empty()) out += "\n";
         out += item.second;
     }
-    if (out.size() > 1800) out = out.substr(out.size() - 1800);
-    return out;
+    return utf8_suffix(out, 1800);
 }
 
 void LivePersonasPlugin::build_profile_locked(const personas::Persona& p, AssistantProfile& ap) const {
@@ -244,7 +247,7 @@ void LivePersonasPlugin::build_profile_locked(const personas::Persona& p, Assist
     ap.follow_up_sec = std::clamp(follow_up_, 4, 18);
     ap.human_speech = human_speech_;
     ap.affective_dialog = affective_;
-    ap.vocabulary = {"смени персонажа", "позови", "следующий"};
+    ap.vocabulary = {"смени персонажа", "позови", "следующий персонаж"};
     for (const auto& item : all_locked()) ap.vocabulary.push_back(item.name);
 }
 
@@ -528,6 +531,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
     if (action_id == "memory_clear") {
         std::lock_guard<std::mutex> lk(mu_);
         memory_.clear();
+        memory_dirty_ = true;
         out["ok"] = Value::make_bool(true);
         return out;
     }
@@ -625,8 +629,9 @@ void LivePersonasPlugin::on_transcript(const json::Value& payload) {
     const std::string t = text->as_str();
     if (t.empty()) return;
     std::lock_guard<std::mutex> lk(mu_);
-    if (!session_memory_) return;
-    memory_.emplace_back(now_ms(), role->as_str() + ": " + (t.size() > 200 ? t.substr(0, 200) : t));
+    if (!enabled_ || !session_memory_) return;
+    memory_.emplace_back(now_ms(), role->as_str() + ": " + utf8_prefix(t, 200));
+    memory_dirty_ = true;
     while (memory_.size() > 10) memory_.pop_front();
     size_t total = 0;
     for (const auto& item : memory_) total += item.second.size();
@@ -637,8 +642,32 @@ void LivePersonasPlugin::on_transcript(const json::Value& payload) {
 }
 
 void LivePersonasPlugin::on_tick(int64_t now_ms_value) {
-    std::lock_guard<std::mutex> lk(mu_);
-    while (!memory_.empty() && now_ms_value - memory_.front().first > 45 * 60 * 1000) memory_.pop_front();
+    (void)now_ms_value;
+    const int64_t now = now_ms();
+    bool refresh = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        while (!memory_.empty() && now - memory_.front().first > 45 * 60 * 1000) {
+            memory_.pop_front();
+            memory_dirty_ = true;
+        }
+        if (enabled_ && session_memory_ && memory_dirty_ && now - last_memory_push_ms_ >= 5000) {
+            refresh = true;
+            last_memory_push_ms_ = now;
+        }
+    }
+    if (!refresh) return;
+    // Only between dialogs: applying a profile during a live session would restart it.
+    if (host_.assistant_state) {
+        const json::Value st = host_.assistant_state();
+        if (const auto* a = st.get("active"); a && a->as_bool(false)) return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        memory_dirty_ = false;
+    }
+    std::map<std::string, json::Value> scratch;
+    apply_active(scratch, /*do_greet=*/false, /*visuals=*/false);
 }
 
 } // namespace openstation

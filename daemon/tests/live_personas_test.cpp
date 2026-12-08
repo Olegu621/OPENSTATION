@@ -51,6 +51,38 @@ int main() {
         return p ? p->id : std::string();
     };
     assert(alias("алиса") == "alice_live");
+    assert(alias("Джарвиса") == "jarvis");
+    assert(alias("СТЕНДАП") == "standup");
+
+    // Persona text is cut on character boundaries (Gemini rejects invalid UTF-8 with 1007).
+    {
+        json::Value o = json::Value::make_obj();
+        o["id"] = json::Value::make_str("long_one");
+        std::string name;
+        for (int i = 0; i < 80; ++i) name += "ж";  // 160 bytes
+        o["name"] = json::Value::make_str("a" + name);  // odd offset
+        std::string prompt;
+        for (int i = 0; i < 900; ++i) prompt += "я";
+        o["characterPrompt"] = json::Value::make_str("x" + prompt);
+        personas::Persona p;
+        std::string err;
+        assert(personas::persona_from_json(o, p, err));
+        auto valid_utf8 = [](const std::string& s) {
+            size_t i = 0;
+            while (i < s.size()) {
+                const unsigned char c = static_cast<unsigned char>(s[i]);
+                const size_t n = c < 0x80 ? 1 : (c >> 5) == 0x6 ? 2 : (c >> 4) == 0xE ? 3 : (c >> 3) == 0x1E ? 4 : 0;
+                if (n == 0 || i + n > s.size()) return false;
+                for (size_t k = 1; k < n; ++k) {
+                    if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+                }
+                i += n;
+            }
+            return true;
+        };
+        assert(valid_utf8(p.name) && p.name.size() <= 96 && p.name.size() >= 90);
+        assert(valid_utf8(p.character_prompt) && p.character_prompt.size() <= 1200);
+    }
     assert(alias("алису") == "alice_live");
     assert(alias("Джарвис") == "jarvis");
     assert(alias("демон") == "cyber_demon");

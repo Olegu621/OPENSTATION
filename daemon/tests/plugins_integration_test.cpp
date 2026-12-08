@@ -180,21 +180,24 @@ int main() {
     const int chimes_before = chimes;
     assert(pm.set_enabled("alerts", true, err));
 
+    // A test is a demo: chime, short animation and "Это проверка ...", no alarm state and
+    // no persistent ring indicator.
+    const std::string indicator_before_test = last_indicator;
     res = pm.run_action("alerts", "test_rocket", json::Value::make_obj());
     assert(res["ok"].as_bool(false));
     assert(chimes == chimes_before + 1);
-    assert(last_indicator == "rocket");
+    assert(last_indicator == indicator_before_test);
     assert(last_led_scene == "rocket");
     assert(last_announce.rfind("alert:", 0) == 0);
-    assert(last_announce.find("укрытие") != std::string::npos);
-    assert(pm.get_plugin_json("alerts")["runtime"]["alarm"]["active"].as_bool(false));
-    assert(pm.get_plugin_json("alerts")["runtime"]["alarm"]["kind"].as_str() == "rocket");
+    assert(last_announce.find("Это проверка оповещения") != std::string::npos);
+    assert(!pm.get_plugin_json("alerts")["runtime"]["alarm"]["active"].as_bool(true));
 
     res = pm.run_action("alerts", "ack", json::Value::make_obj());
     assert(res["ok"].as_bool(false));
     assert(last_indicator.empty());
 
-    // Webhook (registered route, same origin).
+    // Webhook (registered route, same origin). Without a token it is refused: anyone on the
+    // LAN could otherwise make the speaker announce a missile alarm.
     HttpRequest req;
     req.method = "POST";
     req.path = "/api/plugins/alerts/webhook";
@@ -202,15 +205,48 @@ int main() {
     req.body = R"({"type":"bpla","text":"Тест webhook","place":"Воронеж"})";
     HttpResponse resp;
     assert(pm.handle_http(req, resp));
+    assert(resp.status == 403);
+    assert(!pm.get_plugin_json("alerts")["runtime"]["alarm"]["active"].as_bool(true));
+
+    json::Value tok = json::Value::make_obj();
+    tok["webhookToken"] = json::Value::make_str("hook-secret-1");
+    assert(pm.update_settings("alerts", tok, err));
+
+    req.body = R"({"type":"bpla","text":"Тест webhook","place":"Воронеж","token":"wrong"})";
+    assert(pm.handle_http(req, resp));
+    assert(resp.status == 403);
+
+    req.body = R"({"type":"bpla","text":"Тест webhook","place":"Воронеж","token":"hook-secret-1"})";
+    assert(pm.handle_http(req, resp));
     assert(resp.status == 200);
     assert(last_indicator == "bpla");
     assert(last_announce.find("беспилотник") != std::string::npos);
+    assert(pm.get_plugin_json("alerts")["runtime"]["alarm"]["kind"].as_str() == "bpla");
 
+    req.body = "";
+    req.query = "token=hook-secret-1";
     req.body = R"({"type":"clear"})";
     assert(pm.handle_http(req, resp));
     assert(resp.status == 200);
     assert(last_indicator.empty());
     assert(last_led_scene == "clear");
+    req.query.clear();
+
+    // The model's LED tool only animates; it never leaves the ring indicator lit.
+    json::Value targs = json::Value::make_obj();
+    targs["kind"] = json::Value::make_str("rocket");
+    res = pm.execute_tool("show_alert_visual", targs, nullptr);
+    assert(res["ok"].as_bool(false));
+    assert(last_led_scene == "rocket");
+    assert(last_indicator.empty());
+
+    // A disabled plugin's webhook does nothing, even with the right token.
+    assert(pm.set_enabled("alerts", false, err));
+    req.body = R"({"type":"rocket","token":"hook-secret-1"})";
+    assert(pm.handle_http(req, resp));
+    assert(resp.status == 409);
+    assert(last_indicator.empty());
+    assert(pm.set_enabled("alerts", true, err));
 
     res = pm.run_action("alerts", "reset", json::Value::make_obj());
     assert(res["ok"].as_bool(false));

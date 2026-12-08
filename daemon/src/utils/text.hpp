@@ -45,4 +45,21 @@ inline std::string ascii_and_ru_lower(const std::string& in) {
     return out;
 }
 
+// Longest prefix of at most max_bytes that does not split a UTF-8 sequence. Text sent to
+// Gemini Live must stay valid UTF-8: a broken byte makes the server close with 1007.
+inline std::string utf8_prefix(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n);
+}
+
+// Longest suffix of at most max_bytes that starts on a UTF-8 character boundary.
+inline std::string utf8_suffix(const std::string& s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    size_t start = s.size() - max_bytes;
+    while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0) == 0x80) ++start;
+    return s.substr(start);
+}
+
 } // namespace openstation

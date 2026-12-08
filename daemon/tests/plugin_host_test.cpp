@@ -213,6 +213,9 @@ int main() {
     assert(m.action_id == "ping");
     assert(m.args.get("persona") && m.args.get("persona")->as_str() == "jarvis");
     assert(!pm.match_voice_phrase("джарвис не сработает").matched);
+    // Р..Я are in the D1 block: "Смени Персонажа" used to become invalid UTF-8 and never match.
+    assert(PluginManager::normalize_voice_phrase("Смени Персонажа!") == "смени персонажа");
+    assert(PluginManager::normalize_voice_phrase("  РОСТОВ,  Ёлка ") == "ростов елка");
 
     // --- 1 Hz native tick throttle ---
     pm.tick_natives(1000);

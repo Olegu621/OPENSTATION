@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "utils/json_min.hpp"
+#include "utils/text.hpp"
 
 namespace openstation {
 namespace alerts {
@@ -38,26 +39,8 @@ struct Settings {
     std::string webhook_token;
 };
 
-inline std::string lower_utf8(std::string s) {
-    for (size_t i = 0; i + 1 < s.size(); ++i) {
-        const uint8_t b0 = static_cast<uint8_t>(s[i]);
-        const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
-        if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0xAF) {
-            s[i + 1] = static_cast<char>(b1 + 0x20);
-            ++i;
-        } else if (b0 == 0xD0 && b1 == 0x81) {
-            s[i] = static_cast<char>(0xD1);
-            s[i + 1] = static_cast<char>(0x91);
-            ++i;
-        } else if (b0 < 0x80) {
-            s[i] = static_cast<char>(std::tolower(b0));
-        }
-    }
-    if (!s.empty() && static_cast<uint8_t>(s.back()) < 0x80) {
-        s.back() = static_cast<char>(std::tolower(static_cast<uint8_t>(s.back())));
-    }
-    return s;
-}
+// ASCII + Russian lower-case with ё folded to е, so "Ростов"/"ростов" and "Орёл"/"Орел" match.
+inline std::string lower_utf8(const std::string& s) { return ascii_and_ru_lower(s); }
 
 inline Settings settings_from_json(const json::Value& o, const Settings& def = Settings{}) {
     Settings s = def;
@@ -306,7 +289,10 @@ inline Eval evaluate_marine(const json::Value& marine, const Settings& s) {
         e.kind = "sea_storm";
         e.priority = priority_of(e.kind);
         e.place = s.city;
-        e.detail = "Волна до " + std::to_string(static_cast<int>(std::lround(peak * 10) / 10.0)) + " м";
+        // One decimal ("1,8 м"): the old int cast turned 1.8 m into "1 м".
+        const long tenths = std::lround(peak * 10.0);
+        e.detail = "Волна до " + std::to_string(tenths / 10) +
+                   (tenths % 10 ? "," + std::to_string(tenths % 10) : std::string()) + " м";
     }
     return e;
 }
@@ -334,10 +320,43 @@ inline bool should_alert(const std::string& prev_kind, const std::string& new_ki
     return (now_s - last_announce_s) >= static_cast<int64_t>(repeat_min) * 60;
 }
 
+// "Отбой" must be in the same RSS item as the place: a feed with an all-clear for one town
+// and a fresh alert for ours must not cancel our alarm.
 inline bool rss_has_otboy(const std::string& xml, const std::string& place) {
-    if (xml.empty()) return false;
+    if (xml.empty() || place.empty()) return false;
     const std::string low = lower_utf8(xml);
-    return low.find("отбой") != std::string::npos && !place.empty() && low.find(lower_utf8(place)) != std::string::npos;
+    const std::string where = lower_utf8(place);
+    auto item_matches = [&](size_t a, size_t b) {
+        const std::string item = low.substr(a, b - a);
+        return item.find("отбой") != std::string::npos && item.find(where) != std::string::npos;
+    };
+    size_t pos = 0;
+    bool any_item = false;
+    while (true) {
+        const size_t a = low.find("<item", pos);
+        if (a == std::string::npos) break;
+        any_item = true;
+        size_t b = low.find("</item>", a);
+        if (b == std::string::npos) b = low.size();
+        if (item_matches(a, b)) return true;
+        pos = b;
+    }
+    // Feeds without <item> (plain text / Atom <entry>): fall back to the whole document.
+    if (!any_item) {
+        pos = 0;
+        bool any_entry = false;
+        while (true) {
+            const size_t a = low.find("<entry", pos);
+            if (a == std::string::npos) break;
+            any_entry = true;
+            size_t b = low.find("</entry>", a);
+            if (b == std::string::npos) b = low.size();
+            if (item_matches(a, b)) return true;
+            pos = b;
+        }
+        if (!any_entry) return item_matches(0, low.size());
+    }
+    return false;
 }
 
 inline std::vector<std::string> rss_titles(const std::string& xml, size_t max_items = 8) {

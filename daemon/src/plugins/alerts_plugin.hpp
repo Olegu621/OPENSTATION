@@ -41,8 +41,12 @@ private:
     void worker_loop();
     void poll_once();
     bool fetch_json(const std::string& url, json::Value& out, std::string& status, size_t max_bytes = 1024 * 1024);
-    void apply_alarm(const std::string& kind, const std::string& place, const std::string& detail, bool force);
+    // source: "radar" | "weather" | "marine" | "webhook" (who raised it, and so who may clear it).
+    void apply_alarm(const std::string& kind, const std::string& place, const std::string& detail, bool force,
+                     const std::string& source);
     void clear_alarm(bool announce, const std::string& reason);
+    // Test buttons: chime, short animation and a spoken "this is a test", no alarm state.
+    void run_test(const std::string& kind);
     json::Value alarm_json_locked() const;
     HttpResponse webhook(const HttpRequest& req);
 
@@ -59,7 +63,10 @@ private:
     std::string active_place_;
     std::string active_detail_;
     std::string acked_kind_;
+    std::string active_source_;
+    int clean_polls_ = 0;      // consecutive successful polls of active_source_ without the threat
     int64_t last_announce_s_ = 0;
+    int64_t last_geocode_s_ = 0;
 
     std::string radar_status_ = "не опрошен";
     std::string weather_status_ = "не опрошен";

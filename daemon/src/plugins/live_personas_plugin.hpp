@@ -59,6 +59,8 @@ private:
     std::string active_id_ = "alice_live";
     std::vector<personas::Persona> custom_;
     std::deque<std::pair<int64_t, std::string>> memory_; // ts_ms, "user: ..." / "model: ..."
+    bool memory_dirty_ = false;          // memory changed since the profile was last applied
+    int64_t last_memory_push_ms_ = 0;   // steady clock
 };
 
 } // namespace openstation

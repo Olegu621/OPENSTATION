@@ -23,6 +23,17 @@ constexpr const char* kGeocodeUrl = "https://geocoding-api.open-meteo.com/v1/sea
 int64_t now_ms() { return static_cast<int64_t>(std::time(nullptr)) * 1000; }
 int64_t now_s() { return static_cast<int64_t>(std::time(nullptr)); }
 
+bool constant_time_equals(const std::string& a, const std::string& b) {
+    unsigned char diff = static_cast<unsigned char>(a.size() != b.size());
+    const size_t n = std::max(a.size(), b.size());
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char x = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
+        const unsigned char y = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
+        diff |= static_cast<unsigned char>(x ^ y);
+    }
+    return diff == 0;
+}
+
 std::string query_value(const std::string& query, const std::string& key) {
     const std::string pat = key + "=";
     size_t pos = query.find(pat);
@@ -256,7 +267,16 @@ void AlertsPlugin::poll_once() {
         }
     }
 
-    if (s.lat == 0.0 && s.lon == 0.0 && !s.city.empty()) {
+    bool geocode_due = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // A failing geocoder must not be hammered on every poll: retry at most every 30 min.
+        if (s.lat == 0.0 && s.lon == 0.0 && !s.city.empty() && now_s() - last_geocode_s_ >= 30 * 60) {
+            last_geocode_s_ = now_s();
+            geocode_due = true;
+        }
+    }
+    if (geocode_due) {
         json::Value geo;
         std::string status;
         const std::string url = std::string(kGeocodeUrl) + "?count=1&language=ru&format=json&name=" + url_encode(s.city);
@@ -277,11 +297,12 @@ void AlertsPlugin::poll_once() {
         }
     }
 
-    alerts::Eval best;
+    alerts::Eval radar_eval;
     json::Value radar_state;
     std::string radar_status;
-    if (fetch_json(kRadarUrl, radar_state, radar_status)) {
-        best = alerts::evaluate_radar(radar_state, s);
+    const bool radar_ok = fetch_json(kRadarUrl, radar_state, radar_status);
+    if (radar_ok) {
+        radar_eval = alerts::evaluate_radar(radar_state, s);
         // Take coordinates from the matched city when geocoding was not possible.
         if ((s.lat == 0.0 || s.lon == 0.0) && !s.city.empty()) {
             if (const auto* cities = radar_state.get("cities"); cities && cities->is_arr()) {
@@ -307,63 +328,101 @@ void AlertsPlugin::poll_once() {
         radar_status_ = radar_status;
     }
 
+    alerts::Eval wind_eval;
+    bool weather_ok = false;
     std::string weather_status = "-";
     if (s.wind && !s.city.empty() && s.lat != 0.0 && s.lon != 0.0) {
         json::Value forecast;
         const std::string url = std::string(kForecastUrl) + "?latitude=" + std::to_string(s.lat) +
                                 "&longitude=" + std::to_string(s.lon) +
                                 "&hourly=wind_speed_10m&wind_speed_unit=ms&forecast_days=2&timezone=auto";
-        if (fetch_json(url, forecast, weather_status, 256 * 1024)) {
-            alerts::Eval w = alerts::evaluate_wind(forecast, s);
-            if (w.priority > best.priority) best = w;
-        }
+        weather_ok = fetch_json(url, forecast, weather_status, 256 * 1024);
+        if (weather_ok) wind_eval = alerts::evaluate_wind(forecast, s);
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
         weather_status_ = weather_status;
     }
 
+    alerts::Eval sea_eval;
+    bool marine_ok = false;
     std::string marine_status = "-";
     if (s.sea_storm && !s.city.empty() && s.lat != 0.0 && s.lon != 0.0) {
         json::Value marine;
         const std::string url = std::string(kMarineUrl) + "?latitude=" + std::to_string(s.lat) +
                                 "&longitude=" + std::to_string(s.lon) + "&hourly=wave_height&forecast_days=2";
-        if (fetch_json(url, marine, marine_status, 256 * 1024)) {
-            alerts::Eval m = alerts::evaluate_marine(marine, s);
-            if (m.priority > best.priority) best = m;
-        }
+        marine_ok = fetch_json(url, marine, marine_status, 256 * 1024);
+        if (marine_ok) sea_eval = alerts::evaluate_marine(marine, s);
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
         marine_status_ = marine_status;
     }
 
-    bool otboy = alerts::has_recent_otboy(radar_state, s.scope == "region" ? s.region : s.city, now_s());
-    if (!otboy && !s.mchs_rss_url.empty() && host_.http) {
-        HttpClientRequest req;
-        req.url = s.mchs_rss_url;
-        req.timeout_ms = 7000;
-        req.max_body_bytes = 128 * 1024;
-        HttpClientResponse r = host_.http(req);
-        if (r.ok) otboy = alerts::rss_has_otboy(r.body, s.city);
+    alerts::Eval best;
+    std::string best_source;
+    if (radar_eval.priority > best.priority) {
+        best = radar_eval;
+        best_source = "radar";
+    }
+    if (sea_eval.priority > best.priority) {
+        best = sea_eval;
+        best_source = "marine";
+    }
+    if (wind_eval.priority > best.priority) {
+        best = wind_eval;
+        best_source = "weather";
     }
 
     if (!best.kind.empty()) {
-        apply_alarm(best.kind, best.place.empty() ? s.city : best.place, best.detail, false);
-    } else {
-        std::string current;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            current = active_kind_;
+        apply_alarm(best.kind, best.place.empty() ? s.city : best.place, best.detail, false, best_source);
+        return;
+    }
+
+    std::string current;
+    std::string current_source;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        current = active_kind_;
+        current_source = active_source_;
+    }
+    if (current.empty()) return;
+
+    // An explicit all-clear for an air-raid alarm: radar-map message or the MCHS RSS feed.
+    if (current == "bpla" || current == "rocket") {
+        bool otboy = alerts::has_recent_otboy(radar_state, s.scope == "region" ? s.region : s.city, now_s());
+        if (!otboy && !s.mchs_rss_url.empty() && host_.http) {
+            HttpClientRequest req;
+            req.url = s.mchs_rss_url;
+            req.timeout_ms = 7000;
+            req.max_body_bytes = 128 * 1024;
+            HttpClientResponse r = host_.http(req);
+            if (r.ok) otboy = alerts::rss_has_otboy(r.body, s.city);
         }
-        if (!current.empty() && otboy) {
+        if (otboy) {
             clear_alarm(true, "отбой по данным источника");
+            return;
         }
     }
+
+    // The source that raised the alarm answered and no longer reports it: clear after a few
+    // consecutive clean polls (weather/sea alarms never get an "отбой" message). Network
+    // errors keep the alarm; webhook alarms are cleared by the webhook or the user.
+    const bool source_ok = (current_source == "radar" && radar_ok) ||
+                           (current_source == "weather" && weather_ok) ||
+                           (current_source == "marine" && marine_ok);
+    if (!source_ok) return;
+    const int needed = (current_source == "radar") ? 3 : 2;
+    int clean = 0;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        clean = ++clean_polls_;
+    }
+    if (clean >= needed) clear_alarm(true, "угроза снята по данным источника");
 }
 
 void AlertsPlugin::apply_alarm(const std::string& kind, const std::string& place, const std::string& detail,
-                               bool force) {
+                               bool force, const std::string& source) {
     const int64_t now = now_s();
     alerts::Settings s;
     std::string prev;
@@ -379,12 +438,18 @@ void AlertsPlugin::apply_alarm(const std::string& kind, const std::string& place
     if (!force && !alerts::should_alert(prev, kind, acked, last, now, s.repeat_min)) {
         std::lock_guard<std::mutex> lk(mu_);
         active_detail_ = detail;
+        if (kind == active_kind_) {
+            active_source_ = source;
+            clean_polls_ = 0;
+        }
         return;
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (kind != active_kind_) acked_kind_.clear();
         active_kind_ = kind;
+        active_source_ = source;
+        clean_polls_ = 0;
         active_place_ = place;
         active_detail_ = detail;
         last_announce_s_ = now;
@@ -410,6 +475,8 @@ void AlertsPlugin::clear_alarm(bool announce, const std::string& reason) {
         active_place_.clear();
         active_detail_.clear();
         acked_kind_.clear();
+        active_source_.clear();
+        clean_polls_ = 0;
         last_announce_s_ = 0;
         last_event_ = "Отбой: " + reason;
     }
@@ -420,6 +487,21 @@ void AlertsPlugin::clear_alarm(bool announce, const std::string& reason) {
     }
     if (announce && s.announce_clear && s.voice && host_.announce) {
         host_.announce(alerts::announcement_text("clear", place), "announcement");
+    }
+}
+
+void AlertsPlugin::run_test(const std::string& kind) {
+    alerts::Settings s;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        s = s_;
+        last_event_ = "Тест: " + kind;
+    }
+    LOGI("Alerts", "Test %s", kind.c_str());
+    if (s.chime && host_.play_chime) host_.play_chime();
+    if (s.led && host_.led_animation) host_.led_animation(kind, 6000);
+    if (s.voice && host_.announce) {
+        host_.announce("Это проверка оповещения. " + alerts::announcement_text(kind, s.city), "alert");
     }
 }
 
@@ -481,6 +563,8 @@ bool AlertsPlugin::on_set_enabled(bool enabled, std::string& out_error) {
         active_place_.clear();
         active_detail_.clear();
         acked_kind_.clear();
+        active_source_.clear();
+        clean_polls_ = 0;
     }
     LOGI("Alerts", "Monitoring disabled; LED indicator cleared");
     out_error.clear();
@@ -529,12 +613,7 @@ json::Value AlertsPlugin::on_action(const std::string& action_id, const json::Va
         return out;
     }
     auto test = [&](const char* kind) {
-        std::string place;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            place = s_.city.empty() ? std::string("тестовый район") : s_.city;
-        }
-        apply_alarm(kind, place, "тест", true);
+        run_test(kind);
         out["test"] = Value::make_str(kind);
         return out;
     };
@@ -603,9 +682,9 @@ json::Value AlertsPlugin::on_tool(const std::string& tool_name, const json::Valu
             out["error"] = Value::make_str("invalid kind");
             return out;
         }
+        // Show only: the persistent ring indicator belongs to real alarms (cleared by
+        // "отбой"/reset), a model tool call must not leave it lit with no alarm behind it.
         const bool ok = host_.led_animation && host_.led_animation(kind, 6000);
-        if (kind != "clear" && host_.led_indicator) host_.led_indicator(kind);
-        if (kind == "clear" && host_.led_indicator) host_.led_indicator("");
         out["ok"] = Value::make_bool(ok);
         return out;
     }
@@ -622,11 +701,22 @@ void AlertsPlugin::on_tick(int64_t now_ms_value) {
 
 HttpResponse AlertsPlugin::webhook(const HttpRequest& req) {
     alerts::Settings s;
+    bool enabled = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         s = s_;
+        enabled = enabled_;
     }
-    if (!s.webhook_token.empty()) {
+    // The route exists for the daemon's lifetime; a disabled plugin must not raise alarms.
+    // (settings.enabled only switches polling of radar/weather; the webhook is its own source.)
+    if (!enabled) {
+        return HttpResponse::json("{\"ok\":false,\"error\":\"alerts monitoring is disabled\"}", 409);
+    }
+    // Without a token anyone on the LAN could make the speaker announce a missile alarm.
+    if (s.webhook_token.empty()) {
+        return HttpResponse::json("{\"ok\":false,\"error\":\"set webhookToken in the plugin settings first\"}", 403);
+    }
+    {
         std::string given = query_value(req.query, "token");
         if (given.empty()) {
             json::Value body;
@@ -634,7 +724,7 @@ HttpResponse AlertsPlugin::webhook(const HttpRequest& req) {
                 if (const auto* t = body.get("token"); t && t->is_str()) given = t->as_str();
             }
         }
-        if (given != s.webhook_token) {
+        if (!constant_time_equals(given, s.webhook_token)) {
             return HttpResponse::json("{\"ok\":false,\"error\":\"invalid token\"}", 403);
         }
     }
@@ -667,7 +757,7 @@ HttpResponse AlertsPlugin::webhook(const HttpRequest& req) {
     if (!valid) {
         return HttpResponse::json("{\"ok\":false,\"error\":\"type must be bpla|rocket|wind|sea_storm|ack|clear\"}", 400);
     }
-    apply_alarm(type, place, text.empty() ? "webhook" : text, true);
+    apply_alarm(type, place, text.empty() ? "webhook" : text, true, "webhook");
     Value resp = Value::make_obj();
     resp["ok"] = Value::make_bool(true);
     {

@@ -158,6 +158,16 @@ bool contains_ci(const std::string& hay, const std::string& needle) {
     return it != hay.end();
 }
 
+// True while the session worker runs a tool call. Profile changes made from there must
+// reconnect the current session, not stop it or start a new one from the session thread
+// (that would detach the running worker and leave two Live sessions alive).
+thread_local bool t_in_session_tool_call = false;
+
+struct SessionToolCallScope {
+    SessionToolCallScope() { t_in_session_tool_call = true; }
+    ~SessionToolCallScope() { t_in_session_tool_call = false; }
+};
+
 static std::string utf8_to_lower_ru(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -827,8 +837,13 @@ void AssistantManager::set_profile_override(const AssistantProfile& profile) {
     LOGI("Assistant", "Profile override: id=%s name=%s voice=%s temp=%.2f followUp=%d",
          profile.id.c_str(), profile.name.c_str(), profile.voice_name.c_str(),
          profile.temperature, profile.follow_up_sec);
-    // A voice/persona change only takes effect on a new Live session.
-    if (is_active()) stop_session("profile_change");
+    // A voice/persona change only takes effect on a new Live setup. From a tool call the
+    // running session reconnects with the new profile; otherwise the session is ended.
+    if (t_in_session_tool_call) {
+        profile_reload_requested_.store(true);
+    } else if (is_active()) {
+        stop_session("profile_change");
+    }
 }
 
 void AssistantManager::clear_profile_override() {
@@ -841,7 +856,11 @@ void AssistantManager::clear_profile_override() {
     }
     if (was_active) {
         LOGI("Assistant", "Profile override cleared (config.json untouched)");
-        if (is_active()) stop_session("profile_clear");
+        if (t_in_session_tool_call) {
+            profile_reload_requested_.store(true);
+        } else if (is_active()) {
+            stop_session("profile_clear");
+        }
     }
 }
 
@@ -888,6 +907,8 @@ bool AssistantManager::preview_voice(const std::string& voice, const std::string
     const std::string clean = trim_str(text);
     if (voice.empty() || clean.empty()) return false;
     if (!running_.load()) return false;
+    // A preview is its own one-shot session; never start it from inside a live tool call.
+    if (t_in_session_tool_call) return false;
     {
         std::lock_guard<std::mutex> lk(profile_mu_);
         preview_voice_name_ = voice;
@@ -901,6 +922,15 @@ bool AssistantManager::greet_persona(const std::string& greeting) {
     const std::string clean = trim_str(greeting);
     if (clean.empty()) return false;
     if (!running_.load()) return false;
+    if (t_in_session_tool_call) {
+        // Inside a live dialog: the reconnect after this tool call greets in the new voice.
+        {
+            std::lock_guard<std::mutex> lk(profile_mu_);
+            pending_persona_greeting_ = clean;
+        }
+        profile_reload_requested_.store(true);
+        return true;
+    }
     return start_session_internal(TriggerSource::Text,
                                   "Поприветствуй пользователя и скажи: " + clean,
                                   "persona_greet", 0, SessionStyle::Greet);
@@ -912,6 +942,10 @@ void AssistantManager::start_announcement_worker() {
 }
 
 void AssistantManager::announcement_worker_loop() {
+    // Failed starts (no API key, assistant disabled, a race with a new dialog) are retried
+    // for ~10 s, then the item is dropped instead of being retried forever.
+    constexpr int kMaxStartAttempts = 20;
+    int failed_starts = 0;
     while (!announce_stop_.load()) {
         std::pair<std::string, std::string> item;
         {
@@ -921,8 +955,12 @@ void AssistantManager::announcement_worker_loop() {
             });
             if (announce_stop_.load()) break;
             if (announce_queue_.empty()) continue;
-            // Never interrupt a live dialog: wait for a natural pause.
-            if (is_active() || !running_.load()) continue;
+            // Never interrupt a live dialog: wait for a natural pause. The predicate above is
+            // already true while the queue is non-empty, so sleep here instead of spinning.
+            if (is_active() || !running_.load()) {
+                announce_cv_.wait_for(lk, std::chrono::milliseconds(300), [this] { return announce_stop_.load(); });
+                continue;
+            }
             item = announce_queue_.front();
             announce_queue_.pop_front();
             last_announce_text_ = item.first;
@@ -930,12 +968,22 @@ void AssistantManager::announcement_worker_loop() {
         }
         const SessionStyle style = (item.second == "alert") ? SessionStyle::Alert : SessionStyle::Announcement;
         const char* wake_kw = (style == SessionStyle::Alert) ? "alert_announce" : "system_announce";
-        if (!start_session_internal(TriggerSource::Text, item.first, wake_kw, 0, style)) {
-            // Assistant busy/disabled: keep the announcement for a later attempt.
+        if (start_session_internal(TriggerSource::Text, item.first, wake_kw, 0, style)) {
+            failed_starts = 0;
+            continue;
+        }
+        if (++failed_starts >= kMaxStartAttempts) {
+            LOGW("Assistant", "Announcement dropped after %d failed starts: %s", failed_starts, item.first.c_str());
+            failed_starts = 0;
+            continue;
+        }
+        {
+            // Keep it for a later attempt; never sleep while holding the queue lock.
             std::lock_guard<std::mutex> lk(announce_mu_);
             announce_queue_.push_front(item);
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
+        std::unique_lock<std::mutex> lk(announce_mu_);
+        announce_cv_.wait_for(lk, std::chrono::milliseconds(500), [this] { return announce_stop_.load(); });
     }
 }
 
@@ -996,7 +1044,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     // Host API v3: apply the runtime profile (voice/pause) without touching config.json.
     {
         std::lock_guard<std::mutex> lk(profile_mu_);
-        if (profile_override_active_) {
+        // Announcements/alerts/previews never open the mic afterwards, persona or not.
+        if (profile_override_active_ && !announcement) {
             c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
         }
         if (style == SessionStyle::Preview && !preview_voice_name_.empty()) {
@@ -1059,7 +1108,9 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     }
 
     set_state(AssistantState::Connecting);
-    if (src == TriggerSource::Text && !initial_text.empty()) {
+    // Plugin alerts/previews/greetings are service prompts, not the user's words: keep them
+    // out of the chat history and of the transcript plugins see (persona memory).
+    if (src == TriggerSource::Text && !initial_text.empty() && style == SessionStyle::Normal) {
         append_history("user", initial_text);
         emit_event("message", "user", initial_text);
     }
@@ -2176,8 +2227,10 @@ void AssistantManager::session_worker(uint64_t sid,
         setup_complete = false;
         bool retry_alternate = false;
         bool retry_without_search = false;
+        bool retry_without_affective = false;
         bool switch_voice_now = false;
         bool switch_persona_now = false;
+        bool profile_switch = false; // persona/profile override changed by a plugin tool
         bool silent_turn = false;
         bool session_done = false;
         model_turn_done = false;
@@ -2315,7 +2368,14 @@ void AssistantManager::session_worker(uint64_t sid,
                             res["ok"] = json::Value::make_bool(false);
                             res["error"] = json::Value::make_str("Отключать микрофон можно только по прямой просьбе выключить микрофон.");
                         } else {
+                            SessionToolCallScope tool_scope;
                             res = cb_.execute_tool ? cb_.execute_tool(name, args) : json::Value::make_obj();
+                        }
+                        if (profile_reload_requested_.exchange(false)) {
+                            // A plugin switched the persona/profile from this tool call:
+                            // reconnect with the new setup right after the tool response.
+                            switch_persona_now = true;
+                            profile_switch = true;
                         }
                         if (const auto* ss = res.get("stopSession"); ss && ss->as_bool(false)) {
                             stop_after_turn = true;
@@ -2533,7 +2593,8 @@ void AssistantManager::session_worker(uint64_t sid,
                         retried_affective = true;
                         affective_dialog_disabled_.store(true);
                         LOGW("Assistant", "Gemini 1007 with enableAffectiveDialog; retrying without it");
-                        retry_alternate = true;
+                        // Same route, setup without the field (works without a proxy too).
+                        retry_without_affective = true;
                         break;
                     }
                     if (can_fallback) {
@@ -2580,8 +2641,9 @@ void AssistantManager::session_worker(uint64_t sid,
                 }
                 break; // Timeout
             }
-            if (fatal_error || retry_alternate || retry_without_search || switch_voice_now ||
-                switch_persona_now || session_done || session_abort_.load() || !ws.is_connected()) break;
+            if (fatal_error || retry_alternate || retry_without_search || retry_without_affective ||
+                switch_voice_now || switch_persona_now || session_done || session_abort_.load() ||
+                !ws.is_connected()) break;
 
             auto now = std::chrono::steady_clock::now();
 
@@ -2774,7 +2836,26 @@ void AssistantManager::session_worker(uint64_t sid,
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 cfg_snap = cfg_;
             }
-            if (switch_voice_now && switch_persona_now) {
+            AssistantProfile prof;
+            bool prof_active = false;
+            std::string prof_greeting;
+            if (profile_switch) {
+                std::lock_guard<std::mutex> lk(profile_mu_);
+                prof_active = profile_override_active_;
+                if (prof_active) prof = profile_override_;
+                prof_greeting.swap(pending_persona_greeting_);
+            }
+            if (profile_switch && prof_active) {
+                pending_voice_greeting =
+                    "[Системное событие] Персонаж сменён: теперь ты — «" + prof.name + "». " +
+                    (prof_greeting.empty()
+                         ? std::string("Коротко поприветствуй пользователя одной фразой в новом образе.")
+                         : "Поприветствуй пользователя в новом образе одной фразой, близко к этой: " + prof_greeting);
+            } else if (profile_switch) {
+                pending_voice_greeting =
+                    "[Системное событие] Персонаж выключен, ты снова «" + cfg_snap.name +
+                    "». Коротко подтверди это пользователю 1 фразой.";
+            } else if (switch_voice_now && switch_persona_now) {
                 pending_voice_greeting =
                     "[Системное событие] Имя ассистента изменено на «" + cfg_snap.name +
                     "», а голос переключён на " + cfg_snap.voice_name +
@@ -2791,6 +2872,11 @@ void AssistantManager::session_worker(uint64_t sid,
             }
             fatal_error = false;
             retried_route = false;
+            continue;
+        }
+        if (retry_without_affective && running_.load() && !session_abort_.load()) {
+            // affective_dialog_disabled_ is set, so the next setup omits enableAffectiveDialog.
+            ws.close();
             continue;
         }
         if (retry_alternate && !retried_route && has_proxy_cfg && running_.load() && !session_abort_.load()) {

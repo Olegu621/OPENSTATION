@@ -1,5 +1,6 @@
 #include "plugins/plugin_manager.hpp"
 #include "utils/logger.hpp"
+#include "utils/text.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -1701,20 +1702,9 @@ bool PluginManager::is_json_plugin_permission(const std::string& perm) {
 }
 
 std::string PluginManager::normalize_voice_phrase(const std::string& text) {
-    std::string s = trim_copy(text);
-    // UTF-8 lower-case for Cyrillic (А-Я -> а-я, Ё -> ё).
-    for (size_t i = 0; i + 1 < s.size(); ++i) {
-        const uint8_t b0 = static_cast<uint8_t>(s[i]);
-        const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
-        if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0xAF) {
-            s[i + 1] = static_cast<char>(b1 + 0x20);
-            ++i;
-        } else if (b0 == 0xD0 && b1 == 0x81) { // Ё
-            s[i] = static_cast<char>(0xD1);
-            s[i + 1] = static_cast<char>(0x91);
-            ++i;
-        }
-    }
+    // ASCII + Russian lower-case (А..П, Р..Я, Ё/ё -> е). Р..Я live in the D1 block, so a
+    // byte "+0x20" there would produce invalid UTF-8 and phrases like "Смени..." never match.
+    std::string s = ascii_and_ru_lower(trim_copy(text));
     std::string out;
     out.reserve(s.size());
     bool prev_space = true;
