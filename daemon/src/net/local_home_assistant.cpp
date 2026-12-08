@@ -64,12 +64,6 @@ set -eu
 cd /data/local/tmp/openstation-home-assistant
 rm -rf -- runtime.next
 )SH";
-constexpr char kDiscardFreshRuntime[] = R"SH(
-set -eu
-cd /data/local/tmp/openstation-home-assistant
-test ! -e runtime.previous
-rm -rf -- runtime
-)SH";
 constexpr char kSwitch[] = R"SH(
 set -eu
 cd /data/local/tmp/openstation-home-assistant
@@ -510,9 +504,9 @@ bool LocalHomeAssistant::start_process() {
     return !failed_;
 }
 
-bool LocalHomeAssistant::wait_ready() {
+bool LocalHomeAssistant::wait_ready(std::chrono::seconds limit) {
     using namespace std::chrono_literals;
-    const auto deadline = Clock::now() + 150s;
+    const auto deadline = Clock::now() + limit;
     while (!shutdown_.load() && Clock::now() < deadline) {
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -520,7 +514,7 @@ bool LocalHomeAssistant::wait_ready() {
             if (pid_ <= 0) return false;
         }
         if (healthy()) return true;
-        std::this_thread::sleep_for(1s);
+        std::this_thread::sleep_for(2s);
     }
     return false;
 }
@@ -600,15 +594,24 @@ std::string LocalHomeAssistant::perform(const std::string& action) {
         operation_ = "switching";
     }
     if (!quiesce()) return "stop_failed";
-    if (!run_job_shell(kPrepare) || !run_job_shell(kSwitch) || !start_process() || !wait_ready()) {
+    // The first start of a new image migrates the config and builds caches; under PRoot on this
+    // CPU it takes ~1.5 min, so allow plenty before calling it failed.
+    const auto ready_limit = std::chrono::minutes(had_runtime ? 5 : 10);
+    if (!run_job_shell(kPrepare) || !run_job_shell(kSwitch) || !start_process() || !wait_ready(ready_limit)) {
         if (shutdown_.load()) return "start_failed";
+        if (!had_runtime) {
+            // Nothing to roll back to: keep the fresh installation (no 700 MB download again) and
+            // let the panel offer to retry the start.
+            quiesce();
+            run_job_shell(kCommit);
+            return "start_failed";
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             operation_ = "rolling_back";
         }
         if (!quiesce() || !run_job_shell(kRecover)) return "recovery_failed";
-        if (!had_runtime) return run_job_shell(kDiscardFreshRuntime) ? "start_failed" : "cleanup_failed";
-        return start_process() && wait_ready() ? "reverted" : "recovery_failed";
+        return start_process() && wait_ready(std::chrono::minutes(10)) ? "reverted" : "recovery_failed";
     }
 
     return run_job_shell(kCommit) ? "" : "cleanup_failed";

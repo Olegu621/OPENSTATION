@@ -38,7 +38,7 @@ private:
     bool run_job_shell(const char* command);
     bool quiesce();
     bool start_process();
-    bool wait_ready();
+    bool wait_ready(std::chrono::seconds limit);
     std::string ensure_installer();
     std::string perform(const std::string& action);
     HttpResponse status(const char* override_state = nullptr, int code = 200);
