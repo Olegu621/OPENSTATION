@@ -596,6 +596,53 @@ void FramebufferHw::trigger_calibration(int cal_mode, int duration_ms) {
     cv_.notify_all();
 }
 
+namespace {
+bool is_known_led_scene(const std::string& kind) {
+    return kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear" ||
+           kind == "face_classic" || kind == "face_humanoid" || kind == "face_cyber_demon";
+}
+bool is_known_led_indicator(const std::string& kind) {
+    return kind.empty() || kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm";
+}
+} // namespace
+
+bool FramebufferHw::led_animation(const std::string& kind, int duration_ms) {
+    if (!is_known_led_scene(kind)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        led_scene_kind_ = kind;
+        led_scene_until_ = std::chrono::steady_clock::now() +
+                           std::chrono::milliseconds(std::clamp(duration_ms, 500, 30000));
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    LOGI("Framebuffer", "LED scene '%s' for %d ms", kind.c_str(), std::clamp(duration_ms, 500, 30000));
+    return true;
+}
+
+bool FramebufferHw::led_indicator(const std::string& kind) {
+    if (!is_known_led_indicator(kind)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        led_indicator_kind_ = kind;
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    LOGI("Framebuffer", "LED indicator '%s'", kind.empty() ? "<cleared>" : kind.c_str());
+    return true;
+}
+
+json::Value FramebufferHw::led_state_json() {
+    using json::Value;
+    Value out = Value::make_obj();
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lk(mu_);
+    const bool scene_active = !led_scene_kind_.empty() && now < led_scene_until_;
+    out["scene"] = Value::make_str(scene_active ? led_scene_kind_ : "");
+    out["indicator"] = Value::make_str(led_indicator_kind_);
+    return out;
+}
+
 bool FramebufferHw::open_fb_by_name(const char* preferred_name, const char* fallback_dev, FbDevice& out) {
     std::string fb_idx_name;
     DIR* dir = opendir("/sys/class/graphics");
@@ -781,8 +828,12 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     double bt_elapsed = 0.0;
     bool startup_active = false;
     double startup_elapsed = 0.0;
+    std::string led_ind_kind;
+    bool led_ind_active = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        led_ind_kind = led_indicator_kind_;
+        led_ind_active = !led_ind_kind.empty();
         vstate = voice_state_;
         muted = mic_muted_;
         spec = spectrum_;
@@ -819,7 +870,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     for (float b : spec) peak_spec = std::max(peak_spec, std::clamp(b, 0.0f, 1.0f));
     const bool asleep = sleep_mode_.load();
     const bool ring_override =
-        startup_active || cal_active || osd_active || bt_active || flash_active || (vstate != VoiceVisualState::Idle);
+        startup_active || cal_active || osd_active || bt_active || flash_active || led_ind_active ||
+        (vstate != VoiceVisualState::Idle);
     const std::string eff_ring_mode = asleep ? std::string("off") : cfg.mode;
     const int hw_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
     eff_brightness_.store(hw_bl);
@@ -830,7 +882,32 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     float spd = 0.25f + (std::clamp(cfg.speed, 1, 100) / 100.0f) * 2.5f;
 
-    if (startup_active) {
+    if (led_ind_active) {
+        // Host API v3: persistent alert indicator, highest priority ring scene.
+        const float breath = 0.62f + 0.38f * std::sin(static_cast<float>(t_sec * 4.5));
+        if (led_ind_kind == "bpla") {
+            const double head = std::fmod(t_sec * 14.0, 24.0);
+            for (int i = 0; i < 24; ++i) {
+                double d = std::min(std::fabs(i - head), 24.0 - std::fabs(i - head));
+                float k = static_cast<float>(std::max(0.0, 1.0 - d / 3.0));
+                logical[i] = scale_rgb(lerp_rgb(Rgb{120, 20, 4}, Rgb{255, 160, 30}, k), std::max(breath, k));
+            }
+        } else if (led_ind_kind == "rocket") {
+            for (int i = 0; i < 24; ++i) {
+                logical[i] = scale_rgb(Rgb{255, 40, 60}, breath);
+            }
+        } else if (led_ind_kind == "wind") {
+            for (int i = 0; i < 24; ++i) {
+                float w = 0.5f + 0.5f * std::sin(static_cast<float>(i * 0.7 - t_sec * 5.0));
+                logical[i] = scale_rgb(lerp_rgb(Rgb{20, 120, 160}, Rgb{160, 240, 255}, w), breath);
+            }
+        } else { // sea_storm
+            for (int i = 0; i < 24; ++i) {
+                float w = 0.5f + 0.5f * std::sin(static_cast<float>(i * 0.55 + t_sec * 3.2));
+                logical[i] = scale_rgb(lerp_rgb(Rgb{40, 60, 170}, Rgb{110, 200, 255}, w), breath);
+            }
+        }
+    } else if (startup_active) {
         double p = startup_elapsed;
         if (p < 1.6) {
             // Dual-head symmetry sweep converging in violet -> electric cyan
@@ -1091,6 +1168,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     int weather_temp = 0;
     std::string weather_cond = "clear";
     double weather_elapsed = 0.0;
+    std::string led_alert_kind;
+    bool led_alert_active = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         vstate = voice_state_;
@@ -1134,6 +1213,14 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             scr_override_one_shot = scr_override_one_shot_;
             scr_override_speed = scr_override_speed_;
             scr_override_elapsed = std::chrono::duration<double>(now - scr_override_start_).count();
+        }
+        // Persistent alert indicator wins over transient scenes; a scene alone is transient.
+        if (!led_indicator_kind_.empty()) {
+            led_alert_active = true;
+            led_alert_kind = led_indicator_kind_;
+        } else if (!led_scene_kind_.empty() && now < led_scene_until_) {
+            led_alert_active = true;
+            led_alert_kind = led_scene_kind_;
         }
     }
 
@@ -1179,6 +1266,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     std::string scene_key;
     if (ota_active) {
         scene_key = "ota";
+    } else if (led_alert_active) {
+        scene_key = "ledalert:" + led_alert_kind;
     } else if (osd_active) {
         scene_key = "osd";
     } else if (startup_active) {
@@ -1916,6 +2005,131 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     Rgb col = parse_hex_color(cfg.color, Rgb{255, 255, 255});
     int top_y = H > 7 ? static_cast<int>((H - 7) / 2) : 0;
 
+    // Host API v3: alert overlay (drawn into the same frame buffer, OTA still wins).
+    auto draw_alert_scene = [&](const std::string& kind) {
+        const int iw = static_cast<int>(W);
+        const int ih = static_cast<int>(H);
+        auto label = [&](const std::string& txt, Rgb c, int y) {
+            int tw = measure_text_pixel_width(txt);
+            int x0 = (tw <= iw) ? (iw - tw) / 2
+                                : static_cast<int>(iw - std::fmod(t_sec * 20.0, static_cast<double>(tw + iw)));
+            draw_text_col(txt, x0, y, c);
+        };
+        if (kind == "bpla" || kind == "rocket") {
+            float pulse = 0.35f + 0.65f * std::fabs(std::sin(static_cast<float>(t_sec * 4.0)));
+            Rgb bg = scale_rgb(Rgb{120, 10, 10}, pulse * 0.5f);
+            for (int x = 0; x < iw; ++x) {
+                pset(x, 0, bg);
+                pset(x, ih - 1, bg);
+            }
+        }
+        if (kind == "bpla") {
+            const int cx = iw / 2;
+            const int cy = ih / 2 - 2;
+            Rgb body{255, 150, 24};
+            for (int x = -2; x <= 2; ++x) {
+                pset(cx + x, cy, body);
+                pset(cx + x, cy + 1, scale_rgb(body, 0.7f));
+            }
+            pset(cx, cy - 1, Rgb{255, 255, 255});
+            pset(cx, cy + 2, Rgb{255, 40, 80});
+            const int spin = static_cast<int>(t_sec * 20.0) % 4;
+            for (int side = -1; side <= 1; side += 2) {
+                const int rx = cx + side * 4;
+                pset(rx, cy, Rgb{140, 190, 255});
+                if (spin & 1) pset(rx + side, cy - 1, Rgb{90, 140, 220});
+                if (spin & 2) pset(rx - side, cy + 1, Rgb{90, 140, 220});
+            }
+            label("БПЛА", Rgb{255, 110, 70}, ih - 8);
+        } else if (kind == "rocket") {
+            const int cx = iw / 2;
+            const int ry = ih - 9 - (static_cast<int>(t_sec * 7.0) % 4);
+            for (int y = 0; y < 4; ++y) {
+                const int w = (y < 2) ? 1 : 0;
+                for (int x = -w; x <= w; ++x) pset(cx + x, ry - y, Rgb{255, 245, 230});
+            }
+            pset(cx - 1, ry + 1, Rgb{255, 80, 40});
+            pset(cx + 1, ry + 1, Rgb{255, 80, 40});
+            pset(cx, ry + 1 + static_cast<int>(std::fmod(t_sec * 12.0, 3.0)), Rgb{255, 200, 60});
+            label("РАКЕТА", Rgb{255, 80, 80}, ih - 8);
+        } else if (kind == "wind") {
+            for (int i = 0; i < 4; ++i) {
+                const int y = 2 + i * 3;
+                const int len = 5 + (i % 2) * 3;
+                const int x0 = static_cast<int>(
+                    std::fmod(t_sec * (18.0 + i * 5.0) + i * 7.0, static_cast<double>(iw + len))) - len;
+                for (int x = 0; x < len; ++x) {
+                    pset(x0 + x, y,
+                         scale_rgb(Rgb{110, 235, 255},
+                                   0.55f + 0.45f * std::sin(static_cast<float>(t_sec * 2.0 + i))));
+                }
+            }
+            label("ВЕТЕР", Rgb{140, 235, 255}, ih - 8);
+        } else if (kind == "sea_storm") {
+            for (int x = 2; x < iw - 2; ++x) {
+                const int bump = (x % 4 < 2) ? 0 : 1;
+                pset(x, 2 + bump, Rgb{150, 160, 180});
+                pset(x, 3 + bump, Rgb{90, 100, 125});
+            }
+            const bool flash = std::fmod(t_sec, 1.2) < 0.18;
+            const int bx = iw / 2 + static_cast<int>(std::sin(static_cast<float>(t_sec * 1.7)) * 4.0);
+            if (flash) {
+                pset(bx, 5, Rgb{255, 255, 190});
+                pset(bx - 1, 6, Rgb{255, 240, 120});
+                pset(bx, 6, Rgb{255, 240, 120});
+                pset(bx + 1, 7, Rgb{255, 255, 220});
+                pset(bx, 7, Rgb{255, 255, 220});
+            }
+            for (int x = 0; x < iw; ++x) {
+                const int y = ih - 2 + static_cast<int>(std::sin(static_cast<float>(x * 0.8 + t_sec * 4.0)) * 0.6f);
+                pset(x, y, Rgb{60, 130, 220});
+            }
+            label("ШТОРМ", Rgb{120, 170, 255}, ih - 9);
+        } else if (kind == "clear") {
+            const Rgb g{40, 220, 120};
+            for (int i = 0; i < 4; ++i) pset(iw / 2 - 4 + i, ih / 2 + i, g);
+            for (int i = 0; i < 5; ++i) pset(iw / 2 - 1 + i, ih / 2 + 3 - i, g);
+            label("ОТБОЙ", g, ih - 2);
+        } else if (kind == "face_classic") {
+            const Rgb c{0, 212, 255};
+            for (int dx = 0; dx < 2; ++dx) {
+                for (int dy = 0; dy < 2; ++dy) {
+                    pset(iw / 2 - 5 + dx, ih / 2 - 3 + dy, c);
+                    pset(iw / 2 + 3 + dx, ih / 2 - 3 + dy, c);
+                }
+            }
+            for (int x = -4; x <= 4; ++x) {
+                const int y = ih / 2 + 4 + (std::abs(x) <= 1 ? 1 : 0);
+                pset(iw / 2 + x, y, scale_rgb(c, 0.9f));
+            }
+        } else if (kind == "face_humanoid") {
+            const Rgb c{0, 212, 255};
+            for (int dx = 0; dx < 3; ++dx) {
+                pset(iw / 2 - 6 + dx, ih / 2 - 3, c);
+                pset(iw / 2 - 6 + dx, ih / 2 - 2, scale_rgb(c, 0.7f));
+                pset(iw / 2 + 4 + dx, ih / 2 - 3, c);
+                pset(iw / 2 + 4 + dx, ih / 2 - 2, scale_rgb(c, 0.7f));
+            }
+            for (int x = -5; x <= 5; ++x) {
+                const int y = ih / 2 + 4 +
+                              static_cast<int>(std::sin(static_cast<float>(t_sec * 6.0 + x * 0.7)) * 1.2f);
+                pset(iw / 2 + x, y, c);
+            }
+        } else if (kind == "face_cyber_demon") {
+            const Rgb c{16, 185, 129};
+            for (int i = 0; i < 4; ++i) {
+                pset(iw / 2 - 7 + i, ih / 2 - 4 + i, c);
+                pset(iw / 2 + 4 + i, ih / 2 - 1 - i, c);
+                pset(iw / 2 - 6 + i, ih / 2 - 3 + i / 2, scale_rgb(c, 0.8f));
+                pset(iw / 2 + 3 + i, ih / 2 + i / 2, scale_rgb(c, 0.8f));
+            }
+            for (int x = -5; x <= 5; ++x) {
+                const int y = ih / 2 + 5 - (std::abs(x) % 2);
+                pset(iw / 2 + x, y, Rgb{255, 60, 90});
+            }
+        }
+    };
+
     if (!ota_active) ota_display_percent_ = 0.0f;
     if (!osd_active) has_osd_display_ = false;
     if (ota_active) {
@@ -1936,6 +2150,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             Rgb bar_c = lerp_rgb(Rgb{0, 195, 255}, Rgb{185, 255, 230}, glint);
             pset(px, y + 1, scale_rgb(bar_c, 0.22f + fill * 0.78f));
         }
+    } else if (led_alert_active) {
+        draw_alert_scene(led_alert_kind);
     } else if (osd_active) {
         if (!has_osd_display_) {
             osd_display_pct_ = static_cast<float>(osd_pct);
@@ -2893,6 +3109,8 @@ json::Value FramebufferHw::get_status_json() {
             std::to_string(fb5_.red_off) + "/" + std::to_string(fb5_.green_off) + "/" + std::to_string(fb5_.blue_off));
         auto now_st = std::chrono::steady_clock::now();
         obj["activeTaskIcon"] = Value::make_str(now_st < task_icon_until_ ? task_icon_id_ : "");
+        obj["ledScene"] = Value::make_str(now_st < led_scene_until_ ? led_scene_kind_ : "");
+        obj["ledIndicator"] = Value::make_str(led_indicator_kind_);
         const char* vs_str = "idle";
         if (voice_state_ == VoiceVisualState::Listening) vs_str = "listening";
         else if (voice_state_ == VoiceVisualState::Thinking) vs_str = "thinking";

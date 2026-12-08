@@ -29,6 +29,8 @@
 #include "ota/ota_health.hpp"
 #include "ota/ota_manager.hpp"
 #include "plugins/dsp_plugin.hpp"
+#include "plugins/alerts_plugin.hpp"
+#include "plugins/live_personas_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
@@ -2522,6 +2524,18 @@ int main(int argc, char** argv) {
         json::Value u = evt;
         u["cmd"] = json::Value::make_str("assistant_event");
         send_udp_json(8086, u.dump(-1));
+
+        // Host API v3: forward transcripts/state to subscribed plugins (persona memory, alerts).
+        const std::string ekind = evt.get("kind") ? evt.get("kind")->as_str() : "";
+        if (ekind == "message") {
+            json::Value p = json::Value::make_obj();
+            p["role"] = evt.get("role") ? *evt.get("role") : json::Value::make_str("");
+            p["text"] = evt.get("text") ? *evt.get("text") : json::Value::make_str("");
+            plugins.dispatch_event("assistant.transcript", p);
+        } else if (ekind == "state") {
+            plugins.dispatch_event("assistant.state", evt);
+        }
+        plugins.dispatch_event("assistant.event", evt);
     };
     acb.get_runtime_context = [&]() -> std::string {
         DaemonConfig c;
@@ -4273,6 +4287,12 @@ int main(int argc, char** argv) {
     }
     plugins.register_native_plugin(volume_curve_plugin);
 
+    // Host API v3 built-in plugins: live personas + 24/7 alerts.
+    auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
+    plugins.register_native_plugin(live_personas_plugin);
+    auto alerts_plugin = std::make_shared<openstation::AlertsPlugin>();
+    plugins.register_native_plugin(alerts_plugin);
+
     PluginCallbacks pcb;
     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
         if (plugins.has_tool(tname)) {
@@ -4293,6 +4313,75 @@ int main(int argc, char** argv) {
             c = cfg;
         }
         assistant.update_config(c.assistant);
+    };
+
+    // Host API v3 bridges: plugins use these instead of touching the core directly.
+    pcb.assistant_announce = [&](const std::string& text, const std::string& mode) -> bool {
+        return assistant.announce_text(text, mode);
+    };
+    pcb.assistant_apply_profile = [&](const openstation::AssistantProfile& p) -> bool {
+        assistant.set_profile_override(p);
+        return true;
+    };
+    pcb.assistant_clear_profile = [&]() -> bool {
+        assistant.clear_profile_override();
+        return true;
+    };
+    pcb.assistant_preview = [&](const std::string& voice, const std::string& text) -> bool {
+        return assistant.preview_voice(voice, text);
+    };
+    pcb.assistant_greet = [&](const std::string& greeting) -> bool {
+        return assistant.greet_persona(greeting);
+    };
+    pcb.assistant_state = [&]() -> json::Value { return assistant.get_status_json(); };
+    pcb.play_alert_chime = [&]() -> bool {
+        audio.play_wake_chime();
+        return true;
+    };
+    pcb.led_animation = [&](const std::string& kind, int duration_ms) -> bool {
+        return leds.led_animation(kind, duration_ms);
+    };
+    pcb.led_indicator = [&](const std::string& kind) -> bool { return leds.led_indicator(kind); };
+    pcb.location = [&]() -> json::Value {
+        DaemonConfig c;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            c = cfg;
+        }
+        json::Value loc = json::Value::make_obj();
+        loc["city"] = json::Value::make_str(c.location.city);
+        loc["resolvedCity"] = json::Value::make_str(c.location.resolved_city);
+        loc["lat"] = json::Value::make_num(c.location.lat);
+        loc["lon"] = json::Value::make_num(c.location.lon);
+        return loc;
+    };
+    pcb.broadcast_event = [&](const std::string& event, const json::Value& payload) {
+        json::Value evt = payload.is_obj() ? payload : json::Value::make_obj();
+        evt["type"] = json::Value::make_str("plugin_event");
+        evt["event"] = json::Value::make_str(event);
+        if (http.ws_client_count() > 0) http.broadcast_ws_text(evt.dump(-1));
+        json::Value u = evt;
+        u["cmd"] = json::Value::make_str("plugin_event");
+        send_udp_json(8086, u.dump(-1));
+    };
+
+    // voiceCommands: short exact phrases run plugin actions without an LLM round-trip.
+    std::mutex vm_mu;
+    std::condition_variable vm_cv;
+    std::deque<openstation::PluginManager::VoiceMatch> vm_queue;
+    std::atomic<bool> vm_stop{false};
+    acb.on_final_user_text = [&](const std::string& text) {
+        const std::string norm = openstation::PluginManager::normalize_voice_phrase(text);
+        if (norm.empty()) return;
+        openstation::PluginManager::VoiceMatch m = plugins.match_voice_phrase(norm);
+        if (!m.matched) return;
+        {
+            std::lock_guard<std::mutex> lk(vm_mu);
+            if (vm_queue.size() >= 8) vm_queue.pop_front();
+            vm_queue.push_back(m);
+        }
+        vm_cv.notify_one();
+        LOGI("Plugins", "Voice command matched: %s/%s", m.plugin_id.c_str(), m.action_id.c_str());
     };
 
     DspHostCallbacks dsp_host;
@@ -4327,6 +4416,24 @@ int main(int argc, char** argv) {
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
     plugins.init("/data/local/openstation/plugins", std::move(pcb));
+    std::thread vm_worker([&]() {
+        while (!vm_stop.load()) {
+            openstation::PluginManager::VoiceMatch m;
+            {
+                std::unique_lock<std::mutex> lk(vm_mu);
+                vm_cv.wait_for(lk, std::chrono::milliseconds(500),
+                               [&] { return vm_stop.load() || !vm_queue.empty(); });
+                if (vm_stop.load()) break;
+                if (vm_queue.empty()) continue;
+                m = vm_queue.front();
+                vm_queue.pop_front();
+            }
+            json::Value r = plugins.run_action(m.plugin_id, m.action_id, m.args, &g_stop);
+            const bool ok = !r.get("ok") || r.get("ok")->as_bool(true);
+            LOGI("Plugins", "Voice action %s/%s ok=%d", m.plugin_id.c_str(), m.action_id.c_str(), ok ? 1 : 0);
+            if (ok && !m.reply_hint.empty()) assistant.announce_text(m.reply_hint, "announcement");
+        }
+    });
     volume_curve_live.store(true);
     if (openstation::get_quiet_low_end().enabled) {
         reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
@@ -5385,6 +5492,11 @@ fi
             }
             if (req.path == "/api/plugins" && req.method == "GET") {
                 return HttpResponse::json(plugins.get_plugins_json().dump(-1));
+            }
+            {
+                // Plugin-registered routes (e.g. POST /api/plugins/alerts/webhook).
+                HttpResponse plugin_resp;
+                if (plugins.handle_http(req, plugin_resp)) return plugin_resp;
             }
             if (req.path.rfind("/api/plugins/", 0) == 0 && req.method == "POST") {
                 const bool json_request = req.content_type == "application/json" ||
@@ -7193,6 +7305,7 @@ fi
             if (plugin_sched_thread.joinable()) plugin_sched_thread.join();
             plugin_sched_thread = std::thread([&]() {
                 plugins.tick_schedules(&g_stop);
+                plugins.tick_natives(steady_ms_now());
                 plugin_sched_busy.store(false);
             });
         }
@@ -7209,6 +7322,9 @@ fi
     }
 
     LOGI("Main", "Shutting down...");
+    vm_stop.store(true);
+    vm_cv.notify_all();
+    if (vm_worker.joinable()) vm_worker.join();
     ::unlink("/data/local/openstation/openstationd.ready");
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);

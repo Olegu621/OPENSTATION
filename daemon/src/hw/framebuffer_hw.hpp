@@ -68,6 +68,11 @@ public:
     // and idx == -2 runs RGB byte-order test ([0..7]=R, [8..15]=G, [16..23]=B).
     void trigger_calibration(int cal_mode, int duration_ms = 4000);
 
+    // Host API v3: high-level LED scenes (drawn by the framebuffer worker, thread-safe).
+    bool led_animation(const std::string& kind, int duration_ms);
+    bool led_indicator(const std::string& kind); // "" clears the persistent indicator
+    json::Value led_state_json();
+
     double current_lux() const { return last_lux_.load(); }
     int effective_brightness() const { return eff_brightness_.load(); }
     bool screen_present() const { return fb5_present_.load(); }
@@ -160,6 +165,10 @@ private:
     std::string task_icon_id_;
     Rgb task_icon_col_{0, 224, 255};
     std::string task_icon_custom_;
+    // Host API v3 alert scenes: transient animation + persistent indicator (worker-thread read).
+    std::string led_scene_kind_;
+    std::chrono::steady_clock::time_point led_scene_until_{};
+    std::string led_indicator_kind_;
     std::atomic<bool> force_recover_requested_{false};
     std::atomic<int> fb5_recoveries_{0};
     std::chrono::steady_clock::time_point last_fb5_ok_tp_{};

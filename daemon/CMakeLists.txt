@@ -70,6 +70,8 @@ if(ANDROID)
         src/plugins/plugin_manager.cpp
         src/plugins/dsp_plugin.cpp
         src/plugins/volume_curve_plugin.cpp
+        src/plugins/live_personas_plugin.cpp
+        src/plugins/alerts_plugin.cpp
         src/web/http_ws_server.cpp
         "${WEB_ASSETS_HDR}"
     )
@@ -166,6 +168,8 @@ if(OPENSTATION_BUILD_TESTS)
         led_ring_policy_test
         listening_deadline_test
         live_turn_policy_test
+        live_personas_test
+        alerts_logic_test
         local_address_test
         misc_universal_test
         loopback_channels_test
@@ -234,6 +238,22 @@ if(OPENSTATION_BUILD_TESTS)
             src/net/http_client.cpp
         )
         target_link_libraries(plugin_manager_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugin_host_test
+            tests/plugin_host_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugin_host_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+
+        openstation_add_test(plugins_integration_test
+            tests/plugins_integration_test.cpp
+            src/plugins/plugin_manager.cpp
+            src/plugins/live_personas_plugin.cpp
+            src/plugins/alerts_plugin.cpp
+            src/net/http_client.cpp
+        )
+        target_link_libraries(plugins_integration_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
         openstation_add_test(dsp_plugin_test
             tests/dsp_plugin_test.cpp

@@ -2,6 +2,34 @@
   "schemaVersion": 2,
   "plugins": [
     {
+      "id": "alerts",
+      "name": "Оповещения 24/7",
+      "version": "1.0.0",
+      "author": "OpenStation",
+      "category": "Безопасность",
+      "icon": "/sprites/plugin.svg",
+      "uiMode": "alerts",
+      "builtin": true,
+      "apiVersion": 3,
+      "permissions": [
+        "assistant.announce",
+        "led.animation",
+        "led.indicator",
+        "storage.kv",
+        "net.outbound",
+        "net.local",
+        "http.route"
+      ],
+      "description": "БПЛА, ракеты, сильный ветер и шторм: radar-map, open-meteo, RSS МЧС, строгая озвучка, LED и webhook.",
+      "manifestSha256": "41c31e203270dc7b3910fb0cbf4fb5bc7558762b85df3af02d2397226530e978",
+      "tools": [
+        "check_safety_alerts",
+        "show_alert_visual"
+      ],
+      "hasSettings": true,
+      "actionsCount": 7
+    },
+    {
       "id": "dsp",
       "name": "DSP Audio Studio",
       "version": "2.0.0",
@@ -10,6 +38,8 @@
       "icon": "/sprites/dsp.svg",
       "uiMode": "dsp",
       "builtin": true,
+      "apiVersion": 2,
+      "permissions": [],
       "description": "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).",
       "manifestSha256": "8bbadd5485499d399a637fe8873572722df92540d94d20f6e0784eb2b0f567db",
       "tools": [
@@ -17,6 +47,34 @@
       ],
       "hasSettings": true,
       "actionsCount": 3
+    },
+    {
+      "id": "live-personas",
+      "name": "Студия живых персонажей",
+      "version": "1.0.0",
+      "author": "OpenStation",
+      "category": "Ассистент",
+      "icon": "/sprites/plugin.svg",
+      "uiMode": "personas",
+      "builtin": true,
+      "apiVersion": 3,
+      "permissions": [
+        "assistant.profile",
+        "assistant.announce",
+        "assistant.preview",
+        "led.animation",
+        "led.indicator",
+        "storage.kv"
+      ],
+      "description": "Живые ИИ-персонажи на Gemini Live: 30 голосов, характер, эмоции, LED-лицо, приветствие и память беседы.",
+      "manifestSha256": "07a08d4baa70bbfd98f9801516a106bd682025d64bff7b615aabfe17e7e34b7f",
+      "tools": [
+        "switch_persona",
+        "list_personas",
+        "set_face_style"
+      ],
+      "hasSettings": true,
+      "actionsCount": 7
     }
   ]
 }

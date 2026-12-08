@@ -6,12 +6,14 @@
 #include <array>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <errno.h>
+#include <exception>
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
@@ -655,6 +657,8 @@ bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
     }
 
     for (auto& item : to_init) {
+        // Host API v3: the host bundle must be attached before on_init().
+        item.first->attach_host(make_host(item.first->id()));
         item.first->on_init(item.second.first, item.second.second);
         std::lock_guard<std::mutex> lk(mu_);
         for (auto& rec : installed_) {
@@ -850,6 +854,24 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
             }
         }
     }
+    if (const auto* perms = m.get("permissions")) {
+        if (!perms->is_arr()) {
+            out_error = "permissions must be an array";
+            return false;
+        }
+        for (const auto& p : perms->arr_val) {
+            if (!p.is_str() || !is_known_permission(p.as_str())) {
+                out_error = "Unknown permission: " + (p.is_str() ? p.as_str() : std::string("<non-string>"));
+                return false;
+            }
+        }
+    }
+    if (const auto* av = m.get("apiVersion")) {
+        if (!av->is_num() || av->as_int(0) < 2) {
+            out_error = "Unsupported apiVersion";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -863,6 +885,16 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
     if (is_legacy_removed_plugin_id(id)) {
         out_error = "Legacy plugin '" + id + "' is discontinued in OpenStation v2";
         return false;
+    }
+    // Privileged permissions (assistant/LED/http routes/net.local) are reserved for
+    // built-in plugins signed into the firmware; a JSON manifest cannot self-grant them.
+    if (const auto* perms = manifest_obj.get("permissions"); perms && perms->is_arr()) {
+        for (const auto& p : perms->arr_val) {
+            if (p.is_str() && !is_json_plugin_permission(p.as_str())) {
+                out_error = "Permission '" + p.as_str() + "' requires a built-in plugin";
+                return false;
+            }
+        }
     }
 
     {
@@ -1478,11 +1510,12 @@ PluginManager::VoiceMatch PluginManager::match_voice_phrase(const std::string& n
             const auto* phrases = vc.get("phrases");
             if (!phrases || !phrases->is_arr()) continue;
             for (const auto& p : phrases->arr_val) {
-                if (p.is_str() && lower_copy(trim_copy(p.as_str())) == normalized_text) {
+                if (p.is_str() && normalize_voice_phrase(p.as_str()) == normalized_text) {
                     m.matched = true;
                     m.plugin_id = rec.id;
                     m.action_id = vc.get("actionId")->as_str();
                     if (const auto* r = vc.get("reply")) m.reply_hint = r->as_str();
+                    if (const auto* a = vc.get("args"); a && a->is_obj()) m.args = *a;
                     return m;
                 }
             }
@@ -1553,6 +1586,12 @@ json::Value PluginManager::serialize_record_locked(const InstalledPluginRecord& 
     o["category"] = Value::make_str(rec.manifest.get("category") ? rec.manifest.get("category")->as_str() : "Система");
     o["icon"] = Value::make_str(rec.manifest.get("icon") ? rec.manifest.get("icon")->as_str() : "/sprites/plugin.svg");
     o["uiMode"] = Value::make_str(rec.manifest.get("uiMode") ? rec.manifest.get("uiMode")->as_str() : "generic");
+    o["apiVersion"] = Value::make_int(rec.manifest.get("apiVersion") ? rec.manifest.get("apiVersion")->as_int(2) : 2);
+    if (const auto* perms = rec.manifest.get("permissions"); perms && perms->is_arr()) {
+        o["permissions"] = *perms;
+    } else {
+        o["permissions"] = Value::make_arr();
+    }
     o["description"] = Value::make_str(rec.manifest.get("description") ? rec.manifest.get("description")->as_str() : "");
     o["builtin"] = Value::make_bool(rec.builtin);
     o["enabled"] = Value::make_bool(rec.enabled);
@@ -1647,6 +1686,457 @@ json::Value PluginManager::get_summary_json() const {
     out["installedCount"] = Value::make_int(static_cast<int64_t>(installed_.size()));
     out["enabledCount"] = Value::make_int(enabled_cnt);
     return out;
+}
+
+bool PluginManager::is_known_permission(const std::string& perm) {
+    return perm == plugin_perm::kAssistantAnnounce || perm == plugin_perm::kAssistantProfile ||
+           perm == plugin_perm::kAssistantPreview || perm == plugin_perm::kLedAnimation ||
+           perm == plugin_perm::kLedIndicator || perm == plugin_perm::kStorageKv ||
+           perm == plugin_perm::kNetOutbound || perm == plugin_perm::kNetLocal ||
+           perm == plugin_perm::kHttpRoute || perm == plugin_perm::kSystemShell;
+}
+
+bool PluginManager::is_json_plugin_permission(const std::string& perm) {
+    return perm == plugin_perm::kStorageKv || perm == plugin_perm::kNetOutbound;
+}
+
+std::string PluginManager::normalize_voice_phrase(const std::string& text) {
+    std::string s = trim_copy(text);
+    // UTF-8 lower-case for Cyrillic (А-Я -> а-я, Ё -> ё).
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        const uint8_t b0 = static_cast<uint8_t>(s[i]);
+        const uint8_t b1 = static_cast<uint8_t>(s[i + 1]);
+        if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0xAF) {
+            s[i + 1] = static_cast<char>(b1 + 0x20);
+            ++i;
+        } else if (b0 == 0xD0 && b1 == 0x81) { // Ё
+            s[i] = static_cast<char>(0xD1);
+            s[i + 1] = static_cast<char>(0x91);
+            ++i;
+        }
+    }
+    std::string out;
+    out.reserve(s.size());
+    bool prev_space = true;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const uint8_t c = static_cast<uint8_t>(s[i]);
+        if (c < 0x80) {
+            if (std::isalnum(c)) {
+                out.push_back(static_cast<char>(std::tolower(c)));
+                prev_space = false;
+            } else if (std::isspace(c)) {
+                if (!prev_space) out.push_back(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        out.push_back(s[i]);
+        prev_space = false;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool PluginManager::has_permission(const std::string& plugin_id, const char* perm) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& rec : installed_) {
+        if (rec.id != plugin_id) continue;
+        const auto* perms = rec.manifest.get("permissions");
+        if (!perms || !perms->is_arr()) return false;
+        for (const auto& p : perms->arr_val) {
+            if (p.is_str() && p.as_str() == perm) return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool PluginManager::url_targets_local(const std::string& url) {
+    size_t scheme = url.find("://");
+    if (scheme == std::string::npos) return true;
+    size_t start = scheme + 3;
+    size_t end = url.find_first_of("/?#", start);
+    std::string authority = url.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    const size_t at = authority.rfind('@');
+    if (at != std::string::npos) authority = authority.substr(at + 1);
+    std::string host;
+    if (!authority.empty() && authority[0] == '[') {
+        const size_t close = authority.find(']');
+        host = (close == std::string::npos) ? authority : authority.substr(1, close - 1);
+    } else {
+        const size_t colon = authority.find(':');
+        host = authority.substr(0, colon);
+    }
+    for (char& c : host) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (host.empty()) return true;
+    if (host == "localhost" || host == "localhost.localdomain") return true;
+    in_addr a4{};
+    if (::inet_pton(AF_INET, host.c_str(), &a4) == 1) {
+        const uint32_t ip = ntohl(a4.s_addr);
+        const uint32_t top8 = ip >> 24;
+        if (top8 == 127 || top8 == 10 || ip == 0) return true;
+        if (top8 == 169 && ((ip >> 16) & 0xFF) == 254) return true;
+        if (top8 == 192 && ((ip >> 16) & 0xFF) == 168) return true;
+        if (top8 == 172 && ((ip >> 16) & 0xFF) >= 16 && ((ip >> 16) & 0xFF) <= 31) return true;
+        return false;
+    }
+    if (host.find(':') != std::string::npos) {
+        if (host == "::1" || host == "::") return true;
+        if (host.rfind("fe80", 0) == 0 || host.rfind("fc", 0) == 0 || host.rfind("fd", 0) == 0) return true;
+    }
+    return false;
+}
+
+PluginHost PluginManager::make_host(const std::string& plugin_id) {
+    PluginHost h;
+    h.plugin_id = [plugin_id]() { return plugin_id; };
+
+    h.announce = [this, plugin_id](const std::string& text, const std::string& mode) -> bool {
+        if (text.empty()) return false;
+        if (mode != "alert" && mode != "announcement" && mode != "preview") return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantAnnounce)) return false;
+        std::function<bool(const std::string&, const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_announce;
+        }
+        return fn ? fn(text, mode) : false;
+    };
+    h.apply_assistant_profile = [this, plugin_id](const AssistantProfile& p) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool(const AssistantProfile&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_apply_profile;
+        }
+        return fn ? fn(p) : false;
+    };
+    h.clear_assistant_profile = [this, plugin_id]() -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_clear_profile;
+        }
+        return fn ? fn() : false;
+    };
+    h.preview_voice = [this, plugin_id](const std::string& voice, const std::string& text) -> bool {
+        if (voice.empty() || text.empty()) return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantPreview)) return false;
+        std::function<bool(const std::string&, const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_preview;
+        }
+        return fn ? fn(voice, text) : false;
+    };
+    h.greet = [this, plugin_id](const std::string& greeting) -> bool {
+        if (greeting.empty()) return false;
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_greet;
+        }
+        return fn ? fn(greeting) : false;
+    };
+    h.assistant_state = [this, plugin_id]() -> json::Value {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantProfile)) return json::Value::make_obj();
+        std::function<json::Value()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.assistant_state;
+        }
+        return fn ? fn() : json::Value::make_obj();
+    };
+
+    h.play_chime = [this, plugin_id]() -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kAssistantAnnounce)) return false;
+        std::function<bool()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.play_alert_chime;
+        }
+        return fn ? fn() : false;
+    };
+
+    h.led_animation = [this, plugin_id](const std::string& kind, int duration_ms) -> bool {        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
+        static const char* const kKinds[] = {"bpla", "rocket", "wind",          "sea_storm",     "clear",
+                                             "face_classic", "face_humanoid", "face_cyber_demon"};
+        bool ok = false;
+        for (const auto* k : kKinds) {
+            if (kind == k) ok = true;
+        }
+        if (!ok) return false;
+        std::function<bool(const std::string&, int)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_animation;
+        }
+        return fn ? fn(kind, std::clamp(duration_ms, 500, 30000)) : false;
+    };
+    h.led_indicator = [this, plugin_id](const std::string& kind) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kLedIndicator)) return false;
+        static const char* const kKinds[] = {"", "bpla", "rocket", "wind", "sea_storm"};
+        bool ok = false;
+        for (const auto* k : kKinds) {
+            if (kind == k) ok = true;
+        }
+        if (!ok) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_indicator;
+        }
+        return fn ? fn(kind) : false;
+    };
+
+    h.kv_get = [this, plugin_id](const std::string& key, json::Value& out) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kStorageKv)) return false;
+        json::Value all;
+        {
+            std::lock_guard<std::mutex> lk(kv_mu_);
+            if (!kv_read_locked_path(plugin_id, all)) return false;
+        }
+        const auto* v = all.get(key);
+        if (!v) return false;
+        out = *v;
+        return true;
+    };
+    h.kv_set = [this, plugin_id](const std::string& key, const json::Value& value) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kStorageKv)) return false;
+        if (key.empty() || key.size() > 128) return false;
+        if (value.dump(-1).size() > 64 * 1024) return false;
+        std::lock_guard<std::mutex> lk(kv_mu_);
+        json::Value all = json::Value::make_obj();
+        kv_read_locked_path(plugin_id, all);
+        all[key] = value;
+        if (all.dump(-1).size() > 512 * 1024) return false;
+        return kv_write_path(plugin_id, all);
+    };
+
+    h.http = [this, plugin_id](const HttpClientRequest& in) -> HttpClientResponse {
+        HttpClientResponse r;
+        if (!has_permission(plugin_id, plugin_perm::kNetOutbound)) {
+            r.error = "permission net.outbound is not granted";
+            return r;
+        }
+        const std::string url = in.url;
+        if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0) {
+            r.error = "unsupported URL scheme";
+            return r;
+        }
+        if (url_targets_local(url) && !has_permission(plugin_id, plugin_perm::kNetLocal)) {
+            r.error = "local network access requires net.local permission";
+            return r;
+        }
+        bool is_builtin = false;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (const auto& rec : installed_) {
+                if (rec.id == plugin_id) {
+                    is_builtin = rec.builtin;
+                    break;
+                }
+            }
+        }
+        if (!is_builtin) {
+            std::lock_guard<std::mutex> lk(http_rate_mu_);
+            auto& stamps = http_rate_[plugin_id];
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            stamps.erase(std::remove_if(stamps.begin(), stamps.end(), [&](int64_t t) { return now - t > 60; }),
+                         stamps.end());
+            if (stamps.size() >= 10) {
+                r.error = "rate limit exceeded (10 requests/min)";
+                return r;
+            }
+            stamps.push_back(now);
+        }
+        HttpClientRequest req = in;
+        req.timeout_ms = std::clamp(in.timeout_ms, 1500, 15000);
+        req.max_redirects = std::clamp(in.max_redirects, 0, 5);
+        req.max_body_bytes = std::clamp<size_t>(in.max_body_bytes, 4096, 1024 * 1024);
+        req.verify_tls = true;
+        req.abort_req = &stopping_;
+        return perform_http(req);
+    };
+    h.location = [this]() -> json::Value {
+        std::function<json::Value()> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.location;
+        }
+        return fn ? fn() : json::Value::make_obj();
+    };
+
+    h.register_http = [this, plugin_id](const std::string& method, const std::string& path,
+                                        PluginHost::HttpHandler handler) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kHttpRoute)) return false;
+        if (!handler) return false;
+        std::string m = method;
+        for (char& c : m) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (m != "GET" && m != "POST") return false;
+        const std::string prefix = "/api/plugins/" + plugin_id + "/";
+        if (path.rfind(prefix, 0) != 0) return false;
+        if (path.find("..") != std::string::npos || path.find('\\') != std::string::npos) return false;
+        if (path.find('?') != std::string::npos) return false;
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (auto& rt : http_routes_) {
+            if (rt.method == m && rt.path == path) {
+                rt.plugin_id = plugin_id;
+                rt.handler = std::move(handler);
+                return true;
+            }
+        }
+        http_routes_.push_back(HttpRoute{plugin_id, m, path, std::move(handler)});
+        return true;
+    };
+
+    h.emit_event = [this](const std::string& event, const json::Value& payload) {
+        std::function<void(const std::string&, const json::Value&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.broadcast_event;
+        }
+        if (fn) fn(event, payload);
+    };
+    h.subscribe = [this, plugin_id](const std::string& event,
+                                    std::function<void(const json::Value&)> handler) -> bool {
+        if (event.empty() || !handler) return false;
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (auto& s : event_subs_) {
+            if (s.plugin_id == plugin_id && s.event == event) {
+                s.handler = std::move(handler);
+                return true;
+            }
+        }
+        event_subs_.push_back(EventSub{plugin_id, event, std::move(handler)});
+        return true;
+    };
+    return h;
+}
+
+bool PluginManager::kv_read_locked_path(const std::string& plugin_id, json::Value& out) const {
+    out = json::Value::make_obj();
+    if (base_dir_.empty() || !is_valid_plugin_id(plugin_id)) return false;
+    std::string raw;
+    if (!read_text_file(base_dir_ + "/" + plugin_id + "/kv.json", raw) || raw.empty()) return false;
+    json::Value parsed;
+    if (!json::Parser::parse(raw, parsed) || !parsed.is_obj()) return false;
+    out = std::move(parsed);
+    return true;
+}
+
+bool PluginManager::kv_write_path(const std::string& plugin_id, const json::Value& obj) const {
+    if (base_dir_.empty() || !is_valid_plugin_id(plugin_id)) return false;
+    const std::string dir = base_dir_ + "/" + plugin_id;
+    if (!ensure_dir_p(dir)) return false;
+    return write_text_atomic(dir + "/kv.json", obj.dump(2) + "\n", 0600);
+}
+
+bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
+    HttpRoute route;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (const auto& rt : http_routes_) {
+            if (rt.method == req.method && rt.path == req.path) {
+                route = rt;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+
+    // Same-origin policy mirrors /api/plugins/* POST endpoints.
+    if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"cross-origin request blocked\"}", 403);
+        return true;
+    }
+    if (req.body.size() > 64 * 1024) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"body too large (max 64 KiB)\"}", 413);
+        return true;
+    }
+
+    struct Task {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        HttpResponse res;
+    };
+    auto task = std::make_shared<Task>();
+    PluginHost::HttpHandler handler = route.handler;
+    std::thread th([task, handler, req]() {
+        HttpResponse r;
+        try {
+            r = handler(req);
+        } catch (const std::exception& e) {
+            r = HttpResponse::json(std::string("{\"ok\":false,\"error\":\"plugin exception: ") + e.what() + "\"}", 500);
+        } catch (...) {
+            r = HttpResponse::json("{\"ok\":false,\"error\":\"plugin exception\"}", 500);
+        }
+        std::lock_guard<std::mutex> lk(task->mu);
+        task->res = std::move(r);
+        task->done = true;
+        task->cv.notify_all();
+    });
+    bool ok = false;
+    {
+        std::unique_lock<std::mutex> lk(task->mu);
+        ok = task->cv.wait_for(lk, std::chrono::milliseconds(2000), [&] { return task->done; });
+        if (ok) out = task->res;
+    }
+    if (th.joinable()) {
+        if (ok) {
+            th.join();
+        } else {
+            // Handler exceeded the 2 s budget: detach and answer 504. The plugin worker may finish later.
+            th.detach();
+            out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handler timeout\"}", 504);
+            LOGW("Plugins", "HTTP handler for %s exceeded 2 s", route.path.c_str());
+        }
+    }
+    return true;
+}
+
+void PluginManager::tick_natives(int64_t now_ms) {
+    {
+        std::lock_guard<std::mutex> lk(tick_mu_);
+        if (last_native_tick_ms_ != 0 && now_ms - last_native_tick_ms_ < 1000) return;
+        last_native_tick_ms_ = now_ms;
+    }
+    std::vector<std::shared_ptr<INativePlugin>> natives;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.enabled && rec.native) natives.push_back(rec.native);
+        }
+    }
+    for (const auto& n : natives) {
+        try {
+            n->on_tick(now_ms);
+        } catch (...) {
+            LOGW("Plugins", "Native plugin tick threw (id=%s)", n->id().c_str());
+        }
+    }
+}
+
+void PluginManager::dispatch_event(const std::string& event, const json::Value& payload) {
+    std::vector<EventHandler> handlers;
+    {
+        std::lock_guard<std::mutex> lk(route_mu_);
+        for (const auto& s : event_subs_) {
+            if (s.event == event) handlers.push_back(s.handler);
+        }
+    }
+    for (const auto& fn : handlers) {
+        try {
+            fn(payload);
+        } catch (...) {
+            LOGW("Plugins", "Event subscriber threw for %s", event.c_str());
+        }
+    }
 }
 
 } // namespace openstation

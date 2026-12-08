@@ -443,9 +443,19 @@ std::string url_decode_str(const std::string& s) {
 }
 
 std::string normalize_voice_name(const std::string& raw, const std::string& current_voice) {
-    static const char* kAllVoices[] = {"Aoede", "Kore", "Leda", "Zephyr", "Puck", "Charon", "Fenrir", "Orus"};
-    static const char* kFemaleVoices[] = {"Aoede", "Kore", "Leda", "Zephyr"};
-    static const char* kMaleVoices[] = {"Charon", "Fenrir", "Puck", "Orus"};
+    static const char* kAllVoices[] = {
+        // Female (14)
+        "Leda", "Aoede", "Sulafat", "Kore", "Zephyr", "Autonoe", "Callirrhoe", "Despina", "Achernar",
+        "Erinome", "Gacrux", "Laomedeia", "Pulcherrima", "Vindemiatrix",
+        // Male (16)
+        "Charon", "Puck", "Algenib", "Zubenelgenubi", "Sadachbia", "Fenrir", "Orus", "Achird", "Algieba",
+        "Alnilam", "Enceladus", "Iapetus", "Rasalgethi", "Sadaltager", "Schedar", "Umbriel"};
+    static const char* kFemaleVoices[] = {"Leda", "Aoede", "Sulafat", "Kore", "Zephyr", "Autonoe", "Callirrhoe",
+                                          "Despina", "Achernar", "Erinome", "Gacrux", "Laomedeia", "Pulcherrima",
+                                          "Vindemiatrix"};
+    static const char* kMaleVoices[] = {"Charon", "Puck", "Algenib", "Zubenelgenubi", "Sadachbia", "Fenrir", "Orus",
+                                        "Achird", "Algieba", "Alnilam", "Enceladus", "Iapetus", "Rasalgethi",
+                                        "Sadaltager", "Schedar", "Umbriel"};
 
     std::string low;
     low.reserve(raw.size());

@@ -515,6 +515,431 @@
     return card;
   }
 
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+
+  const FACES = [
+    { id: "classic", label: "Классическое" },
+    { id: "humanoid", label: "Гуманоид" },
+    { id: "cyber_demon", label: "Кибер-демон" }
+  ];
+
+  function personaColor(p) {
+    return (p && p.ringColor) ? p.ringColor : "#00d4ff";
+  }
+
+  function openPersonaBuilder(pl, persona, voices, onSaved) {
+    const rt = pl.runtime || {};
+    const base = persona || {
+      id: "custom_" + Date.now().toString(36),
+      name: "", tagline: "", icon: "🙂", voiceName: "Leda", faceStyle: "classic",
+      ringColor: "#00d4ff", speechStyle: "", characterPrompt: "", greeting: "",
+      expressiveness: 50, humor: 50, talkativeness: 50, temperature: 0.8, builtin: false
+    };
+    const modal = document.createElement("div");
+    modal.className = "pl-persona-modal";
+    const female = (voices || []).filter((v) => !v.male);
+    const male = (voices || []).filter((v) => v.male);
+    const opt = (v) => `<option value="${esc(v.name)}" ${v.name === base.voiceName ? "selected" : ""}>${esc(v.name)} — ${esc(v.description || "")}</option>`;
+    modal.innerHTML = `
+      <div class="pl-persona-sheet">
+        <div class="pl-persona-sheet-head">
+          <strong>${persona ? "Настроить персонажа" : "Новый персонаж"}</strong>
+          <button type="button" class="btn btn-sm js-pb-close">✕</button>
+        </div>
+        <div class="pl-persona-form">
+          <div class="form-row"><label>Имя</label><input type="text" class="js-pb-name" maxlength="48" value="${esc(base.name)}" placeholder="Например, Пятница" /></div>
+          <div class="form-row"><label>Роль / подпись</label><input type="text" class="js-pb-tagline" maxlength="80" value="${esc(base.tagline)}" placeholder="Кто это и чем интересен" /></div>
+          <div class="form-row"><label>Эмодзи</label><input type="text" class="js-pb-icon" maxlength="4" value="${esc(base.icon)}" /></div>
+          <div class="form-row"><label>Голос</label>
+            <select class="js-pb-voice">
+              <optgroup label="Женские">${female.map(opt).join("")}</optgroup>
+              <optgroup label="Мужские">${male.map(opt).join("")}</optgroup>
+            </select>
+          </div>
+          <div class="form-row"><label>LED-лицо</label>
+            <select class="js-pb-face">${FACES.map((f) => `<option value="${f.id}" ${f.id === base.faceStyle ? "selected" : ""}>${f.label}</option>`).join("")}</select>
+          </div>
+          <div class="form-row"><label>Цвет кольца</label><input type="color" class="js-pb-color" value="${esc(personaColor(base))}" /></div>
+          <div class="form-row"><label>Стиль речи</label><input type="text" class="js-pb-speech" maxlength="80" value="${esc(base.speechStyle)}" placeholder="коротко, с иронией" /></div>
+          ${sliderRow("pb-exp", "Эмоциональность", base.expressiveness)}
+          ${sliderRow("pb-humor", "Юмор", base.humor)}
+          ${sliderRow("pb-talk", "Разговорчивость", base.talkativeness)}
+          <div class="form-row"><label>Температура <output class="js-pb-temp-out">${Number(base.temperature).toFixed(2)}</output></label>
+            <input type="range" class="js-pb-temp" min="0.3" max="1.4" step="0.05" value="${Number(base.temperature)}" /></div>
+          <div class="form-row"><label>Характер (system prompt)</label><textarea class="js-pb-prompt" rows="4" maxlength="600">${esc(base.characterPrompt)}</textarea></div>
+          <div class="form-row"><label>Приветствие</label><textarea class="js-pb-greet" rows="2" maxlength="200">${esc(base.greeting)}</textarea></div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm js-pb-preview">🔊 Послушать в образе</button>
+          <button type="button" class="btn btn-sm btn-accent js-pb-save">${persona ? "Сохранить и включить" : "Создать и включить"}</button>
+        </div>
+        <div class="hint js-pb-status"></div>
+      </div>`;
+    document.body.appendChild(modal);
+    const q = (cls) => modal.querySelector(cls);
+    const status = q(".js-pb-status");
+    q(".js-pb-temp").addEventListener("input", (e) => {
+      q(".js-pb-temp-out").textContent = Number(e.target.value).toFixed(2);
+    });
+    q(".js-pb-close").addEventListener("click", () => modal.remove());
+    const collect = () => ({
+      id: base.id,
+      name: q(".js-pb-name").value.trim(),
+      tagline: q(".js-pb-tagline").value.trim(),
+      icon: q(".js-pb-icon").value.trim() || "🙂",
+      voiceName: q(".js-pb-voice").value,
+      faceStyle: q(".js-pb-face").value,
+      ringColor: q(".js-pb-color").value,
+      speechStyle: q(".js-pb-speech").value.trim(),
+      characterPrompt: q(".js-pb-prompt").value.trim(),
+      greeting: q(".js-pb-greet").value.trim(),
+      expressiveness: Number(q(".js-pb-exp").value),
+      humor: Number(q(".js-pb-humor").value),
+      talkativeness: Number(q(".js-pb-talk").value),
+      temperature: Number(q(".js-pb-temp").value)
+    });
+    q(".js-pb-preview").addEventListener("click", async () => {
+      const p = collect();
+      if (!p.greeting) return toast("Добавьте приветствие для прослушки", true);
+      try {
+        status.textContent = "Проверяю голос…";
+        await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice: p.voiceName, text: p.greeting } });
+        status.textContent = "Голос " + p.voiceName + " звучит в образе " + (p.name || "персонажа");
+      } catch (err) { status.textContent = "Ошибка: " + err.message; }
+    });
+    q(".js-pb-save").addEventListener("click", async () => {
+      const p = collect();
+      if (!p.name) return toast("Укажите имя персонажа", true);
+      if (!p.characterPrompt) p.characterPrompt = "Ты — " + p.name + ", живой собеседник.";
+      if (!p.greeting) p.greeting = "Привет! Я " + p.name + ".";
+      try {
+        status.textContent = "Сохраняю…";
+        await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "save_persona", args: { persona: p } });
+        modal.remove();
+        toast("Персонаж «" + p.name + "» включён");
+        if (onSaved) onSaved();
+      } catch (err) { status.textContent = "Ошибка: " + err.message; }
+    });
+  }
+
+  function sliderRow(cls, label, value) {
+    return `<div class="form-row"><label>${label} <output class="js-${cls}-out">${value}</output></label>
+      <input type="range" class="js-${cls}" min="0" max="100" step="5" value="${value}" /></div>`;
+  }
+
+  function buildPersonaCard(pl) {
+    const rt = pl.runtime || {};
+    const s = pl.settings || {};
+    const personas = Array.isArray(rt.personas) ? rt.personas : [];
+    const voices = Array.isArray(rt.voices) ? rt.voices : [];
+    const activeId = rt.activePersona || s.activePersona || "alice_live";
+    const card = document.createElement("div");
+    card.className = "pl-card persona-studio" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+
+    const chip = (p) => `
+      <div class="persona-chip${p.id === activeId ? " active" : ""}" data-persona="${esc(p.id)}">
+        <div class="persona-ico" style="box-shadow:0 0 0 2px ${esc(personaColor(p))} inset">${esc(p.icon || "🙂")}</div>
+        <div class="persona-name">${esc(p.name)}${p.builtin ? "" : " · свой"}</div>
+        <div class="persona-sub">${esc(p.tagline || p.speechStyle || "")}</div>
+        <div class="persona-meta"><span>${esc(p.voiceName)}</span> · <span>${esc(p.faceStyle)}</span></div>
+        <div class="persona-actions">
+          <button type="button" class="btn btn-xs js-p-select">Включить</button>
+          <button type="button" class="btn btn-xs js-p-preview" title="Прослушать">🔊</button>
+          <button type="button" class="btn btn-xs js-p-edit" title="${p.builtin ? "Клонировать" : "Изменить"}">✎</button>
+          ${p.builtin ? "" : '<button type="button" class="btn btn-xs js-p-del" title="Удалить">🗑</button>'}
+        </div>
+      </div>`;
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="/sprites/plugin.svg" alt="" aria-hidden="true" /></div>
+          <div>
+            <div class="pl-name">${esc(pl.name)}</div>
+            <div class="pl-meta">v${esc(pl.version)} · Живые персонажи · ${esc(voices.length)} голосов</div>
+          </div>
+        </div>
+        <label class="pl-switch" title="Включить студию персонажей">
+          <input type="checkbox" class="js-pers-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="persona-current">
+        <span>Сейчас: <strong>${esc(rt.activeName || "Алиса")}</strong> · голос ${esc(rt.activeVoice || "Leda")} · пауза ${esc(rt.followUpSec ?? 8)} с</span>
+        <span class="pl-tag ${pl.enabled ? "ok" : ""}">${pl.enabled ? "Активна" : "Выключена"}</span>
+      </div>
+      <div class="persona-grid">${personas.map(chip).join("")}</div>
+      <div class="btn-row persona-toolbar">
+        <button type="button" class="btn btn-sm js-p-new">+ Создать своего</button>
+        <button type="button" class="btn btn-sm js-p-reset">↺ Сбросить к встроенным</button>
+        <span class="hint">Своих: ${personas.filter((p) => !p.builtin).length}/20</span>
+      </div>
+      <div class="persona-toggles">
+        ${toggleRow("humanSpeech", "Живая речь", s.humanSpeech !== false)}
+        ${toggleRow("affectiveDialog", "Эмоциональный диалог", s.affectiveDialog !== false)}
+        ${toggleRow("sessionMemory", "Память беседы", s.sessionMemory !== false)}
+        ${toggleRow("keepWakeWordOnSwitch", "Не менять слово активации", s.keepWakeWordOnSwitch !== false)}
+        <div class="persona-pause">
+          <span>Пауза диалога:</span>
+          ${[4, 10, 18].map((n) => `<button type="button" class="seg js-p-followup${Number(rt.followUpSec ?? 8) === n ? " active" : ""}" data-sec="${n}">${n} с</button>`).join("")}
+        </div>
+      </div>
+      <div class="pl-card-foot">
+        <button type="button" class="btn btn-sm js-p-mem">Сбросить диалог</button>
+        <span class="hint" style="margin:0;">Память: ${esc(rt.memoryCount || 0)} реплик</span>
+      </div>`;
+
+    const patch = async (settings, quiet) => {
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "live-personas", settings });
+        if (!quiet) toast("Настройки персонажей сохранены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    };
+
+    card.querySelectorAll("[data-toggle]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const out = {};
+        card.querySelectorAll("[data-toggle]").forEach((x) => { out[x.dataset.toggle] = x.checked; });
+        patch(out, false);
+      });
+    });
+
+    card.querySelector(".js-pers-toggle")?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "live-personas", enabled: next });
+        toast(next ? "Студия персонажей включена" : "Студия выключена, голос и лицо сброшены");
+        await refresh();
+      } catch (err) { e.target.checked = !next; toast(err.message, true); }
+    });
+
+    card.querySelectorAll(".js-p-followup").forEach((btn) => {
+      btn.addEventListener("click", () => patch({ followUpSec: Number(btn.dataset.sec) }));
+    });
+
+    card.querySelectorAll(".persona-chip").forEach((el) => {
+      const id = el.dataset.persona;
+      const p = personas.find((x) => x.id === id);
+      el.querySelector(".js-p-select")?.addEventListener("click", async () => {
+        try {
+          await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "select", args: { persona: id, applyVisuals: true, greet: true } });
+          toast("Включён персонаж: " + (p?.name || id));
+          await refresh();
+        } catch (err) { toast(err.message, true); }
+      });
+      el.querySelector(".js-p-preview")?.addEventListener("click", async () => {
+        try {
+          await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice: p?.voiceName, text: p?.greeting } });
+          toast("Прослушивание: " + (p?.voiceName || ""));
+        } catch (err) { toast(err.message, true); }
+      });
+      el.querySelector(".js-p-edit")?.addEventListener("click", () => {
+        const src = p ? { ...p } : null;
+        if (src && src.builtin) { src.id = "custom_" + Date.now().toString(36); src.name = src.name + " (мой)"; src.builtin = false; }
+        openPersonaBuilder(pl, src, voices, refresh);
+      });
+      el.querySelector(".js-p-del")?.addEventListener("click", async () => {
+        if (!confirm("Удалить персонажа " + (p?.name || id) + "?")) return;
+        try {
+          await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "delete_persona", args: { id } });
+          toast("Персонаж удалён");
+          await refresh();
+        } catch (err) { toast(err.message, true); }
+      });
+    });
+
+    card.querySelector(".js-p-new")?.addEventListener("click", () => openPersonaBuilder(pl, null, voices, refresh));
+    card.querySelector(".js-p-reset")?.addEventListener("click", async () => {
+      if (!confirm("Удалить всех своих персонажей и вернуть встроенных?")) return;
+      try {
+        await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "reset", args: {} });
+        toast("Вернул встроенных персонажей");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-p-mem")?.addEventListener("click", async () => {
+      try {
+        await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "memory_clear", args: {} });
+        toast("Память беседы очищена");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    return card;
+  }
+
+  function toggleRow(key, label, checked) {
+    return `<label class="persona-toggle"><input type="checkbox" data-toggle="${key}" ${checked ? "checked" : ""} /><span>${label}</span></label>`;
+  }
+
+  function buildAlertsCard(pl) {
+    const rt = pl.runtime || {};
+    const s = rt.settings || pl.settings || {};
+    const alarm = rt.alarm || {};
+    const card = document.createElement("div");
+    card.className = "pl-card alerts-card" + (alarm.active ? " alarm" : "") + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+
+    const num = (key, label, min, max, step) => `
+      <div class="form-row"><label>${label}</label>
+        <input type="number" data-alert-key="${key}" min="${min}" max="${max}" step="${step}" value="${esc(s[key] ?? "")}" /></div>`;
+    const text = (key, label, ph) => `
+      <div class="form-row"><label>${label}</label>
+        <input type="text" data-alert-key="${key}" value="${esc(s[key] ?? "")}" placeholder="${esc(ph || "")}" /></div>`;
+    const tog = (key, label) => `
+      <label class="alerts-toggle"><input type="checkbox" data-alert-key="${key}" ${s[key] !== false ? "checked" : ""} /><span>${label}</span></label>`;
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="/sprites/plugin.svg" alt="" aria-hidden="true" /></div>
+          <div>
+            <div class="pl-name">${esc(pl.name)}</div>
+            <div class="pl-meta">v${esc(pl.version)} · radar-map · open-meteo · МЧС RSS</div>
+          </div>
+        </div>
+        <label class="pl-switch" title="Включить мониторинг">
+          <input type="checkbox" class="js-alerts-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="alerts-status ${alarm.active ? "alarm" : "ok"}">
+        <div class="alerts-status-title">${alarm.active ? esc(alarm.title || "ТРЕВОГА") : "Спокойно"}</div>
+        <div class="alerts-status-sub">${alarm.active ? esc(alarm.detail || alarm.place || "") : "Активных угроз нет"}</div>
+        <div class="alerts-status-meta">
+          <span>радар: ${esc(rt.radarStatus || "—")}</span>
+          <span>погода: ${esc(rt.weatherStatus || "—")}</span>
+          <span>море: ${esc(rt.marineStatus || "—")}</span>
+          <span>опрос: ${esc(rt.lastPollSec ?? "—")} с назад</span>
+        </div>
+      </div>
+      <div class="alerts-grid">
+        <div class="alerts-subcard">
+          <h3>Что отслеживать</h3>
+          ${tog("bpla", "БПЛА")}
+          ${tog("rocket", "Ракеты")}
+          ${tog("wind", "Сильный ветер")}
+          ${tog("sea_storm", "Шторм на море")}
+          ${tog("voice", "Голосовое оповещение")}
+          ${tog("chime", "Сирена перед оповещением")}
+          ${tog("led", "LED-анимации и индикация")}
+          ${tog("announce_clear", "Озвучивать отбой")}
+        </div>
+        <div class="alerts-subcard">
+          <h3>Где и как</h3>
+          <div class="form-row"><label>Область</label>
+            <select data-alert-key="scope">
+              <option value="city" ${s.scope === "city" ? "selected" : ""}>Город</option>
+              <option value="region" ${s.scope === "region" ? "selected" : ""}>Регион</option>
+            </select>
+          </div>
+          ${text("city", "Город", "например, Воронеж")}
+          ${text("region", "Регион", "например, Воронежская область")}
+          ${num("pollSec", "Интервал опроса, сек", 20, 300, 5)}
+          ${num("windThresholdMs", "Порог ветра, м/с", 3, 60, 1)}
+          ${num("waveThresholdM", "Порог волны, м", 0.2, 15, 0.1)}
+          ${num("repeatMin", "Повтор оповещения, мин", 1, 60, 1)}
+          ${num("radiusKm", "Радиус поиска города, км", 5, 500, 5)}
+          ${text("mchsRssUrl", "RSS МЧС (необязательно)", "https://.../rss")}
+          <div class="form-row"><label>Токен webhook</label>
+            <input type="password" data-alert-key="webhookToken" value="" placeholder="${s.webhookToken ? "токен задан (скрыт)" : "не задан"}" /></div>
+        </div>
+      </div>
+      <div class="btn-row alerts-actions">
+        <button type="button" class="btn btn-sm btn-accent js-alerts-save">Сохранить</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="check">Проверить сейчас</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="ack">Подтвердить</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="reset">Сбросить</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_bpla">Тест БПЛА</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_rocket">Тест ракеты</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_wind">Тест ветра</button>
+        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_storm">Тест шторма</button>
+      </div>
+      <div class="hint">Webhook: <code>${esc(location.origin)}/api/plugins/alerts/webhook</code> · JSON <code>{"type":"bpla","text":"...","place":"..."}</code>${rt.webhook ? "" : " · маршрут не зарегистрирован"}</div>`;
+
+    card.querySelector(".js-alerts-toggle")?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "alerts", enabled: next });
+        toast(next ? "Мониторинг тревог включён" : "Мониторинг выключен");
+        await refresh();
+      } catch (err) { e.target.checked = !next; toast(err.message, true); }
+    });
+
+    card.querySelector(".js-alerts-save")?.addEventListener("click", async () => {
+      const out = {};
+      card.querySelectorAll("[data-alert-key]").forEach((el) => {
+        const k = el.dataset.alertKey;
+        if (k === "webhookToken" && (!el.value || el.value === "••••")) return;
+        if (el.type === "checkbox") out[k] = el.checked;
+        else if (el.type === "number") out[k] = Number(el.value || 0);
+        else out[k] = el.value;
+      });
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "alerts", settings: out });
+        toast("Настройки оповещений сохранены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    card.querySelectorAll(".js-alerts-act").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await reqJson("/api/plugins/action", "POST", { id: "alerts", actionId: btn.dataset.act, args: {} });
+          if (btn.dataset.act === "check") toast(res.polling ? "Проверяю источники…" : "Готово");
+          else if (btn.dataset.act === "ack") toast("Повторы приглушены");
+          else if (btn.dataset.act === "reset") toast("Тревога сброшена");
+          else toast("Тест: " + btn.textContent);
+          await refresh();
+        } catch (err) { toast(err.message, true); }
+        finally { btn.disabled = false; }
+      });
+    });
+
+    return card;
+  }
+
+  function updateAlertsBanner(plist) {
+    const pl = (plist || []).find((p) => p.id === "alerts");
+    const alarm = pl && pl.runtime ? pl.runtime.alarm : null;
+    const active = Boolean(pl && pl.enabled && alarm && alarm.active);
+    document.body.classList.toggle("os-alert-visible", active);
+    let el = document.getElementById("osAlertBanner");
+    if (!active) {
+      if (el) el.remove();
+      return;
+    }
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "osAlertBanner";
+      el.className = "os-alert-banner";
+      el.innerHTML = `
+        <div class="os-alert-ico">⚠</div>
+        <div class="os-alert-text"><strong class="js-ab-title"></strong><span class="js-ab-sub"></span></div>
+        <div class="os-alert-btns">
+          <button type="button" class="btn btn-sm js-ab-ack">Подтвердить</button>
+          <button type="button" class="btn btn-sm js-ab-reset">Сбросить</button>
+        </div>`;
+      document.body.appendChild(el);
+      el.querySelector(".js-ab-ack").addEventListener("click", async () => {
+        try { await reqJson("/api/plugins/action", "POST", { id: "alerts", actionId: "ack", args: {} }); await refresh(); } catch (e) { toast(e.message, true); }
+      });
+      el.querySelector(".js-ab-reset").addEventListener("click", async () => {
+        try { await reqJson("/api/plugins/action", "POST", { id: "alerts", actionId: "reset", args: {} }); await refresh(); } catch (e) { toast(e.message, true); }
+      });
+    }
+    el.querySelector(".js-ab-title").textContent = alarm.title || "ТРЕВОГА";
+    el.querySelector(".js-ab-sub").textContent = [alarm.place, alarm.detail].filter(Boolean).join(" · ");
+    el.classList.toggle("acked", Boolean(alarm.acked));
+  }
+
   function render() {
     if (!dataState) return;
     const plist = Array.isArray(dataState.plugins) ? dataState.plugins : [];
@@ -541,7 +966,15 @@
       const customs = plist.filter((p) => p.id !== "dsp");
       customGrid.replaceChildren();
       customSec.style.display = customs.length ? "block" : "none";
-      customs.forEach((p) => customGrid.appendChild(buildGenericPluginCard(p)));
+      customs.forEach((p) => {
+        if (p.uiMode === "personas" || p.id === "live-personas") {
+          customGrid.appendChild(buildPersonaCard(p));
+        } else if (p.uiMode === "alerts" || p.id === "alerts") {
+          customGrid.appendChild(buildAlertsCard(p));
+        } else {
+          customGrid.appendChild(buildGenericPluginCard(p));
+        }
+      });
     }
 
     if (currentModalPluginId && $("pluginDetailModal")?.style.display === "flex") {
@@ -652,8 +1085,19 @@
     try {
       dataState = await reqJson("/api/plugins");
       render();
+      updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
       toast("Ошибка загрузки плагинов: " + err.message, true);
+    }
+  }
+
+  // The emergency banner is global: update it even when another tab is open.
+  async function refreshAlertBannerOnly() {
+    try {
+      const data = await reqJson("/api/plugins");
+      updateAlertsBanner(Array.isArray(data.plugins) ? data.plugins : []);
+    } catch {
+      /* daemon restarting — keep the last banner state */
     }
   }
 
@@ -726,4 +1170,10 @@
 
   window.osPlugins = { refresh };
   if (tabEl.classList.contains("active")) refresh();
+  else refreshAlertBannerOnly();
+  // Live status for alerts/personas; the alarm banner stays global on every tab.
+  setInterval(() => {
+    if (tabEl.classList.contains("active")) refresh();
+    else refreshAlertBannerOnly();
+  }, 15000);
 })();

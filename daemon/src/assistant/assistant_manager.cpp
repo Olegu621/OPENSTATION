@@ -331,6 +331,8 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     });
 
     if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    announce_stop_.store(false);
+    start_announcement_worker();
     LOGI("Assistant", "Manager started (mode=%s, model=%s, wake=%s, hasKey=%s)",
          cfg.mode.c_str(),
          cfg.gemini_model.c_str(),
@@ -340,6 +342,8 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
 }
 
 void AssistantManager::stop() {
+    announce_stop_.store(true);
+    announce_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lock(quick_pcm_mu_);
         running_.store(false);
@@ -363,6 +367,12 @@ void AssistantManager::stop() {
     std::lock_guard<std::mutex> lock(quick_worker_mu_);
     if (quick_worker_.joinable()) quick_worker_.join();
     quick_pending_pcm_.clear();
+
+    if (announce_thread_.joinable()) announce_thread_.join();
+    {
+        std::lock_guard<std::mutex> lk(announce_mu_);
+        announce_queue_.clear();
+    }
 }
 
 void AssistantManager::start_quick_command_worker() {
@@ -808,12 +818,137 @@ bool AssistantManager::announce_update(const std::string& text) {
     return start_session_internal(TriggerSource::Text, text, "update_announcement");
 }
 
+void AssistantManager::set_profile_override(const AssistantProfile& profile) {
+    {
+        std::lock_guard<std::mutex> lk(profile_mu_);
+        profile_override_ = profile;
+        profile_override_active_ = true;
+    }
+    LOGI("Assistant", "Profile override: id=%s name=%s voice=%s temp=%.2f followUp=%d",
+         profile.id.c_str(), profile.name.c_str(), profile.voice_name.c_str(),
+         profile.temperature, profile.follow_up_sec);
+    // A voice/persona change only takes effect on a new Live session.
+    if (is_active()) stop_session("profile_change");
+}
+
+void AssistantManager::clear_profile_override() {
+    bool was_active = false;
+    {
+        std::lock_guard<std::mutex> lk(profile_mu_);
+        was_active = profile_override_active_;
+        profile_override_active_ = false;
+        profile_override_ = AssistantProfile{};
+    }
+    if (was_active) {
+        LOGI("Assistant", "Profile override cleared (config.json untouched)");
+        if (is_active()) stop_session("profile_clear");
+    }
+}
+
+bool AssistantManager::has_profile_override() const {
+    std::lock_guard<std::mutex> lk(profile_mu_);
+    return profile_override_active_;
+}
+
+json::Value AssistantManager::get_profile_override_json() const {
+    using json::Value;
+    Value out = Value::make_obj();
+    std::lock_guard<std::mutex> lk(profile_mu_);
+    out["active"] = Value::make_bool(profile_override_active_);
+    out["id"] = Value::make_str(profile_override_.id);
+    out["name"] = Value::make_str(profile_override_.name);
+    out["voiceName"] = Value::make_str(profile_override_.voice_name);
+    out["temperature"] = Value::make_num(profile_override_.temperature);
+    out["followUpSec"] = Value::make_int(profile_override_.follow_up_sec);
+    return out;
+}
+
+bool AssistantManager::announce_text(const std::string& text, const std::string& mode) {
+    const std::string clean = trim_str(text);
+    if (clean.empty()) return false;
+    if (mode != "alert" && mode != "announcement") return false;
+    if (!running_.load()) return false;
+
+    {
+        std::lock_guard<std::mutex> lk(announce_mu_);
+        // Coalesce duplicates: same text queued or spoken within the last 10 s.
+        if (clean == last_announce_text_ && steady_now_ms() - last_announce_ms_ < 10000) return true;
+        for (const auto& item : announce_queue_) {
+            if (item.first == clean) return true;
+        }
+        if (announce_queue_.size() >= 8) announce_queue_.pop_front();
+        announce_queue_.emplace_back(clean, mode);
+    }
+    announce_cv_.notify_one();
+    LOGI("Assistant", "Announcement queued (%s): %s", mode.c_str(), clean.c_str());
+    return true;
+}
+
+bool AssistantManager::preview_voice(const std::string& voice, const std::string& text) {
+    const std::string clean = trim_str(text);
+    if (voice.empty() || clean.empty()) return false;
+    if (!running_.load()) return false;
+    {
+        std::lock_guard<std::mutex> lk(profile_mu_);
+        preview_voice_name_ = voice;
+    }
+    return start_session_internal(TriggerSource::Text,
+                                  "Произнеси дословно, ровно один раз, без добавлений: " + clean,
+                                  "voice_preview", 0, SessionStyle::Preview);
+}
+
+bool AssistantManager::greet_persona(const std::string& greeting) {
+    const std::string clean = trim_str(greeting);
+    if (clean.empty()) return false;
+    if (!running_.load()) return false;
+    return start_session_internal(TriggerSource::Text,
+                                  "Поприветствуй пользователя и скажи: " + clean,
+                                  "persona_greet", 0, SessionStyle::Greet);
+}
+
+void AssistantManager::start_announcement_worker() {
+    if (announce_thread_.joinable()) return;
+    announce_thread_ = std::thread(&AssistantManager::announcement_worker_loop, this);
+}
+
+void AssistantManager::announcement_worker_loop() {
+    while (!announce_stop_.load()) {
+        std::pair<std::string, std::string> item;
+        {
+            std::unique_lock<std::mutex> lk(announce_mu_);
+            announce_cv_.wait_for(lk, std::chrono::milliseconds(250), [this] {
+                return announce_stop_.load() || !announce_queue_.empty();
+            });
+            if (announce_stop_.load()) break;
+            if (announce_queue_.empty()) continue;
+            // Never interrupt a live dialog: wait for a natural pause.
+            if (is_active() || !running_.load()) continue;
+            item = announce_queue_.front();
+            announce_queue_.pop_front();
+            last_announce_text_ = item.first;
+            last_announce_ms_ = steady_now_ms();
+        }
+        const SessionStyle style = (item.second == "alert") ? SessionStyle::Alert : SessionStyle::Announcement;
+        const char* wake_kw = (style == SessionStyle::Alert) ? "alert_announce" : "system_announce";
+        if (!start_session_internal(TriggerSource::Text, item.first, wake_kw, 0, style)) {
+            // Assistant busy/disabled: keep the announcement for a later attempt.
+            std::lock_guard<std::mutex> lk(announce_mu_);
+            announce_queue_.push_front(item);
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        }
+    }
+}
+
 bool AssistantManager::start_session_internal(TriggerSource src,
                                               const std::string& initial_text,
                                               const std::string& wake_kw,
-                                              uint64_t interrupted_session) {
+                                              uint64_t interrupted_session,
+                                              SessionStyle style) {
     if (!running_.load()) return false;
-    const bool announcement = src == TriggerSource::Text && wake_kw == "update_announcement";
+    const bool announcement =
+        src == TriggerSource::Text &&
+        (wake_kw == "update_announcement" || wake_kw == "alert_announce" ||
+         wake_kw == "system_announce" || wake_kw == "voice_preview");
 
     AssistantConfig c;
     {
@@ -857,6 +992,19 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     remote_turn_.store(src == TriggerSource::Remote);
     remote_recording_.store(src == TriggerSource::Remote);
     if (announcement) c.follow_up_sec = 0;
+
+    // Host API v3: apply the runtime profile (voice/pause) without touching config.json.
+    {
+        std::lock_guard<std::mutex> lk(profile_mu_);
+        if (profile_override_active_) {
+            c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
+        }
+        if (style == SessionStyle::Preview && !preview_voice_name_.empty()) {
+            c.voice_name = preview_voice_name_;
+        }
+    }
+    if (style == SessionStyle::Greet) c.follow_up_sec = std::max(c.follow_up_sec, 8);
+    if (style == SessionStyle::Preview) c.follow_up_sec = 0;
 
     wake_word_.set_paused(true);
     session_abort_.store(false);
@@ -916,7 +1064,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         emit_event("message", "user", initial_text);
     }
 
-    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement);
+    session_thread_ = std::thread(&AssistantManager::session_worker, this, sid, src, initial_text, c, announcement, style);
     return true;
 }
 
@@ -1006,7 +1154,8 @@ std::string AssistantManager::personalize_system_prompt(std::string custom_sp,
     return personalize_assistant_system_prompt(std::move(custom_sp), raw_name, is_male_voice);
 }
 
-json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool announcement, bool manual_activity) const {
+json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool announcement, bool manual_activity,
+                                               SessionStyle style) const {
     using json::Value;
     const bool ext_thinking = false; // gemini-3.8-live is locked for deterministic Live audio stability
     const bool nb = ext_thinking;
@@ -1017,13 +1166,32 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     gen_cfg["responseModalities"] = std::move(mods);
 
     Value pvb = Value::make_obj();
-    pvb["voiceName"] = Value::make_str(c.voice_name.empty() ? "Aoede" : c.voice_name);
+    std::string effective_voice = c.voice_name.empty() ? "Aoede" : c.voice_name;
+    AssistantProfile profile;
+    bool profile_active = false;
+    {
+        std::lock_guard<std::mutex> lk(profile_mu_);
+        profile_active = profile_override_active_;
+        if (profile_active) profile = profile_override_;
+    }
+    if (profile_active && !profile.voice_name.empty()) effective_voice = profile.voice_name;
+    pvb["voiceName"] = Value::make_str(effective_voice);
     Value vc = Value::make_obj();
     vc["prebuiltVoiceConfig"] = std::move(pvb);
     Value sc = Value::make_obj();
     sc["voiceConfig"] = std::move(vc);
     sc["languageCode"] = Value::make_str("ru-RU");
     gen_cfg["speechConfig"] = std::move(sc);
+
+    if (profile_active) {
+        gen_cfg["temperature"] = Value::make_num(std::clamp(profile.temperature, 0.3, 1.4));
+        // enableAffectiveDialog is only accepted by native-audio 2.5 models.
+        const std::string model_id = c.gemini_model;
+        const bool native_audio_25 = model_id.find("gemini-2.5-flash-native-audio") != std::string::npos;
+        if (profile.affective_dialog && native_audio_25 && !affective_dialog_disabled_.load()) {
+            gen_cfg["enableAffectiveDialog"] = Value::make_bool(true);
+        }
+    }
 
     if (ext_thinking) {
         Value tc = Value::make_obj();
@@ -1035,8 +1203,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     Value sys_parts = Value::make_arr();
     Value sys_txt = Value::make_obj();
     {
-        const std::string asst_name = trim_str(c.name).empty() ? "Алиса" : trim_str(c.name);
-        const bool is_male_voice = is_male_voice_name(c.voice_name);
+        const std::string asst_name = (!profile.name.empty()) ? trim_str(profile.name)
+                                       : (trim_str(c.name).empty() ? "Алиса" : trim_str(c.name));
+        const bool is_male_voice = is_male_voice_name(effective_voice);
         std::string sp =
             std::string("ВАЖНЕЙШЕЕ ПРАВИЛО ЛИЧНОСТИ И ПОЛА: ТВОЁ ИМЯ — ") + asst_name + ". " +
             (is_male_voice
@@ -1138,6 +1307,33 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             for (size_t i = 0; i < c.memory_notes.size(); ++i) {
                 sp += std::to_string(i + 1) + ") " + c.memory_notes[i] + "\n";
             }
+        }
+        // Host API v3: persona prompt from the plugin (runtime only, config.json untouched).
+        if (profile_active && !profile.system_prompt.empty()) {
+            sp += "\n\nХАРАКТЕР ПЕРСОНАЖА:\n" + profile.system_prompt + "\n";
+            if (!profile.human_speech) {
+                sp += "Говори кратко и по делу, без лишних эмоций.\n";
+            }
+        }
+        switch (style) {
+            case SessionStyle::Alert:
+                sp += "\n\nЭКСТРЕННОЕ ОПОВЕЩЕНИЕ. Произнеси текст оповещения дословно. "
+                      "Никаких шуток, комментариев, вопросов и инструментов. Одна короткая фраза.\n";
+                break;
+            case SessionStyle::Announcement:
+                sp += "\n\nСИСТЕМНОЕ ОБЪЯВЛЕНИЕ. Произнеси текст объявления дословно и нейтрально. "
+                      "Без шуток и лишних пояснений.\n";
+                break;
+            case SessionStyle::Preview:
+                sp += "\n\nПРОСЛУШИВАНИЕ ГОЛОСА. Произнеси заданный текст дословно, ровно один раз. "
+                      "Ничего не добавляй.\n";
+                break;
+            case SessionStyle::Greet:
+                sp += "\n\nПОПРИВЕТСТВУЙ пользователя одной короткой фразой в своём характере. "
+                      "Микрофон остаётся открытым — продолжай беседу.\n";
+                break;
+            case SessionStyle::Normal:
+                break;
         }
         sys_txt["text"] = Value::make_str(sp);
     }
@@ -1734,12 +1930,23 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         "SmartTube", "YouTube", "Кинопоиск", "плейлист", "песня", "музыка"
     };
     const std::string custom_nm = trim_str(c.name);
-    if (!custom_nm.empty()) {
-        voc.push(Value::make_str(custom_nm));
+    std::vector<std::string> vocab;
+    auto add_vocab = [&](const std::string& w) {
+        if (w.empty() || vocab.size() >= 60) return;
+        for (const auto& existing : vocab) {
+            if (existing == w) return;
+        }
+        vocab.push_back(w);
+    };
+    add_vocab(custom_nm);
+    add_vocab("смени персонажа");
+    add_vocab("позови");
+    if (profile_active) {
+        add_vocab(profile.name);
+        for (const auto& w : profile.vocabulary) add_vocab(w);
     }
-    for (const auto* w : kVocab) {
-        if (custom_nm != w) voc.push(Value::make_str(w));
-    }
+    for (const auto* w : kVocab) add_vocab(w);
+    for (const auto& w : vocab) voc.push(Value::make_str(w));
     iat["customVocabulary"] = voc;
     iat["adaptationPhrases"] = std::move(voc);
     setup_obj["inputAudioTranscription"] = std::move(iat);
@@ -1754,7 +1961,8 @@ void AssistantManager::session_worker(uint64_t sid,
                                       TriggerSource src,
                                       std::string initial_text,
                                       AssistantConfig cfg_snap,
-                                      bool announcement) {
+                                      bool announcement,
+                                      SessionStyle style) {
     LOGI("Assistant", "Session #%llu started (src=%s, model=%s, voice=%s)",
          static_cast<unsigned long long>(sid),
          src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
@@ -1789,6 +1997,8 @@ void AssistantManager::session_worker(uint64_t sid,
     bool cur_google_search = cfg_snap.google_search && !search_quota_unsupported_.load();
     bool retried_route = false;
     bool retried_search = false;
+    bool retried_affective = false;
+    bool affective_in_setup = false;
 
     bool setup_complete = false;
     bool model_turn_done = false;
@@ -1866,6 +2076,7 @@ void AssistantManager::session_worker(uint64_t sid,
         if (!u.empty()) {
             append_history("user", u);
             emit_event("message", "user", u);
+            if (cb_.on_final_user_text) cb_.on_final_user_text(u);
 
             // Fast local Bluetooth intent trigger
             std::string ul = utf8_to_lower_ru(u);
@@ -1913,7 +2124,15 @@ void AssistantManager::session_worker(uint64_t sid,
     while (running_.load() && !session_abort_.load()) {
         AssistantConfig eff_cfg = cfg_snap;
         eff_cfg.google_search = cur_google_search;
-        const std::string setup_json_str = build_setup_json(eff_cfg, announcement, src == TriggerSource::Remote).dump(-1);
+        const json::Value setup_msg = build_setup_json(eff_cfg, announcement, src == TriggerSource::Remote, style);
+        affective_in_setup = false;
+        if (const auto* setup = setup_msg.get("setup"); setup && setup->is_obj()) {
+            if (const auto* gc = setup->get("generationConfig"); gc && gc->is_obj()) {
+                const auto* ad = gc->get("enableAffectiveDialog");
+                affective_in_setup = ad && ad->as_bool(false);
+            }
+        }
+        const std::string setup_json_str = setup_msg.dump(-1);
         std::string connect_host = cur_use_proxy ? cfg_snap.gemini_proxy_host : "";
         err.clear();
         bool connected = cur_use_proxy
@@ -2307,6 +2526,16 @@ void AssistantManager::session_worker(uint64_t sid,
                         (frame.close_code == 1007 || frame.close_code == 1006 || frame.close_code == 0 ||
                          contains_ci(close_reason, "location") || contains_ci(close_reason, "region") ||
                          contains_ci(close_reason, "country"));
+                    // 1007 right after a setup that carried enableAffectiveDialog: retry once
+                    // without the field instead of failing the live session.
+                    if (!setup_complete && affective_in_setup && !retried_affective &&
+                        frame.close_code == 1007 && !session_abort_.load() && running_.load()) {
+                        retried_affective = true;
+                        affective_dialog_disabled_.store(true);
+                        LOGW("Assistant", "Gemini 1007 with enableAffectiveDialog; retrying without it");
+                        retry_alternate = true;
+                        break;
+                    }
                     if (can_fallback) {
                         LOGW("Assistant", "Pre-setup close (code=%u) via '%s'; retrying via '%s'",
                              frame.close_code,
