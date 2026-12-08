@@ -5,6 +5,11 @@
 в WebView. Поэтому PR может быть либо в существующий репозиторий OpenStation
 (как папка `mobile/`), либо в отдельный репозиторий приложения.
 
+> **Обновление 0.2.5:** PR #16 с версией 0.1.3 уже смержен, папка `mobile/`
+> есть в `Olegu621/OPENSTATION:main`. Чтобы обновить приложение, не нужно
+> переоткрывать #16: создайте **новую ветку от текущего `main`** и новый PR.
+> Архив: `OpenStationMobile-PR-mobile-0.2.5.zip`.
+
 ## Вариант A. PR в существующий репозиторий (например, `Olegu621/OPENSTATION`)
 
 Сначала **свяжитесь с владельцем репозитория** и уточните, готов ли он принять
@@ -15,8 +20,8 @@
 2. Установите **GitHub Desktop** (проще всего) или **Git for Windows** — на этом
    компьютере Git/GitHub CLI пока не установлены.
 3. В GitHub Desktop: **File → Clone repository → ваш fork**.
-4. Создайте ветку, например `feat/mobile-app`.
-5. Распакуйте готовый архив `OpenStationMobile-PR-mobile-0.1.3.zip` в корень
+4. Создайте ветку, например `feat/mobile-0.2.5`.
+5. Распакуйте готовый архив `OpenStationMobile-PR-mobile-0.2.5.zip` в корень
    клона. Внутри архива уже лежит папка `mobile/` с исходниками приложения.
    Должно получиться:
    ```
@@ -33,10 +38,10 @@
 6. Проверьте, что не добавляются `mobile/app/build/`, `mobile/.gradle/`,
    `mobile/dist/` и `*.apk`. Это build-артефакты; APK лучше приложить к GitHub
    Release, а не коммитить в исходники.
-7. Commit: `feat(mobile): add Android companion app`.
+7. Commit: `feat(mobile): update companion app to 0.2.5`.
 8. Push в свой fork.
 9. GitHub предложит **Compare & pull request**. База:
-   `Olegu621/OPENSTATION:main`, сравнение: `ваш-логин:feat/mobile-app`.
+   `Olegu621/OPENSTATION:main`, сравнение: `ваш-логин:feat/mobile-0.2.5`.
 10. Вставьте описание из `docs/PR_DESCRIPTION.md`, создайте PR.
 
 Если репозиторий не `Olegu621/OPENSTATION`, замените owner/repo и base-ветку.
@@ -46,11 +51,11 @@
 ```bash
 git clone https://github.com/<ваш-логин>/OPENSTATION.git
 cd OPENSTATION
-git checkout -b feat/mobile-app
-# распаковать OpenStationMobile-PR-mobile-0.1.3.zip в текущую папку
+git checkout -b feat/mobile-0.2.5
+# распаковать OpenStationMobile-PR-mobile-0.2.5.zip в текущую папку
 git add mobile
 git commit -m "feat(mobile): add Android companion app"
-git push -u origin feat/mobile-app
+git push -u origin feat/mobile-0.2.5
 ```
 
 После push откройте ссылку, которую выведет GitHub, и создайте PR.
@@ -96,7 +101,7 @@ cd mobile
 
 - Краткое описание и зачем это нужно.
 - Скриншоты экрана подключения и веб-пульта на телефоне (если есть).
-- Информацию о тестировании: `assembleDebug`, 11 unit-тестов, `lintDebug`.
+- Информацию о тестировании: `assembleDebug`, 17 unit-тестов, `lintDebug`.
 - APK — отдельным файлом в **Release**, не в git.
 - Уточнить лицензию проекта (в текущем репозитории OpenStation нет корневого
   `LICENSE`; не выбирайте лицензию за автора без согласования).

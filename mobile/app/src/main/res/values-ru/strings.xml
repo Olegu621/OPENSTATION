@@ -62,4 +62,24 @@
     <string name="station_meta_address">%1$s</string>
     <string name="empty_value">—</string>
     <string name="prefill_hint">Последняя станция: %1$s</string>
+
+    <!-- Уведомление плеера -->
+    <string name="notif_channel_music">Управление музыкой</string>
+    <string name="notif_channel_music_desc">Плеер станции и управление воспроизведением</string>
+    <string name="notif_music_fallback">Яндекс Музыка</string>
+    <string name="notif_no_connection">Нет связи со станцией</string>
+    <string name="notif_alice_listening">Алиса слушает…</string>
+    <string name="notif_alice_thinking">Алиса думает…</string>
+    <string name="notif_alice_speaking">Алиса говорит…</string>
+    <string name="notif_alice_connecting">Подключаемся к Алисе…</string>
+    <string name="notif_assistant_unavailable">Алиса недоступна. Проверьте настройки ассистента на станции.</string>
+    <string name="action_play">Играть</string>
+    <string name="action_pause">Пауза</string>
+    <string name="action_previous">Предыдущий трек</string>
+    <string name="action_next">Следующий трек</string>
+    <string name="action_like">Нравится</string>
+    <string name="action_unlike">Убрать отметку</string>
+    <string name="action_alice">Спросить Алису</string>
+    <string name="action_stop_alice">Остановить Алису</string>
+
 </resources>

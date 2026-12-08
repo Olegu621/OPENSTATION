@@ -62,4 +62,24 @@
     <string name="station_meta_address">%1$s</string>
     <string name="empty_value">—</string>
     <string name="prefill_hint">Last station: %1$s</string>
+
+    <!-- Media notification -->
+    <string name="notif_channel_music">Music control</string>
+    <string name="notif_channel_music_desc">Station playback controls and now playing</string>
+    <string name="notif_music_fallback">Yandex Music</string>
+    <string name="notif_no_connection">No connection to station</string>
+    <string name="notif_alice_listening">Alice is listening…</string>
+    <string name="notif_alice_thinking">Alice is thinking…</string>
+    <string name="notif_alice_speaking">Alice is speaking…</string>
+    <string name="notif_alice_connecting">Connecting to Alice…</string>
+    <string name="notif_assistant_unavailable">Alice is unavailable. Check the assistant settings on the station.</string>
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_previous">Previous track</string>
+    <string name="action_next">Next track</string>
+    <string name="action_like">Like</string>
+    <string name="action_unlike">Remove like</string>
+    <string name="action_alice">Ask Alice</string>
+    <string name="action_stop_alice">Stop Alice</string>
+
 </resources>

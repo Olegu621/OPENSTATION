@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.mobile"
         minSdk = 23
         targetSdk = 34
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 12
+        versionName = "0.2.5"
     }
 
     signingConfigs {
@@ -73,5 +73,9 @@ android {
 }
 
 dependencies {
+    // Native Android MediaSession is used instead of AndroidX Media3 on purpose:
+    // the project has android.useAndroidX=false and must stay free of AndroidX.
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
 }
