@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/ulikunitz/xz"
@@ -62,6 +63,9 @@ func makeTar(t *testing.T, headers ...tar.Header) *bytes.Buffer {
 }
 
 func TestExtractRootPreservesLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need extra privileges on Windows; the installer runs on Android")
+	}
 	path := filepath.Join(t.TempDir(), "root")
 	archive := makeTar(t,
 		tar.Header{Name: "bin/alias", Typeflag: tar.TypeLink, Linkname: "bin/alias2"},

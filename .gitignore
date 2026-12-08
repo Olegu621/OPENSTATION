@@ -18,7 +18,7 @@ local.properties
 */local.properties
 
 # Downloaded portable tools & release archives
-tools/
+/tools/
 platform-tools/
 *.zip
 !firmware/bootanimation.zip

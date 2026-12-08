@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -29,8 +30,14 @@ import (
 const (
 	stableURL   = "https://version.home-assistant.io/stable.json"
 	termuxURL   = "https://packages.termux.dev/apt/termux-main/"
+	termuxIndex = "dists/stable/main/binary-aarch64/Packages"
 	maxDownload = 4 << 20
 	maxRootFS   = 4 << 30
+	// A stalled connection fails after this long without a single byte; the whole run has a
+	// generous overall limit because the image is several hundred MB on home Wi-Fi.
+	readIdleTimeout = 90 * time.Second
+	checkTimeout    = 3 * time.Minute
+	stageTimeout    = 2 * time.Hour
 )
 
 var stableVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -41,15 +48,73 @@ type release struct {
 	Source  string `json:"source"`
 }
 
-type packageSpec struct {
-	path, sha string
-	files     map[string]string
+type fileRule struct {
+	pattern *regexp.Regexp // path inside the package, below the Termux prefix
+	dest    string
 }
 
+type packageSpec struct {
+	name, path, sha string
+	files           []fileRule
+}
+
+// Pinned, checksum-verified Termux packages. Termux keeps only the current version of each
+// package, so when a pinned file disappears the current one is taken from the repository index
+// (it still has to match the SHA-256 listed there).
 var bootstrap = []packageSpec{
-	{"pool/main/p/proot/proot_5.1.107.104_aarch64.deb", "deecd14c8f2e05f2235d9edddc211ba288033091e10dbc06c0619a5af6f064db", map[string]string{"bin/proot": "proot", "libexec/proot/loader": "loader"}},
-	{"pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb", "556591f43bb773ad8777e1a29522640866a55f95dab71914418b94a8c58ad5a7", map[string]string{"lib/libtalloc.so.2.5.0": "libtalloc.so.2"}},
-	{"pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb", "0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6", map[string]string{"lib/libandroid-shmem.so": "libandroid-shmem.so"}},
+	{"proot", "pool/main/p/proot/proot_5.1.107.104_aarch64.deb", "deecd14c8f2e05f2235d9edddc211ba288033091e10dbc06c0619a5af6f064db",
+		[]fileRule{{regexp.MustCompile(`^bin/proot$`), "proot"}, {regexp.MustCompile(`^libexec/proot/loader$`), "loader"}}},
+	{"libtalloc", "pool/main/libt/libtalloc/libtalloc_2.5.0_aarch64.deb", "556591f43bb773ad8777e1a29522640866a55f95dab71914418b94a8c58ad5a7",
+		[]fileRule{{regexp.MustCompile(`^lib/libtalloc\.so\.2\.[0-9]+\.[0-9]+$`), "libtalloc.so.2"}}},
+	{"libandroid-shmem", "pool/main/liba/libandroid-shmem/libandroid-shmem_0.7_aarch64.deb", "0da3a24d558b93c92bcf8d611e0826a99ff96e396b148e6cdf33b47c47c57ff6",
+		[]fileRule{{regexp.MustCompile(`^lib/libandroid-shmem\.so$`), "libandroid-shmem.so"}}},
+}
+
+var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+type httpStatusError struct {
+	host string
+	code int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s returned HTTP %d", e.host, e.code)
+}
+
+func isNotFound(err error) bool {
+	var status *httpStatusError
+	return errors.As(err, &status) && (status.code == http.StatusNotFound || status.code == http.StatusGone)
+}
+
+// findPackage returns the pool path and SHA-256 of a package from an APT Packages index.
+func findPackage(index []byte, name string) (string, string, error) {
+	text := strings.ReplaceAll(string(index), "\r\n", "\n")
+	for _, stanza := range strings.Split(text, "\n\n") {
+		var pkg, filename, sum string
+		for _, line := range strings.Split(stanza, "\n") {
+			key, value, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			value = strings.TrimSpace(value)
+			switch key {
+			case "Package":
+				pkg = value
+			case "Filename":
+				filename = value
+			case "SHA256":
+				sum = strings.ToLower(value)
+			}
+		}
+		if pkg != name {
+			continue
+		}
+		if !strings.HasPrefix(filename, "pool/") || strings.Contains(filename, "..") || !sha256Hex.MatchString(sum) {
+			return "", "", fmt.Errorf("invalid index entry for %s", name)
+		}
+		return filename, sum, nil
+	}
+	return "", "", fmt.Errorf("%s is missing from the Termux index", name)
 }
 
 func fetch(ctx context.Context, client *http.Client, url string) ([]byte, error) {
@@ -63,7 +128,7 @@ func fetch(ctx context.Context, client *http.Client, url string) ([]byte, error)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s returned HTTP %d", req.URL.Hostname(), resp.StatusCode)
+		return nil, &httpStatusError{req.URL.Hostname(), resp.StatusCode}
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxDownload+1))
 	if len(body) > maxDownload {
@@ -149,16 +214,54 @@ func debData(body []byte) (io.Reader, error) {
 	return nil, errors.New("data.tar.xz missing from DEB")
 }
 
+func fetchVerified(ctx context.Context, client *http.Client, path, want string) ([]byte, error) {
+	body, err := fetch(ctx, client, termuxURL+path)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(body)
+	if hex.EncodeToString(sum[:]) != want {
+		return nil, fmt.Errorf("checksum mismatch: %s", filepath.Base(path))
+	}
+	return body, nil
+}
+
+// fetchPackage downloads the pinned package; only a 404/410 (never a checksum mismatch) falls
+// back to the version currently listed in the Termux index.
+func fetchPackage(ctx context.Context, client *http.Client, pkg packageSpec, index *[]byte) ([]byte, error) {
+	body, err := fetchVerified(ctx, client, pkg.path, pkg.sha)
+	if err == nil || !isNotFound(err) {
+		return body, err
+	}
+	if *index == nil {
+		if *index, err = fetch(ctx, client, termuxURL+termuxIndex); err != nil {
+			return nil, fmt.Errorf("read Termux index: %w", err)
+		}
+	}
+	path, sum, err := findPackage(*index, pkg.name)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(os.Stderr, "Pinned %s is gone from Termux, using %s\n", filepath.Base(pkg.path), filepath.Base(path))
+	return fetchVerified(ctx, client, path, sum)
+}
+
+func selectFile(pkg packageSpec, name string) (string, bool) {
+	for _, rule := range pkg.files {
+		if rule.pattern.MatchString(name) {
+			return rule.dest, true
+		}
+	}
+	return "", false
+}
+
 func installBootstrap(ctx context.Context, client *http.Client, stage string) error {
 	const prefix = "data/data/com.termux/files/usr/"
+	var index []byte
 	for _, pkg := range bootstrap {
-		body, err := fetch(ctx, client, termuxURL+pkg.path)
+		body, err := fetchPackage(ctx, client, pkg, &index)
 		if err != nil {
 			return err
-		}
-		sum := sha256.Sum256(body)
-		if hex.EncodeToString(sum[:]) != pkg.sha {
-			return fmt.Errorf("checksum mismatch: %s", filepath.Base(pkg.path))
 		}
 		data, err := debData(body)
 		if err != nil {
@@ -174,8 +277,8 @@ func installBootstrap(ctx context.Context, client *http.Client, stage string) er
 			if err != nil {
 				return err
 			}
-			file := strings.TrimPrefix(filepath.Clean(h.Name), prefix)
-			dest, selected := pkg.files[file]
+			file := strings.TrimPrefix(path.Clean(h.Name), prefix)
+			dest, selected := selectFile(pkg, file)
 			if !selected || h.Typeflag != tar.TypeReg {
 				continue
 			}
@@ -334,11 +437,22 @@ func run() error {
 	if len(os.Args) != 3 || (os.Args[1] != "check" && os.Args[1] != "stage") {
 		return errors.New("usage: openstation-ha-installer check FILE | stage DIRECTORY")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Minute)
+	limit := checkTimeout
+	if os.Args[1] == "stage" {
+		limit = stageTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
-	transport.DialContext = (&net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	dialer := &net.Dialer{Timeout: 12 * time.Second, KeepAlive: 30 * time.Second}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return &idleConn{Conn: conn, idle: readIdleTimeout}, nil
+	}
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 45 * time.Second}
 	rel, img, err := latest(ctx, client, transport)
@@ -349,6 +463,20 @@ func run() error {
 		return writeRelease(os.Args[2], rel)
 	}
 	return stageImage(ctx, client, os.Args[2], rel, img)
+}
+
+// idleConn fails a read that receives nothing for `idle`, so a stalled download ends with an
+// error instead of hanging until the overall deadline.
+type idleConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleConn) Read(b []byte) (int, error) {
+	if err := c.Conn.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
+		return 0, err
+	}
+	return c.Conn.Read(b)
 }
 
 func main() {
