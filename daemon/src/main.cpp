@@ -72,7 +72,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.70";
+constexpr const char* kFirmwareVersion = "1.6.71";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -4874,7 +4874,8 @@ fi
 
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
-    LocalHomeAssistant local_home_assistant;
+    LocalHomeAssistant local_home_assistant(kFirmwareVersion);
+    local_home_assistant.start();
     auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));

@@ -74,6 +74,13 @@ jobs:
           fi
           echo "NDK_PATH=$NDK" >> "$GITHUB_ENV"
 
+      - name: Build Home Assistant installer (android/arm64, cgo)
+        working-directory: daemon/tools/home_assistant
+        run: |
+          export CC="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=1
+          go build -tags netcgo -trimpath -ldflags "-s -w -buildid=" -o "$RUNNER_TEMP/openstation-ha-installer" .
+
       - name: Configure and build openstationd + bootlogod
         run: |
           cmake -S daemon -B daemon/build-ndk \

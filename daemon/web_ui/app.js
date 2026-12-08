@@ -3797,7 +3797,9 @@
   function renderLocalHa(result) {
     $("haLocalCard").hidden = false;
     const texts = {
-      not_installed: "Home Assistant можно установить на колонку.",
+      not_installed: result.installerAvailable ?
+        "Home Assistant можно установить на колонку." :
+        "Установка Home Assistant недоступна в этой сборке OpenStation.",
       stopped: "Home Assistant остановлен.",
       starting: "Home Assistant запускается…",
       stopping: "Home Assistant останавливается…",
@@ -3806,13 +3808,14 @@
     };
     const operations = {
       checking: "Проверяем последнюю стабильную версию…",
-      downloading: "Скачиваем и распаковываем официальный ARM64-образ…",
+      downloading: "Скачиваем и распаковываем официальный ARM64-образ… Это может занять до часа.",
       switching: "Переключаем версию Home Assistant и проверяем запуск…",
       rolling_back: "Возвращаем предыдущую версию и её настройки…",
       starting: "Home Assistant запускается…",
     };
     const errors = {
       installer_unavailable: "Загрузчик Home Assistant недоступен в этой сборке.",
+      installer_download_failed: "Не удалось скачать загрузчик Home Assistant. Проверьте интернет и повторите.",
       directory_failed: "Не удалось открыть каталог Home Assistant.",
       disk_full: "Для установки или обновления требуется 4 ГиБ свободного места.",
       check_failed: "Не удалось проверить последнюю версию.",
@@ -3841,6 +3844,11 @@
         "Последняя стабильная версия" : "Последняя стабильная " + result.latestVersion);
     }
     $("haLocalVersion").textContent = versions.join(" · ");
+    $("haLocalOnboarding").hidden = !result.onboardingPending;
+    $("haLocalAuto").hidden = !(result.autostart && result.installedVersion);
+    $("haLocalNote").hidden = !!result.installedVersion && result.state !== "not_installed";
+    const free = Number(result.freeBytes || 0);
+    $("haLocalFree").textContent = free > 0 ? " Сейчас свободно " + (free / 1073741824).toFixed(1) + " ГБ." : "";
 
     const button = $("haLocalAction");
     const action = actions[result.state];

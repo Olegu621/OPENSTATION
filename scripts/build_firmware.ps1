@@ -6,7 +6,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.70",
+    [string]$Version = "1.6.71",
     [string]$Changelog = "Исправлено зависание и тишина микрофонов на части YNDX-0008 (tlv320adc3101 / замёрзший VQE-буфер): добавлено определение залипшего AAudio DMA, отбраковка мёртвых ALSA PCM (D0c +-1 LSB) с переходом на живой 16-канальный PDM D1c, выбор режима захвата (aaudio / alsa_16ch / alsa_pcm1) в веб-интерфейсе; интегрированы голосовое управление и выбор плеера Spotify (Connect / Spotify TV) и мобильное приложение OpenStation Mobile (mobile/).",
     [switch]$Clean,
     [switch]$RebuildIme
@@ -155,6 +155,19 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
+
+# Home Assistant installer: a separate release asset pinned by SHA-256 inside the daemon.
+$haInstaller = Join-Path $RootDir "firmware\openstation-ha-installer"
+$haPinText = Get-Content -Raw (Join-Path $RootDir "daemon/src/net/ha_installer_pin.hpp")
+$haPin = if ($haPinText -match 'kHaInstallerSha256\[\] = "([0-9a-f]*)"') { $Matches[1] } else { "" }
+if ($haPin) {
+    if (-not (Test-Path $haInstaller)) { throw "Нет firmware\openstation-ha-installer (закреплён в демоне). Запустите scripts/build_ha_installer.ps1." }
+    $haSha = (Get-FileHash -Path $haInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($haSha -ne $haPin) { throw "SHA-256 firmware\openstation-ha-installer не совпадает с ha_installer_pin.hpp. Запустите scripts/build_ha_installer.ps1 и пересоберите." }
+    Write-Host "  Home Assistant installer: sha256 $($haSha.Substring(0,16))... (приложите firmware\openstation-ha-installer к релизу v$Version)" -ForegroundColor Gray
+} else {
+    Write-Host "  Home Assistant installer не закреплён: установка HA в этой сборке недоступна." -ForegroundColor Yellow
+}
 
 Write-Host "[4/4] Упаковка firmware/ и генерация manifest.json (SHA-256)..." -ForegroundColor Yellow
 $fwDir = "$RootDir\firmware"
