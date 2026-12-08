@@ -11,7 +11,9 @@
 #include <vector>
 
 #include "net/http_client.hpp"
+#include "plugins/plugin_host_types.hpp"
 #include "utils/json_min.hpp"
+#include "web/http_ws_server.hpp"
 
 namespace openstation {
 
@@ -20,6 +22,19 @@ struct PluginCallbacks {
     std::function<bool(const std::string& topic, const std::string& payload, bool retain)> mqtt_publish;
     std::function<HttpClientResponse(const HttpClientRequest& req)> http_hook;
     std::function<void()> on_plugins_changed;
+
+    // Host API v3 bridges (wired in main.cpp to the assistant / LEDs / config).
+    std::function<bool(const std::string& text, const std::string& mode)> assistant_announce;
+    std::function<bool(const AssistantProfile& profile)> assistant_apply_profile;
+    std::function<bool()> assistant_clear_profile;
+    std::function<bool(const std::string& voice, const std::string& text)> assistant_preview;
+    std::function<bool(const std::string& greeting)> assistant_greet;
+    std::function<json::Value()> assistant_state;
+    std::function<bool()> play_alert_chime;
+    std::function<bool(const std::string& kind, int duration_ms)> led_animation;
+    std::function<bool(const std::string& kind)> led_indicator;
+    std::function<json::Value()> location;
+    std::function<void(const std::string& event, const json::Value& payload)> broadcast_event;
 };
 
 // Runtime interface implemented by built-in firmware plugins (e.g. Audio DSP).
@@ -29,6 +44,10 @@ public:
     virtual std::string id() const = 0;
     virtual bool default_enabled() const { return true; }
     virtual json::Value manifest_json() const = 0;
+    // Host API v3: attach_host() is called before on_init(). Plugins may ignore it.
+    virtual void attach_host(PluginHost host) { (void)host; }
+    // Optional 1 Hz tick. Heavy work must live on the plugin's own thread.
+    virtual void on_tick(int64_t now_ms) { (void)now_ms; }
     virtual bool on_init(const std::map<std::string, json::Value>& settings, bool enabled) = 0;
     virtual bool on_set_enabled(bool enabled, std::string& out_error) = 0;
     virtual bool on_settings_changed(std::map<std::string, json::Value>& io_settings,
@@ -78,6 +97,10 @@ public:
     static bool is_valid_rel_path(const std::string& rel);
     static bool is_valid_tool_name(const std::string& name);
     static bool is_legacy_removed_plugin_id(const std::string& id);
+    static bool is_known_permission(const std::string& perm);
+    // JSON plugins installed from the web UI may only request this safe subset.
+    static bool is_json_plugin_permission(const std::string& perm);
+    static std::string normalize_voice_phrase(const std::string& text);
     static std::string sha256_hex(const uint8_t* data, size_t len);
     static std::string sha256_hex_str(const std::string& s);
 
@@ -111,10 +134,18 @@ public:
         std::string plugin_id;
         std::string action_id;
         std::string reply_hint;
+        json::Value args = json::Value::make_obj();
     };
     VoiceMatch match_voice_phrase(const std::string& normalized_text) const;
 
     void tick_schedules(const std::atomic<bool>* abort_req = nullptr);
+    // 1 Hz native plugin tick (throttled internally).
+    void tick_natives(int64_t now_ms);
+    // Deliver an event to plugins that subscribed via host.subscribe().
+    void dispatch_event(const std::string& event, const json::Value& payload);
+    // Plugin-registered HTTP routes (webhook). Returns false when no route matches.
+    bool handle_http(const HttpRequest& req, HttpResponse& out);
+
     void sync_runtime_all();
 
     json::Value get_plugin_json(const std::string& plugin_id) const;
@@ -132,6 +163,20 @@ private:
         std::shared_ptr<std::atomic<bool>> done;
     };
 
+    struct HttpRoute {
+        std::string plugin_id;
+        std::string method;
+        std::string path;
+        PluginHost::HttpHandler handler;
+    };
+
+    using EventHandler = std::function<void(const json::Value&)>;
+    struct EventSub {
+        std::string plugin_id;
+        std::string event;
+        EventHandler handler;
+    };
+
     bool load_state_locked();
     bool save_state_locked() const;
     void prune_legacy_files_locked();
@@ -147,6 +192,12 @@ private:
     void record_run_status(const std::string& plugin_id, bool ok, const std::string& detail);
     HttpClientResponse perform_http(const HttpClientRequest& req) const;
 
+    PluginHost make_host(const std::string& plugin_id);
+    bool has_permission(const std::string& plugin_id, const char* perm) const;
+    bool kv_read_locked_path(const std::string& plugin_id, json::Value& out) const;
+    bool kv_write_path(const std::string& plugin_id, const json::Value& obj) const;
+    static bool url_targets_local(const std::string& url);
+
     mutable std::mutex mu_;
     std::mutex hook_threads_mu_;
     std::vector<HookWorker> hook_workers_;
@@ -158,6 +209,15 @@ private:
 
     std::vector<std::shared_ptr<INativePlugin>> registered_natives_;
     std::vector<InstalledPluginRecord> installed_;
+
+    mutable std::mutex route_mu_;
+    std::vector<HttpRoute> http_routes_;
+    std::vector<EventSub> event_subs_;
+    std::mutex kv_mu_;
+    std::mutex http_rate_mu_;
+    std::map<std::string, std::vector<int64_t>> http_rate_;
+    mutable std::mutex tick_mu_;
+    int64_t last_native_tick_ms_ = 0;
 };
 
 } // namespace openstation

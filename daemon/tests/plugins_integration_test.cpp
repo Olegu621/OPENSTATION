@@ -1,0 +1,235 @@
+#include "../src/plugins/alerts_plugin.hpp"
+#include "../src/plugins/live_personas_plugin.hpp"
+#include "../src/plugins/plugin_manager.hpp"
+
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+std::string mkdtemp_dir(const char* prefix) {
+    std::string tmpl = std::string("/data/local/tmp/") + prefix + "_XXXXXX";
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    char* res = ::mkdtemp(buf.data());
+    if (!res) {
+        tmpl = std::string("/tmp/") + prefix + "_XXXXXX";
+        buf.assign(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        res = ::mkdtemp(buf.data());
+    }
+    assert(res != nullptr);
+    return std::string(res);
+}
+} // namespace
+
+namespace openstation {
+bool ensure_sntp_time(int) { return false; }
+} // namespace openstation
+
+int main() {
+    using namespace openstation;
+    const std::string dir = mkdtemp_dir("plugins_integration");
+
+    int profile_applied = 0;
+    int profile_cleared = 0;
+    int greets = 0;
+    int previews = 0;
+    int chimes = 0;
+    std::string last_profile_id;
+    std::string last_voice;
+    std::string last_announce;
+    std::string last_led_scene;
+    std::string last_indicator;
+    std::string last_greeting;
+
+    PluginCallbacks cb;
+    cb.assistant_announce = [&](const std::string& text, const std::string& mode) {
+        last_announce = mode + ":" + text;
+        return true;
+    };
+    cb.assistant_apply_profile = [&](const AssistantProfile& p) {
+        ++profile_applied;
+        last_profile_id = p.id;
+        last_voice = p.voice_name;
+        return true;
+    };
+    cb.assistant_clear_profile = [&]() {
+        ++profile_cleared;
+        return true;
+    };
+    cb.assistant_preview = [&](const std::string& voice, const std::string&) {
+        ++previews;
+        last_voice = voice;
+        return true;
+    };
+    cb.assistant_greet = [&](const std::string& greeting) {
+        ++greets;
+        last_greeting = greeting;
+        return true;
+    };
+    cb.play_alert_chime = [&]() {
+        ++chimes;
+        return true;
+    };
+    cb.led_animation = [&](const std::string& kind, int) {
+        last_led_scene = kind;
+        return true;
+    };
+    cb.led_indicator = [&](const std::string& kind) {
+        last_indicator = kind;
+        return true;
+    };
+    cb.location = []() { return json::Value::make_obj(); };
+
+    PluginManager pm;
+    auto personas = std::make_shared<LivePersonasPlugin>();
+    auto alerts = std::make_shared<AlertsPlugin>();
+    assert(pm.register_native_plugin(personas));
+    assert(pm.register_native_plugin(alerts));
+    assert(pm.init(dir + "/plugins", cb));
+
+    auto list = pm.get_plugins_json();
+    assert(list["installedCount"].as_int() == 2);
+    {
+        bool have_personas = false, have_alerts = false;
+        for (auto p : list["plugins"].arr_val) {
+            if (p["id"].as_str() == "live-personas") {
+                have_personas = true;
+                assert(p["uiMode"].as_str() == "personas");
+                assert(p["builtin"].as_bool(false));
+                assert(p["apiVersion"].as_int() == 3);
+            }
+            if (p["id"].as_str() == "alerts") {
+                have_alerts = true;
+                assert(p["uiMode"].as_str() == "alerts");
+            }
+        }
+        assert(have_personas && have_alerts);
+    }
+    // Both built-in plugins are opt-in.
+    assert(!pm.get_plugin_json("live-personas")["enabled"].as_bool(true));
+    assert(!pm.get_plugin_json("alerts")["enabled"].as_bool(true));
+
+    // --- Personas: enable, switch, preview, custom CRUD, reset, disable ---
+    std::string err;
+    assert(pm.set_enabled("live-personas", true, err));
+    assert(profile_applied == 1);
+    assert(last_profile_id == "alice_live");
+    assert(last_led_scene == "face_classic");
+    auto rt = pm.get_plugin_json("live-personas")["runtime"];
+    assert(rt["personas"].arr_val.size() == 6);
+    assert(rt["voices"].arr_val.size() == 30);
+
+    json::Value args = json::Value::make_obj();
+    args["persona"] = json::Value::make_str("кибер демон");
+    args["greet"] = json::Value::make_bool(true);
+    auto res = pm.run_action("live-personas", "select", args);
+    assert(res["ok"].as_bool(false));
+    assert(res["active"].as_str() == "cyber_demon");
+    assert(last_profile_id == "cyber_demon");
+    assert(last_voice == "Algenib");
+    assert(last_led_scene == "face_cyber_demon");
+    assert(greets == 1);
+    assert(last_greeting.find("Явился") != std::string::npos);
+    assert(pm.get_plugin_json("live-personas")["settings"]["activePersona"].as_str() == "cyber_demon");
+
+    json::Value pv = json::Value::make_obj();
+    pv["voice"] = json::Value::make_str("бархатный");
+    pv["text"] = json::Value::make_str("Проверка голоса");
+    res = pm.run_action("live-personas", "preview", pv);
+    assert(res["ok"].as_bool(false));
+    assert(previews == 1);
+    assert(last_voice == "Charon");
+
+    json::Value save = json::Value::make_obj();
+    json::Value persona = json::Value::make_obj();
+    persona["id"] = json::Value::make_str("captain");
+    persona["name"] = json::Value::make_str("Капитан");
+    persona["voiceName"] = json::Value::make_str("Orus");
+    persona["faceStyle"] = json::Value::make_str("humanoid");
+    persona["greeting"] = json::Value::make_str("На связи.");
+    persona["characterPrompt"] = json::Value::make_str("Ты — капитан корабля.");
+    save["persona"] = persona;
+    res = pm.run_action("live-personas", "save_persona", save);
+    assert(res["ok"].as_bool(false));
+    assert(res["active"].as_str() == "captain");
+    assert(pm.get_plugin_json("live-personas")["runtime"]["customCount"].as_int() == 1);
+    const std::string kv_path = dir + "/plugins/live-personas/kv.json";
+    struct stat st {};
+    assert(::stat(kv_path.c_str(), &st) == 0);
+    assert((st.st_mode & 0777) == 0600);
+
+    res = pm.run_action("live-personas", "delete_persona", [] {
+        json::Value a = json::Value::make_obj();
+        a["id"] = json::Value::make_str("captain");
+        return a;
+    }());
+    assert(res["ok"].as_bool(false));
+    assert(pm.get_plugin_json("live-personas")["runtime"]["customCount"].as_int() == 0);
+
+    // --- Alerts: tests, ack, webhook, no network (enabled=false keeps worker idle) ---
+    json::Value s = json::Value::make_obj();
+    s["enabled"] = json::Value::make_bool(false);
+    s["city"] = json::Value::make_str("Воронеж");
+    assert(pm.update_settings("alerts", s, err));
+    const int chimes_before = chimes;
+    assert(pm.set_enabled("alerts", true, err));
+
+    res = pm.run_action("alerts", "test_rocket", json::Value::make_obj());
+    assert(res["ok"].as_bool(false));
+    assert(chimes == chimes_before + 1);
+    assert(last_indicator == "rocket");
+    assert(last_led_scene == "rocket");
+    assert(last_announce.rfind("alert:", 0) == 0);
+    assert(last_announce.find("укрытие") != std::string::npos);
+    assert(pm.get_plugin_json("alerts")["runtime"]["alarm"]["active"].as_bool(false));
+    assert(pm.get_plugin_json("alerts")["runtime"]["alarm"]["kind"].as_str() == "rocket");
+
+    res = pm.run_action("alerts", "ack", json::Value::make_obj());
+    assert(res["ok"].as_bool(false));
+    assert(last_indicator.empty());
+
+    // Webhook (registered route, same origin).
+    HttpRequest req;
+    req.method = "POST";
+    req.path = "/api/plugins/alerts/webhook";
+    req.host = "station.local";
+    req.body = R"({"type":"bpla","text":"Тест webhook","place":"Воронеж"})";
+    HttpResponse resp;
+    assert(pm.handle_http(req, resp));
+    assert(resp.status == 200);
+    assert(last_indicator == "bpla");
+    assert(last_announce.find("беспилотник") != std::string::npos);
+
+    req.body = R"({"type":"clear"})";
+    assert(pm.handle_http(req, resp));
+    assert(resp.status == 200);
+    assert(last_indicator.empty());
+    assert(last_led_scene == "clear");
+
+    res = pm.run_action("alerts", "reset", json::Value::make_obj());
+    assert(res["ok"].as_bool(false));
+
+    // Secret must not leak through GET /api/plugins.
+    json::Value sec = json::Value::make_obj();
+    sec["webhookToken"] = json::Value::make_str("supersecret");
+    assert(pm.update_settings("alerts", sec, err));
+    auto pub = pm.get_plugin_json("alerts");
+    assert(pub["settings"]["webhookToken"].as_str() == "••••");
+    assert(pub["runtime"]["settings"]["webhookToken"].as_str() == "••••");
+    const std::string dumped = pub.dump(-1);
+    assert(dumped.find("supersecret") == std::string::npos);
+
+    // Disabled personas release the runtime profile.
+    assert(pm.set_enabled("live-personas", false, err));
+    assert(profile_cleared == 1);
+    assert(last_indicator.empty());
+
+    std::printf("ALL_PLUGINS_INTEGRATION_TESTS_PASSED\n");
+    return 0;
+}

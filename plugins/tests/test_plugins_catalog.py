@@ -21,9 +21,15 @@ class PluginsCatalogTests(unittest.TestCase):
     def test_index_matches_manifests_and_contains_only_dsp(self):
         expected = bpi.build_index()
         ids = [p["id"] for p in expected["plugins"]]
-        self.assertEqual(ids, ["dsp"])
+        self.assertEqual(ids, ["alerts", "dsp", "live-personas"])
         self.assertTrue(expected["plugins"][0]["builtin"])
-        self.assertEqual(expected["plugins"][0]["uiMode"], "dsp")
+        self.assertEqual(expected["plugins"][0]["uiMode"], "alerts")
+        by_id = {p["id"]: p for p in expected["plugins"]}
+        self.assertEqual(by_id["dsp"]["uiMode"], "dsp")
+        self.assertEqual(by_id["live-personas"]["uiMode"], "personas")
+        self.assertEqual(by_id["live-personas"]["apiVersion"], 3)
+        self.assertIn("assistant.profile", by_id["live-personas"]["permissions"])
+        self.assertIn("http.route", by_id["alerts"]["permissions"])
         self.assertEqual(expected["schemaVersion"], 2)
 
         for legacy_id in LEGACY_REMOVED_IDS:

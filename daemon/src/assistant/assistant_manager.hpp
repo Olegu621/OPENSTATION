@@ -6,6 +6,7 @@
 #include "assistant/live_turn_policy.hpp"
 #include "config.hpp"
 #include "hw/framebuffer_hw.hpp"
+#include "plugins/plugin_host_types.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -45,6 +46,8 @@ struct AssistantCallbacks {
     std::function<std::string()> get_runtime_context;
     std::function<json::Value()> get_plugin_tools;
     std::function<std::string()> get_plugin_instructions;
+    // Final (non-partial) user transcript, used for plugin voiceCommands.
+    std::function<void(const std::string& text)> on_final_user_text;
 };
 
 struct DialogEntry {
@@ -82,6 +85,18 @@ public:
     bool send_text_prompt(const std::string& text);
     bool announce_update(const std::string& text);
 
+    // --- Host API v3: runtime profile override (never persisted to config.json) ---
+    void set_profile_override(const AssistantProfile& profile);
+    void clear_profile_override();
+    bool has_profile_override() const;
+    json::Value get_profile_override_json() const;
+
+    // --- Host API v3: announcement queue / one-shot preview / persona greeting ---
+    // mode: "alert" | "announcement". Queued, never interrupts a live dialog.
+    bool announce_text(const std::string& text, const std::string& mode);
+    bool preview_voice(const std::string& voice, const std::string& text);
+    bool greet_persona(const std::string& greeting);
+
     bool is_active() const;
     AssistantState state() const { return state_.load(); }
     float last_mic_rms() const { return last_mic_rms_.load(); }
@@ -95,25 +110,31 @@ public:
 
 private:
     enum class TriggerSource { WakeWord, Manual, Remote, Text };
+    enum class SessionStyle { Normal = 0, Alert = 1, Announcement = 2, Preview = 3, Greet = 4 };
 
     bool start_session_internal(TriggerSource src,
                                 const std::string& initial_text,
                                 const std::string& wake_kw,
-                                uint64_t interrupted_session = 0);
+                                uint64_t interrupted_session = 0,
+                                SessionStyle style = SessionStyle::Normal);
     void session_worker(uint64_t sid,
                         TriggerSource src,
                         std::string initial_text,
                         AssistantConfig cfg_snap,
-                        bool announcement);
+                        bool announcement,
+                        SessionStyle style = SessionStyle::Normal);
     void abort_active_session_locked();
     void start_quick_command_worker();
+    void start_announcement_worker();
+    void announcement_worker_loop();
 
     void set_state(AssistantState st);
     void append_history(const std::string& role, const std::string& text);
     void emit_event(const std::string& kind, const std::string& role = "", const std::string& text = "");
     void set_error(const std::string& msg, bool play_chime = true);
 
-    json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false) const;
+    json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
+                                 SessionStyle style = SessionStyle::Normal) const;
     static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active);
     bool is_stock_wake_active(const AssistantConfig& c) const;
 
@@ -184,6 +205,21 @@ private:
     // Guard to avoid self-retriggering right after a session ends
     std::atomic<int64_t> wake_suppress_until_ms_{0};
     std::atomic<bool> last_vqe_input_{false};
+
+    // Host API v3: runtime profile override + announcement queue.
+    mutable std::mutex profile_mu_;
+    AssistantProfile profile_override_;
+    bool profile_override_active_ = false;
+    std::atomic<bool> affective_dialog_disabled_{false};
+    std::string preview_voice_name_;
+
+    std::mutex announce_mu_;
+    std::condition_variable announce_cv_;
+    std::deque<std::pair<std::string, std::string>> announce_queue_; // text, mode
+    std::thread announce_thread_;
+    std::atomic<bool> announce_stop_{false};
+    std::string last_announce_text_;
+    int64_t last_announce_ms_ = 0;
 };
 
 } // namespace openstation
