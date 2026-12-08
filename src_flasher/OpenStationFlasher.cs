@@ -446,12 +446,12 @@ namespace OpenStationFlasher
             Grid.SetColumn(_revCard0008, 0);
             revGrid.Children.Add(_revCard0008);
 
-            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · плата rev375f", "00053");
+            _revCard00053 = CreateRevisionOption("YNDX-00053", "Realtek/Unisoc · плата rev376f", "00053");
             _revCard00053.Margin = new Thickness(3, 0, 3, 0);
             Grid.SetColumn(_revCard00053, 1);
             revGrid.Children.Add(_revCard00053);
 
-            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Универсальный misc · подходит всем ревизиям", "auto");
+            _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Заводской профиль платы · если не будет Wi-Fi — выберите модель", "auto");
             _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
             Grid.SetColumn(_revCardAuto, 2);
             revGrid.Children.Add(_revCardAuto);
@@ -1213,8 +1213,8 @@ namespace OpenStationFlasher
             string revSummary = selectedRev == "0008"
                 ? "YNDX-00052 / 0008 (SY6045S Intel -> универсальный misc с платой rev35f; НЕ выбирайте для ранних YNDX-0008 TI!)"
                 : (selectedRev == "00053"
-                    ? "YNDX-00053 (Realtek/Unisoc -> универсальный misc с платой rev375f)"
-                    : "Авто (универсальный misc: серийник, MAC и ревизия платы берутся из самой станции — подходит всем ревизиям)");
+                    ? "YNDX-00053 (Realtek/Unisoc -> универсальный misc с платой rev376f)"
+                    : "Авто (универсальный misc: серийник, MAC и профиль платы берутся из самой станции. Если после загрузки не заработают Wi-Fi или Bluetooth, переустановите, выбрав модель с наклейки, или подтвердите ремонт в веб-пульте)");
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {

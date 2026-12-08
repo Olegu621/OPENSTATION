@@ -25,7 +25,7 @@ class MiscUniversalAssetsTests(unittest.TestCase):
         expected = {
             "misc_universal.img": universal_image(),
             "misc.img": universal_image("g12a_s905x2_rev35f", 4),
-            "misc_00053.img": universal_image("g12a_s905x2_rev375f", 5),
+            "misc_00053.img": universal_image("g12a_s905x2_rev376f", 5),
         }
         for name, data in expected.items():
             got = (SF / name).read_bytes()

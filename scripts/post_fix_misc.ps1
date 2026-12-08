@@ -121,7 +121,7 @@ if (-not $selectedRev -and -not $Force) {
     Write-Host "Выберите вашу ревизию станции (написана в конце S/N на дне станции):" -ForegroundColor White
     $hint = if ($checkOut -match "CHIP=intel") { " (авто-подсказка: ревизия 0008 / 00052)" } elseif ($checkOut -match "CHIP=(realtek|unisoc)") { " (авто-подсказка: ревизия 00053)" } else { "" }
     Write-Host "  [1] Ревизия 0008 или 00052 (Intel Wi-Fi/BT -> плата rev35f)$hint" -ForegroundColor Cyan
-    Write-Host "  [2] Ревизия 00053 (Realtek / Unisoc -> плата rev375f)" -ForegroundColor Cyan
+    Write-Host "  [2] Ревизия 00053 (Realtek / Unisoc -> плата rev376f)" -ForegroundColor Cyan
     Write-Host "  [N] Отмена" -ForegroundColor Gray
     $choice = (Read-Host "Введите 1, 2 или N").Trim().ToUpperInvariant()
     switch ($choice) {

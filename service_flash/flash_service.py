@@ -1476,7 +1476,7 @@ def ensure_burn_mode() -> bool:
 MISC_SHA256 = {
     "misc_universal.img": "379d259497e39ab59434258d724bf6923b38f4eee787e514aa0425f4c38ad539",
     "misc.img": "510e16bca20b1f56804cee1c82b9877ac4f5edd51a40ecee4e64494b5e7b1e02",
-    "misc_00053.img": "62a42b40a56de8325e3b7c09e0f7c71b91597c85d4b91390873ee380f440ea0f",
+    "misc_00053.img": "d82e7513ade6ed04882b2a9357d21bffe23f6060054a468edfae49535314c4c7",
 }
 
 
