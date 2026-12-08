@@ -403,6 +403,7 @@ void LocalHomeAssistant::adopt() {
     if (!is_ha_supervisor(pid)) return;
     pid_ = pid;
     child_ = false;
+    leader_gone_ = false;
     failed_ = false;
     running_since_ = Clock::now();
     LOGI("HomeAssistant", "Adopted running Home Assistant (pid %d)", static_cast<int>(pid));
@@ -410,21 +411,29 @@ void LocalHomeAssistant::adopt() {
 
 void LocalHomeAssistant::reap() {
     if (pid_ <= 0) return;
-    bool exited = false;
-    bool clean = false;
-    if (child_) {
-        int code = 0;
-        const auto rc = waitpid(pid_, &code, WNOHANG);
-        if (rc == pid_) {
-            exited = true;
-            clean = WIFEXITED(code) && WEXITSTATUS(code) == 0;
-        } else if (rc < 0 && errno == ECHILD) {
-            exited = true;
+    if (!leader_gone_) {
+        if (child_) {
+            int code = 0;
+            const auto rc = waitpid(pid_, &code, WNOHANG);
+            if (rc == pid_) {
+                leader_gone_ = true;
+                exit_clean_ = WIFEXITED(code) && WEXITSTATUS(code) == 0;
+            } else if (rc < 0 && errno == ECHILD) {
+                leader_gone_ = true;
+                exit_clean_ = false;
+            }
+        } else if (!is_ha_supervisor(pid_)) {
+            leader_gone_ = true;  // adopted instance: no exit status available
+            exit_clean_ = false;
         }
-    } else if (!is_ha_supervisor(pid_)) {
-        exited = true;  // adopted instance: no exit status available
     }
-    if (!exited) return;
+    if (!leader_gone_) return;
+    // SIGTERM ends the shell at once while Python still shuts down: the instance is gone only
+    // when its whole process group is (pid_ is the group id, so SIGKILL escalation still works).
+    if (kill(-pid_, 0) == 0) return;
+    const bool clean = exit_clean_;
+    leader_gone_ = false;
+    exit_clean_ = false;
     if (!stopping_) {
         failed_ = !clean;
         ++crash_count_;
@@ -495,6 +504,7 @@ bool LocalHomeAssistant::start_process() {
     if (shutdown_.load()) return false;
     pid_ = spawn_shell(kRun);
     child_ = pid_ > 0;
+    leader_gone_ = false;
     failed_ = pid_ <= 0;
     running_since_ = Clock::now();
     return !failed_;

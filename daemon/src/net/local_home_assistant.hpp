@@ -51,6 +51,8 @@ private:
     std::atomic<bool> shutdown_{false};
     pid_t pid_ = -1;         // Home Assistant supervisor shell (session leader)
     bool child_ = false;     // started by this daemon instance (waitpid) or adopted (/proc)
+    bool leader_gone_ = false;  // supervisor shell exited; PRoot/Python may still be shutting down
+    bool exit_clean_ = false;
     pid_t job_pid_ = -1;
     bool stopping_ = false;
     bool failed_ = false;
