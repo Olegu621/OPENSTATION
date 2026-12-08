@@ -16,8 +16,10 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/name"
@@ -38,6 +40,11 @@ const (
 	readIdleTimeout = 90 * time.Second
 	checkTimeout    = 3 * time.Minute
 	stageTimeout    = 2 * time.Hour
+	// Registry choice: sample this much of the largest layer from each registry, then move on to
+	// the next registry if a download stays under ~90 KB/s for a minute and a half.
+	measureBytes = 8 << 20
+	slowWindow   = 90 * time.Second
+	slowMinBytes = 8 << 20
 )
 
 var stableVersion = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`)
@@ -137,10 +144,14 @@ func fetch(ctx context.Context, client *http.Client, url string) ([]byte, error)
 	return body, err
 }
 
-func latest(ctx context.Context, client *http.Client, transport http.RoundTripper) (release, v1.Image, error) {
+// The same official image is published to both registries (identical digests). Some ISPs throttle
+// GitHub's CDN to tens of KB/s while Docker Hub stays fast, so staging measures both first.
+var registries = []string{"ghcr.io/home-assistant/home-assistant", "index.docker.io/homeassistant/home-assistant"}
+
+func stableRelease(ctx context.Context, client *http.Client) (string, error) {
 	body, err := fetch(ctx, client, stableURL)
 	if err != nil {
-		return release{}, nil, fmt.Errorf("read Home Assistant stable channel: %w", err)
+		return "", fmt.Errorf("read Home Assistant stable channel: %w", err)
 	}
 	var channel struct {
 		HomeAssistant struct {
@@ -148,27 +159,125 @@ func latest(ctx context.Context, client *http.Client, transport http.RoundTrippe
 		} `json:"homeassistant"`
 	}
 	if err = json.Unmarshal(body, &channel); err != nil {
-		return release{}, nil, err
+		return "", err
 	}
 	version := channel.HomeAssistant.Default
 	if !stableVersion.MatchString(version) {
-		return release{}, nil, errors.New("the stable channel did not return a release version")
+		return "", errors.New("the stable channel did not return a release version")
 	}
+	return version, nil
+}
+
+// resolve returns the ARM64 image of `version` from every reachable registry (only the first one
+// when all is false, which is enough for an update check).
+func resolve(ctx context.Context, transport http.RoundTripper, version string, all bool) ([]release, error) {
+	var found []release
 	var attempts []error
-	for _, registry := range []string{"ghcr.io/home-assistant/home-assistant", "index.docker.io/homeassistant/home-assistant"} {
+	for _, registry := range registries {
 		img, err := arm64Image(ctx, transport, registry+":"+version)
-		if err != nil {
-			attempts = append(attempts, err)
-			continue
+		if err == nil {
+			var digest v1.Hash
+			if digest, err = img.Digest(); err == nil {
+				found = append(found, release{Version: version, Digest: digest.String(), Source: registry})
+				if !all {
+					break
+				}
+				continue
+			}
 		}
-		digest, err := img.Digest()
-		if err != nil {
-			attempts = append(attempts, err)
-			continue
-		}
-		return release{Version: version, Digest: digest.String(), Source: registry}, img, nil
+		attempts = append(attempts, err)
 	}
-	return release{}, nil, fmt.Errorf("resolve Home Assistant %s ARM64 image: %w", version, errors.Join(attempts...))
+	if len(found) == 0 {
+		return nil, fmt.Errorf("resolve Home Assistant %s ARM64 image: %w", version, errors.Join(attempts...))
+	}
+	return found, nil
+}
+
+// measure samples the largest layer of the image to estimate the registry's real throughput.
+func measure(ctx context.Context, transport http.RoundTripper, rel release) float64 {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	img, err := arm64Image(ctx, transport, rel.Source+":"+rel.Version)
+	if err != nil {
+		return 0
+	}
+	layers, err := img.Layers()
+	if err != nil {
+		return 0
+	}
+	var biggest v1.Layer
+	var size int64
+	for _, layer := range layers {
+		if s, err := layer.Size(); err == nil && s > size {
+			biggest, size = layer, s
+		}
+	}
+	if biggest == nil {
+		return 0
+	}
+	blob, err := biggest.Compressed()
+	if err != nil {
+		return 0
+	}
+	defer blob.Close()
+	start := time.Now()
+	n, _ := io.CopyN(io.Discard, blob, measureBytes)
+	if n == 0 {
+		return 0
+	}
+	return float64(n) / time.Since(start).Seconds()
+}
+
+// rank orders registries fastest first (stable: ghcr.io wins ties).
+func rank(ctx context.Context, transport http.RoundTripper, found []release) []release {
+	if len(found) < 2 {
+		return found
+	}
+	speed := make(map[string]float64, len(found))
+	for _, rel := range found {
+		speed[rel.Source] = measure(ctx, transport, rel)
+		fmt.Fprintf(os.Stderr, "Throughput %s: %.0f KB/s\n", rel.Source, speed[rel.Source]/1024)
+	}
+	ranked := append([]release(nil), found...)
+	sort.SliceStable(ranked, func(i, j int) bool { return speed[ranked[i].Source] > speed[ranked[j].Source] })
+	return ranked
+}
+
+var errSlowDownload = errors.New("download stayed below the minimum speed")
+
+// watchThroughput cancels ctx when fewer than minBytes arrive within any `window` (after the first
+// window). counter returns the total number of bytes received so far.
+func watchThroughput(ctx context.Context, cancel context.CancelCauseFunc, counter func() int64,
+	window, tick time.Duration, minBytes int64) func() {
+	done := make(chan struct{})
+	go func() {
+		type sample struct {
+			at time.Time
+			n  int64
+		}
+		samples := []sample{{time.Now(), counter()}}
+		ticker := time.NewTicker(tick)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				n := counter()
+				samples = append(samples, sample{now, n})
+				for len(samples) > 1 && now.Sub(samples[1].at) >= window {
+					samples = samples[1:]
+				}
+				if now.Sub(samples[0].at) >= window && n-samples[0].n < minBytes {
+					cancel(errSlowDownload)
+					return
+				}
+			}
+		}
+	}()
+	return func() { close(done) }
 }
 
 func arm64Image(ctx context.Context, transport http.RoundTripper, source string) (v1.Image, error) {
@@ -386,21 +495,58 @@ func extractFile(root *os.Root, name string, reader io.Reader, size int64, mode 
 	return errors.Join(copyErr, file.Close())
 }
 
-func stageImage(ctx context.Context, client *http.Client, path string, rel release, img v1.Image) error {
+func stageImage(ctx context.Context, client *http.Client, transport http.RoundTripper, path string, found []release) error {
 	if err := installBootstrap(ctx, client, path); err != nil {
 		return fmt.Errorf("install PRoot bootstrap: %w", err)
 	}
-	fmt.Fprintln(os.Stderr, "Extracting", rel.Version, rel.Digest)
+	ranked := rank(ctx, transport, found)
+	var attempts []error
+	for i, rel := range ranked {
+		// The slow-download guard only applies while another registry is left to try.
+		err := extractFrom(ctx, transport, path, rel, i+1 < len(ranked))
+		if err == nil {
+			return writeRelease(filepath.Join(path, "release.json"), rel)
+		}
+		attempts = append(attempts, fmt.Errorf("%s: %w", rel.Source, err))
+		fmt.Fprintln(os.Stderr, "Extraction from", rel.Source, "failed:", err)
+		if rmErr := os.RemoveAll(filepath.Join(path, "ha-root")); rmErr != nil {
+			return errors.Join(append(attempts, rmErr)...)
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return fmt.Errorf("extract Home Assistant: %w", errors.Join(attempts...))
+}
+
+func extractFrom(parent context.Context, transport http.RoundTripper, path string, rel release, guard bool) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	if guard {
+		stop := watchThroughput(ctx, cancel, received.Load, slowWindow, 10*time.Second, slowMinBytes)
+		defer stop()
+	}
+	img, err := arm64Image(ctx, transport, rel.Source+":"+rel.Version)
+	if err != nil {
+		return err
+	}
+	if digest, err := img.Digest(); err != nil || digest.String() != rel.Digest {
+		return fmt.Errorf("image digest changed during installation")
+	}
+	fmt.Fprintln(os.Stderr, "Extracting", rel.Version, rel.Digest, "from", rel.Source)
 	stream := mutate.Extract(img)
 	defer stream.Close()
 	if err := extractRoot(stream, filepath.Join(path, "ha-root")); err != nil {
-		return fmt.Errorf("extract Home Assistant: %w", err)
+		if cause := context.Cause(ctx); errors.Is(cause, errSlowDownload) {
+			return cause
+		}
+		return err
 	}
 	version, err := readInstalledVersion(path)
 	if err != nil || version != rel.Version {
 		return fmt.Errorf("expected Home Assistant %s, extracted %q", rel.Version, version)
 	}
-	return writeRelease(filepath.Join(path, "release.json"), rel)
+	return nil
 }
 
 func readInstalledVersion(runtimeDir string) (string, error) {
@@ -455,15 +601,23 @@ func run() error {
 	}
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	client := &http.Client{Transport: transport, Timeout: 45 * time.Second}
-	rel, img, err := latest(ctx, client, transport)
+	version, err := stableRelease(ctx, client)
 	if err != nil {
 		return err
 	}
-	if os.Args[1] == "check" {
-		return writeRelease(os.Args[2], rel)
+	stage := os.Args[1] == "stage"
+	found, err := resolve(ctx, transport, version, stage)
+	if err != nil {
+		return err
 	}
-	return stageImage(ctx, client, os.Args[2], rel, img)
+	if !stage {
+		return writeRelease(os.Args[2], found[0])
+	}
+	return stageImage(ctx, client, transport, os.Args[2], found)
 }
+
+// received counts every byte read from the network (all connections), for the speed guard.
+var received atomic.Int64
 
 // idleConn fails a read that receives nothing for `idle`, so a stalled download ends with an
 // error instead of hanging until the overall deadline.
@@ -476,7 +630,9 @@ func (c *idleConn) Read(b []byte) (int, error) {
 	if err := c.Conn.SetReadDeadline(time.Now().Add(c.idle)); err != nil {
 		return 0, err
 	}
-	return c.Conn.Read(b)
+	n, err := c.Conn.Read(b)
+	received.Add(int64(n))
+	return n, err
 }
 
 func main() {

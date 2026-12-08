@@ -3,5 +3,5 @@
 // The daemon downloads that file from the GitHub release of its own version and refuses any
 // other content. Empty = no installer published for this build (install/update unavailable).
 namespace openstation {
-inline constexpr char kHaInstallerSha256[] = "0c1d9f84d5ba57bf635e2c48ab16da25c099a3d602e7b42b658a55f52e5f5d43";
+inline constexpr char kHaInstallerSha256[] = "130602676842b1e9d053ed4203d21be75ee7eafccb20a886eaf3687ad781fdf1";
 }
