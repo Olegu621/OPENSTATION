@@ -72,7 +72,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.71";
+constexpr const char* kFirmwareVersion = "1.6.72";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -741,6 +741,9 @@ int main(int argc, char** argv) {
             if (ok) {
                 hdmi_policy_state.store(enabled ? 1 : 0);
                 LOGI("Audio", "Android AudioPolicy HDMI out (0x400) -> %s", enabled ? "connected" : "disconnected");
+            } else if (result.output.find("does not exist") != std::string::npos) {
+                // Early boot: AudioService is not registered yet; the worker simply retries.
+                LOGI("Audio", "Android audio service not ready yet; HDMI route will be retried");
             } else {
                 LOGW("Audio", "Android HDMI routing failed (rc=%d): %s",
                      result.exit_code, result.output.c_str());
@@ -1424,6 +1427,7 @@ int main(int argc, char** argv) {
         ::close(fd);
     });
     std::atomic<bool> remote_voice_held{false};
+    std::atomic<int64_t> remote_voice_down_ms{0};
     std::atomic<bool> mic_muted_by_assistant{false};
     std::mutex alert_cb_mu;
     std::function<bool()> try_stop_ringing_alert_cb;
@@ -1591,8 +1595,14 @@ int main(int argc, char** argv) {
                 note_user_volume(v, false);
                 leds.trigger_volume_osd(v);
                 if (!sent_udp) {
-                    for (int s = 0; s < steps; ++s) {
-                        uinput.send_key(up ? 115 : 114); // KEY_VOLUMEUP / KEY_VOLUMEDOWN
+                    if (!android_boot_done()) {
+                        // Turning the wheel while Android boots: the amplifier already follows it;
+                        // volume keys now would trip safe mode, so Android is synced after boot.
+                        android_volume_sync_pending.store(true);
+                    } else {
+                        for (int s = 0; s < steps; ++s) {
+                            uinput.send_key(up ? 115 : 114); // KEY_VOLUMEUP / KEY_VOLUMEDOWN
+                        }
                     }
                     last_daemon_vol_cmd_ms.store(steady_ms_now());
                 }
@@ -1656,7 +1666,11 @@ int main(int argc, char** argv) {
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
                         json::Value cmd = json::Value::make_obj();
                         cmd["cmd"] = json::Value::make_str("remote_voice_start");
-                        if (send_udp_json(8086, cmd.dump(-1))) { remote_voice_stop_deadline.store(0); remote_voice_held.store(true); }
+                        if (send_udp_json(8086, cmd.dump(-1))) {
+                            remote_voice_stop_deadline.store(0);
+                            remote_voice_down_ms.store(steady_ms_now());
+                            remote_voice_held.store(true);
+                        }
                         else assistant.end_remote_turn(true);
                     } else {
                         leds.trigger_screen_text("ПУЛЬТ: НЕТ МИКРОФОНА", 255, 80, 80, 3000);
@@ -1707,9 +1721,17 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemoteAssistantRelease: {
                 if (remote_voice_held.exchange(false)) {
-                    remote_voice_stop_deadline.store(steady_ms_now() + 1500);
                     json::Value cmd = json::Value::make_obj();
                     cmd["cmd"] = json::Value::make_str("remote_voice_stop");
+                    // A quick tap ends before the remote's Bluetooth microphone delivers any audio:
+                    // that is not a broken microphone, so close quietly and show how to use it.
+                    const int64_t held_ms = steady_ms_now() - remote_voice_down_ms.load();
+                    if (held_ms < 500 && assistant.cancel_empty_remote_turn()) {
+                        send_udp_json(8086, cmd.dump(-1));
+                        leds.trigger_screen_text("ДЕРЖИТЕ И ГОВОРИТЕ", 0, 200, 255, 2500);
+                        break;
+                    }
+                    remote_voice_stop_deadline.store(steady_ms_now() + 1500);
                     if (!send_udp_json(8086, cmd.dump(-1))) assistant.end_remote_turn(true);
                 }
                 break;

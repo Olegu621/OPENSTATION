@@ -161,6 +161,7 @@ if(OPENSTATION_BUILD_TESTS)
         ha_client_test
         hardvol_policy_test
         hdmi_route_worker_test
+        json_min_test
         led_ring_policy_test
         listening_deadline_test
         live_turn_policy_test

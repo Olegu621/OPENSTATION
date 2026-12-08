@@ -76,6 +76,8 @@ public:
     bool begin_remote_turn();
     void feed_remote_audio_16k(const int16_t* samples, size_t count);
     void end_remote_turn(bool failed = false);
+    // Push-to-talk released before any remote audio arrived (a quick tap): close quietly.
+    bool cancel_empty_remote_turn();
     void stop_session(const std::string& reason = "stop");
     bool send_text_prompt(const std::string& text);
     bool announce_update(const std::string& text);

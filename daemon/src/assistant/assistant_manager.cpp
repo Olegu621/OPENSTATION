@@ -722,6 +722,22 @@ void AssistantManager::end_remote_turn(bool failed) {
     tx_cv_.notify_all();
 }
 
+bool AssistantManager::cancel_empty_remote_turn() {
+    if (!remote_turn_.load() || remote_samples_.load(std::memory_order_relaxed) > 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        remote_recording_.store(false);
+        remote_end_pending_.store(false);
+    }
+    // The remote's "END" for this press may still arrive: with no turn open it is ignored instead
+    // of being reported as a dead microphone.
+    remote_turn_.store(false);
+    LOGI("Assistant", "Push-to-talk released before the remote microphone sent audio (tap)");
+    stop_session("remote_tap");
+    tx_cv_.notify_all();
+    return true;
+}
+
 bool AssistantManager::toggle_session() {
     if (is_active()) {
         stop_session("toggled_off");

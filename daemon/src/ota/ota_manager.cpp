@@ -1976,9 +1976,20 @@ void OtaManager::run_install_sync(bool force) {
     script += "chmod 755 /data/local/openstation/openstationd\n";
     script += "sync\n";
     script += "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64\n";
+    // Kept in ota.log so a user's report shows why the new daemon was not usable (crash, kill...).
+    script += "dump_daemon_diagnostics() {\n";
+    script += "  echo '--- openstationd diagnostics ---'\n";
+    script += "  pidof openstationd >/dev/null 2>&1 && echo \"running pid $(pidof openstationd)\" || echo 'openstationd is not running'\n";
+    script += "  echo \"ready marker: $(cat /data/local/openstation/openstationd.ready 2>/dev/null || echo none)\"\n";
+    script += "  echo 'boot.log tail:'; tail -n 15 /data/local/openstation/boot.log 2>/dev/null || true\n";
+    script += "  echo 'openstationd.log tail:'; tail -n 40 /data/local/openstation/openstationd.log 2>/dev/null || true\n";
+    script += "  echo 'kernel:'; dmesg 2>/dev/null | grep -i -E 'openstationd|lowmemorykiller|oom|segfault|unhandled' | tail -n 20 || true\n";
+    script += "  echo '--- end diagnostics ---'\n";
+    script += "}\n";
     script += "rollback_daemon() {\n";
     script += "  reason=\"$1\"\n";
     script += "  echo \"OTA ROLLBACK: $reason\"\n";
+    script += "  dump_daemon_diagnostics\n";
     script += "  printf '%s\\n' \"$reason\" > /data/local/openstation/ota_last_error.txt\n";
     script += "  chmod 644 /data/local/openstation/ota_last_error.txt 2>/dev/null || true\n";
     script += "  killall openstationd 2>/dev/null || true\n";
@@ -2099,10 +2110,35 @@ void OtaManager::run_install_sync(bool force) {
         script += "  esac\n";
         script += "fi\n";
     }
+    // The launcher install (dex2oat) can take a while and the new daemon may be briefly unready
+    // or have died once: wait, relaunch it a single time, and only then roll back.
+    script += "wait_daemon_ready() {\n";
+    script += "  w=0\n";
+    script += "  while [ $w -lt \"$1\" ]; do\n";
+    script += "    if pidof openstationd >/dev/null 2>&1 && ready_ver_matches; then return 0; fi\n";
+    script += "    w=$((w+1))\n";
+    script += "    sleep 1\n";
+    script += "  done\n";
+    script += "  return 1\n";
+    script += "}\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
-    script += "  if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then\n";
-    script += "    LAUNCH_OK=0\n";
-    script += "    rollback_daemon \"Потеряна связь с openstationd v${TARGET_VER} перед завершением; выполнен откат\"\n";
+    script += "  if ! wait_daemon_ready 30; then\n";
+    script += "    echo \"openstationd v${TARGET_VER} lost readiness before completion\"\n";
+    script += "    dump_daemon_diagnostics\n";
+    script += "    if ! pidof openstationd >/dev/null 2>&1; then\n";
+    script += "      echo 'Relaunching openstationd once'\n";
+    script += "      /data/local/openstation/openstationd --daemon </dev/null >>/data/local/openstation/boot.log 2>&1\n";
+    script += "      if wait_daemon_ready 90; then\n";
+    script += "        sleep 20\n";
+    script += "        wait_daemon_ready 5 || true\n";
+    script += "      fi\n";
+    script += "    fi\n";
+    script += "    if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then\n";
+    script += "      LAUNCH_OK=0\n";
+    script += "      rollback_daemon \"Потеряна связь с openstationd v${TARGET_VER} перед завершением; выполнен откат\"\n";
+    script += "    else\n";
+    script += "      echo \"openstationd v${TARGET_VER} recovered after relaunch\"\n";
+    script += "    fi\n";
     script += "  fi\n";
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";

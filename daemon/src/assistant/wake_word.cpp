@@ -336,7 +336,7 @@ void WakeWordEngine::worker_loop() {
         vad_cfg.provider = "cpu";
         vad_cfg.debug = 0;
 
-        vad = g_sherpa.createVad(&vad_cfg, cur.quick_commands ? 20.0f : 6.0f);
+        vad = g_sherpa.createVad(&vad_cfg, wake_vad_buffer_seconds(cur.quick_commands));
         if (!vad) {
             set_status("error: createVad failed");
             LOGE("WakeWord", "Failed to create Silero VAD");
@@ -455,6 +455,10 @@ void WakeWordEngine::worker_loop() {
 
     bool kws_active = false;
     bool vad_had_speech = false;
+    // Silero keeps every sample of an ongoing speech segment and doubles its buffer when it fills
+    // (never shrinking it). A TV or music can "speak" for hours; we only use Silero as a gate, so
+    // the backlog is dropped well before the buffer would have to grow.
+    size_t vad_voiced_streak = 0;
     bool speaker_playing = false;
     bool prev_speaker_playing = false;
     int hangover_wins = 0;
@@ -677,6 +681,14 @@ void WakeWordEngine::worker_loop() {
             if (!speaker_playing) {
                 g_sherpa.vadAccept(vad, win, static_cast<int32_t>(kVadWin));
                 voiced = g_sherpa.vadDetected(vad) != 0;
+                // Buffer is 20 s (quick commands) or 6 s; reset at ~70% of it.
+                const size_t streak_limit = wake_vad_reset_windows(cur_cfg.quick_commands, kVadWin);
+                if (!voiced) {
+                    vad_voiced_streak = 0;
+                } else if (++vad_voiced_streak >= streak_limit) {
+                    g_sherpa.vadReset(vad);
+                    vad_voiced_streak = 0;
+                }
             }
             if (speaker_playing) {
                 // During active speaker playback, never let Silero VAD suppress wake words

@@ -102,4 +102,17 @@ struct WakeIdleGate {
     }
 };
 
+// Silero VAD ring buffer length handed to sherpa-onnx (seconds of 16 kHz audio).
+inline float wake_vad_buffer_seconds(bool quick_commands) {
+    return quick_commands ? 20.0f : 6.0f;
+}
+
+// Consecutive voiced VAD windows after which the detector is reset: ~70% of its buffer, so a
+// never-ending "speech" (TV, music) cannot make sherpa-onnx grow the buffer without bound.
+inline size_t wake_vad_reset_windows(bool quick_commands, size_t window_samples) {
+    const double samples = wake_vad_buffer_seconds(quick_commands) * 16000.0 * 0.7;
+    const size_t win = window_samples == 0 ? 1 : window_samples;
+    return static_cast<size_t>(samples) / win;
+}
+
 } // namespace openstation

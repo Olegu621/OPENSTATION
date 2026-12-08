@@ -43,5 +43,14 @@ int main() {
     }
     assert(noisy.fallback_energy_rms(80, 700.0f) > 780.0f);
 
+    // Silero buffer bound: reset well before the sherpa-onnx ring buffer (20 s / 6 s) must grow.
+    assert(wake_vad_buffer_seconds(true) == 20.0f);
+    assert(wake_vad_buffer_seconds(false) == 6.0f);
+    const size_t quick_reset = wake_vad_reset_windows(true, 512);   // 512-sample windows
+    const size_t plain_reset = wake_vad_reset_windows(false, 512);
+    assert(quick_reset * 512 < 20u * 16000u && quick_reset * 512 >= 13u * 16000u);
+    assert(plain_reset * 512 < 6u * 16000u && plain_reset * 512 >= 4u * 16000u);
+    assert(wake_vad_reset_windows(true, 0) > 0);
+
     return 0;
 }
