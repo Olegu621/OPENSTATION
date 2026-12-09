@@ -119,6 +119,7 @@ namespace OpenStationFlasher
         private Border _pillRomBorder;
         private Border _revCard0008;
         private Border _revCard00053;
+        private Border _revCardTi;
         private Border _revCardAuto;
         private TextBlock _txtProgressStage;
         private TextBlock _txtProgressPct;
@@ -440,6 +441,7 @@ namespace OpenStationFlasher
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            revGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
             _revCard0008 = CreateRevisionOption("YNDX-00052 / 0008*", "SY6045 Intel · плата rev35f · НЕ для ранних 0008 TI", "0008");
             _revCard0008.Margin = new Thickness(0, 0, 5, 0);
@@ -452,8 +454,13 @@ namespace OpenStationFlasher
             revGrid.Children.Add(_revCard00053);
 
             _revCardAuto = CreateRevisionOption("Авто (рекомендуется)", "Заводской профиль платы · если не будет Wi-Fi — выберите модель", "auto");
+            _revCardTi = CreateRevisionOption("YNDX-0008 ранняя (TI)", "Усилители TI · плата rev3f · если на rev35f нет звука", "0008ti");
+            _revCardTi.Margin = new Thickness(3, 0, 3, 0);
+            Grid.SetColumn(_revCardTi, 2);
+            revGrid.Children.Add(_revCardTi);
+
             _revCardAuto.Margin = new Thickness(5, 0, 0, 0);
-            Grid.SetColumn(_revCardAuto, 2);
+            Grid.SetColumn(_revCardAuto, 3);
             revGrid.Children.Add(_revCardAuto);
 
             revStack.Children.Add(revGrid);
@@ -622,6 +629,7 @@ namespace OpenStationFlasher
             _selectedRevision = revKey;
             ApplyRevStyle(_revCard0008, revKey == "0008");
             ApplyRevStyle(_revCard00053, revKey == "00053");
+            ApplyRevStyle(_revCardTi, revKey == "0008ti");
             ApplyRevStyle(_revCardAuto, revKey == "auto");
         }
 
@@ -1212,9 +1220,11 @@ namespace OpenStationFlasher
             Dispatcher.Invoke(() => selectedRev = _selectedRevision);
             string revSummary = selectedRev == "0008"
                 ? "YNDX-00052 / 0008 (SY6045S Intel -> универсальный misc с платой rev35f; НЕ выбирайте для ранних YNDX-0008 TI!)"
+                : (selectedRev == "0008ti"
+                    ? "YNDX-0008 ранняя (усилители TI TAS5825M -> универсальный misc с платой rev3f; для станций, где на rev35f нет звука)"
                 : (selectedRev == "00053"
                     ? "YNDX-00053 (Realtek/Unisoc -> универсальный misc с платой rev376f)"
-                    : "Авто (универсальный misc: серийник, MAC и профиль платы берутся из самой станции. Если после загрузки не заработают Wi-Fi или Bluetooth, переустановите, выбрав модель с наклейки, или подтвердите ремонт в веб-пульте)");
+                    : "Авто (универсальный misc: серийник, MAC и профиль платы берутся из самой станции. Если после загрузки не заработают Wi-Fi или Bluetooth, переустановите, выбрав модель с наклейки, или подтвердите ремонт в веб-пульте)"));
             bool proceed = false;
             Dispatcher.Invoke(() =>
             {

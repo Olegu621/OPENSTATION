@@ -8,7 +8,7 @@ int main() {
 
     // Ergonomic speaker curve endpoints and midpoints
     assert(curve_base_speaker_reg(0) == 3);
-    assert(curve_base_speaker_reg(1) == 148);
+    assert(curve_base_speaker_reg(1) == 124);
     assert(curve_base_speaker_reg(10) == 179);
     assert(curve_base_speaker_reg(20) == 195);
     assert(curve_base_speaker_reg(50) == 223);
@@ -42,7 +42,7 @@ int main() {
     assert(woo == 255 && twe == 215 && hp == 236);
 
     compute_amp_curve_regs(1, -100, 100, -100, woo, twe, hp);
-    assert(woo == 108 && twe == 188 && hp == 46);
+    assert(woo == 84 && twe == 164 && hp == 46);
 
     // Flat Android device_volume_tables.xml marker and curves
     const std::string flat_xml = openstation_flat_volume_tables_xml();

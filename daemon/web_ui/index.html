@@ -1718,6 +1718,15 @@
               <div class="hint">Только для плат 00052 и поздних 0008 (SY6045S). Не используйте на ранних 0008 с аудио TI!</div>
             </button>
 
+            <button class="misc-rev-card" type="button" data-rev="0008_ti" id="miscRevCardTi">
+              <div class="row-between">
+                <span class="misc-rev-title">Ранняя 0008 (TI)</span>
+                <span class="badge ok" id="miscRecTi" style="display:none;">Рекомендуется</span>
+              </div>
+              <div class="misc-rev-sub">Усилители TI TAS5825M · DT <code id="miscTiDtLabel">g12a_s905x2_rev3f</code></div>
+              <div class="hint">Для ранних 0008 без звука на профиле rev35f.</div>
+            </button>
+
             <button class="misc-rev-card" type="button" data-rev="00053" id="miscRevCard00053">
               <div class="row-between">
                 <span class="misc-rev-title">Ревизия 00053</span>
@@ -1726,6 +1735,16 @@
               <div class="misc-rev-sub">Realtek / Unisoc · DT <code>g12a_s905x2_rev376f</code></div>
               <div class="hint">Поздние платы ревизии 00053.</div>
             </button>
+          </div>
+
+          <div class="form-row" id="miscTiVariantRow" style="margin-top:8px;">
+            <label for="miscTiVariant">Вариант профиля для ранней 0008 (TI): если после перезагрузки звука нет, попробуйте следующий</label>
+            <select id="miscTiVariant">
+              <option value="rev3f">rev3f (рекомендуется)</option>
+              <option value="rev3">rev3</option>
+              <option value="pvt">pvt</option>
+              <option value="dvt">dvt</option>
+            </select>
           </div>
 
           <div class="misc-modal-warn">

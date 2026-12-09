@@ -183,7 +183,14 @@
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
     }
-    const res = await fetch(path, opts);
+    let res;
+    try {
+      res = await fetch(path, opts);
+    } catch (e) {
+      // fetch() only throws when no HTTP answer came back at all ("Failed to fetch"): the phone
+      // is not on the station's network (VPN, mobile data) or the connection dropped.
+      throw new Error("станция не ответила. Проверьте, что телефон в той же Wi‑Fi сети и VPN выключен, затем обновите страницу");
+    }
     let data = null;
     try { data = await res.json(); } catch {}
     if (!res.ok) {
@@ -980,7 +987,8 @@
         !/augesound|meson/i.test(cardsSummary);
       let diagMsg = "";
       if (onlyLoopback) {
-        const dtNow = diag.dtId || "неизвестно";
+        const dtLoaded = diag.loadedDtId && diag.loadedDtId !== diag.dtId ? ` (загружен ${diag.loadedDtId})` : "";
+        const dtNow = (diag.dtId || "неизвестно") + dtLoaded;
         const revNow = diag.hwRevision || "?";
         const i2cNow = diag.i2cAudio || "кодеки не обнаружены";
         const noDrv = i2cNow.includes("(no-drv)");
@@ -4256,15 +4264,17 @@
 
   function formatMiscRevLabel(rev) {
     if (rev === "0008_00052") return "0008 / 00052 (Intel)";
+    if (rev === "0008_ti") return "ранняя 0008 (TI)";
     if (rev === "00053") return "00053 (Realtek / Unisoc)";
     return "не определена";
   }
 
   function selectMiscRevision(rev) {
-    selectedMiscRevision = (rev === "0008_00052" || rev === "00053") ? rev : "";
+    selectedMiscRevision = (rev === "0008_00052" || rev === "00053" || rev === "0008_ti") ? rev : "";
     document.querySelectorAll("#miscRevCards .misc-rev-card").forEach((c) => {
       c.classList.toggle("active", c.dataset.rev === selectedMiscRevision);
     });
+    if ($("miscTiVariantRow")) $("miscTiVariantRow").style.display = selectedMiscRevision === "0008_ti" ? "" : "none";
     if ($("btnMiscFlashConfirm")) {
       $("btnMiscFlashConfirm").disabled = !selectedMiscRevision || miscFlashInFlight;
     }
@@ -4275,6 +4285,7 @@
     const rec = mr.recommendedRevision || "";
     if ($("miscRec0008")) $("miscRec0008").style.display = rec === "0008_00052" ? "inline-flex" : "none";
     if ($("miscRec00053")) $("miscRec00053").style.display = rec === "00053" ? "inline-flex" : "none";
+    if ($("miscRecTi")) $("miscRecTi").style.display = rec === "0008_ti" ? "inline-flex" : "none";
 
     const badge = $("miscModalBadge");
     if (badge) {
@@ -4295,8 +4306,13 @@
       const chipLabel = mr.chip === "intel" ? "Intel 7265" : (mr.chip === "realtek" ? "Realtek 8822ES" : (mr.chip === "unisoc" ? "Unisoc UWE5621" : "не определён"));
       diag.textContent =
         `Wi-Fi: ${mr.wifiOk ? "OK" : "не работает"} · Bluetooth: ${mr.btOk ? "OK" : "не работает"} · ` +
-        `DT: ${mr.currentDtId || "?"} (${formatMiscRevLabel(mr.currentRevision)}) · Чип: ${chipLabel}` +
-        (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "");
+        `DT: ${mr.currentDtId || "?"} (${formatMiscRevLabel(mr.currentRevision)})` +
+        (mr.loadedDtId && mr.loadedDtId !== mr.currentDtId ? ` · загружен DTB ${mr.loadedDtId}` : "") +
+        ` · Чип: ${chipLabel}` +
+        (rec ? ` · Рекомендуется: ${formatMiscRevLabel(rec)}` : "") +
+        (mr.tiAudio && rec !== "0008_ti"
+          ? " · Похоже на раннюю 0008 с усилителями TI: если звука нет, выберите «Ранняя 0008 (TI)»"
+          : "");
       diag.className = "status-banner " + (mr.needsRepair ? "warn" : "ok");
     }
     const legacy = $("miscLegacyBanner");
@@ -4405,10 +4421,9 @@
         fb.textContent = `Прошивка misc для ревизии ${formatMiscRevLabel(selectedMiscRevision)}...`;
       }
       try {
-        const r = await api("/api/misc/flash", "POST", {
-          revision: selectedMiscRevision,
-          confirm: true
-        });
+        const body = { revision: selectedMiscRevision, confirm: true };
+        if (selectedMiscRevision === "0008_ti" && $("miscTiVariant")) body.dtId = $("miscTiVariant").value;
+        const r = await api("/api/misc/flash", "POST", body);
         if (fb) {
           fb.className = "status-banner ok";
           fb.textContent = r.rebooting

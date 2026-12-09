@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong
 class YandexMusicPlayer(private val context: Context) {
 
     companion object {
+        private const val TRANSIENT_RESUME_WINDOW_MS = 3 * 60_000L
         private const val TAG = "YmNativePlayer"
         const val ACTION_MUSIC_STATE = "com.openstation.launcher.MUSIC_STATE"
         const val EXTRA_SNAPSHOT_JSON = "snapshot_json"
@@ -48,6 +49,9 @@ class YandexMusicPlayer(private val context: Context) {
     private var assistantDucked = false
     private var focusDucked = false
     private var pausedByTransientFocus = false
+    // When the transient loss began: a resume is only automatic right after a short interruption
+    // (a notification, a dialog); hours later it would look like music starting by itself.
+    private var transientLossAtMs = 0L
 
     private var sourceType = "idle"
     private var sourceLabel = "Яндекс Музыка"
@@ -308,8 +312,11 @@ class YandexMusicPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 val shouldResume = synchronized(lock) { isPlaying && !isPaused }
                 if (shouldResume) {
-                    synchronized(lock) { pausedByTransientFocus = true }
-                    pause()
+                    synchronized(lock) {
+                        pausedByTransientFocus = true
+                        transientLossAtMs = SystemClock.elapsedRealtime()
+                    }
+                    pauseInternal()
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
@@ -321,7 +328,8 @@ class YandexMusicPlayer(private val context: Context) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 val resume = synchronized(lock) {
                     focusDucked = false
-                    val r = pausedByTransientFocus
+                    val r = pausedByTransientFocus &&
+                        SystemClock.elapsedRealtime() - transientLossAtMs <= TRANSIENT_RESUME_WINDOW_MS
                     pausedByTransientFocus = false
                     applyPlayerVolumeLocked()
                     r
@@ -692,6 +700,12 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun pause() {
+        // An explicit pause (voice, remote, panel) wins over a pending auto-resume.
+        synchronized(lock) { pausedByTransientFocus = false }
+        pauseInternal()
+    }
+
+    private fun pauseInternal() {
         submitWorker {
             val changed = synchronized(lock) {
                 val mp = mediaPlayer
@@ -728,6 +742,7 @@ class YandexMusicPlayer(private val context: Context) {
     }
 
     fun stop() {
+        synchronized(lock) { pausedByTransientFocus = false }
         cancelPauseRelease()
         submitWorker {
             stopInternalLocked()

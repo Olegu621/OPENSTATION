@@ -1762,7 +1762,13 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
         p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify"});
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
-        p["query"] = make_prop("STRING", "Catalog search terms in their original spelling or the full Spotify URI");
+        p["query"] = make_prop("STRING",
+                               "Catalog search terms in their original spelling or the full Spotify URI. "
+                               "Keep the words «мой плейлист» when the user asks for one of their own "
+                               "playlists (e.g. «мой плейлист Дорога»)");
+        p["podcast"] = make_prop("BOOLEAN",
+                                 "true when the user asks for a podcast or a podcast episode (\u00abвключи подкаст ...\u00bb): "
+                                 "plays the podcast itself, newest episode first, instead of music");
         p["trackTitle"] = make_prop("STRING", "Exact requested Spotify track title in its original spelling, e.g. Get Lucky; omit for artist-only requests");
         p["artist"] = make_prop("STRING", "Spotify artist or band in its original spelling, e.g. Daft Punk");
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});

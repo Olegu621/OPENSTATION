@@ -76,7 +76,8 @@ class YandexMusicActivity : Activity() {
     private var providerChange = 0
     private var explicitYandex = false
     private var activeTab = "wave" // "wave", "search", "collection", "auth"
-    private var collectionMode = "likes" // "likes", "chart"
+    private var collectionMode = "likes" // "likes", "playlists", "chart"
+    private lateinit var btnColPlaylists: View
 
     private lateinit var tvAcctBadge: TextView
     private lateinit var tabWave: LinearLayout
@@ -918,12 +919,16 @@ class YandexMusicActivity : Activity() {
             collectionMode = "likes"
             loadCollection()
         }
+        btnColPlaylists = makeIconTextPill(R.drawable.ic_sp_note, "Плейлисты", null) {
+            collectionMode = "playlists"
+            loadCollection()
+        }
         btnColChart = makeIconTextPill(R.drawable.ic_chart, "Топ Чарт", null) {
             collectionMode = "chart"
             loadCollection()
         }
         btnColPlayAll = makeIconTextPill(R.drawable.ic_play, "Включить список", Color.parseColor("#E8C686")) {
-            if (collectionTracks.isNotEmpty()) {
+            if (collectionTracks.isNotEmpty() && collectionMode != "playlists") {
                 val lbl = if (collectionMode == "chart") "Топ Чарт" else "Мне нравится"
                 player()?.playTrackList(collectionTracks, 0, collectionMode, lbl)
                 switchTab("wave")
@@ -932,6 +937,7 @@ class YandexMusicActivity : Activity() {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
         topRow.addView(btnColLikes)
+        topRow.addView(btnColPlaylists)
         topRow.addView(btnColChart)
         topRow.addView(btnColPlayAll)
 
@@ -1137,10 +1143,19 @@ class YandexMusicActivity : Activity() {
         val requestedMode = collectionMode
         val requestId = ++collectionRequestId
         btnColLikes.isSelected = (collectionMode == "likes")
+        btnColPlaylists.isSelected = (collectionMode == "playlists")
         btnColChart.isSelected = (collectionMode == "chart")
-        tvColStatus.text = if (collectionMode == "chart") "Загружаем Чарт..." else "Загружаем «Мне нравится»..."
+        tvColStatus.text = when (collectionMode) {
+            "chart" -> "Загружаем Чарт..."
+            "playlists" -> "Загружаем ваши плейлисты..."
+            else -> "Загружаем «Мне нравится»..."
+        }
         collectionTracks = emptyList()
         collectionList.adapter = null
+        if (requestedMode == "playlists") {
+            loadPlaylists(requestId)
+            return
+        }
 
         thread(isDaemon = true) {
             try {
@@ -1207,6 +1222,76 @@ class YandexMusicActivity : Activity() {
                     }
                     collectionList.setOnItemClickListener { _, _, idx, _ ->
                         player()?.playTrackList(tracks, idx, requestedMode, srcLbl)
+                    }
+                }
+            } catch (t: Throwable) {
+                handler.post {
+                    if (requestId != collectionRequestId) return@post
+                    tvColStatus.text = "Ошибка: ${t.message}"
+                }
+            }
+        }
+    }
+
+    // The account's own playlists; choosing one plays it from the first track.
+    private fun loadPlaylists(requestId: Int) {
+        thread(isDaemon = true) {
+            try {
+                val api = player()?.api ?: YandexMusicApi(this)
+                if (!api.hasToken()) {
+                    handler.post {
+                        if (requestId != collectionRequestId) return@post
+                        tvColStatus.text = "Войдите в аккаунт во вкладке «Вход», чтобы видеть свои плейлисты."
+                    }
+                    return@thread
+                }
+                var acct = api.getCachedAccount()
+                if (!acct.loggedIn) acct = api.refreshAccount()
+                val lists = api.getUserPlaylists(acct.uid)
+                handler.post {
+                    if (requestId != collectionRequestId) return@post
+                    tvColStatus.text = if (lists.isEmpty()) "Плейлистов пока нет" else "Ваши плейлисты · ${lists.size}"
+                    collectionList.adapter = object : BaseAdapter() {
+                        override fun getCount() = lists.size
+                        override fun getItem(position: Int) = lists[position]
+                        override fun getItemId(position: Int) = position.toLong()
+                        override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
+                            val row = (recycled as? LinearLayout) ?: LinearLayout(this@YandexMusicActivity).apply {
+                                orientation = LinearLayout.VERTICAL
+                                setPadding(dp(14), dp(9), dp(14), dp(9))
+                                setBackgroundResource(R.drawable.bg_tile)
+                                addView(TextView(context).apply {
+                                    setTextColor(Color.parseColor("#F8FAFC"))
+                                    textSize = 14f
+                                    maxLines = 1
+                                    ellipsize = TextUtils.TruncateAt.END
+                                })
+                                addView(TextView(context).apply {
+                                    setTextColor(Color.parseColor("#94A3B8"))
+                                    textSize = 12f
+                                    maxLines = 1
+                                })
+                            }
+                            val pl = lists[position]
+                            (row.getChildAt(0) as TextView).text = pl.title
+                            (row.getChildAt(1) as TextView).text = "${pl.trackCount} треков"
+                            return row
+                        }
+                    }
+                    collectionList.setOnItemClickListener { _, _, idx, _ ->
+                        val pl = lists[idx]
+                        tvColStatus.text = "Загружаем «${pl.title}»..."
+                        thread(isDaemon = true) {
+                            val tracks = try { api.getPlaylistTracks(pl.uid, pl.kind) } catch (_: Throwable) { emptyList() }
+                            handler.post {
+                                if (tracks.isEmpty()) {
+                                    tvColStatus.text = "В плейлисте «${pl.title}» нет доступных треков"
+                                } else {
+                                    player()?.playTrackList(tracks, 0, "playlist", pl.title)
+                                    switchTab("wave")
+                                }
+                            }
+                        }
                     }
                 }
             } catch (t: Throwable) {

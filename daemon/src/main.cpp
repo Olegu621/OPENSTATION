@@ -69,6 +69,7 @@
 #include <sys/system_properties.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <set>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -3705,7 +3706,11 @@ int main(int argc, char** argv) {
                     payload["openUi"] = Value::make_bool(open_ui);
                 } else if (act == "play_query") {
                     payload["cmd"] = Value::make_str("play_query");
-                    payload["query"] = Value::make_str(query);
+                    // The launcher switches to podcast search when the query names a podcast.
+                    const bool podcast = args.get("podcast") && args.get("podcast")->as_bool(false);
+                    const bool says_podcast = query.find("подкаст") != std::string::npos ||
+                                              query.find("Подкаст") != std::string::npos;
+                    payload["query"] = Value::make_str((podcast && !says_podcast) ? "подкаст " + query : query);
                     payload["openUi"] = Value::make_bool(open_ui);
                 } else {
                     payload["cmd"] = Value::make_str("music_action");
@@ -4420,6 +4425,41 @@ int main(int argc, char** argv) {
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
     plugins.init("/data/local/openstation/plugins", std::move(pcb));
+    // Self-updating apps (Zona, APK stores) hand their update to the system installer, which on
+    // Android 9 needs "install unknown apps" for that app; the station has no Settings screen to
+    // grant it, so the update silently never installs. Grant the app-op once per user-installed
+    // package (it only takes effect for apps that declare REQUEST_INSTALL_PACKAGES).
+    std::thread install_grant_worker([&]() {
+        std::set<std::string> granted;
+        int wait_ticks = 60;  // first pass a minute after start, then every 10 minutes
+        while (!g_stop.load()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            if (--wait_ticks > 0) continue;
+            wait_ticks = 600;
+            const auto list = run_argv_with_timeout({"/system/bin/pm", "list", "packages", "-3"}, 20, 65536);
+            if (list.timed_out) continue;
+            size_t pos = 0;
+            while (pos < list.output.size() && !g_stop.load()) {
+                size_t eol = list.output.find('\n', pos);
+                if (eol == std::string::npos) eol = list.output.size();
+                std::string line = trim_ws_copy(list.output.substr(pos, eol - pos));
+                pos = eol + 1;
+                if (line.rfind("package:", 0) != 0) continue;
+                const std::string pkg = line.substr(8);
+                if (!is_valid_package_name(pkg) || granted.count(pkg)) continue;
+                const auto r = run_argv_with_timeout(
+                    {"/system/bin/appops", "set", pkg, "REQUEST_INSTALL_PACKAGES", "allow"}, 8);
+                if (r.timed_out) continue;
+                granted.insert(pkg);  // one attempt per package per run: a refusal is not retried every pass
+                if (r.exit_code == 0) {
+                    LOGI("Apps", "Allowed %s to install its own updates", pkg.c_str());
+                } else {
+                    LOGW("Apps", "appops refused install permission for %s (exit %d)", pkg.c_str(), r.exit_code);
+                }
+            }
+        }
+    });
+
     std::thread vm_worker([&]() {
         while (!vm_stop.load()) {
             openstation::PluginManager::VoiceMatch m;
@@ -4872,7 +4912,10 @@ fi
             static std::string cached_hw_rev;
             static std::string cached_backup_dt_id;
             static std::string cached_i2c_audio;
+            static std::string cached_loaded_dt_id;
             std::call_once(diag_once, [&]() {
+                cached_loaded_dt_id = openstation::hw::ascii_trim(
+                    openstation::hw::read_text_bounded("/proc/device-tree/amlogic-dt-id", 128));
                 char buf[PROP_VALUE_MAX] {};
                 if (__system_property_get("ro.boot.hardware.amlogic_dt_id", buf) > 0) {
                     cached_dt_id = buf;
@@ -4890,6 +4933,7 @@ fi
             });
             Value diag = Value::make_obj();
             diag["dtId"] = Value::make_str(cached_dt_id);
+            diag["loadedDtId"] = Value::make_str(cached_loaded_dt_id);
             diag["hwRevision"] = Value::make_str(cached_hw_rev);
             diag["backupDtId"] = Value::make_str(cached_backup_dt_id);
             diag["i2cAudio"] = Value::make_str(
@@ -5437,7 +5481,7 @@ fi
                     ? v.get("revision")->as_str() : "";
                 auto target = openstation::hw::parse_misc_revision(rev);
                 if (target == openstation::hw::MiscTarget::None) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"unknown hardware revision (use 0008_00052 or 00053)\"}", 400);
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"unknown hardware revision (use 0008_00052, 0008_ti or 00053)\"}", 400);
                 }
                 {
                     std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
@@ -5448,10 +5492,15 @@ fi
                     g_misc_repair_state.flash_status = "flashing";
                     g_misc_repair_state.flash_error.clear();
                 }
+                // TI boards may pick their DTB variant (rev3f by default, or dvt/pvt/rev3).
+                std::string dt_override = v.get("dtId") && v.get("dtId")->is_str() ? v.get("dtId")->as_str() : "";
+                if (target != openstation::hw::MiscTarget::Ti0008 || openstation::hw::ti_hw_rev_for_dt(dt_override) == 0) {
+                    dt_override.clear();
+                }
                 auto rep = openstation::hw::flash_verified_misc_target(
                     target,
                     openstation::hw::MiscPaths{},
-                    /*allow_reboot=*/false);
+                    /*allow_reboot=*/false, nullptr, dt_override);
                 if (rep.action == openstation::hw::MiscRepairAction::Failed || !rep.wrote_flash) {
                     {
                         std::lock_guard<std::mutex> lk(g_misc_repair_state.mu);
@@ -7329,6 +7378,7 @@ fi
     vm_stop.store(true);
     vm_cv.notify_all();
     if (vm_worker.joinable()) vm_worker.join();
+    if (install_grant_worker.joinable()) install_grant_worker.join();
     ::unlink("/data/local/openstation/openstationd.ready");
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);

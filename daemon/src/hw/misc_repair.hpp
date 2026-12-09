@@ -44,6 +44,7 @@ enum class MiscTarget {
     None,
     Intel_Rev35f,      // Boards 0008 / 00052 (Intel 7265) -> misc.img
     Mod00053,          // Boards 00053 (Realtek / Unisoc) -> misc_00053.img (factory DTB rev376f)
+    Ti0008,            // Early 0008 with TI TAS5825M audio (Intel Wi-Fi) -> misc_0008_ti.img (DTB rev3f)
 };
 
 enum class MiscRepairAction {
@@ -71,6 +72,10 @@ struct MiscPaths {
     std::string proc_cmdline_path = "/proc/cmdline";
     // Stock driver reading the board EEPROMs over I2C; independent of the booted DTB.
     std::string pcba_ids_path = "/sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids";
+    // I2C devices of the loaded device tree (audio codecs tell TI from Silergy boards).
+    std::string sys_i2c = "/sys/bus/i2c/devices";
+    // The DTB U-Boot really loaded (differs from the requested aml_dt when that one is missing).
+    std::string loaded_dt_path = "/proc/device-tree/amlogic-dt-id";
     std::string override_dt_id;
     std::function<bool()> wifi_power_hook;
     std::function<std::string(const std::string&)> service_state_hook;
@@ -81,7 +86,9 @@ struct MiscRepairReport {
     WirelessChip chip = WirelessChip::Unknown;
     MiscTarget target = MiscTarget::None;
     MiscRepairAction action = MiscRepairAction::NoOp;
-    std::string current_dt_id;
+    std::string current_dt_id;         // requested by the boot environment (aml_dt)
+    std::string loaded_dt_id;          // actually loaded by U-Boot (/proc/device-tree)
+    bool ti_audio = false;             // TI TAS5825M amplifiers found: an early 0008 board
     std::string target_dt_id;
     std::string current_revision;      // "0008_00052" | "00053" | "unknown"
     std::string recommended_revision;  // "0008_00052" | "00053" | ""
@@ -465,7 +472,16 @@ inline MiscTarget target_for_bp_model(int model) {
  * Board profile the station needs: from the detected Wi-Fi/BT chip, or, when no chip is visible
  * (a wrong DTB such as the U-Boot `pvt` fallback leaves SDIO unpowered), from the board EEPROM.
  */
+inline bool ti_amps_bound(const MiscPaths& paths);
+inline bool ti_audio_board_detected(const MiscPaths& paths);
+inline int ti_hw_rev_for_dt(const std::string& dt_id);
+
 inline MiscTarget board_target(const MiscPaths& paths, WirelessChip chip) {
+    // Only bound TAS5825M amplifiers (they answered on I2C) prove a TI board. Unbound SY6045S
+    // alone is just a hint: a Silergy board whose amplifiers failed to probe looks the same.
+    if (chip != WirelessChip::Realtek && chip != WirelessChip::Unisoc && ti_amps_bound(paths)) {
+        return MiscTarget::Ti0008;
+    }
     const MiscTarget by_chip = target_for_chip(chip);
     if (by_chip != MiscTarget::None || paths.pcba_ids_path.empty()) return by_chip;
     std::string text;
@@ -479,6 +495,8 @@ inline const char* target_dt_id(MiscTarget target) {
         // Factory 00053 DTB (seen in a stock 00053 env and in known-good 00053 images). Stations
         // already running rev375f are left alone: dt_id_matches_target() compares the board class.
         case MiscTarget::Mod00053: return "g12a_s905x2_rev376f";
+        // Latest TI-audio 0008 board DTB; dvt/pvt/rev3 can be chosen explicitly.
+        case MiscTarget::Ti0008: return "g12a_s905x2_rev3f";
         case MiscTarget::None: return "";
     }
     return "";
@@ -488,6 +506,7 @@ inline const char* expected_sha256_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return kMiscIntel1MSha256;
         case MiscTarget::Mod00053: return kMisc000531MSha256;
+        case MiscTarget::Ti0008: return "";
         case MiscTarget::None: return "";
     }
     return "";
@@ -497,6 +516,7 @@ inline std::string revision_id_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return "0008_00052";
         case MiscTarget::Mod00053: return "00053";
+        case MiscTarget::Ti0008: return "0008_ti";
         case MiscTarget::None: return "";
     }
     return "";
@@ -506,15 +526,36 @@ inline int hw_rev_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return 4;
         case MiscTarget::Mod00053: return 5;
+        case MiscTarget::Ti0008: return 3;
         case MiscTarget::None: return 0;
     }
     return 0;
 }
 
-/** Universal env-only command pinning `target`'s board (or none: factory env stays in force). */
-inline std::string universal_command_for_target(MiscTarget target) {
+/** Universal env-only command pinning `target`'s board (or none: factory env stays in force).
+ *  For TI boards `dt_override` may pick another TI DTB (dvt/pvt/rev3/rev3f). */
+inline std::string universal_command_for_target(MiscTarget target, const std::string& dt_override = "") {
     if (target == MiscTarget::None) return build_universal_misc_command();
+    if (target == MiscTarget::Ti0008 && ti_hw_rev_for_dt(dt_override) > 0) {
+        const std::string dt = dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override;
+        return build_universal_misc_command(dt, ti_hw_rev_for_dt(dt));
+    }
     return build_universal_misc_command(target_dt_id(target), hw_rev_for_target(target));
+}
+
+// "g12a_s905x2_rev3f" -> "rev3f"
+inline std::string dt_variant(const std::string& dt_id) {
+    static constexpr const char* kPrefix = "g12a_s905x2_";
+    return dt_id.rfind(kPrefix, 0) == 0 ? dt_id.substr(std::strlen(kPrefix)) : dt_id;
+}
+
+// TI-audio 0008 DTBs and the hw_rev that goes with each (audio HAL mixer selection).
+inline int ti_hw_rev_for_dt(const std::string& dt_id) {
+    const std::string v = dt_variant(dt_id);
+    if (v == "rev3f" || v == "rev3") return 3;
+    if (v == "pvt") return 2;
+    if (v == "dvt") return 1;
+    return 0;
 }
 
 inline std::string revision_for_dt_id(const std::string& dt_id) {
@@ -522,6 +563,8 @@ inline std::string revision_for_dt_id(const std::string& dt_id) {
     if (dt_id.find("rev375f") != std::string::npos || dt_id.find("rev376f") != std::string::npos) {
         return "00053";
     }
+    // Exact ids: "rev3" is a prefix of "rev35f", so substring matching cannot tell them apart.
+    if (ti_hw_rev_for_dt(dt_id) > 0) return "0008_ti";
     if (dt_id.find("rev35f") != std::string::npos || dt_id.find("rev3f") != std::string::npos ||
         dt_id.find("rev30") != std::string::npos || dt_id.find("rev31") != std::string::npos ||
         dt_id.find("rev32") != std::string::npos || dt_id.find("rev33") != std::string::npos ||
@@ -537,6 +580,9 @@ inline MiscTarget parse_misc_revision(const std::string& raw) {
     if (t == "0008" || t == "00052" || t == "0008_00052" || t == "0008/00052" ||
         t == "intel" || t == "intel_rev35f" || t == "rev35f" || t == "g12a_s905x2_rev35f") {
         return MiscTarget::Intel_Rev35f;
+    }
+    if (t == "0008_ti" || t == "0008ti" || t == "ti" || t == "rev3f" || t == "g12a_s905x2_rev3f") {
+        return MiscTarget::Ti0008;
     }
     if (t == "00053" || t == "realtek" || t == "unisoc" || t == "00053_rev375f" ||
         t == "rev375f" || t == "g12a_s905x2_rev375f" || t == "00053_rev376f" ||
@@ -618,6 +664,65 @@ inline std::string read_current_dt_id(const MiscPaths& paths) {
     return "";
 }
 
+inline std::string read_loaded_dt_id(const MiscPaths& paths) {
+    if (paths.loaded_dt_path.empty()) return "";
+    std::string v;
+    if (!detail::read_small_text(paths.loaded_dt_path, v, 256)) return "";
+    v.erase(std::remove(v.begin(), v.end(), '\0'), v.end());
+    return detail::trim_ascii(v);
+}
+
+namespace detail {
+
+struct I2cAudioScan {
+    bool tas_bound = false;
+    int sy_total = 0;
+    int sy_bound = 0;
+};
+
+inline I2cAudioScan scan_i2c_audio(const MiscPaths& paths) {
+    I2cAudioScan r;
+    if (paths.sys_i2c.empty()) return r;
+    DIR* d = ::opendir(paths.sys_i2c.c_str());
+    if (!d) return r;
+    struct dirent* ent = nullptr;
+    while ((ent = ::readdir(d)) != nullptr) {
+        if (ent->d_name[0] == '.') continue;
+        const std::string base = paths.sys_i2c + "/" + ent->d_name;
+        std::string name;
+        if (!detail::read_small_text(base + "/name", name, 64)) continue;
+        name = detail::trim_ascii(name);
+        const bool bound = detail::path_exists_plain(base + "/driver");
+        if (name.rfind("tas5825", 0) == 0 && bound) r.tas_bound = true;
+        if (name.rfind("sy6045", 0) == 0) {
+            ++r.sy_total;
+            if (bound) ++r.sy_bound;
+        }
+    }
+    ::closedir(d);
+    return r;
+}
+
+}  // namespace detail
+
+/** Early YNDX-0008 boards carry TI TAS5825M amplifiers instead of Silergy SY6045S: bound tas5825m
+ *  devices (a TI DTB is loaded and the chips answered) prove it. */
+inline bool ti_amps_bound(const MiscPaths& paths) {
+    return detail::scan_i2c_audio(paths).tas_bound;
+}
+
+/** Strong signal, or the hint: under a Silergy DTB (rev35f) the sy6045s devices of a TI board stay
+ *  unbound while the board EEPROM still says model 8. */
+inline bool ti_audio_board_detected(const MiscPaths& paths) {
+    const auto s = detail::scan_i2c_audio(paths);
+    if (s.tas_bound) return true;
+    if (s.sy_total >= 2 && s.sy_bound == 0 && !paths.pcba_ids_path.empty()) {
+        std::string text;
+        if (detail::read_small_text(paths.pcba_ids_path, text, 8192) && parse_pcba_bp_model(text) == 8) return true;
+    }
+    return false;
+}
+
 inline bool is_bt_hci_present(const MiscPaths& paths) {
     DIR* d = ::opendir(paths.sys_bluetooth.c_str());
     if (!d) return false;
@@ -693,6 +798,9 @@ inline bool dt_id_matches_target(MiscTarget target, const std::string& dt_id) {
     if (target == MiscTarget::Mod00053) {
         return rev == "00053";
     }
+    if (target == MiscTarget::Ti0008) {
+        return rev == "0008_ti";
+    }
     return true;
 }
 
@@ -730,7 +838,9 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
     }
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
     report.current_dt_id = read_current_dt_id(paths);
+    report.loaded_dt_id = read_loaded_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
+    report.ti_audio = ti_audio_board_detected(paths);
 
     const WirelessChip initial_chip = detail::scan_buses_once(paths);
     const bool initial_dt_matches = dt_id_matches_target(board_target(paths, initial_chip), report.current_dt_id);
@@ -771,8 +881,14 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
         report.detail = "Wi-Fi адаптер (wlan0) не найден";
     } else if (!report.bt_ok) {
         report.detail = "Bluetooth адаптер не обнаружен или конфликт BT HAL";
+    } else if (!report.dt_matches && report.target == MiscTarget::Ti0008) {
+        report.detail = "Плата ранней 0008 с усилителями TI, а профиль платы " + report.current_dt_id +
+                        " — для Silergy: звука не будет. Нужен профиль «0008 (TI)»";
     } else if (!report.dt_matches) {
         report.detail = "Текущий DTB не совпадает с обнаруженным беспроводным чипом";
+    } else if (report.ti_audio && report.target != MiscTarget::Ti0008) {
+        report.detail = "Усилители Silergy не отвечают, а плата — модель 8: возможно, это ранняя 0008 с усилителями TI. "
+                        "Если звука нет, попробуйте профиль «Ранняя 0008 (TI)»";
     } else {
         report.detail = "Wi-Fi, Bluetooth и DTB ревизии работают штатно";
     }
@@ -834,7 +950,8 @@ inline void write_verified_misc_image_internal(
     bool allow_reboot,
     bool use_reboot_guard,
     bool reboot_if_already_matching,
-    const std::function<void()>& reboot_hook) {
+    const std::function<void()>& reboot_hook,
+    const std::string& dt_override = "") {
     if (target == MiscTarget::None) {
         report.action = MiscRepairAction::Failed;
         report.detail = "Unsupported misc target";
@@ -879,7 +996,7 @@ inline void write_verified_misc_image_internal(
     // Universal env-only command: U-Boot keeps the station's own serial/MAC (keyman) and boot
     // modes; only the 2 KiB bootloader message changes, the A/B control block after it is kept.
     std::vector<uint8_t> target_img = current_buf;
-    if (!write_bcb_command(target_img, universal_command_for_target(target))) {
+    if (!write_bcb_command(target_img, universal_command_for_target(target, dt_override))) {
         ::close(fd);
         report.action = MiscRepairAction::Failed;
         report.detail = "Failed to build universal misc command";
@@ -963,7 +1080,8 @@ inline MiscRepairReport flash_verified_misc_target(
     MiscTarget explicit_target,
     const MiscPaths& paths = MiscPaths{},
     bool allow_reboot = false,
-    const std::function<void()>& reboot_hook = nullptr) {
+    const std::function<void()>& reboot_hook = nullptr,
+    const std::string& dt_override = "") {
     MiscRepairReport report;
     detail::DirLockGuard lock(paths.lock_dir_path);
     if (!paths.lock_dir_path.empty() && !lock.locked) {
@@ -975,7 +1093,9 @@ inline MiscRepairReport flash_verified_misc_target(
 
     report.chip = detect_wireless_chip(paths, false);
     report.target = explicit_target;
-    report.target_dt_id = target_dt_id(explicit_target);
+    report.target_dt_id = (explicit_target == MiscTarget::Ti0008 && ti_hw_rev_for_dt(dt_override) > 0)
+                              ? (dt_override.rfind("g12a_s905x2_", 0) == 0 ? dt_override : "g12a_s905x2_" + dt_override)
+                              : target_dt_id(explicit_target);
     const MiscTarget board = board_target(paths, report.chip);
     report.recommended_revision = revision_id_for_target(board);
     report.current_dt_id = read_current_dt_id(paths);
@@ -990,7 +1110,7 @@ inline MiscRepairReport flash_verified_misc_target(
         explicit_target, report, paths, allow_reboot,
         /*use_reboot_guard=*/false,
         /*reboot_if_already_matching=*/allow_reboot,
-        reboot_hook);
+        reboot_hook, dt_override);
     return report;
 }
 
@@ -1103,6 +1223,12 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     if (report.target == MiscTarget::None) {
         report.action = MiscRepairAction::NoOp;
         report.detail = "Board not identified (no Wi-Fi/BT chip, no EEPROM model); misc untouched";
+        return report;
+    }
+    // The TI profile changes the audio board, not Wi-Fi: only the user applies it (web panel/flasher).
+    if (report.target == MiscTarget::Ti0008) {
+        report.action = MiscRepairAction::NoOp;
+        report.detail = "TI audio board: misc left for the user to confirm";
         return report;
     }
 

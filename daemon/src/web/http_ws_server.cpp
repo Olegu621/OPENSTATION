@@ -734,7 +734,9 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         const auto* asset = web_assets::find(req.path);
         if (asset) {
             resp.etag = asset->etag ? asset->etag : "";
-            resp.cache_control = "public, max-age=300, must-revalidate";
+            // Revalidate every load (a cheap 304 on the LAN): after an OTA the browser must not keep
+            // a 5-minute-old app.js next to a new index.html.
+            resp.cache_control = "no-cache";
             resp.content_type = asset->mime;
             if (!req.if_none_match.empty() && !resp.etag.empty() && req.if_none_match == resp.etag) {
                 resp.status = 304;

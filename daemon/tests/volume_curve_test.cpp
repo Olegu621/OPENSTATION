@@ -43,9 +43,9 @@ int main() {
     }
     assert(VolumeCurvePlugin::find_preset("nope") == nullptr);
 
-    // 3. Default "quiet": 1% goes from -53.5 dB (stock) to -77.5 dB; 35% is only slightly quieter.
-    assert(std::fabs(speaker_level_db(1, off) - (-53.5)) < 1e-9);
-    assert(std::fabs(speaker_level_db(1, q) - (-77.5)) < 1e-9);
+    // 3. Default "quiet": 1% goes from -65.5 dB (stock) to -89.5 dB; 35% is only slightly quieter.
+    assert(std::fabs(speaker_level_db(1, off) - (-65.5)) < 1e-9);
+    assert(std::fabs(speaker_level_db(1, q) - (-89.5)) < 1e-9);
     assert(speaker_level_db(35, q) < speaker_level_db(35, off));
     assert(speaker_level_db(35, off) - speaker_level_db(35, q) < 3.0);
 
@@ -67,9 +67,9 @@ int main() {
     // 6. Register math: extra steps land on master + headphone, trims still apply, floor kept.
     int woo = 0, twe = 0, hp = 0;
     compute_amp_curve_regs(1, 0, 0, 0, woo, twe, hp, quiet_master_share_steps(-48, true), -48);
-    assert(woo == 148 - 24 && twe == 148 - 24 && hp == 86 - 48);
+    assert(woo == 124 - 24 && twe == 124 - 24 && hp == 86 - 48);
     compute_amp_curve_regs(1, -40, -40, -40, woo, twe, hp, -96, -96);
-    assert(woo == 148 - 96 - 40 && hp == 1);  // headphone never below 1 while unmuted
+    assert(woo == 3 && hp == 1);  // master and headphone never below their floors while unmuted
     compute_amp_curve_regs(0, 0, 0, 0, woo, twe, hp, -96, -96);
     assert(woo == 3 && hp == 0);  // mute path unchanged
 

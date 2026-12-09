@@ -78,13 +78,29 @@ openstation::hw::MiscPaths make_base_paths(const std::string& root) {
     p.wifi_power_bin = "";
     p.proc_cmdline_path = root + "/proc/cmdline";
     p.pcba_ids_path = root + "/sys/pcba_ids";  // absent unless a test writes it
+    p.sys_i2c = root + "/sys/bus/i2c/devices";
+    p.loaded_dt_path = root + "/proc/device-tree/amlogic-dt-id";  // absent unless a test writes it
     p.check_hal_services = false;
     mkdir_p(p.sys_pci);
     mkdir_p(p.sys_sdio);
     mkdir_p(p.sys_usb);
     mkdir_p(p.sys_net);
     mkdir_p(p.sys_bluetooth);
+    mkdir_p(p.sys_i2c);
     return p;
+}
+
+// One I2C client: `name`, plus a `driver` link when the driver bound to it.
+void add_i2c_device(const openstation::hw::MiscPaths& p, const std::string& id, const std::string& name, bool bound) {
+    write_file(p.sys_i2c + "/" + id + "/name", name + "\n");
+    if (bound) write_file(p.sys_i2c + "/" + id + "/driver", "");
+}
+
+void make_healthy_intel(const openstation::hw::MiscPaths& p, const std::string& dt) {
+    write_file(p.sys_pci + "/0000:01:00.0/vendor", "0x8086\n");
+    write_file(p.sys_net + "/wlan0/operstate", "up\n");
+    write_file(p.sys_bluetooth + "/hci0/type", "1\n");
+    write_file(p.proc_cmdline_path, "androidboot.hardware.amlogic_dt_id=" + dt + "\n");
 }
 
 }  // namespace
@@ -625,6 +641,120 @@ int main() {
         assert(rep.target_dt_id == "g12a_s905x2_rev376f");
         const auto after = read_bytes(p.misc_block_by_name);
         assert(inspect_misc_block(after.data(), after.size()).dt_id == "g12a_s905x2_rev376f");
+    }
+
+    // 23. DTB classes: TI ids are exact ("rev3" is a prefix of "rev35f"), TI parsing and matching
+    {
+        assert(revision_for_dt_id("g12a_s905x2_rev3") == "0008_ti");
+        assert(revision_for_dt_id("g12a_s905x2_rev3f") == "0008_ti");
+        assert(revision_for_dt_id("g12a_s905x2_pvt") == "0008_ti");
+        assert(revision_for_dt_id("g12a_s905x2_dvt") == "0008_ti");
+        assert(revision_for_dt_id("g12a_s905x2_rev35f") == "0008_00052");
+        assert(revision_for_dt_id("g12a_s905x2_rev376f") == "00053");
+        assert(ti_hw_rev_for_dt("rev3f") == 3 && ti_hw_rev_for_dt("g12a_s905x2_rev3") == 3);
+        assert(ti_hw_rev_for_dt("pvt") == 2 && ti_hw_rev_for_dt("dvt") == 1);
+        assert(ti_hw_rev_for_dt("rev35f") == 0 && ti_hw_rev_for_dt("") == 0);
+        assert(parse_misc_revision("0008ti") == MiscTarget::Ti0008);
+        assert(parse_misc_revision("0008_ti") == MiscTarget::Ti0008);
+        assert(dt_id_matches_target(MiscTarget::Ti0008, "g12a_s905x2_rev3f"));
+        assert(dt_id_matches_target(MiscTarget::Ti0008, "g12a_s905x2_pvt"));
+        assert(!dt_id_matches_target(MiscTarget::Ti0008, "g12a_s905x2_rev35f"));
+        assert(!dt_id_matches_target(MiscTarget::Intel_Rev35f, "g12a_s905x2_rev3f"));
+        assert(revision_id_for_target(MiscTarget::Ti0008) == "0008_ti");
+        assert(universal_command_for_target(MiscTarget::Ti0008).find(
+                   "setenv aml_dt g12a_s905x2_rev3f;setenv hw_rev 3;") != std::string::npos);
+        assert(universal_command_for_target(MiscTarget::Ti0008, "pvt").find(
+                   "setenv aml_dt g12a_s905x2_pvt;setenv hw_rev 2;") != std::string::npos);
+        assert(universal_command_for_target(MiscTarget::Ti0008, "g12a_s905x2_dvt").find(
+                   "setenv aml_dt g12a_s905x2_dvt;setenv hw_rev 1;") != std::string::npos);
+        // A non-TI override is ignored; Intel never takes an override
+        assert(universal_command_for_target(MiscTarget::Ti0008, "rev35f") == universal_command_for_target(MiscTarget::Ti0008));
+        assert(universal_command_for_target(MiscTarget::Intel_Rev35f, "pvt") ==
+               universal_command_for_target(MiscTarget::Intel_Rev35f));
+    }
+
+    // 24. Early TI board under a TI DTB while the env still says rev35f: TI recommended,
+    //     never auto-written, the explicit flash pins rev3f/hw_rev 3 (or the chosen variant).
+    {
+        auto p = make_base_paths(root + "/t_ti_bound");
+        make_healthy_intel(p, "g12a_s905x2_rev35f");
+        write_file(p.loaded_dt_path, std::string("g12a_s905x2_rev3f") + '\0');
+        write_file(p.pcba_ids_path, "[{\"name\":\"bp\",\"model\":8}]");
+        add_i2c_device(p, "1-004c", "tas5825m", true);
+        add_i2c_device(p, "1-004d", "tas5825m", true);
+        const std::vector<uint8_t> zeros(kMiscImageSize, 0x00u);
+        write_bytes(p.misc_block_by_name, zeros);
+
+        auto diag = diagnose_misc_status(p, false);
+        assert(diag.ti_audio);
+        assert(diag.loaded_dt_id == "g12a_s905x2_rev3f");
+        assert(diag.target == MiscTarget::Ti0008);
+        assert(diag.recommended_revision == "0008_ti");
+        assert(diag.target_dt_id == "g12a_s905x2_rev3f");
+        assert(!diag.dt_matches && diag.needs_repair);
+        assert(diag.detail.find("TI") != std::string::npos);
+
+        auto rep = auto_repair_misc_if_needed(p, true, false, []() { assert(false); });
+        assert(!rep.wrote_flash);
+        assert(rep.action == MiscRepairAction::NoOp);
+        assert(read_bytes(p.misc_block_by_name) == zeros);
+
+        auto f = flash_verified_misc_target(MiscTarget::Ti0008, p, false);
+        assert(f.wrote_flash);
+        assert(f.recommended_revision == "0008_ti");
+        auto after = read_bytes(p.misc_block_by_name);
+        MiscInfo info = inspect_misc_block(after.data(), after.size());
+        assert(info.kind == MiscKind::Universal);
+        assert(info.dt_id == "g12a_s905x2_rev3f");
+        assert(identify_misc_revision_from_bytes(after.data(), after.size()) == "0008_ti");
+
+        auto f2 = flash_verified_misc_target(MiscTarget::Ti0008, p, false, nullptr, "pvt");
+        assert(f2.wrote_flash);
+        assert(f2.target_dt_id == "g12a_s905x2_pvt");
+        after = read_bytes(p.misc_block_by_name);
+        info = inspect_misc_block(after.data(), after.size());
+        assert(info.dt_id == "g12a_s905x2_pvt");
+        const std::string cmd(reinterpret_cast<const char*>(after.data() + 64), 1549 - 64);
+        assert(cmd.find("setenv hw_rev 2;") != std::string::npos);
+
+        // After the reboot the env pins the TI DTB: healthy, nothing more to do
+        write_file(p.proc_cmdline_path, "androidboot.hardware.amlogic_dt_id=g12a_s905x2_pvt\n");
+        auto diag2 = diagnose_misc_status(p, false);
+        assert(diag2.target == MiscTarget::Ti0008);
+        assert(diag2.dt_matches && !diag2.needs_repair);
+    }
+
+    // 25. Silergy amplifiers unbound + EEPROM model 8: only a hint, the Intel profile stays recommended
+    {
+        auto p = make_base_paths(root + "/t_ti_hint");
+        make_healthy_intel(p, "g12a_s905x2_rev35f");
+        write_file(p.pcba_ids_path, "[{\"name\":\"bp\",\"model\":8}]");
+        add_i2c_device(p, "1-006c", "sy6045s", false);
+        add_i2c_device(p, "1-006d", "sy6045s", false);
+        write_bytes(p.misc_block_by_name, std::vector<uint8_t>(kMiscImageSize, 0x00u));
+
+        auto diag = diagnose_misc_status(p, false);
+        assert(diag.ti_audio);
+        assert(diag.target == MiscTarget::Intel_Rev35f);
+        assert(diag.recommended_revision == "0008_00052");
+        assert(diag.dt_matches && !diag.needs_repair);
+        assert(diag.detail.find("TI") != std::string::npos);
+    }
+
+    // 26. Normal Silergy 0008: amplifiers bound, no TI hint at all
+    {
+        auto p = make_base_paths(root + "/t_silergy_ok");
+        make_healthy_intel(p, "g12a_s905x2_rev35f");
+        write_file(p.pcba_ids_path, "[{\"name\":\"bp\",\"model\":8}]");
+        add_i2c_device(p, "1-006c", "sy6045s", true);
+        add_i2c_device(p, "1-006d", "sy6045s", true);
+        write_bytes(p.misc_block_by_name, std::vector<uint8_t>(kMiscImageSize, 0x00u));
+
+        auto diag = diagnose_misc_status(p, false);
+        assert(!diag.ti_audio);
+        assert(diag.target == MiscTarget::Intel_Rev35f);
+        assert(!diag.needs_repair);
+        assert(diag.detail.find("TI") == std::string::npos);
     }
 
     std::printf("ALL_MISC_REPAIR_TESTS_PASSED\n");

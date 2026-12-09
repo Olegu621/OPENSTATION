@@ -1477,6 +1477,7 @@ MISC_SHA256 = {
     "misc_universal.img": "379d259497e39ab59434258d724bf6923b38f4eee787e514aa0425f4c38ad539",
     "misc.img": "510e16bca20b1f56804cee1c82b9877ac4f5edd51a40ecee4e64494b5e7b1e02",
     "misc_00053.img": "d82e7513ade6ed04882b2a9357d21bffe23f6060054a468edfae49535314c4c7",
+    "misc_0008_ti.img": "2fbf801bf42107d4e6d90d9fa5f680e0c8e92ba0eebda0ccdcd8344227e87749",
 }
 
 
@@ -1491,8 +1492,11 @@ def resolve_misc_image(revision="auto"):
         name = "misc.img"
     elif rev == "00053":
         name = "misc_00053.img"
+    elif rev in ("0008ti", "0008_ti"):
+        # Early YNDX-0008 with TI TAS5825M amplifiers: the Silergy profile (rev35f) leaves them silent.
+        name = "misc_0008_ti.img"
     else:
-        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 00052, 00053, auto или skip")
+        raise RuntimeError(f"Неизвестная ревизия платы '{revision}'; допустимы 0008, 0008ti, 00052, 00053, auto или skip")
 
     path = os.path.join(SCRIPT_DIR, name)
     if os.path.isfile(path):
@@ -1593,7 +1597,7 @@ def main():
     parser.add_argument("--rom-dir", default="", help="Путь к локальной папке с vbmeta.img/vendor.img/system.img")
     parser.add_argument("--download-latest", action="store_true", help="Принудительно скачать свежий ROM с GitHub")
     parser.add_argument("--keep-data", action="store_true", help="Не стирать пользовательские данные (включено по умолчанию)")
-    parser.add_argument("--revision", default="auto", choices=["auto", "skip", "0008", "00052", "00053"])
+    parser.add_argument("--revision", default="auto", choices=["auto", "skip", "0008", "0008ti", "00052", "00053"])
     parser.add_argument("--usb-boot-step", default="", help=argparse.SUPPRESS)
     parser.add_argument("--usb-service", default="", help=argparse.SUPPRESS)
     args = parser.parse_args()

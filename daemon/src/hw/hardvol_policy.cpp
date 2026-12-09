@@ -324,6 +324,8 @@ json::Value build_misc_repair_json(int64_t uptime_sec) {
     mr["flashing"] = Value::make_bool(flashing);
     mr["chip"] = Value::make_str(hw::chip_name(rep.chip));
     mr["currentDtId"] = Value::make_str(rep.current_dt_id);
+    mr["loadedDtId"] = Value::make_str(rep.loaded_dt_id);
+    mr["tiAudio"] = Value::make_bool(rep.ti_audio);
     mr["targetDtId"] = Value::make_str(rep.target_dt_id);
     mr["currentRevision"] = Value::make_str(rep.current_revision);
     mr["recommendedRevision"] = Value::make_str(rep.recommended_revision);

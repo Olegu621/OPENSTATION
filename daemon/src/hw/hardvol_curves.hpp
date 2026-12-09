@@ -41,7 +41,8 @@ inline int interpolate_piecewise(int pct, const int pts[][2], size_t n) {
 // sliders deliver full-bodied loudness while preserving headroom up to 100%.
 inline int curve_base_speaker_reg(int pct) {
     static constexpr int kCurve[][2] = {
-        {0, 3}, {1, 148}, {2, 154}, {5, 165}, {10, 179},
+        // 1..5% sit lower than before (users found 1% loud in a quiet room); 10%+ is unchanged.
+        {0, 3}, {1, 124}, {2, 134}, {5, 154}, {10, 179},
         {20, 195}, {35, 210}, {50, 223}, {70, 237}, {85, 246}, {100, 255}
     };
     return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
@@ -73,7 +74,7 @@ inline void compute_amp_curve_regs(int pct, int woofer_trim, int tweeters_trim, 
 }
 
 // ---- "Плавная громкость" plugin (`volume_curve`): quiet low end ----
-// The stock curve jumps from mute straight to -53.5 dB at 1% (SY6045S master: -127.5 dB + 0.5 dB/step),
+// The stock curve jumps from mute straight to -65.5 dB at 1% (SY6045S master: -127.5 dB + 0.5 dB/step),
 // which users find loud at the bottom of the slider. The plugin adds extra attenuation that is
 // strongest at 1% and fades out smoothly (quadratic ease) until `blend_pct`, where the stock curve
 // takes over again, so the whole slider stays monotonic with no steps or jumps.
