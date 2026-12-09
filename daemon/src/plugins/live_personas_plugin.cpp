@@ -420,7 +420,8 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
     }
     if (action_id == "preview") {
         std::string voice = args.get("voice") ? args.get("voice")->as_str() : "";
-        std::string text = args.get("text") ? args.get("text")->as_str() : "";
+        // The preview text is spoken verbatim by Gemini: keep it short and valid UTF-8.
+        std::string text = utf8_prefix(args.get("text") ? args.get("text")->as_str() : "", 400);
         if (voice.empty()) {
             std::lock_guard<std::mutex> lk(mu_);
             const auto* p = find_active_locked();

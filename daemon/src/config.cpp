@@ -172,7 +172,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.visualizer_style, {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"})) {
         led_screen.visualizer_style = "pulse_bars";
     }
-    if (led_screen.text.size() > 256) led_screen.text.resize(256);
+    utf8_truncate(led_screen.text, 256);
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
     led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
@@ -195,9 +195,9 @@ void DaemonConfig::sanitize_and_validate() {
     }
     audio.bass_boost = std::clamp(audio.bass_boost, 0, 100);
 
-    if (location.city.size() > 128) location.city.resize(128);
-    if (location.resolved_city.size() > 128) location.resolved_city.resize(128);
-    if (location.resolved_country.size() > 128) location.resolved_country.resize(128);
+    utf8_truncate(location.city, 128);
+    utf8_truncate(location.resolved_city, 128);
+    utf8_truncate(location.resolved_country, 128);
     if (!std::isfinite(location.lat)) location.lat = 0.0;
     if (!std::isfinite(location.lon)) location.lon = 0.0;
     location.lat = std::clamp(location.lat, -90.0, 90.0);
@@ -299,7 +299,7 @@ void DaemonConfig::sanitize_and_validate() {
             while (!n.empty() && (n.front() == ' ' || n.front() == '\t' || n.front() == '\r' || n.front() == '\n')) n.erase(n.begin());
             while (!n.empty() && (n.back() == ' ' || n.back() == '\t' || n.back() == '\r' || n.back() == '\n')) n.pop_back();
             if (n.empty()) continue;
-            if (n.size() > 240) n.resize(240);
+            utf8_truncate(n, 240);  // notes go into every Gemini setup: never split a letter
             if (std::find(clean_notes.begin(), clean_notes.end(), n) == clean_notes.end()) {
                 clean_notes.push_back(std::move(n));
                 if (clean_notes.size() >= 25) break;

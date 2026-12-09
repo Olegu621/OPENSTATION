@@ -1,4 +1,5 @@
 #include "net/internet_radio.hpp"
+#include "utils/text.hpp"
 
 #include "net/http_client.hpp"
 
@@ -337,7 +338,7 @@ std::vector<RadioStation> InternetRadio::parse_radio_browser_json(const std::str
         RadioStation st;
         const std::string uuid = trim_copy(str_field(item, "stationuuid"));
         st.id = uuid.empty() ? ("rb_" + std::to_string(out.size() + 1)) : ("rb_" + uuid.substr(0, std::min<size_t>(16, uuid.size())));
-        if (nm.size() > 96) nm.resize(96);
+        nm = utf8_prefix(nm, 96);
         st.name = std::move(nm);
         const std::string tags = str_field(item, "tags");
         st.genre = map_radio_browser_genre(tags);
@@ -601,7 +602,7 @@ bool InternetRadio::add_custom_station(const std::string& name,
         return false;
     }
     if (clean_genre.empty()) clean_genre = "Свои";
-    if (clean_genre.size() > 40) clean_genre.resize(40);
+    clean_genre = utf8_prefix(clean_genre, 40);
 
     std::lock_guard<std::mutex> lk(mu_);
     // Avoid duplicates by URL: if matching built-in preset exists, just mark favorite.

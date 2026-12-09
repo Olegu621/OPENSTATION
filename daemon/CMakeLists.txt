@@ -169,6 +169,7 @@ if(OPENSTATION_BUILD_TESTS)
         listening_deadline_test
         live_turn_policy_test
         live_personas_test
+        utf8_text_test
         alerts_logic_test
         local_address_test
         misc_universal_test

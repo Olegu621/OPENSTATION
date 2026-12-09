@@ -54,6 +54,59 @@ inline std::string utf8_prefix(const std::string& s, size_t max_bytes) {
     return s.substr(0, n);
 }
 
+// Length of the valid UTF-8 sequence starting at s[i] (RFC 3629: no overlongs, no surrogates,
+// nothing above U+10FFFF), or 0 when the bytes there are not valid UTF-8.
+inline size_t utf8_valid_seq_len(const std::string& s, size_t i) {
+    const auto b = [&](size_t k) { return static_cast<unsigned char>(s[k]); };
+    const size_t n = s.size();
+    const unsigned char c = b(i);
+    if (c < 0x80) return 1;
+    auto cont = [&](size_t k) { return k < n && (b(k) & 0xC0) == 0x80; };
+    if (c >= 0xC2 && c <= 0xDF) return cont(i + 1) ? 2 : 0;
+    if (c >= 0xE0 && c <= 0xEF) {
+        if (!cont(i + 1) || !cont(i + 2)) return 0;
+        const unsigned char c1 = b(i + 1);
+        if (c == 0xE0 && c1 < 0xA0) return 0;  // overlong
+        if (c == 0xED && c1 > 0x9F) return 0;  // UTF-16 surrogate
+        return 3;
+    }
+    if (c >= 0xF0 && c <= 0xF4) {
+        if (!cont(i + 1) || !cont(i + 2) || !cont(i + 3)) return 0;
+        const unsigned char c1 = b(i + 1);
+        if (c == 0xF0 && c1 < 0x90) return 0;  // overlong
+        if (c == 0xF4 && c1 > 0x8F) return 0;  // above U+10FFFF
+        return 4;
+    }
+    return 0;
+}
+
+inline bool utf8_is_valid(const std::string& s) {
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = utf8_valid_seq_len(s, i);
+        if (n == 0) return false;
+        i += n;
+    }
+    return true;
+}
+
+// Replaces every invalid byte with U+FFFD so the text is safe for WebSocket text frames
+// (RFC 6455 requires valid UTF-8; Gemini closes the session with 1007 otherwise).
+inline std::string utf8_sanitize(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();) {
+        const size_t n = utf8_valid_seq_len(s, i);
+        if (n == 0) {
+            out += "\xEF\xBF\xBD";
+            ++i;
+        } else {
+            out.append(s, i, n);
+            i += n;
+        }
+    }
+    return out;
+}
+
 // Longest suffix of at most max_bytes that starts on a UTF-8 character boundary.
 inline std::string utf8_suffix(const std::string& s, size_t max_bytes) {
     if (s.size() <= max_bytes) return s;

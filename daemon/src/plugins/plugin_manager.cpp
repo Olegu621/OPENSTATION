@@ -1173,7 +1173,7 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
         res["ok"] = Value::make_bool(h.ok && h.status_code >= 200 && h.status_code < 400);
         res["statusCode"] = Value::make_int(h.status_code);
         std::string preview = h.body;
-        if (preview.size() > 4096) preview.resize(4096);
+        preview = utf8_prefix(preview, 4096);
         res["body"] = Value::make_str(preview);
         Value parsed;
         if (!preview.empty() && json::Parser::parse(preview, parsed)) {
@@ -2039,6 +2039,22 @@ bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
     }
     if (!found) return false;
 
+    // Routes stay registered for the daemon's lifetime; a disabled plugin must not act on them.
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& rec : installed_) {
+            if (rec.id == route.plugin_id) {
+                enabled = rec.enabled;
+                break;
+            }
+        }
+    }
+    if (!enabled) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin is disabled\"}", 409);
+        return true;
+    }
+
     // Same-origin policy mirrors /api/plugins/* POST endpoints.
     if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
         out = HttpResponse::json("{\"ok\":false,\"error\":\"cross-origin request blocked\"}", 403);
@@ -2055,21 +2071,35 @@ bool PluginManager::handle_http(const HttpRequest& req, HttpResponse& out) {
         bool done = false;
         HttpResponse res;
     };
+    // Each call runs on its own thread so a slow handler cannot stall the HTTP server; handlers
+    // that overran their budget are detached, so cap how many may still be running.
+    static std::atomic<int> handlers_in_flight{0};
+    if (handlers_in_flight.load() >= 4) {
+        out = HttpResponse::json("{\"ok\":false,\"error\":\"plugin handlers busy\"}", 503);
+        return true;
+    }
     auto task = std::make_shared<Task>();
     PluginHost::HttpHandler handler = route.handler;
+    handlers_in_flight.fetch_add(1);
     std::thread th([task, handler, req]() {
         HttpResponse r;
         try {
             r = handler(req);
         } catch (const std::exception& e) {
-            r = HttpResponse::json(std::string("{\"ok\":false,\"error\":\"plugin exception: ") + e.what() + "\"}", 500);
+            json::Value err = json::Value::make_obj();
+            err["ok"] = json::Value::make_bool(false);
+            err["error"] = json::Value::make_str(std::string("plugin exception: ") + e.what());
+            r = HttpResponse::json(err.dump(-1), 500);
         } catch (...) {
             r = HttpResponse::json("{\"ok\":false,\"error\":\"plugin exception\"}", 500);
         }
-        std::lock_guard<std::mutex> lk(task->mu);
-        task->res = std::move(r);
-        task->done = true;
-        task->cv.notify_all();
+        {
+            std::lock_guard<std::mutex> lk(task->mu);
+            task->res = std::move(r);
+            task->done = true;
+            task->cv.notify_all();
+        }
+        handlers_in_flight.fetch_sub(1);
     });
     bool ok = false;
     {

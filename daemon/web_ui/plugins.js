@@ -281,10 +281,10 @@
     card.innerHTML = `
       <div class="pl-card-head">
         <div class="pl-card-id">
-          <div class="pl-ico"><img class="pl-ico-img" src="${(pl.icon && pl.icon.startsWith("/")) ? pl.icon : "/sprites/dsp.svg"}" alt="" aria-hidden="true" /></div>
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/dsp.svg"))}" alt="" aria-hidden="true" /></div>
           <div>
-            <div class="pl-name">${pl.name || "DSP Audio Studio"}</div>
-            <div class="pl-meta">v${pl.version || "2.0.0"} · Встроенный системный модуль</div>
+            <div class="pl-name">${esc(pl.name || "DSP Audio Studio")}</div>
+            <div class="pl-meta">v${esc(pl.version || "2.0.0")} · Встроенный системный модуль</div>
           </div>
         </div>
         <div style="display:flex; align-items:center; gap:10px;">
@@ -296,7 +296,7 @@
         </div>
       </div>
 
-      <p class="pl-desc">${pl.description || ""}</p>
+      <p class="pl-desc">${esc(pl.description || "")}</p>
 
       <div class="pl-tags">
         <span class="pl-tag js-dsp-sw-tag">Android DSP</span>
@@ -482,10 +482,10 @@
     card.innerHTML = `
       <div class="pl-card-head">
         <div class="pl-card-id">
-          <div class="pl-ico"><img class="pl-ico-img" src="${(item.icon && item.icon.startsWith("/")) ? item.icon : "/sprites/plugin.svg"}" alt="" aria-hidden="true" /></div>
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(item.icon, "/sprites/plugin.svg"))}" alt="" aria-hidden="true" /></div>
           <div>
-            <div class="pl-name">${item.name || item.id}</div>
-            <div class="pl-meta">v${item.version || "1.0.0"} · ${item.category || "Локальный модуль"}</div>
+            <div class="pl-name">${esc(item.name || item.id)}</div>
+            <div class="pl-meta">v${esc(item.version || "1.0.0")} · ${esc(item.category || "Локальный модуль")}</div>
           </div>
         </div>
         <label class="pl-switch" title="Включить / выключить модуль">
@@ -493,7 +493,7 @@
           <span class="pl-slider"></span>
         </label>
       </div>
-      <p class="pl-desc">${item.description || ""}</p>
+      <p class="pl-desc">${esc(item.description || "")}</p>
       <div class="pl-card-foot">
         <button class="btn btn-sm js-pl-open" type="button">Настройки</button>
       </div>
@@ -513,6 +513,11 @@
     });
     card.querySelector(".js-pl-open")?.addEventListener("click", () => openDetailModal(item));
     return card;
+  }
+
+  // Plugin icons come from manifests: allow only a same-origin path like /sprites/x.svg.
+  function safeIcon(icon, fallback) {
+    return typeof icon === "string" && /^\/[A-Za-z0-9._\/-]{1,200}$/.test(icon) && !icon.startsWith("//") ? icon : fallback;
   }
 
   function esc(s) {
@@ -1172,8 +1177,15 @@
   if (tabEl.classList.contains("active")) refresh();
   else refreshAlertBannerOnly();
   // Live status for alerts/personas; the alarm banner stays global on every tab.
+  // Re-rendering the cards wipes whatever is being typed, so a live refresh is skipped
+  // while the user edits a field on this tab or has the persona editor open.
+  function userIsEditing() {
+    if (document.querySelector(".pl-persona-modal")) return true;
+    const a = document.activeElement;
+    return Boolean(a && tabEl.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+  }
   setInterval(() => {
-    if (tabEl.classList.contains("active")) refresh();
+    if (tabEl.classList.contains("active") && !userIsEditing()) refresh();
     else refreshAlertBannerOnly();
   }, 15000);
 })();

@@ -3,6 +3,7 @@
 #include "config.hpp"
 #include "net/http_client.hpp"
 #include "utils/json_min.hpp"
+#include "utils/text.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -246,7 +247,7 @@ inline HaResult ha_fetch_states_with(const HomeAssistantConfig& ha,
     if (!hres.ok) return ha_make_error("network", hres.error, 502);
     if (hres.status_code == 401 || hres.status_code == 403) return ha_make_error("unauthorized", "", 502);
     if (hres.status_code < 200 || hres.status_code >= 300) {
-        return ha_make_error("http_" + std::to_string(hres.status_code), hres.body.substr(0, 200), 502);
+        return ha_make_error("http_" + std::to_string(hres.status_code), utf8_prefix(hres.body, 200), 502);
     }
 
     json::Value ents;
@@ -310,7 +311,7 @@ inline HaResult ha_call_service_with(const HomeAssistantConfig& ha,
     if (!hres.ok) return ha_make_error("network", hres.error, 502);
     if (hres.status_code == 401 || hres.status_code == 403) return ha_make_error("unauthorized", "", 502);
     if (hres.status_code < 200 || hres.status_code >= 300) {
-        return ha_make_error("http_" + std::to_string(hres.status_code), hres.body.substr(0, 200), 502);
+        return ha_make_error("http_" + std::to_string(hres.status_code), utf8_prefix(hres.body, 200), 502);
     }
 
     HaResult r;

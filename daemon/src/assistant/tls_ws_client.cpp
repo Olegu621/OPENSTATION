@@ -3,6 +3,7 @@
 #include "assistant/sntp_packet.hpp"
 #include "utils/base64.hpp"
 #include "utils/logger.hpp"
+#include "utils/text.hpp"
 
 #include "mbedtls/error.h"
 #include "mbedtls/net_sockets.h"
@@ -706,6 +707,13 @@ bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len)
 }
 
 bool TlsWsClient::send_text(const std::string& text) {
+    // A text frame must be valid UTF-8 (RFC 6455); one broken byte from a web page, a radio
+    // name or a cut note makes Gemini close the whole session with 1007.
+    if (!utf8_is_valid(text)) {
+        const std::string clean = utf8_sanitize(text);
+        LOGW("TlsWs", "Outgoing text frame had invalid UTF-8 (%zu bytes); replaced bad bytes", text.size());
+        return send_ws_frame(0x01, reinterpret_cast<const uint8_t*>(clean.data()), clean.size());
+    }
     return send_ws_frame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 

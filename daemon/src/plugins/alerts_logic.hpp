@@ -76,13 +76,14 @@ inline Settings settings_from_json(const json::Value& o, const Settings& def = S
     s.wave_threshold_m = std::clamp(d("waveThresholdM", s.wave_threshold_m), 0.2, 15.0);
     const std::string scope = str("scope", s.scope);
     s.scope = (scope == "region") ? "region" : "city";
-    s.city = str("city", s.city);
-    s.region = str("region", s.region);
+    // Bounded: these strings end up in spoken announcements and request URLs.
+    s.city = utf8_prefix(str("city", s.city), 128);
+    s.region = utf8_prefix(str("region", s.region), 128);
     s.lat = d("lat", s.lat);
     s.lon = d("lon", s.lon);
     s.radius_km = std::clamp(i("radiusKm", s.radius_km), 5, 500);
-    s.mchs_rss_url = str("mchsRssUrl", s.mchs_rss_url);
-    s.webhook_token = str("webhookToken", s.webhook_token);
+    s.mchs_rss_url = utf8_prefix(str("mchsRssUrl", s.mchs_rss_url), 512);
+    s.webhook_token = utf8_prefix(str("webhookToken", s.webhook_token), 128);
     return s;
 }
 
