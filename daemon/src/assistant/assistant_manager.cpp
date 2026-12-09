@@ -1048,6 +1048,11 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         if (profile_override_active_ && !announcement) {
             c.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
         }
+        // The session snapshot carries the voice the setup will really use (logs and the
+        // male/female prompt agree with what the user hears).
+        if (profile_override_active_ && !profile_override_.voice_name.empty()) {
+            c.voice_name = profile_override_.voice_name;
+        }
         if (style == SessionStyle::Preview && !preview_voice_name_.empty()) {
             c.voice_name = preview_voice_name_;
         }
@@ -2835,6 +2840,14 @@ void AssistantManager::session_worker(uint64_t sid,
             {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
                 cfg_snap = cfg_;
+            }
+            {
+                // Re-apply the persona on top of the fresh config, as start_session_internal does.
+                std::lock_guard<std::mutex> lk(profile_mu_);
+                if (profile_override_active_) {
+                    if (!profile_override_.voice_name.empty()) cfg_snap.voice_name = profile_override_.voice_name;
+                    if (!announcement) cfg_snap.follow_up_sec = std::clamp(profile_override_.follow_up_sec, 4, 18);
+                }
             }
             AssistantProfile prof;
             bool prof_active = false;

@@ -1077,6 +1077,12 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         }
         for (const auto& kv : settings_obj.obj_val) {
             if (is_secret_setting(it->manifest, kv.first)) {
+                // "" and the "••••" mask keep the stored secret (the UI never sees it);
+                // an explicit null clears it, otherwise a secret could never be removed.
+                if (kv.second.is_null()) {
+                    it->settings[kv.first] = json::Value::make_str("");
+                    continue;
+                }
                 const std::string sv = kv.second.as_str();
                 if (sv.empty() || sv.rfind("••••", 0) == 0) {
                     continue;

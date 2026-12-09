@@ -261,6 +261,17 @@ int main() {
     const std::string dumped = pub.dump(-1);
     assert(dumped.find("supersecret") == std::string::npos);
 
+    // "" keeps the secret, an explicit null clears it.
+    json::Value keep = json::Value::make_obj();
+    keep["webhookToken"] = json::Value::make_str("");
+    assert(pm.update_settings("alerts", keep, err));
+    assert(pm.get_plugin_json("alerts")["settings"]["webhookToken"].as_str() == "••••");
+    json::Value clear = json::Value::make_obj();
+    clear["webhookToken"] = json::Value();
+    assert(pm.update_settings("alerts", clear, err));
+    assert(pm.get_plugin_json("alerts")["settings"]["webhookToken"].as_str().empty());
+    assert(pm.get_plugin_json("alerts")["runtime"]["settings"]["webhookToken"].as_str().empty());
+
     // Disabled personas release the runtime profile.
     assert(pm.set_enabled("live-personas", false, err));
     assert(profile_cleared == 1);
