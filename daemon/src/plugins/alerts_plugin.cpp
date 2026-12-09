@@ -309,7 +309,7 @@ void AlertsPlugin::poll_once() {
                 for (const auto& c : cities->arr_val) {
                     const auto* name = c.get("name");
                     if (!name || !name->is_str()) continue;
-                    if (alerts::lower_utf8(name->as_str()) != alerts::lower_utf8(s.city)) continue;
+                    if (!alerts::same_place(name->as_str(), s.city)) continue;
                     const double lat = c.get("lat") ? c.get("lat")->as_double(0.0) : 0.0;
                     const double lon = c.get("lon") ? c.get("lon")->as_double(0.0) : 0.0;
                     if (lat != 0.0 || lon != 0.0) {

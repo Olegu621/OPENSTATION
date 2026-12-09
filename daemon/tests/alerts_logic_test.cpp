@@ -144,6 +144,27 @@ int main() {
     assert(place_matches("Севастополь", "севастополь"));
     assert(place_matches("г. Ростов-на-Дону", "ростов"));
     assert(place_matches("Орёл", "Орел"));
+    // A mention starts at a word: declension is fine, a word inside another word is not.
+    assert(place_matches("Отбой опасности в Воронеже", "Воронеж"));
+    assert(place_matches("Отбой: «Белгород»", "белгород"));
+    assert(!place_matches("Отбой: Новошахтинск", "Шахтинск"));
+    // City scope compares whole names.
+    assert(same_place("г. Воронеж", "воронеж"));
+    assert(same_place("Ростов-на-Дону", "ростов на дону"));
+    assert(same_place("Орёл", "ОРЕЛ"));
+    assert(!same_place("Ростов", "Ростов-на-Дону"));
+    assert(!same_place("Новгород", "Нижний Новгород"));
+    assert(!same_place("", ""));
+    {
+        // Rocket alarm in "Ростов" (Ярославская обл.) must not trigger for "Ростов-на-Дону".
+        json::Value st = parse(R"JSON({"cities":[{"name":"Ростов","region":"Ярославская область","rocket":true}]})JSON");
+        Settings rnd = def;
+        rnd.city = "Ростов-на-Дону";
+        assert(evaluate_radar(st, rnd).priority == 0);
+        Settings ros = def;
+        ros.city = "ростов";
+        assert(evaluate_radar(st, ros).kind == "rocket");
+    }
     assert(lower_utf8("ШТОРМ") == "шторм");
 
     // "Отбой" must be in the same RSS item as our place.

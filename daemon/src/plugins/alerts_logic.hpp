@@ -163,9 +163,70 @@ inline Eval eval_flags(const json::Value& o, const std::string& place, const Set
     return e;
 }
 
+// Comparable form of a place name: lower-case (ё = е), punctuation/hyphens/quotes become
+// spaces, spaces collapsed, a leading "г."/"город" dropped. "г. Ростов-на-Дону" -> "ростов на дону".
+inline std::string place_key(const std::string& raw) {
+    std::string low = lower_utf8(raw);
+    std::string spaced;
+    spaced.reserve(low.size());
+    for (size_t i = 0; i < low.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(low[i]);
+        // « and » are C2 AB / C2 BB in UTF-8.
+        if (c == 0xC2 && i + 1 < low.size() &&
+            (static_cast<unsigned char>(low[i + 1]) == 0xAB || static_cast<unsigned char>(low[i + 1]) == 0xBB)) {
+            spaced.push_back(' ');
+            ++i;
+            continue;
+        }
+        if (c == '-' || c == '.' || c == ',' || c == ':' || c == ';' || c == '(' || c == ')' || c == '"' ||
+            c == '\'' || c == '<' || c == '>' || c == '/' || c == '!' || c == '?' || c == '\t' || c == '\n' ||
+            c == '\r') {
+            spaced.push_back(' ');
+        } else {
+            spaced.push_back(static_cast<char>(c));
+        }
+    }
+    std::string out;
+    out.reserve(spaced.size());
+    bool prev_space = true;
+    for (char c : spaced) {
+        if (c == ' ') {
+            if (!prev_space) out.push_back(' ');
+            prev_space = true;
+        } else {
+            out.push_back(c);
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    for (const char* pre : {"город ", "гор ", "г "}) {
+        const std::string p(pre);
+        if (out.size() > p.size() && out.compare(0, p.size(), p) == 0) {
+            out.erase(0, p.size());
+            break;
+        }
+    }
+    return out;
+}
+
+// Same settlement: exact match of the comparable names. Substring matching used to make
+// "Ростов-на-Дону" pick up alarms for "Ростов" (Ярославская обл.) and similar pairs.
+inline bool same_place(const std::string& a, const std::string& b) {
+    const std::string ka = place_key(a);
+    return !ka.empty() && ka == place_key(b);
+}
+
+// `needle` is mentioned in `haystack` starting at a word boundary; the end stays open for
+// Russian declension ("отбой в Воронеже" mentions "Воронеж", "Новошахтинск" does not mention
+// "Шахтинск").
 inline bool place_matches(const std::string& haystack, const std::string& needle) {
-    if (needle.empty()) return false;
-    return lower_utf8(haystack).find(lower_utf8(needle)) != std::string::npos;
+    const std::string n = place_key(needle);
+    if (n.empty()) return false;
+    const std::string h = place_key(haystack);
+    for (size_t pos = h.find(n); pos != std::string::npos; pos = h.find(n, pos + 1)) {
+        if (pos == 0 || h[pos - 1] == ' ') return true;
+    }
+    return false;
 }
 
 inline Eval evaluate_radar(const json::Value& state, const Settings& s) {
@@ -203,7 +264,7 @@ inline Eval evaluate_radar(const json::Value& state, const Settings& s) {
             for (const auto& c : cities->arr_val) {
                 const auto* name = c.get("name");
                 if (!name || !name->is_str()) continue;
-                if (!place_matches(name->as_str(), s.city) && !place_matches(s.city, name->as_str())) continue;
+                if (!same_place(name->as_str(), s.city)) continue;
                 Eval e = eval_flags(c, name->as_str(), s);
                 if (e.priority > best.priority) best = e;
             }
@@ -326,10 +387,9 @@ inline bool should_alert(const std::string& prev_kind, const std::string& new_ki
 inline bool rss_has_otboy(const std::string& xml, const std::string& place) {
     if (xml.empty() || place.empty()) return false;
     const std::string low = lower_utf8(xml);
-    const std::string where = lower_utf8(place);
     auto item_matches = [&](size_t a, size_t b) {
         const std::string item = low.substr(a, b - a);
-        return item.find("отбой") != std::string::npos && item.find(where) != std::string::npos;
+        return item.find("отбой") != std::string::npos && place_matches(item, place);
     };
     size_t pos = 0;
     bool any_item = false;

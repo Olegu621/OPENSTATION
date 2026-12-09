@@ -544,6 +544,8 @@
       ringColor: "#00d4ff", speechStyle: "", characterPrompt: "", greeting: "",
       expressiveness: 50, humor: 50, talkativeness: 50, temperature: 0.8, builtin: false
     };
+    // One editor at a time: a double click used to stack two modals over each other.
+    document.querySelectorAll(".pl-persona-modal").forEach((m) => m.remove());
     const modal = document.createElement("div");
     modal.className = "pl-persona-modal";
     const female = (voices || []).filter((v) => !v.male);
