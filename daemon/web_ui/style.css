@@ -409,6 +409,8 @@ body {
   color: var(--muted);
   line-height: 1.45;
 }
+/* Long URLs / JSON examples in hints and plugin cards wrap instead of widening the page on phones. */
+.hint code, .pl-card code { overflow-wrap: anywhere; word-break: break-word; }
 
 .ring-preview-wrap {
   position: relative;
@@ -1742,6 +1744,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
     border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   }
   .page-title { font-size: 1.28rem; flex: none; }
+  /* Without this the non-wrapping badge row (meant to scroll sideways) widened the whole page to
+     ~700 px on phones: horizontal scrolling everywhere and modals wider than the screen. */
+  .appbar > * { min-width: 0; max-width: 100%; }
   .badges {
     flex-wrap: nowrap;
     overflow-x: auto;
@@ -1802,7 +1807,6 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   body.tab-music .mini-bottom, body.no-track .mini-bottom { display: none !important; }
   body.tab-music .main, body.no-track .main { padding-bottom: calc(92px + env(safe-area-inset-bottom)); }
   .toast { bottom: calc(160px + env(safe-area-inset-bottom)); }
-  .misc-rev-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 /* Wi-Fi / Bluetooth Misc Revision Repair Modal */
@@ -1819,6 +1823,10 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+/* After the base rule: inside the earlier mobile block it lost the cascade and never applied. */
+@media (max-width: 760px) {
+  .misc-rev-grid { grid-template-columns: minmax(0, 1fr); }
 }
 .misc-rev-card {
   text-align: left;

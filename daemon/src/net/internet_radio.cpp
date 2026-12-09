@@ -4,6 +4,7 @@
 #include "net/http_client.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace openstation {
 namespace {
@@ -53,7 +55,7 @@ constexpr PresetDef kBuiltinPresets[] = {
      "russian rock русский рок альтернатива"},
     {"ru_monte_carlo", "Радио Монте-Карло", "Чилл", "https://mc-mcgold.hostingradio.ru/mcgold96.aacp", "AAC+", 96,
      "monte carlo монте карло lounge лаунж"},
-    {"ru_relax_chill", "Relax FM Chillout", "Чилл", "https://pub0201.101.ru/stream/trust/mp3/128/24", "MP3", 128,
+    {"ru_relax_chill", "Relax FM Chillout", "Чилл", "https://pub0101.101.ru/stream/trust/mp3/128/24", "MP3", 128,
      "relax fm chillout релакс фм чиллаут спокойная"},
     {"ru_relax_jazz", "Relax FM Smooth Jazz", "Джаз", "https://pub0201.101.ru/stream/trust/mp3/128/31", "MP3", 128,
      "relax jazz релакс джаз smooth"},
@@ -67,7 +69,7 @@ constexpr PresetDef kBuiltinPresets[] = {
      "dorognoe дорожное радио в дорогу"},
     {"ru_mayak", "Радио Маяк", "Новости", "http://icecast.vgtrk.cdnvideo.ru/mayakfm_mp3_192kbps", "MP3", 192,
      "mayak радио маяк разговорное"},
-    {"ru_vesti_fm", "Вести FM", "Новости", "http://icecast.vgtrk.cdnvideo.ru/vestifm", "MP3", 320,
+    {"ru_vesti_fm", "Вести FM", "Новости", "https://icecast-vgtrk.cdnvideo.ru/vestifm_mp3_192kbps", "MP3", 192,
      "vesti fm вести фм новости"},
     {"ru_humor_fm", "Юмор FM", "Новости", "http://pub0101.101.ru:8000/stream/air/aac/64/102", "AAC", 64,
      "humor юмор фм комедия"},
@@ -375,6 +377,16 @@ bool InternetRadio::load_locked() {
     last_station_id_ = trim_copy(str_field(root, "lastStationId"));
     if (const auto* ls = root.get("lastStation"); ls && ls->is_obj()) {
         RadioStation st = station_from_json(*ls);
+        // A built-in station saved before its stream moved keeps the dead URL on disk: take the
+        // current one from the catalog (favorites are stored by id and need nothing).
+        for (const auto& p : kBuiltinPresets) {
+            if (st.id == p.id) {
+                st.url = p.url;
+                st.codec = p.codec;
+                st.bitrate = p.bitrate;
+                break;
+            }
+        }
         if (!st.name.empty() && is_valid_stream_url(st.url)) {
             last_station_ = std::move(st);
         }
@@ -767,48 +779,78 @@ std::vector<RadioStation> InternetRadio::search_online(const std::string& query,
     const std::string q_clean = trim_copy(query);
     const std::string t_clean = trim_copy(tag);
 
+    // nl1/at1/fi1 no longer resolve. de1/de2 sit on hosting that some ISPs throttle: a TLS
+    // connection freezes after ~20 KB, so one 40-station answer (~50 KB) never completed and the
+    // search came back empty after a 6 s timeout per mirror. Pages of 10 stations (~12 KB) over
+    // separate connections always fit; the mirror that answered is tried first next time.
     static const char* kMirrors[] = {
         "https://de1.api.radio-browser.info",
-        "https://nl1.api.radio-browser.info",
-        "https://at1.api.radio-browser.info",
+        "https://de2.api.radio-browser.info",
+        "https://all.api.radio-browser.info",
     };
+    constexpr int kMirrorCount = static_cast<int>(sizeof(kMirrors) / sizeof(kMirrors[0]));
+    constexpr int kPage = 10;
+    static std::atomic<int> s_good_mirror{0};
 
-    std::string path = "/json/stations/search?limit=" + std::to_string(capped * 2) +
-                       "&order=clickcount&reverse=true&hidebroken=true";
-    if (!q_clean.empty()) {
-        path += "&name=" + url_encode(q_clean);
-    }
-    if (!t_clean.empty()) {
-        path += "&tag=" + url_encode(t_clean);
-    }
-    if (q_clean.empty() && t_clean.empty()) {
-        path = "/json/stations/bycountrycodeexact/RU?limit=" + std::to_string(capped * 2) +
-               "&order=clickcount&reverse=true&hidebroken=true";
-    }
-
-    for (const char* base : kMirrors) {
-        if (shutdown_.load()) break;
+    auto make_path = [&](bool tag_retry, int offset) {
+        const std::string common = "limit=" + std::to_string(kPage) + "&offset=" + std::to_string(offset) +
+                                   "&order=clickcount&reverse=true&hidebroken=true";
+        if (tag_retry) {
+            return "/json/stations/search?" + common + "&tag=" + url_encode(normalize_utf8(q_clean));
+        }
+        if (q_clean.empty() && t_clean.empty()) {
+            return "/json/stations/bycountrycodeexact/RU?" + common;
+        }
+        std::string path = "/json/stations/search?" + common;
+        if (!q_clean.empty()) path += "&name=" + url_encode(q_clean);
+        if (!t_clean.empty()) path += "&tag=" + url_encode(t_clean);
+        return path;
+    };
+    // Returns the number of raw items on the page, or -1 when the request failed.
+    auto fetch_page = [&](const char* base, const std::string& path, std::vector<RadioStation>& out,
+                          std::unordered_set<std::string>& seen) -> int {
         HttpClientRequest req;
         req.method = "GET";
         req.url = std::string(base) + path;
         req.headers["User-Agent"] = "OpenStationMax/1.6";
         req.headers["Accept"] = "application/json";
-        req.timeout_ms = 6000;
-        req.max_body_bytes = 512 * 1024;
+        req.timeout_ms = 5000;
+        req.max_body_bytes = 128 * 1024;
         req.abort_req = &shutdown_;
         const HttpClientResponse resp = http_perform(req);
-        if (resp.ok && resp.status_code == 200 && !resp.body.empty()) {
-            auto parsed = parse_radio_browser_json(resp.body, capped);
-            // If exact name search returned nothing for a multi-word/tag query, retry by tag.
-            if (parsed.empty() && !q_clean.empty() && t_clean.empty()) {
-                req.url = std::string(base) + "/json/stations/search?limit=" + std::to_string(capped * 2) +
-                          "&order=clickcount&reverse=true&hidebroken=true&tag=" + url_encode(normalize_utf8(q_clean));
-                const HttpClientResponse tag_resp = http_perform(req);
-                if (tag_resp.ok && tag_resp.status_code == 200 && !tag_resp.body.empty()) {
-                    parsed = parse_radio_browser_json(tag_resp.body, capped);
-                }
+        if (!resp.ok || resp.status_code != 200 || resp.body.empty()) return -1;
+        Value root;
+        if (!json::Parser::parse(resp.body, root) || !root.is_arr()) return -1;
+        for (auto& st : parse_radio_browser_json(resp.body, kPage)) {
+            if (static_cast<int>(out.size()) >= capped) break;
+            if (seen.insert(st.url).second) out.push_back(std::move(st));
+        }
+        return static_cast<int>(root.arr_val.size());
+    };
+
+    const int first = std::clamp(s_good_mirror.load(), 0, kMirrorCount - 1);
+    for (int k = 0; k < kMirrorCount && !shutdown_.load(); ++k) {
+        const int mi = (first + k) % kMirrorCount;
+        std::vector<RadioStation> out;
+        std::unordered_set<std::string> seen;
+        bool answered = false;
+        // Pass 1 retries a name search that found nothing as a tag search ("джаз" -> tag).
+        for (int pass = 0; pass < 2 && !shutdown_.load(); ++pass) {
+            if (pass == 1 && (!out.empty() || q_clean.empty() || !t_clean.empty())) break;
+            for (int offset = 0; offset < capped * 2 && static_cast<int>(out.size()) < capped; offset += kPage) {
+                if (shutdown_.load()) break;
+                const int items = fetch_page(kMirrors[mi], make_path(pass == 1, offset), out, seen);
+                if (items < 0) break;  // this page failed: keep what the earlier pages gave
+                answered = true;
+                if (items < kPage) break;  // last page
             }
-            return parsed;
+        }
+        if (answered) {
+            s_good_mirror.store(mi);
+            for (size_t i = 0; i < out.size(); ++i) {
+                if (out[i].id.rfind("rb_", 0) == 0 && out[i].id.size() <= 5) out[i].id = "rb_" + std::to_string(i + 1);
+            }
+            return out;
         }
     }
     return {};

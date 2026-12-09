@@ -608,10 +608,10 @@ bool parse_dumpsys_package(const std::string& pkg_name,
     if (!run_shell_capture("dumpsys package " + escape_sh_single(pkg_name), 10, rc, out) || rc != 0) {
         return false;
     }
-    if (out.empty() ||
-        out.find("Unable to find package") != std::string::npos ||
-        out.find("Package [" + pkg_name + "]") == std::string::npos) {
-        return true;
+    if (out.find("Package [" + pkg_name + "]") == std::string::npos) {
+        // Only an explicit "Unable to find package" means absent. Empty or partial output (package
+        // service not up yet, or Android shutting down) is unknown: never "repair" on it.
+        return out.find("Unable to find package") != std::string::npos;
     }
     out_installed = true;
     if (out_has_market) {
@@ -953,10 +953,21 @@ void OtaManager::start(const std::string& current_version,
         }
         if (stop_req_.load()) return;
 
-        if (!op_active_.exchange(true)) {
+        // A still-running ota_apply.sh installs the launcher itself, and a requested reboot/shutdown
+        // (sys.powerctl) leaves PackageManager half-dead: in both cases the APK check would misread
+        // the packages and reinstall them in parallel. Skip it; the next start checks again.
+        const bool apply_running = (access(kOtaApplyScriptPath, F_OK) == 0);
+        int pc_rc = -1;
+        std::string powerctl;
+        run_shell_capture("getprop sys.powerctl", 3, pc_rc, powerctl);
+        const bool shutting_down = powerctl.find_first_not_of(" \t\r\n") != std::string::npos;
+        if (apply_running || shutting_down) {
+            LOGI("OTA", "Skipping boot APK check (%s)", apply_running ? "OTA apply in progress" : "shutdown requested");
+        } else if (!op_active_.exchange(true)) {
             repair_mismatched_apks_on_boot();
             op_active_.store(false);
         }
+        if (shutting_down) return;
 
         // Wait remaining brief delay so Wi-Fi & DNS stabilize cleanly before auto-check
         for (int i = 0; i < 60 && !stop_req_.load(); ++i) {
@@ -1548,7 +1559,7 @@ void OtaManager::repair_mismatched_apks_on_boot() {
     }
 
     bool repair_ime = check_ime && !apk_matches_expected("com.openstation.ime", ime_art.sha256);
-    if (!ime_ok && has_ime_art) {
+    if (check_ime && !ime_ok) {  // confirmed absent, not merely "PackageManager did not answer"
         repair_ime = true;
     }
     if (!repair_launcher && !repair_ime) {

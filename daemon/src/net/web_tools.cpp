@@ -3,7 +3,9 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -508,16 +510,29 @@ json::Value tool_get_weather(const std::string& city,
     }
     int n_days = std::clamp(days, 1, 3);
 
-    // Provider 1: wttr.in JSON (localized in Russian, works for Cyrillic & Latin cities)
-    {
+    // Provider 1: wttr.in JSON (localized in Russian, works for Cyrillic & Latin cities).
+    // On some networks (DPI throttling of foreign hosting) its 26 KB answer stalls after the first
+    // ~16 KB: every request then waited out the whole timeout before met.no. After a failure the
+    // provider is skipped for 30 minutes, so only one request pays for it.
+    static std::atomic<int64_t> s_wttr_skip_until_ms{0};
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    if (now_ms >= s_wttr_skip_until_ms.load()) {
         HttpClientRequest req;
         req.url = "https://wttr.in/" + url_encode(c) + "?format=j1&lang=ru";
-        req.timeout_ms = 6500;
+        req.timeout_ms = 4000;
         req.abort_req = abort_req;
         req.headers["Accept"] = "application/json";
         HttpClientResponse r = http_perform(req);
         json::Value doc;
-        if (r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc)) {
+        const bool wttr_ok = r.ok && r.status_code == 200 && json::Parser::parse(r.body, doc);
+        if (!wttr_ok && !(abort_req && abort_req->load())) {
+            s_wttr_skip_until_ms.store(now_ms + 30LL * 60 * 1000);
+            LOGW("Weather", "wttr.in failed (%s, status %d); using met.no for 30 min",
+                 r.error.empty() ? "bad response" : r.error.c_str(), r.status_code);
+        }
+        if (wttr_ok) {
             const auto* cc_arr = doc.get("current_condition");
             if (cc_arr && cc_arr->is_arr() && !cc_arr->arr_val.empty()) {
                 const auto& cur = cc_arr->arr_val[0];
