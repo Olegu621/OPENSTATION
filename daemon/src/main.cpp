@@ -507,10 +507,13 @@ int main(int argc, char** argv) {
     std::string bt_a2dp_device;
 
     auto apply_bluetooth_mode = [&](bool enable, bool discoverable, int duration_sec = 300, bool full_adapter_off = false) {
+        // Durations come from the model and the web API: 0/negative would end discovery at once
+        // and huge values overflowed `duration_sec * 1000` (int). Android caps it at 3600 s.
+        duration_sec = std::clamp(duration_sec, 30, 3600);
         bluetooth_enabled.store(enable);
         bluetooth_discoverable.store(enable && discoverable);
         if (enable && discoverable) {
-            bt_discoverable_until_ms.store(steady_ms_now() + duration_sec * 1000);
+            bt_discoverable_until_ms.store(steady_ms_now() + static_cast<int64_t>(duration_sec) * 1000);
         } else {
             bt_discoverable_until_ms.store(0);
         }
@@ -4676,7 +4679,7 @@ fi
                         else if (sv == "TOGGLE" || sv == "toggle") zigbee.control_device(ieee, "toggle");
                     }
                     if (auto* br = v.get("brightness"); br && br->is_num()) {
-                        int pct = std::clamp(br->as_int() * 100 / 254, 0, 100);
+                        int pct = std::clamp(br->as_int(), 0, 254) * 100 / 254;  // clamp first: as_int() may be INT_MAX
                         zigbee.control_device(ieee, "brightness", pct);
                     }
                     if (auto* ct = v.get("color_temp"); ct && ct->is_num()) {
