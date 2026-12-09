@@ -115,7 +115,7 @@ cat /sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids
   4. **Ранний фикс в `/vendor/bin/rc_local.sh` (`build_service_images.ps1`, `deploy.ps1`):** отвязывает `jtag` перед `setprop vendor.load_i2c_modules 1`.
 
 ### 4.2. Остающийся техдолг / наблюдения
-- **Ранние платы TI `YNDX-0008` (`rev=1..3`, `TAS5825M` + `PCM1774` + `TLV320ADC3101`):** образ `misc` для них по-прежнему отсутствует в репо (есть только `rev35f` и `rev375f`); `ensure_hardvol_passthrough_active()` пока патчит только `hardvol_sy.xml` (для TI в системе лежит `hardvol_ti.xml`).
+- **Ранние платы TI `YNDX-0008` (`rev=1..3`, `TAS5825M` + `PCM1774` + `TLV320ADC3101`):** образ `misc` для них по-прежнему отсутствует в репо (есть только `rev35f` и `rev376f`); `ensure_hardvol_passthrough_active()` пока патчит только `hardvol_sy.xml` (для TI в системе лежит `hardvol_ti.xml`).
 - **Ветка Realtek `RTL8822ES` (`00053`):** фикс `wifi_power 0 -> 1` при отсутствии `wlan0` реализован, но ещё не проверен на живой плате `00053`.
 - `OpenStationFlasher.exe` в `service_flash/flash_service.py` (`run_flash`) **не стирает раздел `data`** (пользователи после UBT-перепрошивки иногда удивляются, что Wi-Fi/данные сохранились). Полный вайп с запросом `-WipeData` есть только в `scripts/flash_service_port.ps1`.
 - В `openstationd`, при ручном `adb install -r OpenStationLauncher.apk`, OTA-модуль хранит `localSha8` лаунчера отдельно от `/data/app/.../base.apk` (для тестирования OTA надёжнее проверять `/api/status -> firmwareVersion` и `pm path` / `dumpsys package com.openstation.launcher`).

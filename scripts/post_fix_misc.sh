@@ -3,7 +3,7 @@
 # Writes a one-shot universal "uboot-command" (first 2 KiB of misc only) that sets env
 # aml_dt/hw_rev + unlock flags and saveenv; U-Boot keeps the station's own serial/MAC.
 #   - Boards 0008/00052 (Intel 7265): aml_dt=g12a_s905x2_rev35f, hw_rev=4
-#   - Boards 00053 (Realtek 8822 / Unisoc): aml_dt=g12a_s905x2_rev375f, hw_rev=5
+#   - Boards 00053 (Realtek 8822 / Unisoc): aml_dt=g12a_s905x2_rev376f (factory 00053 DTB), hw_rev=5
 
 set -u
 
@@ -23,7 +23,7 @@ for arg in "$@"; do
       r="${arg#--rev=}"
       case "$r" in
         0008|00052|0008_00052|intel|rev35f) EXPLICIT_TARGET="intel_rev35f" ;;
-        00053|realtek|unisoc|rev375f) EXPLICIT_TARGET="00053_rev375f" ;;
+        00053|realtek|unisoc|rev375f|rev376f) EXPLICIT_TARGET="00053_rev375f" ;;
         *)
           echo "ERROR: unknown revision: $r" >&2
           exit 2
@@ -202,7 +202,7 @@ if [ -n "$EXPLICIT_TARGET" ]; then
       ;;
     00053_rev375f|00053|realtek|unisoc)
       TARGET="00053_rev375f"
-      TARGET_DT="g12a_s905x2_rev375f"
+      TARGET_DT="g12a_s905x2_rev376f"
       TARGET_REV="5"
       ;;
     *)
@@ -219,7 +219,7 @@ else
       ;;
     realtek|unisoc)
       TARGET="00053_rev375f"
-      TARGET_DT="g12a_s905x2_rev375f"
+      TARGET_DT="g12a_s905x2_rev376f"
       TARGET_REV="5"
       ;;
   esac

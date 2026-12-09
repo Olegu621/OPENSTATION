@@ -43,7 +43,7 @@ enum class WirelessChip {
 enum class MiscTarget {
     None,
     Intel_Rev35f,      // Boards 0008 / 00052 (Intel 7265) -> misc.img
-    Mod00053_Rev375f,  // Boards 00053 (Realtek / Unisoc) -> misc_00053.img
+    Mod00053,          // Boards 00053 (Realtek / Unisoc) -> misc_00053.img (factory DTB rev376f)
 };
 
 enum class MiscRepairAction {
@@ -69,6 +69,8 @@ struct MiscPaths {
     std::string lock_dir_path = "/data/local/openstation/.misc_autofix.lock";
     std::string wifi_power_bin = "/vendor/bin/wifi_power";
     std::string proc_cmdline_path = "/proc/cmdline";
+    // Stock driver reading the board EEPROMs over I2C; independent of the booted DTB.
+    std::string pcba_ids_path = "/sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids";
     std::string override_dt_id;
     std::function<bool()> wifi_power_hook;
     std::function<std::string(const std::string&)> service_state_hook;
@@ -418,16 +420,65 @@ inline MiscTarget target_for_chip(WirelessChip chip) {
     switch (chip) {
         case WirelessChip::Intel: return MiscTarget::Intel_Rev35f;
         case WirelessChip::Realtek:
-        case WirelessChip::Unisoc: return MiscTarget::Mod00053_Rev375f;
+        case WirelessChip::Unisoc: return MiscTarget::Mod00053;
         case WirelessChip::Unknown: return MiscTarget::None;
     }
     return MiscTarget::None;
 }
 
+/**
+ * Base-board ("bp") model number from the stock pcba_ids driver output, e.g.
+ * `"name": "bp", "struct_version": 2, "model": 53, ...` -> 53. 0 when absent or unreadable.
+ */
+inline int parse_pcba_bp_model(const std::string& text) {
+    size_t pos = 0;
+    while ((pos = text.find("\"name\"", pos)) != std::string::npos) {
+        const size_t colon = text.find(':', pos);
+        const size_t q1 = colon == std::string::npos ? std::string::npos : text.find('"', colon + 1);
+        const size_t q2 = q1 == std::string::npos ? std::string::npos : text.find('"', q1 + 1);
+        if (q2 == std::string::npos) return 0;
+        const std::string name = text.substr(q1 + 1, q2 - q1 - 1);
+        const size_t next = text.find("\"name\"", q2);
+        if (name == "bp") {
+            const std::string block = text.substr(q2, next == std::string::npos ? std::string::npos : next - q2);
+            const size_t m = block.find("\"model\"");
+            if (m == std::string::npos) return 0;
+            const size_t c = block.find(':', m);
+            if (c == std::string::npos) return 0;
+            const int model = std::atoi(block.c_str() + c + 1);
+            return (model > 0 && model < 1000) ? model : 0;
+        }
+        pos = q2;
+    }
+    return 0;
+}
+
+// YNDX-00053 -> 00053 profile, YNDX-00052 -> Intel profile. Early 0008 boards include TI variants
+// that must not get the Intel profile, so 0008 (and anything unknown) is never guessed.
+inline MiscTarget target_for_bp_model(int model) {
+    if (model == 53) return MiscTarget::Mod00053;
+    if (model == 52) return MiscTarget::Intel_Rev35f;
+    return MiscTarget::None;
+}
+
+/**
+ * Board profile the station needs: from the detected Wi-Fi/BT chip, or, when no chip is visible
+ * (a wrong DTB such as the U-Boot `pvt` fallback leaves SDIO unpowered), from the board EEPROM.
+ */
+inline MiscTarget board_target(const MiscPaths& paths, WirelessChip chip) {
+    const MiscTarget by_chip = target_for_chip(chip);
+    if (by_chip != MiscTarget::None || paths.pcba_ids_path.empty()) return by_chip;
+    std::string text;
+    if (!detail::read_small_text(paths.pcba_ids_path, text, 8192)) return MiscTarget::None;
+    return target_for_bp_model(parse_pcba_bp_model(text));
+}
+
 inline const char* target_dt_id(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return "g12a_s905x2_rev35f";
-        case MiscTarget::Mod00053_Rev375f: return "g12a_s905x2_rev375f";
+        // Factory 00053 DTB (seen in a stock 00053 env and in known-good 00053 images). Stations
+        // already running rev375f are left alone: dt_id_matches_target() compares the board class.
+        case MiscTarget::Mod00053: return "g12a_s905x2_rev376f";
         case MiscTarget::None: return "";
     }
     return "";
@@ -436,7 +487,7 @@ inline const char* target_dt_id(MiscTarget target) {
 inline const char* expected_sha256_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return kMiscIntel1MSha256;
-        case MiscTarget::Mod00053_Rev375f: return kMisc000531MSha256;
+        case MiscTarget::Mod00053: return kMisc000531MSha256;
         case MiscTarget::None: return "";
     }
     return "";
@@ -445,7 +496,7 @@ inline const char* expected_sha256_for_target(MiscTarget target) {
 inline std::string revision_id_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return "0008_00052";
-        case MiscTarget::Mod00053_Rev375f: return "00053";
+        case MiscTarget::Mod00053: return "00053";
         case MiscTarget::None: return "";
     }
     return "";
@@ -454,7 +505,7 @@ inline std::string revision_id_for_target(MiscTarget target) {
 inline int hw_rev_for_target(MiscTarget target) {
     switch (target) {
         case MiscTarget::Intel_Rev35f: return 4;
-        case MiscTarget::Mod00053_Rev375f: return 5;
+        case MiscTarget::Mod00053: return 5;
         case MiscTarget::None: return 0;
     }
     return 0;
@@ -488,8 +539,9 @@ inline MiscTarget parse_misc_revision(const std::string& raw) {
         return MiscTarget::Intel_Rev35f;
     }
     if (t == "00053" || t == "realtek" || t == "unisoc" || t == "00053_rev375f" ||
-        t == "rev375f" || t == "g12a_s905x2_rev375f") {
-        return MiscTarget::Mod00053_Rev375f;
+        t == "rev375f" || t == "g12a_s905x2_rev375f" || t == "00053_rev376f" ||
+        t == "rev376f" || t == "g12a_s905x2_rev376f") {
+        return MiscTarget::Mod00053;
     }
     return MiscTarget::None;
 }
@@ -502,7 +554,7 @@ inline bool build_verified_misc_image(MiscTarget target, std::vector<uint8_t>& o
     if (target == MiscTarget::None) return false;
     out_img.assign(kMiscImageSize, 0x00u);
     std::memcpy(out_img.data(), kMiscIntelHeader, kMiscHeaderSize);
-    if (target == MiscTarget::Mod00053_Rev375f) {
+    if (target == MiscTarget::Mod00053) {
         for (size_t i = 0; i < kMisc00053PatchCount; ++i) {
             const auto& p = kMisc00053Patch[i];
             if (p.offset < kMiscHeaderSize) {
@@ -638,7 +690,7 @@ inline bool dt_id_matches_target(MiscTarget target, const std::string& dt_id) {
     if (target == MiscTarget::Intel_Rev35f) {
         return rev == "0008_00052";
     }
-    if (target == MiscTarget::Mod00053_Rev375f) {
+    if (target == MiscTarget::Mod00053) {
         return rev == "00053";
     }
     return true;
@@ -681,12 +733,12 @@ inline MiscRepairReport diagnose_misc_status(const MiscPaths& paths = MiscPaths{
     report.current_revision = revision_for_dt_id(report.current_dt_id);
 
     const WirelessChip initial_chip = detail::scan_buses_once(paths);
-    const bool initial_dt_matches = dt_id_matches_target(target_for_chip(initial_chip), report.current_dt_id);
+    const bool initial_dt_matches = dt_id_matches_target(board_target(paths, initial_chip), report.current_dt_id);
     const bool initial_bt_ok = is_bt_hardware_present(paths, initial_chip, initial_dt_matches);
     const bool probe_bus = allow_power_up && (initial_chip == WirelessChip::Unknown) &&
                            (!report.wifi_ok || !initial_bt_ok);
     report.chip = probe_bus ? detect_wireless_chip(paths, true) : initial_chip;
-    report.target = target_for_chip(report.chip);
+    report.target = board_target(paths, report.chip);
     report.target_dt_id = target_dt_id(report.target);
     report.recommended_revision = revision_id_for_target(report.target);
     report.dt_matches = dt_id_matches_target(report.target, report.current_dt_id);
@@ -924,12 +976,13 @@ inline MiscRepairReport flash_verified_misc_target(
     report.chip = detect_wireless_chip(paths, false);
     report.target = explicit_target;
     report.target_dt_id = target_dt_id(explicit_target);
-    report.recommended_revision = revision_id_for_target(target_for_chip(report.chip));
+    const MiscTarget board = board_target(paths, report.chip);
+    report.recommended_revision = revision_id_for_target(board);
     report.current_dt_id = read_current_dt_id(paths);
     report.current_revision = revision_for_dt_id(report.current_dt_id);
     report.wifi_ok = detail::path_exists_plain(paths.sys_net + "/wlan0");
     report.dt_matches = dt_id_matches_target(explicit_target, report.current_dt_id);
-    const bool chip_dt_matches = dt_id_matches_target(target_for_chip(report.chip), report.current_dt_id);
+    const bool chip_dt_matches = dt_id_matches_target(board, report.current_dt_id);
     report.bt_ok = is_bt_hardware_present(paths, report.chip, chip_dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
@@ -984,11 +1037,17 @@ inline MiscRepairReport convert_legacy_misc_to_universal(const MiscPaths& paths 
     report.legacy_misc_serial = info.serial;
     const std::string rev = revision_for_dt_id(info.dt_id);
     report.target = (rev == "0008_00052") ? MiscTarget::Intel_Rev35f
-                  : (rev == "00053") ? MiscTarget::Mod00053_Rev375f : MiscTarget::None;
-    report.target_dt_id = target_dt_id(report.target);
+                  : (rev == "00053") ? MiscTarget::Mod00053 : MiscTarget::None;
+    // Keep the exact DTB the legacy image booted (e.g. rev375f vs rev376f), only the format changes.
+    if (report.target != MiscTarget::None) {
+        report.target_dt_id = is_safe_dt_token(info.dt_id) ? info.dt_id : target_dt_id(report.target);
+    }
+    const std::string keep_cmd = report.target == MiscTarget::None
+        ? build_universal_misc_command()
+        : build_universal_misc_command(report.target_dt_id, hw_rev_for_target(report.target));
 
     std::vector<uint8_t> target_img = current_buf;
-    if (!write_bcb_command(target_img, universal_command_for_target(report.target)) ||
+    if (!write_bcb_command(target_img, keep_cmd) ||
         !detail::commit_misc_image_with_backup_and_verify(
             fd, paths, current_buf, target_img,
             "Failed writing universal misc",
@@ -1031,7 +1090,7 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     }
 
     report.chip = detect_wireless_chip(paths, true);
-    report.target = target_for_chip(report.chip);
+    report.target = board_target(paths, report.chip);
     report.target_dt_id = target_dt_id(report.target);
     report.recommended_revision = revision_id_for_target(report.target);
     report.current_dt_id = read_current_dt_id(paths);
@@ -1041,9 +1100,9 @@ inline MiscRepairReport auto_repair_misc_if_needed(
     report.bt_ok = is_bt_hardware_present(paths, report.chip, report.dt_matches);
     report.needs_repair = (!report.wifi_ok || !report.bt_ok || !report.dt_matches);
 
-    if (report.chip == WirelessChip::Unknown || report.target == MiscTarget::None) {
+    if (report.target == MiscTarget::None) {
         report.action = MiscRepairAction::NoOp;
-        report.detail = "No supported Wi-Fi/BT hardware detected; misc untouched";
+        report.detail = "Board not identified (no Wi-Fi/BT chip, no EEPROM model); misc untouched";
         return report;
     }
 
