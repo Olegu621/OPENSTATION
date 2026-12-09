@@ -269,7 +269,7 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.59.zip" }
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.73.zip" }
         $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
     }
     if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
@@ -404,7 +404,7 @@ if ($RomDir) {
 
     $foundZip = $zipCandidates | Select-Object -First 1
     if (-not $foundZip) {
-        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.59.zip" }
+        $expName = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.73.zip" }
         $expSha = if ($RepoManifest -and $RepoManifest.archive) { [string]$RepoManifest.archive.sha256 } else { $null }
         $foundZip = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha
     }
