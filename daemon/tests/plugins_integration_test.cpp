@@ -84,6 +84,11 @@ int main() {
         last_indicator = kind;
         return true;
     };
+    std::string last_face_style = "unset";
+    cb.led_face_style = [&](const std::string& style) {
+        last_face_style = style;
+        return true;
+    };
     cb.location = []() { return json::Value::make_obj(); };
 
     PluginManager pm;
@@ -121,8 +126,29 @@ int main() {
     assert(profile_applied == 1);
     assert(last_profile_id == "alice_live");
     assert(last_led_scene == "face_classic");
+    assert(last_face_style == "classic");  // the persona face stays on in dialogs
     auto rt = pm.get_plugin_json("live-personas")["runtime"];
-    assert(rt["personas"].arr_val.size() == 6);
+    assert(rt["personas"].arr_val.size() == 7);
+
+    // The Symbiote persona brings its face; a face chosen by tool lasts until the next switch.
+    {
+        json::Value a = json::Value::make_obj();
+        a["persona"] = json::Value::make_str("symbiote");
+        a["greet"] = json::Value::make_bool(false);
+        assert(pm.run_action("live-personas", "select", a)["ok"].as_bool(false));
+        assert(last_face_style == "symbiote");
+        assert(last_led_scene == "face_symbiote");
+        json::Value fa = json::Value::make_obj();
+        fa["style"] = json::Value::make_str("cat");
+        assert(pm.execute_tool("set_face_style", fa, nullptr)["ok"].as_bool(false));
+        assert(last_face_style == "cat");
+        fa["style"] = json::Value::make_str("unknown_face");
+        assert(!pm.execute_tool("set_face_style", fa, nullptr)["ok"].as_bool(true));
+        assert(last_face_style == "cat");
+        a["persona"] = json::Value::make_str("alice_live");
+        assert(pm.run_action("live-personas", "select", a)["ok"].as_bool(false));
+        assert(last_face_style == "classic");
+    }
     assert(rt["voices"].arr_val.size() == 30);
 
     json::Value args = json::Value::make_obj();
@@ -275,6 +301,7 @@ int main() {
     // Disabled personas release the runtime profile.
     assert(pm.set_enabled("live-personas", false, err));
     assert(profile_cleared == 1);
+    assert(last_face_style.empty());  // stock face back when personas are off
     assert(last_indicator.empty());
 
     std::printf("ALL_PLUGINS_INTEGRATION_TESTS_PASSED\n");

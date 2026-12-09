@@ -34,7 +34,10 @@ int main() {
 
     // Six built-in personas.
     const auto& builtins = personas::builtin_personas();
-    assert(builtins.size() == 6);
+    assert(builtins.size() == 7);
+    assert(personas::face_scene("symbiote") == "face_symbiote");
+    assert(personas::face_scene("cat") == "face_cat");
+    assert(personas::face_scene("nope") == "face_classic");
     const char* ids[] = {"alice_live", "jarvis", "cyber_demon", "bro_max", "liza_soul", "standup"};
     for (const char* id : ids) {
         bool found = false;
@@ -53,6 +56,7 @@ int main() {
     assert(alias("алиса") == "alice_live");
     assert(alias("Джарвиса") == "jarvis");
     assert(alias("СТЕНДАП") == "standup");
+    assert(alias("Симбиота") == "symbiote");
 
     // Persona text is cut on character boundaries (Gemini rejects invalid UTF-8 with 1007).
     {

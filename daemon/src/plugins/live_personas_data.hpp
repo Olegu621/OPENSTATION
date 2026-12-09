@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "hw/face_styles.hpp"
 #include "utils/json_min.hpp"
 #include "utils/text.hpp"
 
@@ -179,6 +180,12 @@ inline const std::vector<Persona>& builtin_personas() {
                             "Острый на язык, шутник, импровизатор.",
                             "Ты — стендап-комик. Отвечай с юмором, импровизируй, но не забывай помогать по делу.",
                             "Так, у нас тут живой зритель! Погнали.", 85, 95, 75, 1.1, true});
+        v.push_back(Persona{"symbiote", "Симбиот", "\xF0\x9F\x96\xA4", "Тёмный голос изнутри", "Fenrir", "symbiote",
+                            "#e5e7eb", "Низкий, рычащий, с чёрным юмором.",
+                            "Ты — Симбиот: древнее тёмное существо, поселившееся в станции. Говоришь низко и чуть "
+                            "угрожающе, но с чёрным юмором и заботой о хозяине. Обожаешь сладкое. Всегда помогаешь "
+                            "по делу и коротко.",
+                            "Мы проснулись... Чем займёмся?", 80, 70, 55, 1.0, true});
         return v;
     }();
     return kBuiltins;
@@ -208,6 +215,7 @@ inline const Persona* find_persona(const std::vector<Persona>& list, const std::
         {"кибер демон", "cyber_demon"}, {"кибердемон", "cyber_demon"}, {"макс", "bro_max"},
         {"макса", "bro_max"}, {"лиза", "liza_soul"}, {"лизу", "liza_soul"}, {"комик", "standup"},
         {"комика", "standup"}, {"стендап", "standup"},
+        {"симбиот", "symbiote"}, {"симбиота", "symbiote"},
     };
     for (const auto& a : kAliases) {
         if (q == a.word) {
@@ -291,7 +299,7 @@ inline bool persona_from_json(const json::Value& o, Persona& out, std::string& e
                                          : std::string("Leda"));
     if (const auto* v = o.get("faceStyle"); v && v->is_str()) {
         const std::string f = v->as_str();
-        if (f == "classic" || f == "humanoid" || f == "cyber_demon") out.face_style = f;
+        if (is_known_face_style(f)) out.face_style = f;
     }
     if (const auto* v = o.get("ringColor"); v && v->is_str()) out.ring_color = utf8_prefix(v->as_str(), 16);
     if (const auto* v = o.get("speechStyle"); v && v->is_str()) out.speech_style = utf8_prefix(v->as_str(), 160);
@@ -322,9 +330,7 @@ inline json::Value voices_json() {
 }
 
 inline std::string face_scene(const std::string& style) {
-    if (style == "humanoid") return "face_humanoid";
-    if (style == "cyber_demon") return "face_cyber_demon";
-    return "face_classic";
+    return "face_" + (is_known_face_style(style) ? style : std::string("classic"));
 }
 
 inline std::string profile_prompt(const Persona& p, const std::string& memory) {

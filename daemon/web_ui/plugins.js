@@ -529,7 +529,11 @@
   const FACES = [
     { id: "classic", label: "Классическое" },
     { id: "humanoid", label: "Гуманоид" },
-    { id: "cyber_demon", label: "Кибер-демон" }
+    { id: "cyber_demon", label: "Кибер-демон" },
+    { id: "symbiote", label: "Симбиот" },
+    { id: "cat", label: "Кот" },
+    { id: "robot", label: "Робот" },
+    { id: "kawaii", label: "Кавай" }
   ];
 
   function personaColor(p) {

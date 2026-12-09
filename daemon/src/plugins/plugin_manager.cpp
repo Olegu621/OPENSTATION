@@ -1,5 +1,6 @@
 #include "plugins/plugin_manager.hpp"
 #include "utils/logger.hpp"
+#include "hw/face_styles.hpp"
 #include "utils/text.hpp"
 
 #include <algorithm>
@@ -1857,9 +1858,8 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
     };
 
     h.led_animation = [this, plugin_id](const std::string& kind, int duration_ms) -> bool {        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
-        static const char* const kKinds[] = {"bpla", "rocket", "wind",          "sea_storm",     "clear",
-                                             "face_classic", "face_humanoid", "face_cyber_demon"};
-        bool ok = false;
+        static const char* const kKinds[] = {"bpla", "rocket", "wind", "sea_storm", "clear"};
+        bool ok = kind.rfind("face_", 0) == 0 && is_known_face_style(kind.substr(5));
         for (const auto* k : kKinds) {
             if (kind == k) ok = true;
         }
@@ -1870,6 +1870,16 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
             fn = cb_.led_animation;
         }
         return fn ? fn(kind, std::clamp(duration_ms, 500, 30000)) : false;
+    };
+    h.face_style = [this, plugin_id](const std::string& style) -> bool {
+        if (!has_permission(plugin_id, plugin_perm::kLedAnimation)) return false;
+        if (!style.empty() && !is_known_face_style(style)) return false;
+        std::function<bool(const std::string&)> fn;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn = cb_.led_face_style;
+        }
+        return fn ? fn(style) : false;
     };
     h.led_indicator = [this, plugin_id](const std::string& kind) -> bool {
         if (!has_permission(plugin_id, plugin_perm::kLedIndicator)) return false;

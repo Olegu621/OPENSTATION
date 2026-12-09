@@ -115,7 +115,7 @@ json::Value LivePersonasPlugin::manifest_json() const {
         t["name"] = Value::make_str("switch_persona");
         t["description"] = Value::make_str("Переключить живого персонажа по ID, имени или русскому алиасу.");
         Value params = Value::make_obj();
-        params["persona"] = prop("STRING", "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик");
+        params["persona"] = prop("STRING", "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик, симбиот");
         params["apply_visuals"] = prop("BOOLEAN", "Показать LED-лицо персонажа (по умолчанию true)");
         t["parameters"] = std::move(params);
         Value req = Value::make_arr();
@@ -139,9 +139,10 @@ json::Value LivePersonasPlugin::manifest_json() const {
     {
         Value t = Value::make_obj();
         t["name"] = Value::make_str("set_face_style");
-        t["description"] = Value::make_str("Сменить LED-лицо персонажа: classic, humanoid или cyber_demon.");
+        t["description"] = Value::make_str(
+            "Сменить лицо персонажа на экране: classic, humanoid, cyber_demon, symbiote, cat, robot или kawaii.");
         Value params = Value::make_obj();
-        params["style"] = prop("STRING", "classic | humanoid | cyber_demon");
+        params["style"] = prop("STRING", "classic | humanoid | cyber_demon | symbiote | cat | robot | kawaii");
         t["parameters"] = std::move(params);
         Value r = Value::make_obj();
         r["type"] = Value::make_str("native");
@@ -169,6 +170,7 @@ json::Value LivePersonasPlugin::manifest_json() const {
     vcs.push(vc({"смени персонажа на макса", "позови макса"}, "bro_max", true));
     vcs.push(vc({"смени персонажа на лизу", "позови лизу"}, "liza_soul", true));
     vcs.push(vc({"включи комика", "смени персонажа на комика", "позови комика"}, "standup", true));
+    vcs.push(vc({"включи симбиота", "смени персонажа на симбиота", "позови симбиота"}, "symbiote", true));
     {
         Value o = Value::make_obj();
         Value ph = Value::make_arr();
@@ -271,13 +273,15 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
         id = p->id;
         name = p->name;
         voice = p->voice_name;
-        face = p->face_style;
+        face = face_override_.empty() ? p->face_style : face_override_;
         greeting = p->greeting;
         build_profile_locked(*p, ap);
         settings["activePersona"] = Value::make_str(id);
     }
     // Host calls must never run under the plugin mutex (they take manager locks).
     if (host_.apply_assistant_profile) host_.apply_assistant_profile(ap);
+    // The persona's face stays on the screen in every dialog, not only for the greeting shot.
+    if (host_.face_style) host_.face_style(face);
     if (visuals && host_.led_animation) host_.led_animation(personas::face_scene(face), 8000);
     if (do_greet && host_.greet) host_.greet(greeting);
     Value out = Value::make_obj();
@@ -302,6 +306,7 @@ json::Value LivePersonasPlugin::select_persona(const std::string& query, bool ap
             return out;
         }
         active_id_ = p->id;
+        face_override_.clear();
     }
     return apply_active(settings, do_greet, apply_visuals);
 }
@@ -346,6 +351,7 @@ bool LivePersonasPlugin::on_set_enabled(bool enabled, std::string& out_error) {
     }
     if (!enabled) {
         if (host_.clear_assistant_profile) host_.clear_assistant_profile();
+        if (host_.face_style) host_.face_style("");
         if (host_.led_indicator) host_.led_indicator("");
         LOGI("LivePersonas", "Disabled: assistant profile cleared, LED face released");
         return true;
@@ -524,10 +530,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
     }
     if (action_id == "set_face") {
         const std::string style = args.get("style") ? args.get("style")->as_str() : "classic";
-        const bool ok = host_.led_animation && host_.led_animation(personas::face_scene(style), 8000);
-        out["ok"] = Value::make_bool(ok);
-        out["faceStyle"] = Value::make_str(style);
-        return out;
+        return set_face(style);
     }
     if (action_id == "memory_clear") {
         std::lock_guard<std::mutex> lk(mu_);
@@ -588,13 +591,30 @@ json::Value LivePersonasPlugin::on_tool(const std::string& tool_name, const json
     }
     if (tool_name == "set_face_style") {
         const std::string style = args.get("style") ? args.get("style")->as_str() : "classic";
-        const bool ok = host_.led_animation && host_.led_animation(personas::face_scene(style), 8000);
-        out["ok"] = Value::make_bool(ok);
-        out["faceStyle"] = Value::make_str(style);
-        return out;
+        return set_face(style);
     }
     out["ok"] = Value::make_bool(false);
     out["error"] = Value::make_str("unknown tool: " + tool_name);
+    return out;
+}
+
+json::Value LivePersonasPlugin::set_face(const std::string& style) {
+    Value out = Value::make_obj();
+    if (!is_known_face_style(style)) {
+        out["ok"] = Value::make_bool(false);
+        out["error"] = Value::make_str("unknown face style: " + style);
+        return out;
+    }
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        face_override_ = style;  // until the next persona switch
+        enabled = enabled_;
+    }
+    if (enabled && host_.face_style) host_.face_style(style);
+    const bool ok = host_.led_animation && host_.led_animation(personas::face_scene(style), 6000);
+    out["ok"] = Value::make_bool(ok);
+    out["faceStyle"] = Value::make_str(style);
     return out;
 }
 

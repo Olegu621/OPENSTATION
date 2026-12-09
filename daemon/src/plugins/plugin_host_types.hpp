@@ -40,6 +40,8 @@ struct PluginHost {
     std::function<bool()> play_chime;
     std::function<bool(const std::string& kind, int duration_ms)> led_animation;
     std::function<bool(const std::string& kind)> led_indicator;
+    // Persistent face on the screen (dialogs and the "face" mode); "" restores the stock face.
+    std::function<bool(const std::string& style)> face_style;
 
     // --- Storage ---
     std::function<bool(const std::string& key, json::Value& out)> kv_get;

@@ -33,6 +33,7 @@ struct PluginCallbacks {
     std::function<bool()> play_alert_chime;
     std::function<bool(const std::string& kind, int duration_ms)> led_animation;
     std::function<bool(const std::string& kind)> led_indicator;
+    std::function<bool(const std::string& style)> led_face_style;
     std::function<json::Value()> location;
     std::function<void(const std::string& event, const json::Value& payload)> broadcast_event;
 };

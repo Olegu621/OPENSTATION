@@ -41,6 +41,7 @@ private:
     const personas::Persona* find_locked(const std::string& query) const;
     void build_profile_locked(const personas::Persona& p, AssistantProfile& out) const;
     json::Value apply_active(std::map<std::string, json::Value>& settings, bool greet, bool visuals);
+    json::Value set_face(const std::string& style);
     json::Value select_persona(const std::string& query,
                                bool apply_visuals,
                                bool do_greet,
@@ -59,7 +60,8 @@ private:
     std::string active_id_ = "alice_live";
     std::vector<personas::Persona> custom_;
     std::deque<std::pair<int64_t, std::string>> memory_; // ts_ms, "user: ..." / "model: ..."
-    bool memory_dirty_ = false;          // memory changed since the profile was last applied
+    bool memory_dirty_ = false;
+    std::string face_override_;              // face chosen by voice/tool for the active persona          // memory changed since the profile was last applied
     int64_t last_memory_push_ms_ = 0;   // steady clock
 };
 

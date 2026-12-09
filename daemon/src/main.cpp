@@ -4345,6 +4345,7 @@ int main(int argc, char** argv) {
         return leds.led_animation(kind, duration_ms);
     };
     pcb.led_indicator = [&](const std::string& kind) -> bool { return leds.led_indicator(kind); };
+    pcb.led_face_style = [&](const std::string& style) -> bool { return leds.set_face_style(style); };
     pcb.location = [&]() -> json::Value {
         DaemonConfig c;
         {

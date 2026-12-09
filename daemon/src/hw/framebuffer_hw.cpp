@@ -1,6 +1,7 @@
 #include "hw/framebuffer_pixel.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/led_ring_policy.hpp"
+#include "hw/face_styles.hpp"
 #include "hw/screen_animation_policy.hpp"
 #include "utils/logger.hpp"
 
@@ -598,8 +599,8 @@ void FramebufferHw::trigger_calibration(int cal_mode, int duration_ms) {
 
 namespace {
 bool is_known_led_scene(const std::string& kind) {
-    return kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear" ||
-           kind == "face_classic" || kind == "face_humanoid" || kind == "face_cyber_demon";
+    if (kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear") return true;
+    return kind.rfind("face_", 0) == 0 && is_known_face_style(kind.substr(5));
 }
 bool is_known_led_indicator(const std::string& kind) {
     return kind.empty() || kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm";
@@ -629,6 +630,19 @@ bool FramebufferHw::led_indicator(const std::string& kind) {
     }
     cv_.notify_all();
     LOGI("Framebuffer", "LED indicator '%s'", kind.empty() ? "<cleared>" : kind.c_str());
+    return true;
+}
+
+bool FramebufferHw::set_face_style(const std::string& style) {
+    if (!style.empty() && !is_known_face_style(style)) return false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (face_style_ == style) return true;
+        face_style_ = style;
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    LOGI("Framebuffer", "Face style '%s'", style.empty() ? "classic" : style.c_str());
     return true;
 }
 
@@ -882,6 +896,20 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     float spd = 0.25f + (std::clamp(cfg.speed, 1, 100) / 100.0f) * 2.5f;
 
+    // What the ring is showing right now (same priority as the branches below); a change
+    // crossfades from the previous ring image instead of jumping.
+    std::string ring_key;
+    if (led_ind_active) ring_key = "ind:" + led_ind_kind;
+    else if (startup_active) ring_key = "startup";
+    else if (cal_active) ring_key = "cal";
+    else if (osd_active) ring_key = "osd";
+    else if (bt_active) ring_key = "bt:" + bt_state;
+    else if (flash_active) ring_key = "flash";
+    else if (vstate != VoiceVisualState::Idle) ring_key = "voice:" + std::to_string(static_cast<int>(vstate));
+    else if (asleep) ring_key = "sleep";
+    else if (muted && cfg.mode != "off") ring_key = "muted";
+    else ring_key = "mode:" + cfg.mode;
+
     if (led_ind_active) {
         // Host API v3: persistent alert indicator, highest priority ring scene.
         const float breath = 0.62f + 0.38f * std::sin(static_cast<float>(t_sec * 4.5));
@@ -1044,6 +1072,28 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         }
     }
 
+    if (ring_key != ring_last_key_) {
+        if (!ring_last_key_.empty()) {
+            ring_prev_ = ring_last_out_;
+            ring_trans_start_ = now;
+            // Quick into touch flashes and the volume ring, softer everywhere else.
+            if (ring_key == "flash" || ring_key == "osd") ring_trans_dur_ = 0.10;
+            else if (ring_last_key_ == "flash") ring_trans_dur_ = 0.30;
+            else if (ring_key.rfind("voice:", 0) == 0 && ring_last_key_.rfind("voice:", 0) == 0) ring_trans_dur_ = 0.25;
+            else if (ring_key.rfind("ind:", 0) == 0 || ring_last_key_.rfind("ind:", 0) == 0) ring_trans_dur_ = 0.6;
+            else ring_trans_dur_ = 0.4;
+        }
+        ring_last_key_ = ring_key;
+    }
+    if (!cal_active && ring_trans_dur_ > 0.0) {
+        const double age = std::chrono::duration<double>(now - ring_trans_start_).count();
+        if (age < ring_trans_dur_) {
+            const float u = smoothstep01(static_cast<float>(age / ring_trans_dur_));
+            for (int i = 0; i < 24; ++i) logical[i] = lerp_rgb(ring_prev_[i], logical[i], u);
+        }
+    }
+    ring_last_out_ = logical;
+
     // Apply brightness scale in pixel domain too so direct RGB ring shows exact intensity
     float br_k = static_cast<float>(hw_bl) / 255.0f;
     // Note: backlight sysfs scales overall current, keep RGB vivid above low thresholds
@@ -1170,8 +1220,10 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     double weather_elapsed = 0.0;
     std::string led_alert_kind;
     bool led_alert_active = false;
+    std::string face_style_name;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        face_style_name = face_style_;
         vstate = voice_state_;
         spec = spectrum_;
         osd_active = now < osd_until_;
@@ -1218,7 +1270,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         if (!led_indicator_kind_.empty()) {
             led_alert_active = true;
             led_alert_kind = led_indicator_kind_;
-        } else if (!led_scene_kind_.empty() && now < led_scene_until_) {
+        } else if (!led_scene_kind_.empty() && now < led_scene_until_ &&
+                   !(led_scene_kind_.rfind("face_", 0) == 0 && voice_state_ != VoiceVisualState::Idle)) {
             led_alert_active = true;
             led_alert_kind = led_scene_kind_;
         }
@@ -1303,7 +1356,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         clock_flip_from_.clear();
     }
     auto is_face_scene = [&](const std::string& k) {
-        return k.rfind("voice:", 0) == 0 || (k == "face" && cfg.mode == "face");
+        return k.rfind("voice:", 0) == 0 || (k == "face" && cfg.mode == "face") || k.rfind("ledalert:face_", 0) == 0;
     };
     if (scene_key != last_scene_key_) {
         if (!last_scene_key_.empty() && is_face_scene(scene_key) && is_face_scene(last_scene_key_)) {
@@ -1329,6 +1382,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
         }
         last_scene_key_ = scene_key;
+        scene_started_at_ = now;
     }
 
     smooth_spectrum_step(spec, smoothed_spec_, static_cast<float>(dt_sec));
@@ -1980,7 +2034,20 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
     };
 
-    auto render_face_scene = [&](int face_mode_id) {
+    auto render_face_scene = [&](int face_mode_id, const std::string& style_override = std::string()) {
+        const FaceStyle style = face_style_from_name(style_override.empty() ? face_style_name : style_override);
+        if (last_face_style_drawn_ != static_cast<int>(style)) {
+            if (last_face_style_drawn_ >= 0) {
+                // A new face fades in over the old one and opens its eyes.
+                scr_prev_frame_ = scr_curr_frame_;
+                scene_trans_start_ = now;
+                scene_trans_dur_sec_ = 0.55;
+                face_rig_.blinking = true;
+                face_rig_.blink_duration = 0.5;
+                face_rig_.blink_age = 0.2;
+            }
+            last_face_style_drawn_ = static_cast<int>(style);
+        }
         const auto& s_bands = smoothed_spec_;
         float spk_energy = 0.0f;
         for (size_t i = 0; i < 16; ++i) spk_energy += s_bands[i];
@@ -1991,7 +2058,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             spk_energy, static_cast<float>(cur_lux));
 
         std::vector<MatrixRgb> rendered(static_cast<size_t>(W * H));
-        render_face_matrix(f, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data());
+        render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data());
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 const MatrixRgb& p = rendered[static_cast<size_t>(y * W + x)];
@@ -2005,128 +2072,205 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     Rgb col = parse_hex_color(cfg.color, Rgb{255, 255, 255});
     int top_y = H > 7 ? static_cast<int>((H - 7) / 2) : 0;
 
-    // Host API v3: alert overlay (drawn into the same frame buffer, OTA still wins).
+    // Host API v3 alert scenes (БПЛА, ракета, ветер, шторм, отбой): anti-aliased shapes with
+    // sub-pixel motion over the top 9 rows, a crisp or smoothly scrolling label underneath.
+    // Persona faces are not drawn here: they go through the face rig (render_face_scene).
     auto draw_alert_scene = [&](const std::string& kind) {
         const int iw = static_cast<int>(W);
         const int ih = static_cast<int>(H);
-        auto label = [&](const std::string& txt, Rgb c, int y) {
-            int tw = measure_text_pixel_width(txt);
-            int x0 = (tw <= iw) ? (iw - tw) / 2
-                                : static_cast<int>(iw - std::fmod(t_sec * 20.0, static_cast<double>(tw + iw)));
-            draw_text_col(txt, x0, y, c);
+        // Scene-relative time: every alert starts its story from the beginning.
+        const double age = std::max(0.0, std::chrono::duration<double>(now - scene_started_at_).count());
+        const float tf = static_cast<float>(age);
+        using face_detail::Canvas;
+        using face_detail::Col;
+        Canvas cv;
+        cv.w = std::min(iw, 64);
+        cv.h = std::min(ih, 16);
+        auto flush = [&]() {
+            for (int y = 0; y < cv.h; ++y) {
+                for (int x = 0; x < cv.w; ++x) {
+                    const int i = y * cv.w + x;
+                    if (cv.r[i] > 0.4f || cv.g[i] > 0.4f || cv.b[i] > 0.4f) padd(x, y, cv.r[i], cv.g[i], cv.b[i]);
+                }
+            }
         };
-        if (kind == "bpla" || kind == "rocket") {
-            float pulse = 0.35f + 0.65f * std::fabs(std::sin(static_cast<float>(t_sec * 4.0)));
-            Rgb bg = scale_rgb(Rgb{120, 10, 10}, pulse * 0.5f);
-            for (int x = 0; x < iw; ++x) {
-                pset(x, 0, bg);
-                pset(x, ih - 1, bg);
+        auto label = [&](const std::string& txt, Rgb c) {
+            const int tw = measure_text_pixel_width(txt);
+            const int y = std::max(0, ih - 7);
+            if (tw <= iw) {
+                const float pulse = 0.82f + 0.18f * std::sin(tf * 3.0f);
+                draw_text_subpixel(txt, (iw - tw) / 2.0, y, scale_rgb(c, pulse), false);
+            } else {
+                // Seamless ticker: two copies a short gap apart, entering from the right at once.
+                const double gap = 9.0;
+                const double span = static_cast<double>(tw) + gap;
+                const double x = iw * 0.5 - std::fmod(age * 13.0, span);
+                draw_text_subpixel(txt, x, y, c, true);
+                draw_text_subpixel(txt, x + span, y, c, true);
             }
-        }
+        };
+        // Breathing red glow along the edges for air-raid alarms.
+        auto danger_glow = [&](float strength) {
+            const float breath = 0.5f + 0.5f * std::sin(tf * 3.2f);
+            const float cx = (cv.w - 1) * 0.5f, cy = (cv.h - 1) * 0.5f;
+            for (int y = 0; y < cv.h; ++y) {
+                for (int x = 0; x < cv.w; ++x) {
+                    const float r = std::hypot((x - cx) / (cx + 0.5f), (y - cy) / (cy + 0.5f));
+                    const float k = smoothstep01((r - 0.9f) / 0.45f);
+                    cv.add(x, y, Col{200, 10, 22}, k * k * (0.10f + 0.20f * breath) * strength);
+                }
+            }
+        };
+
         if (kind == "bpla") {
-            const int cx = iw / 2;
-            const int cy = ih / 2 - 2;
-            Rgb body{255, 150, 24};
-            for (int x = -2; x <= 2; ++x) {
-                pset(cx + x, cy, body);
-                pset(cx + x, cy + 1, scale_rgb(body, 0.7f));
-            }
-            pset(cx, cy - 1, Rgb{255, 255, 255});
-            pset(cx, cy + 2, Rgb{255, 40, 80});
-            const int spin = static_cast<int>(t_sec * 20.0) % 4;
+            danger_glow(1.0f);
+            // Quadcopter drifting over the top band, tilting into its motion, rotors shimmering.
+            const float x = 12.0f + std::sin(tf * 0.75f) * 4.5f;
+            const float vx = std::cos(tf * 0.75f) * 0.75f * 4.5f;
+            const float y = 3.4f + std::sin(tf * 2.3f) * 0.55f;
+            const float tilt = std::clamp(vx * 0.045f, -0.25f, 0.25f);
+            const float ca = std::cos(tilt), sa = std::sin(tilt);
+            auto rot = [&](float dx, float dy, float& ox, float& oy) {
+                ox = x + dx * ca - dy * sa;
+                oy = y + dx * sa + dy * ca;
+            };
+            const Col arm{120, 130, 150};
+            const Col body{255, 140, 26};
             for (int side = -1; side <= 1; side += 2) {
-                const int rx = cx + side * 4;
-                pset(rx, cy, Rgb{140, 190, 255});
-                if (spin & 1) pset(rx + side, cy - 1, Rgb{90, 140, 220});
-                if (spin & 2) pset(rx - side, cy + 1, Rgb{90, 140, 220});
+                float ax, ay, rx, ry;
+                rot(side * 1.6f, 0.0f, ax, ay);
+                rot(side * 5.0f, -1.1f, rx, ry);
+                cv.line(ax, ay, rx, ry, 0.7f, arm, 0.9f);
+                // Rotor: a flat blurred disc whose brightness flickers like spinning blades.
+                const float spin = 0.55f + 0.45f * std::fabs(std::sin(tf * 31.0f + side));
+                const float rcx = rx, rcy = ry - 0.35f;
+                cv.fill(rcx - 2.4f, rcy - 1.0f, rcx + 2.4f, rcy + 1.0f, Col{150, 195, 255}, [&](float px, float py) {
+                    return face_detail::sd_ellipse(px - rcx, py - rcy, 2.4f, 0.36f);
+                }, 0.55f * spin);
             }
-            label("БПЛА", Rgb{255, 110, 70}, ih - 8);
+            float bx, by;
+            rot(0.0f, 0.2f, bx, by);
+            cv.fill(bx - 2.0f, by - 1.5f, bx + 2.0f, by + 1.5f, body, [&](float px, float py) {
+                return face_detail::sd_round_box(px - bx, py - by, 2.0f, 1.05f, 0.7f);
+            });
+            // Navigation lights: red on the left, green on the right, soft strobe.
+            const float strobe = std::pow(0.5f + 0.5f * std::sin(tf * 6.5f), 3.0f);
+            float lx, ly, gx, gy;
+            rot(-1.6f, 0.9f, lx, ly);
+            rot(1.6f, 0.9f, gx, gy);
+            cv.disc(lx, ly, 0.45f, Col{255, 30, 40}, 0.35f + 0.65f * strobe);
+            cv.disc(gx, gy, 0.45f, Col{40, 255, 90}, 0.35f + 0.65f * (1.0f - strobe));
+            flush();
+            label("БПЛА", Rgb{255, 120, 70});
         } else if (kind == "rocket") {
-            const int cx = iw / 2;
-            const int ry = ih - 9 - (static_cast<int>(t_sec * 7.0) % 4);
-            for (int y = 0; y < 4; ++y) {
-                const int w = (y < 2) ? 1 : 0;
-                for (int x = -w; x <= w; ++x) pset(cx + x, ry - y, Rgb{255, 245, 230});
+            danger_glow(1.0f);
+            // A missile crossing diagonally with a flame and a fading smoke trail.
+            const double period = 2.4;
+            const float u = static_cast<float>(std::fmod(age + 0.6, period) / period);
+            const float sx = -4.0f, sy = 8.5f, ex = 29.0f, ey = -2.5f;
+            const float dx = ex - sx, dy = ey - sy;
+            const float len = std::hypot(dx, dy);
+            const float nx = dx / len, ny = dy / len;
+            const float hx = sx + dx * u, hy = sy + dy * u;
+            for (int i = 1; i <= 14; ++i) {
+                const float back = i * 0.85f;
+                const float px = hx - nx * (2.6f + back), py = hy - ny * (2.6f + back);
+                const float fade = 1.0f - i / 15.0f;
+                const float wob = std::sin(tf * 5.0f + i * 0.9f) * 0.25f * i / 14.0f;
+                cv.disc(px - ny * wob, py + nx * wob, 0.45f + i * 0.055f, Col{120, 120, 130}, 0.55f * fade * fade);
             }
-            pset(cx - 1, ry + 1, Rgb{255, 80, 40});
-            pset(cx + 1, ry + 1, Rgb{255, 80, 40});
-            pset(cx, ry + 1 + static_cast<int>(std::fmod(t_sec * 12.0, 3.0)), Rgb{255, 200, 60});
-            label("РАКЕТА", Rgb{255, 80, 80}, ih - 8);
+            const float flick = 0.7f + 0.3f * std::sin(tf * 47.0f);
+            cv.disc(hx - nx * 2.5f, hy - ny * 2.5f, 0.8f * flick, Col{255, 190, 60}, 0.95f);
+            cv.disc(hx - nx * 3.2f, hy - ny * 3.2f, 0.6f * flick, Col{255, 90, 30}, 0.8f);
+            cv.line(hx - nx * 2.0f, hy - ny * 2.0f, hx, hy, 1.05f, Col{235, 238, 245});
+            cv.disc(hx + nx * 0.2f, hy + ny * 0.2f, 0.5f, Col{255, 50, 50}, 0.95f);
+            flush();
+            label("РАКЕТА", Rgb{255, 110, 105});
         } else if (kind == "wind") {
-            for (int i = 0; i < 4; ++i) {
-                const int y = 2 + i * 3;
-                const int len = 5 + (i % 2) * 3;
-                const int x0 = static_cast<int>(
-                    std::fmod(t_sec * (18.0 + i * 5.0) + i * 7.0, static_cast<double>(iw + len))) - len;
-                for (int x = 0; x < len; ++x) {
-                    pset(x0 + x, y,
-                         scale_rgb(Rgb{110, 235, 255},
-                                   0.55f + 0.45f * std::sin(static_cast<float>(t_sec * 2.0 + i))));
+            // Flowing streamlines with travelling bright dashes and a tumbling leaf.
+            for (int l = 0; l < 3; ++l) {
+                const float base = 1.6f + l * 2.6f;
+                const float amp = 0.7f + 0.25f * l;
+                const float ph = l * 1.9f;
+                float px = -1.0f, py = base + amp * std::sin(-1.0f * 0.45f - tf * 2.2f + ph);
+                for (int s = 0; s <= 26; ++s) {
+                    const float x1 = -1.0f + s;
+                    const float y1 = base + amp * std::sin(x1 * 0.45f - tf * 2.2f + ph);
+                    const float dash = 0.25f + 0.75f * std::pow(0.5f + 0.5f * std::sin(x1 * 0.55f - tf * 7.0f + ph * 2.0f), 2.0f);
+                    cv.line(px, py, x1, y1, 0.6f, Col{120, 230, 255}, 0.75f * dash);
+                    px = x1;
+                    py = y1;
                 }
             }
-            label("ВЕТЕР", Rgb{140, 235, 255}, ih - 8);
+            const float lu = static_cast<float>(std::fmod(age * 0.45, 1.0));
+            const float lx = -2.0f + lu * 29.0f;
+            const float ly = 4.0f + std::sin(tf * 3.4f) * 2.2f;
+            cv.disc(lx, ly, 0.7f, Col{140, 230, 90}, 0.9f);
+            flush();
+            label("ВЕТЕР", Rgb{140, 235, 255});
         } else if (kind == "sea_storm") {
-            for (int x = 2; x < iw - 2; ++x) {
-                const int bump = (x % 4 < 2) ? 0 : 1;
-                pset(x, 2 + bump, Rgb{150, 160, 180});
-                pset(x, 3 + bump, Rgb{90, 100, 125});
-            }
-            const bool flash = std::fmod(t_sec, 1.2) < 0.18;
-            const int bx = iw / 2 + static_cast<int>(std::sin(static_cast<float>(t_sec * 1.7)) * 4.0);
-            if (flash) {
-                pset(bx, 5, Rgb{255, 255, 190});
-                pset(bx - 1, 6, Rgb{255, 240, 120});
-                pset(bx, 6, Rgb{255, 240, 120});
-                pset(bx + 1, 7, Rgb{255, 255, 220});
-                pset(bx, 7, Rgb{255, 255, 220});
-            }
-            for (int x = 0; x < iw; ++x) {
-                const int y = ih - 2 + static_cast<int>(std::sin(static_cast<float>(x * 0.8 + t_sec * 4.0)) * 0.6f);
-                pset(x, y, Rgb{60, 130, 220});
-            }
-            label("ШТОРМ", Rgb{120, 170, 255}, ih - 9);
-        } else if (kind == "clear") {
-            const Rgb g{40, 220, 120};
-            for (int i = 0; i < 4; ++i) pset(iw / 2 - 4 + i, ih / 2 + i, g);
-            for (int i = 0; i < 5; ++i) pset(iw / 2 - 1 + i, ih / 2 + 3 - i, g);
-            label("ОТБОЙ", g, ih - 2);
-        } else if (kind == "face_classic") {
-            const Rgb c{0, 212, 255};
-            for (int dx = 0; dx < 2; ++dx) {
-                for (int dy = 0; dy < 2; ++dy) {
-                    pset(iw / 2 - 5 + dx, ih / 2 - 3 + dy, c);
-                    pset(iw / 2 + 3 + dx, ih / 2 - 3 + dy, c);
+            // Heavy cloud, slanted rain, rolling waves with foam, lightning with an afterglow.
+            const double lightning_period = 2.9;
+            const float lt = static_cast<float>(std::fmod(age + 1.2, lightning_period));
+            const float flash = (lt < 0.09f) ? 1.0f : std::exp(-(lt - 0.09f) * 9.0f);
+            const int bolt_slot = static_cast<int>((age + 1.2) / lightning_period);
+            for (int y = 0; y < 3; ++y) {
+                for (int x = 0; x < cv.w; ++x) {
+                    const float n = 0.55f + 0.45f * std::sin(x * 0.7f + tf * 0.9f + y * 1.3f);
+                    cv.add(x, y, Col{70, 80, 105}, (0.35f + 0.25f * n) * (1.0f - y * 0.22f) + flash * 0.35f);
                 }
             }
-            for (int x = -4; x <= 4; ++x) {
-                const int y = ih / 2 + 4 + (std::abs(x) <= 1 ? 1 : 0);
-                pset(iw / 2 + x, y, scale_rgb(c, 0.9f));
+            for (int i = 0; i < 9; ++i) {
+                const float rx = std::fmod(i * 2.9f + tf * 9.0f, 27.0f) - 1.0f;
+                const float ry = std::fmod(i * 1.7f + tf * 14.0f, 6.0f) + 2.5f;
+                cv.line(rx, ry, rx - 0.6f, ry + 1.1f, 0.4f, Col{90, 150, 255}, 0.6f);
             }
-        } else if (kind == "face_humanoid") {
-            const Rgb c{0, 212, 255};
-            for (int dx = 0; dx < 3; ++dx) {
-                pset(iw / 2 - 6 + dx, ih / 2 - 3, c);
-                pset(iw / 2 - 6 + dx, ih / 2 - 2, scale_rgb(c, 0.7f));
-                pset(iw / 2 + 4 + dx, ih / 2 - 3, c);
-                pset(iw / 2 + 4 + dx, ih / 2 - 2, scale_rgb(c, 0.7f));
+            if (flash > 0.03f) {
+                const float bx = 6.0f + face_detail::hash01(bolt_slot, 3) * 13.0f;
+                const float pts[5][2] = {{bx, 1.5f}, {bx - 1.4f, 3.3f}, {bx + 0.4f, 4.4f}, {bx - 1.0f, 6.2f}, {bx + 0.3f, 7.6f}};
+                for (int k = 0; k < 4; ++k) {
+                    cv.line(pts[k][0], pts[k][1], pts[k + 1][0], pts[k + 1][1], 0.65f, Col{255, 250, 200}, flash);
+                }
             }
-            for (int x = -5; x <= 5; ++x) {
-                const int y = ih / 2 + 4 +
-                              static_cast<int>(std::sin(static_cast<float>(t_sec * 6.0 + x * 0.7)) * 1.2f);
-                pset(iw / 2 + x, y, c);
+            for (int layer = 0; layer < 2; ++layer) {
+                const float base = 4.9f + layer * 1.0f;
+                for (int x = 0; x < cv.w; ++x) {
+                    const float fx = static_cast<float>(x);
+                    const float wy = base + 0.85f * std::sin(fx * 0.62f - tf * (2.6f + layer) + layer * 2.1f);
+                    for (int y = static_cast<int>(wy) - 1; y <= 7; ++y) {
+                        const float a = face_detail::cover(wy - static_cast<float>(y));
+                        if (a <= 0.0f) continue;
+                        const bool crest = std::fabs(static_cast<float>(y) - wy) < 0.8f;
+                        cv.over(x, y, crest ? Col{190, 225, 255} : Col{30, 90, 210}, a * (layer == 0 ? 0.7f : 0.9f));
+                    }
+                }
             }
-        } else if (kind == "face_cyber_demon") {
-            const Rgb c{16, 185, 129};
-            for (int i = 0; i < 4; ++i) {
-                pset(iw / 2 - 7 + i, ih / 2 - 4 + i, c);
-                pset(iw / 2 + 4 + i, ih / 2 - 1 - i, c);
-                pset(iw / 2 - 6 + i, ih / 2 - 3 + i / 2, scale_rgb(c, 0.8f));
-                pset(iw / 2 + 3 + i, ih / 2 + i / 2, scale_rgb(c, 0.8f));
+            flush();
+            label("ШТОРМ", Rgb{200, 225, 255});
+        } else if (kind == "clear") {
+            // The check mark draws itself, then breathes inside expanding ripples.
+            const float draw = std::clamp(static_cast<float>(age) / 0.7f, 0.0f, 1.0f);
+            const float cx = 12.0f, cy = 4.0f;
+            for (int k = 0; k < 2; ++k) {
+                const float r = std::fmod(tf * 3.0f + k * 4.5f, 9.0f);
+                cv.fill(cx - r - 1, cy - r - 1, cx + r + 1, cy + r + 1, Col{30, 200, 110}, [&](float px, float py) {
+                    return std::fabs(std::hypot(px - cx, py - cy) - r) - 0.35f;
+                }, 0.35f * (1.0f - r / 9.0f));
             }
-            for (int x = -5; x <= 5; ++x) {
-                const int y = ih / 2 + 5 - (std::abs(x) % 2);
-                pset(iw / 2 + x, y, Rgb{255, 60, 90});
+            const float ax = cx - 3.0f, ay = cy + 0.2f, bx = cx - 1.0f, by = cy + 2.4f, ex = cx + 3.6f, ey = cy - 2.6f;
+            const float l1 = std::hypot(bx - ax, by - ay), l2 = std::hypot(ex - bx, ey - by);
+            const float drawn = draw * (l1 + l2);
+            const Col green{60, 240, 130};
+            if (drawn > 0.0f) {
+                const float t1 = std::min(1.0f, drawn / l1);
+                cv.line(ax, ay, ax + (bx - ax) * t1, ay + (by - ay) * t1, 1.1f, green);
+                if (drawn > l1) {
+                    const float t2 = std::min(1.0f, (drawn - l1) / l2);
+                    cv.line(bx, by, bx + (ex - bx) * t2, by + (ey - by) * t2, 1.1f, green);
+                }
             }
+            flush();
+            label("ОТБОЙ", Rgb{60, 230, 130});
         }
     };
 
@@ -2150,6 +2294,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             Rgb bar_c = lerp_rgb(Rgb{0, 195, 255}, Rgb{185, 255, 230}, glint);
             pset(px, y + 1, scale_rgb(bar_c, 0.22f + fill * 0.78f));
         }
+    } else if (led_alert_active && led_alert_kind.rfind("face_", 0) == 0) {
+        render_face_scene(0, led_alert_kind.substr(5));
     } else if (led_alert_active) {
         draw_alert_scene(led_alert_kind);
     } else if (osd_active) {

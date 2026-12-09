@@ -71,6 +71,9 @@ public:
     // Host API v3: high-level LED scenes (drawn by the framebuffer worker, thread-safe).
     bool led_animation(const std::string& kind, int duration_ms);
     bool led_indicator(const std::string& kind); // "" clears the persistent indicator
+    // Face drawn by the face rig in dialogs and the "face" screen mode (persona faces):
+    // classic|humanoid|cyber_demon|symbiote|cat|robot|kawaii; "" = the stock face.
+    bool set_face_style(const std::string& style);
     json::Value led_state_json();
 
     double current_lux() const { return last_lux_.load(); }
@@ -190,6 +193,7 @@ private:
         float b = 0.0f;
     };
     std::string last_scene_key_;
+    std::chrono::steady_clock::time_point scene_started_at_{};  // when the current scene began
     std::chrono::steady_clock::time_point scene_trans_start_{};
     double scene_trans_dur_sec_ = 0.45;
     std::vector<FloatRgb> scr_prev_frame_;
@@ -204,6 +208,14 @@ private:
     double vis_last_beat_t_ = -10.0;
     float vis_beat_ring_r_ = -1.0f;
     FaceRigState face_rig_{};
+    std::string face_style_;           // guarded by mu_
+    int last_face_style_drawn_ = -1;   // worker thread only: style of the last face frame
+    // Ring crossfade (worker thread only): the ring never jumps between what it shows.
+    std::array<Rgb, 24> ring_prev_{};
+    std::array<Rgb, 24> ring_last_out_{};
+    std::string ring_last_key_;
+    std::chrono::steady_clock::time_point ring_trans_start_{};
+    double ring_trans_dur_ = 0.0;
     SnakeArenaState snake_arena_{};
     double scroll_px_f_ = 0.0;
     // Eased front-screen backlight (worker thread owned): target vs. value actually written.
