@@ -105,9 +105,10 @@ if(ANDROID)
         mbedtls
         mbedx509
         mbedcrypto
-        dl
-        m
     )
+    if(NOT MSVC)
+        target_link_libraries(openstationd PRIVATE dl m)
+    endif()
 
     add_executable(openstation_bootlogod
         bootlogod/bootlogod.cpp
@@ -134,9 +135,9 @@ if(ANDROID)
         )
     endif()
 
-    target_link_libraries(openstation_bootlogod PRIVATE
-        m
-    )
+    if(NOT MSVC)
+        target_link_libraries(openstation_bootlogod PRIVATE m)
+    endif()
 endif()
 
 if(OPENSTATION_BUILD_TESTS)
@@ -226,14 +227,20 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(zigbee_protocol_test
         tests/zigbee_protocol_test.cpp
     )
-    target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
+    if(MSVC)
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto)
+    else()
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
+    endif()
 
     if(UNIX AND NOT APPLE)
         openstation_add_test(framebuffer_scroll_test
             tests/framebuffer_scroll_test.cpp
             src/hw/framebuffer_hw.cpp
         )
-        target_link_libraries(framebuffer_scroll_test PRIVATE m)
+        if(NOT MSVC)
+            target_link_libraries(framebuffer_scroll_test PRIVATE m)
+        endif()
 
         openstation_add_test(misc_repair_test
             tests/misc_repair_test.cpp
