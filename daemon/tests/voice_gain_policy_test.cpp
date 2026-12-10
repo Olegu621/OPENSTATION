@@ -8,6 +8,7 @@ int main() {
     assert(64.0f < trigger);
     assert(150.0f > trigger);
     assert(vqe_max_speech_gain(0.8f) > 1.62f);
+    assert(vqe_max_speech_gain(1.0f) <= 2.3f);
     assert(vqe_idle_gain_cap(0.8f) < vqe_max_speech_gain(0.8f));
     assert(vqe_idle_gain_cap(0.1f) >= 0.85f);
     // The follow-up timer ignores ordinary amplified room noise but sees speech.

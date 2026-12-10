@@ -260,5 +260,17 @@ int main() {
         assert(floor_auto >= 12);
     }
 
+    // 10. Front LED timer countdown formatting
+    {
+        int d[4] = {};
+        bool hrs = true;
+        format_timer_countdown_digits(305, d, hrs);
+        assert(!hrs && d[0] == 0 && d[1] == 5 && d[2] == 0 && d[3] == 5);
+        format_timer_countdown_digits(3665, d, hrs);
+        assert(hrs && d[0] == 0 && d[1] == 1 && d[2] == 0 && d[3] == 1);
+        format_timer_countdown_digits(-10, d, hrs);
+        assert(!hrs && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0);
+    }
+
     return 0;
 }

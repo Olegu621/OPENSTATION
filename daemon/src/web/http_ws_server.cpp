@@ -1,4 +1,5 @@
 #include "web/http_ws_server.hpp"
+#include "web/http_origin_policy.hpp"
 #include "utils/logger.hpp"
 #include "web_assets.hpp"
 
@@ -291,54 +292,54 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
     }
     if (snap.empty()) return;
 
+    uint8_t hdr[10];
+    size_t hlen = 0;
+    hdr[0] = static_cast<uint8_t>(0x80 | (opcode & 0x0F));
+    if (len < 126) {
+        hdr[1] = static_cast<uint8_t>(len);
+        hlen = 2;
+    } else if (len <= 65535) {
+        hdr[1] = 126;
+        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
+        hdr[3] = static_cast<uint8_t>(len & 0xFF);
+        hlen = 4;
+    } else {
+        hdr[1] = 127;
+        for (int i = 0; i < 8; ++i) {
+            hdr[2 + i] = static_cast<uint8_t>((static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
+        }
+        hlen = 10;
+    }
+    std::vector<uint8_t> pkt(hlen + len);
+    std::memcpy(pkt.data(), hdr, hlen);
+    if (len > 0) std::memcpy(pkt.data() + hlen, data, len);
+
     std::vector<int> failed_fds;
     for (const auto& c : snap) {
-        if (audio_only) {
-            std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
-            if (!slk.owns_lock() || c->dead) continue;
-            // Non-blocking audio frame send so stalled LAN tabs never stall capture_loop
-            uint8_t hdr[10];
-            size_t hlen = 0;
-            hdr[0] = static_cast<uint8_t>(0x80 | (opcode & 0x0F));
-            if (len < 126) {
-                hdr[1] = static_cast<uint8_t>(len);
-                hlen = 2;
-            } else if (len <= 65535) {
-                hdr[1] = 126;
-                hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-                hdr[3] = static_cast<uint8_t>(len & 0xFF);
-                hlen = 4;
-            } else {
-                hdr[1] = 127;
-                for (int i = 0; i < 8; ++i) hdr[2 + i] = static_cast<uint8_t>((static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
-                hlen = 10;
+        std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
+        if (!slk.owns_lock() || c->dead) continue;
+        // Non-blocking frame send so slow/stalled browser tabs never stall daemon loops or capture.
+        size_t off = 0;
+        while (off < pkt.size()) {
+            ssize_t w = ::send(c->fd, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (w > 0) {
+                off += static_cast<size_t>(w);
+                continue;
             }
-            std::vector<uint8_t> pkt(hlen + len);
-            std::memcpy(pkt.data(), hdr, hlen);
-            if (len > 0) std::memcpy(pkt.data() + hlen, data, len);
-            size_t off = 0;
-            while (off < pkt.size()) {
-                ssize_t w = ::send(c->fd, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
-                if (w > 0) {
-                    off += static_cast<size_t>(w);
-                } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && off == 0) {
-                    // Drop whole audio frame cleanly without corrupting WS framing
-                    break;
-                } else {
-                    c->dead = true;
-                    shutdown(c->fd, SHUT_RDWR);
-                    failed_fds.push_back(c->fd);
+            if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (off == 0) {
+                    // Socket send buffer full before any header bytes went out: drop frame cleanly.
                     break;
                 }
+                // Partial frame already on the wire: give up to 150 ms to finish so WS framing stays intact.
+                struct pollfd pfd {c->fd, POLLOUT, 0};
+                int pr = ::poll(&pfd, 1, 150);
+                if (pr > 0) continue;
             }
-            continue;
-        }
-        std::lock_guard<std::mutex> slk(c->send_mu);
-        if (c->dead) continue;
-        if (!send_ws_frame(c->fd, opcode, data, len)) {
             c->dead = true;
             shutdown(c->fd, SHUT_RDWR);
             failed_fds.push_back(c->fd);
+            break;
         }
     }
     if (!failed_fds.empty()) {
@@ -518,6 +519,10 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
     // WebSocket upgrade path
     if (is_ws && req.path == "/ws" && !ws_key.empty()) {
+        if (!is_allowed_same_origin(req.origin, req.host)) {
+            write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
+            return;
+        }
         static const char* kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
         uint8_t digest[20];
         sha1_digest(ws_key + kGuid, digest);
@@ -729,7 +734,12 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     if (req.method == "OPTIONS") {
         resp.status = 204;
     } else if (req.path.rfind("/api/", 0) == 0 && api_cb_) {
-        resp = api_cb_(req);
+        const bool is_mutating = (req.method != "GET" && req.method != "HEAD");
+        if (is_mutating && !is_allowed_same_origin(req.origin, req.host)) {
+            resp = HttpResponse::json("{\"error\":\"forbidden origin\"}", 403);
+        } else {
+            resp = api_cb_(req);
+        }
     } else {
         const auto* asset = web_assets::find(req.path);
         if (asset) {

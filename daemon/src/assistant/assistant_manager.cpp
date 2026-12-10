@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -330,9 +331,10 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
             start_session_internal(TriggerSource::WakeWord, "", kw);
         }
     }, [this](const std::vector<int16_t>& pcm) {
+        const bool blocked_playback = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()) &&
+                                      !(cb_.is_alarm_ringing && cb_.is_alarm_ringing());
         if (!cb_.quick_command || !local_asr_ready_ || !running_ || mic_muted_ || is_active() ||
-            steady_now_ms() < wake_suppress_until_ms_ ||
-            (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active())) return;
+            steady_now_ms() < wake_suppress_until_ms_ || blocked_playback) return;
         {
             std::lock_guard<std::mutex> lock(quick_pcm_mu_);
             quick_pending_pcm_ = pcm;
@@ -414,8 +416,10 @@ void AssistantManager::start_quick_command_worker() {
                 quick_pending_pcm_.swap(pcm);
                 quick_pending_pcm_.clear();
             }
+            const bool blocked_playback = (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active()) &&
+                                          !(cb_.is_alarm_ringing && cb_.is_alarm_ringing());
             if (mic_muted_ || is_active() || steady_now_ms() < wake_suppress_until_ms_ ||
-                (cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active())) continue;
+                blocked_playback) continue;
             std::string text, error;
             if (!local_asr_.recognize(pcm, text, error)) continue;
             const auto command = quick_command_from_transcript(utf8_to_lower_ru(text));
@@ -534,6 +538,17 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     if (should_update_live_voice_ms(rms, noise_rms, playback_active)) {
         last_voice_ms_.store(now_ms);
     }
+    if (c.speaker_recognition) {
+        if (!playback_active && !reply_active && now_ms >= wake_suppress_until_ms_.load()) {
+            std::lock_guard<std::mutex> slk(speaker_mu_);
+            speaker_classifier_.observe(samples, count, noise_rms, now_ms);
+        }
+    } else {
+        std::lock_guard<std::mutex> slk(speaker_mu_);
+        if (speaker_classifier_.snapshot().category != SpeakerCategory::Unknown) {
+            speaker_classifier_.reset();
+        }
+    }
 
     const bool stock_cfg = use_stock_wake_config(c);
     if (!stock_cfg) {
@@ -549,8 +564,9 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
     const bool vqe_reply = should_allow_wake_interrupt(reply_active, vqe_input);
     const bool wake_during_reply = vqe_reply && c.wake_word_enabled;
+    const bool alarm_ringing = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
     if (idle || vqe_reply) {
-        if (idle && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
+        if (idle && !alarm_ringing && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
 
         // Keep the words that immediately follow the wake phrase or voice barge-in.
         size_t max_pre = static_cast<size_t>(std::max(0, c.pre_roll_ms)) * 16U;
@@ -568,7 +584,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             }
         }
 
-        if ((idle || wake_during_reply) && stock_cfg && now_ms >= wake_suppress_until_ms_.load()) {
+        if ((idle || wake_during_reply) && stock_cfg && (alarm_ringing || now_ms >= wake_suppress_until_ms_.load())) {
             const size_t active = stock_phrase_index(c);
             bool health_changed = false;
             bool fallback_now = false;
@@ -712,6 +728,15 @@ bool AssistantManager::begin_remote_turn() {
 
 void AssistantManager::feed_remote_audio_16k(const int16_t* samples, size_t count) {
     if (!samples || !count || !remote_recording_.load() || !running_.load() || mic_muted_.load()) return;
+    bool sp_enabled = false;
+    {
+        std::lock_guard<std::mutex> clk(cfg_mu_);
+        sp_enabled = cfg_.speaker_recognition;
+    }
+    if (sp_enabled) {
+        std::lock_guard<std::mutex> slk(speaker_mu_);
+        speaker_classifier_.observe(samples, count, 60.0f, steady_now_ms());
+    }
     std::lock_guard<std::mutex> lk(tx_mu_);
     if (!remote_recording_.load()) return;
     const size_t cap = kMaxConnectingPcmSamples;
@@ -1313,14 +1338,17 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "Если явно указан Яндекс или «моя волна», передавай provider=\"yandex\". Без явного сервиса пропускай provider. "
               "Подтверждай воспроизведение только при started=true. При opened=true скажи, что открыла трек в Spotify TV, при ошибке сообщи её.\n"
               "Для музыкального поиска восстанавливай оригинальное написание англоязычных/зарубежных названий и исполнителей, например Get Lucky и Daft Punk, "
-              "но кириллические названия и русские имена оставляй кириллицей (никогда не транслитерируй в латиницу — например, пиши «Мэтт Кит», а не «Madakit»). "
+              "но русские имена, группы и русские слова СТРОГО распознавай и пиши русской кириллицей (например, Любэ, Сектор Газа, Кино, Мэтт Кит — никогда не подменяй созвучными латинскими буквами вроде L'B или несвязанными словами). "
               "Убери из query слова запроса вроде «песня», «группы» или «включи». "
               "Если указана конкретная песня, передай её название в trackTitle и отдельно исполнителя в artist, если он назван. "
               "Если просят только исполнителя, передай artist, а trackTitle пропусти. "
-              "если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
+              "Если просят «избранное» / «мне нравится» / «любимые треки» — ВСЕГДА вызывай action=\"play_liked\". "
+              "Если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
               "Для «дальше/следующий» -> next, «назад/предыдущий» -> prev: СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС (не говори «включаю следующий трек», «переключаю» или любые другие фразы подтверждения — сразу молча переключай трек!). "
+              "Для перемотки («перемотай на 30 секунд вперёд», «перемотай на 20 секунд назад», «отмотай на минуту назад», «сначала/в начало») сразу вызывай music_control(action=\"seek\", seconds=30 / -20 / -60, либо position_sec=0) МОЛЧА и завершай ход. "
               "Для «лайк/нравится» -> like, «дизлайк/не нравится» -> dislike, "
               "«мои лайки/избранное» -> play_liked, «пауза/стоп» -> pause/stop, «открой яндекс музыку» -> open.\n"
+              "- Таймеры и будильники (manage_timer): если сейчас звенит таймер или будильник и пользователь говорит «стоп», «хватит», «выключи», «выключи таймер/будильник», сразу вызывай manage_timer(action=\"stop\").\n"
               "- Блютуз (bluetooth_control): на команды «включи блютуз», «включить блютуз», «подключи телефон по блютуз», «режим блютуз», «вруби блютуз» "
               "ВСЕГДА сразу вызывай bluetooth_control(action=\"discoverable\"). Колонка станет видимой на телефоне как OpenStation Max, и пользователь сможет "
               "транслировать музыку с телефона на Станцию (A2DP Sink). На «выключи блютуз», «отключи блютуз» вызывай bluetooth_control(action=\"disable\").\n"
@@ -1384,11 +1412,35 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
                 sp += "\n\nПРОСЛУШИВАНИЕ ГОЛОСА. Произнеси заданный текст дословно, ровно один раз. "
                       "Ничего не добавляй.\n";
                 break;
+            case SessionStyle::Normal:
+            case SessionStyle::Greet:
+                if (c.speaker_recognition) {
+                    SpeakerProfileSnapshot sp_snap;
+                    {
+                        std::lock_guard<std::mutex> slk(speaker_mu_);
+                        sp_snap = speaker_classifier_.snapshot();
+                    }
+                    const int64_t age_ms = steady_now_ms() - sp_snap.updated_ms;
+                    if (sp_snap.category != SpeakerCategory::Unknown && sp_snap.confidence >= 0.65f &&
+                        age_ms >= 0 && age_ms <= 20000) {
+                        sp += "\n\nАкустический профиль собеседника сейчас: " +
+                              std::string(speaker_category_ru(sp_snap.category)) + " голос (~" +
+                              std::to_string(static_cast<int>(std::lround(sp_snap.pitch_hz))) + " Гц). ";
+                        if (sp_snap.category == SpeakerCategory::Child) {
+                            sp += "Похоже, говорит ребёнок: отвечай особенно дружелюбно, просто, понятно и бережно.\n";
+                        } else {
+                            sp += "Учитывай это для естественного тона, не упоминая анализ голоса напрямую.\n";
+                        }
+                    }
+                }
+                break;
+        }
+        switch (style) {
             case SessionStyle::Greet:
                 sp += "\n\nПОПРИВЕТСТВУЙ пользователя одной короткой фразой в своём характере. "
                       "Микрофон остаётся открытым — продолжай беседу.\n";
                 break;
-            case SessionStyle::Normal:
+            default:
                 break;
         }
         sys_txt["text"] = Value::make_str(sp);
@@ -1690,7 +1742,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 
     {
         Value p = Value::make_obj();
-        p["action"] = make_enum_prop("Timer action", {"set", "list", "cancel"});
+        p["action"] = make_enum_prop("Timer action ('stop' silences a currently ringing timer or alarm)", {"set", "list", "cancel", "stop"});
         p["seconds"] = make_prop("INTEGER", "Duration in seconds when action='set' (1..86400)");
         p["label"] = make_prop("STRING", "Optional timer label e.g. Пельмени, Чай");
         p["target"] = make_prop("STRING", "When action='cancel': timer id, label, or 'all'");
@@ -1758,19 +1810,23 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         Value p = Value::make_obj();
         p["action"] = make_enum_prop(
             "Music player action: 'play_my_wave' for general 'включи музыку' / My Wave, "
-            "'play_query' with 'query' for specific artist/track, or transport/feedback commands.",
-            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
+            "'play_liked' for Избранное / Мне нравится / любимые треки, "
+            "'play_query' with 'query' (+ optional 'artist'/'trackTitle') for specific artist/track, "
+            "'seek' with 'seconds' (+forward/-backward) or 'position_sec', or transport/feedback commands.",
+            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "seek", "like", "dislike", "shuffle", "shuffle_on", "shuffle_off", "play_liked", "open"});
         p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify"});
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
+        p["seconds"] = make_prop("INTEGER", "Relative seek offset in seconds for action='seek' (-600..600): positive = forward (e.g. 30), negative = backward (e.g. -20).");
+        p["position_sec"] = make_prop("INTEGER", "Absolute track position in seconds for action='seek' (0 = start of track).");
         p["query"] = make_prop("STRING",
                                "Catalog search terms in their original spelling or the full Spotify URI. "
                                "Keep the words «мой плейлист» when the user asks for one of their own "
-                               "playlists (e.g. «мой плейлист Дорога»)");
+                               "playlists (e.g. «мой плейлист Дорога»); use action='play_liked' for «Избранное» or «Мне нравится»");
         p["podcast"] = make_prop("BOOLEAN",
                                  "true when the user asks for a podcast or a podcast episode (\u00abвключи подкаст ...\u00bb): "
                                  "plays the podcast itself, newest episode first, instead of music");
-        p["trackTitle"] = make_prop("STRING", "Exact requested Spotify track title in its original spelling, e.g. Get Lucky; omit for artist-only requests");
-        p["artist"] = make_prop("STRING", "Spotify artist or band in its original spelling, e.g. Daft Punk");
+        p["trackTitle"] = make_prop("STRING", "Exact requested track title in its original spelling, e.g. Конь or Get Lucky; omit for artist-only or playlist requests");
+        p["artist"] = make_prop("STRING", "Artist or band in its original spelling, e.g. Любэ or Daft Punk");
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});
         p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Yandex Music UI on TV (default false)");
         decls.push(make_func_decl(
@@ -1864,12 +1920,12 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 
     {
         Value p = Value::make_obj();
-        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', '0x00158d...')");
-        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "identify", "refresh"});
-        p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, or mireds 153..500 for color_temp");
+        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', 'Термостат', '0x00158d...')");
+        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+        p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, mireds 153..500 for color_temp, target_temp in degrees C (5..45) or tenths (50..450, e.g. 225 for 22.5C; YNDX-00518 is 5..30C), or hvac_mode (0=off, 1=auto, 3=cool, 4=heat)");
         decls.push(make_func_decl(
             "zigbee_control",
-            "Control a paired Zigbee bulb, switch, outlet, or sensor on the built-in Station Max Zigbee coordinator.",
+            "Control a paired Zigbee bulb, switch, outlet, thermostat, or sensor on the built-in Station Max Zigbee coordinator.",
             std::move(p),
             {"device", "command"},
             nb));
@@ -1979,17 +2035,18 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     setup_obj["realtimeInputConfig"] = std::move(ric);
     Value iat = Value::make_obj();
     Value lcodes = Value::make_arr();
+    // Primary Russian language code avoids phonetic Latin hallucinations (e.g. "Любэ" -> "L'B").
     lcodes.push(Value::make_str("ru-RU"));
-    lcodes.push(Value::make_str("en-US"));
     iat["languageCodes"] = std::move(lcodes);
     iat["mode"] = Value::make_str("VERBATIM");
     Value voc = Value::make_arr();
     static const char* const kVocab[] = {
-        "Алиса", "Джарвис", "Пятница", "Макс", "Яндекс Музыка", "Моя волна", "включи", "погромче", "потише",
-        "стоп", "пауза", "дальше", "назад", "следующий", "предыдущий", "трек",
+        "Алиса", "Джарвис", "Пятница", "Макс", "Яндекс Музыка", "Моя волна", "избранное", "мне нравится", "любимые треки",
+        "включи", "поставь", "выключи таймер", "останови таймер", "выключи будильник", "погромче", "потише",
+        "стоп", "хватит", "пауза", "дальше", "назад", "следующий", "предыдущий", "трек", "песня", "музыка",
         "погода", "новости", "громкость", "таймер", "будильник", "OpenStation",
         "привет", "как дела", "сколько время", "который час", "расскажи",
-        "SmartTube", "YouTube", "Кинопоиск", "плейлист", "песня", "музыка"
+        "SmartTube", "YouTube", "Кинопоиск", "плейлист"
     };
     const std::string custom_nm = trim_str(c.name);
     std::vector<std::string> vocab;
@@ -2080,6 +2137,7 @@ void AssistantManager::session_worker(uint64_t sid,
     auto listen_unconfirmed_since = session_start_tp;
     auto last_pcm_flush_tp = session_start_tp;
     int64_t initial_speech_ms = last_speech_ms_.load();
+    int64_t initial_voice_ms = last_voice_ms_.load();
     bool audio_sent_since_end = false;
     int64_t last_audio_end_ms = steady_now_ms() - (src == TriggerSource::WakeWord ? std::max(0, cfg_snap.pre_roll_ms) : 0);
 
@@ -2256,6 +2314,7 @@ void AssistantManager::session_worker(uint64_t sid,
         listen_unconfirmed_since = session_start_tp;
         last_pcm_flush_tp = session_start_tp;
         initial_speech_ms = last_speech_ms_.load();
+        initial_voice_ms = last_voice_ms_.load();
         audio_sent_since_end = false;
         last_audio_end_ms = steady_now_ms() - (src == TriggerSource::WakeWord ? std::max(0, cfg_snap.pre_roll_ms) : 0);
 
@@ -2813,17 +2872,27 @@ void AssistantManager::session_worker(uint64_t sid,
                         tx_pcm_.clear();
                     }
                     initial_speech_ms = last_speech_ms_.load();
+                    initial_voice_ms = last_voice_ms_.load();
                     set_state(AssistantState::Listening);
                 } else {
                     listen_idle_since = now;
                 }
             } else if (state_.load() == AssistantState::Listening) {
-                if (!speaking_now && last_speech_ms_.load() > initial_speech_ms) {
-                    initial_speech_ms = last_speech_ms_.load();
+                const int64_t cur_speech_ms = last_speech_ms_.load();
+                const int64_t cur_voice_ms = last_voice_ms_.load();
+                const int64_t now_ms = steady_now_ms();
+                if (!speaking_now && (cur_speech_ms > initial_speech_ms || cur_voice_ms > initial_voice_ms)) {
+                    initial_speech_ms = std::max(initial_speech_ms, cur_speech_ms);
+                    initial_voice_ms = std::max(initial_voice_ms, cur_voice_ms);
                     listen_idle_since = now;
                 }
+                const bool recent_speech = (cur_speech_ms > 0 && (now_ms - cur_speech_ms) <= 3000) ||
+                                           (cur_voice_ms > 0 && (now_ms - cur_voice_ms) <= 3000);
+                const bool waiting_reply = turn_closed_ms > 0 && model_audio_ms < turn_closed_ms &&
+                                           (now_ms - turn_closed_ms) <= 8000;
                 if (!remote_recording_.load() && listening_deadline_expired(now - listen_idle_since, now - listen_unconfirmed_since,
-                                               cfg_snap.follow_up_sec, had_interaction)) {
+                                               cfg_snap.follow_up_sec, had_interaction,
+                                               !speaking_now && (recent_speech || waiting_reply))) {
                     LOGI("Assistant", "Listening timeout (idle=%llds, unconfirmed=%llds), closing session",
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - listen_idle_since).count()),
                          static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - listen_unconfirmed_since).count()));
@@ -2946,6 +3015,26 @@ json::Value AssistantManager::get_status_json() {
     obj["active"] = Value::make_bool(is_active());
     obj["micMuted"] = Value::make_bool(mic_muted_.load());
     obj["quietReplyActive"] = Value::make_bool(quiet_reply_active_.load());
+    {
+        bool sp_enabled = true;
+        {
+            std::lock_guard<std::mutex> clk(cfg_mu_);
+            sp_enabled = cfg_.speaker_recognition;
+        }
+        SpeakerProfileSnapshot sp_snap;
+        {
+            std::lock_guard<std::mutex> slk(speaker_mu_);
+            sp_snap = speaker_classifier_.snapshot();
+        }
+        Value sp = Value::make_obj();
+        sp["enabled"] = Value::make_bool(sp_enabled);
+        sp["category"] = Value::make_str(sp_enabled ? speaker_category_key(sp_snap.category) : "unknown");
+        sp["labelRu"] = Value::make_str(sp_enabled ? speaker_category_ru(sp_snap.category) : "выкл");
+        sp["pitchHz"] = Value::make_int(static_cast<int>(std::lround(sp_snap.pitch_hz)));
+        sp["confidence"] = Value::make_num(sp_snap.confidence);
+        sp["voicedFrames"] = Value::make_int(sp_snap.voiced_frames);
+        obj["speakerProfile"] = std::move(sp);
+    }
     Value remote_mic = Value::make_obj();
     remote_mic["recording"] = Value::make_bool(remote_recording_.load());
     remote_mic["samples"] = Value::make_int(static_cast<int64_t>(remote_samples_.load()));

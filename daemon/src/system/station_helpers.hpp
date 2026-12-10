@@ -38,6 +38,7 @@ struct MusicPlaybackState {
     int64_t duration_ms = 0;
     int64_t position_ms = 0;
     bool liked = false;
+    bool shuffle = false;
     bool has_auth = false;
     std::string user_login;
     bool has_plus = false;

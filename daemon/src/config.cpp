@@ -396,6 +396,7 @@ json::Value DaemonConfig::to_json() const {
     ls["visualizerStyle"] = Value::make_str(led_screen.visualizer_style);
     ls["autoMusicVisualizer"] = Value::make_bool(led_screen.auto_music_visualizer);
     ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
+    ls["timerCountdown"] = Value::make_bool(led_screen.timer_countdown);
     ls["text"] = Value::make_str(led_screen.text);
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
@@ -482,6 +483,7 @@ json::Value DaemonConfig::to_json() const {
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
     ast["freeBargeIn"] = Value::make_bool(assistant.free_barge_in);
     ast["quietWhisperReply"] = Value::make_bool(assistant.quiet_whisper_reply);
+    ast["speakerRecognition"] = Value::make_bool(assistant.speaker_recognition);
     ast["preRollMs"] = Value::make_int(assistant.pre_roll_ms);
     ast["followUpSec"] = Value::make_int(assistant.follow_up_sec);
     ast["maxSessionSec"] = Value::make_int(assistant.max_session_sec);
@@ -580,6 +582,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("visualizerStyle"); x && x->is_str()) led_screen.visualizer_style = x->as_str();
         if (auto* x = ls->get("autoMusicVisualizer"); x && x->is_bool()) led_screen.auto_music_visualizer = x->as_bool();
         if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
+        if (auto* x = ls->get("timerCountdown"); x && x->is_bool()) led_screen.timer_countdown = x->as_bool();
         if (auto* x = ls->get("text"); x && x->is_str()) led_screen.text = x->as_str();
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();
@@ -694,6 +697,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
         if (auto* x = ast->get("freeBargeIn"); x && x->is_bool()) assistant.free_barge_in = x->as_bool();
         if (auto* x = ast->get("quietWhisperReply"); x && x->is_bool()) assistant.quiet_whisper_reply = x->as_bool();
+        if (auto* x = ast->get("speakerRecognition"); x && x->is_bool()) assistant.speaker_recognition = x->as_bool();
         if (auto* x = ast->get("preRollMs"); x && x->is_num()) assistant.pre_roll_ms = x->as_int();
         if (auto* x = ast->get("followUpSec"); x && x->is_num()) assistant.follow_up_sec = x->as_int();
         if (auto* x = ast->get("maxSessionSec"); x && x->is_num()) assistant.max_session_sec = x->as_int();

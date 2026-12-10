@@ -791,7 +791,7 @@ HttpResponse SpotifyMusic::voice_command(const Value& args) {
     if (action == "prev") command_action = "previous";
     if (tv && (action == "like" || action == "dislike"))
         return error("Для этой команды выберите трек в каталоге Spotify.", 409);
-    if (action == "play_pause" || action == "like" || action == "dislike") {
+    if (action == "play_pause" || action == "like" || action == "dislike" || action == "seek") {
         Value state;
         const int code = api("/me/player", state);
         if (code != 200 && code != 204) return api_error(code);
@@ -799,6 +799,20 @@ HttpResponse SpotifyMusic::voice_command(const Value& args) {
         const bool station_active = !target.empty() && str(field(state, "device"), "id") == target;
         if (action == "play_pause") {
             command_action = station_active && field(state, "is_playing").as_bool() ? "pause" : "resume";
+        } else if (action == "seek") {
+            if (!station_active) return error("На станции нет активного воспроизведения Spotify.", 409);
+            const int64_t progress_ms = field(state, "progress_ms").as_i64(0);
+            const int64_t dur_ms = field(field(state, "item"), "duration_ms").as_i64(86400000);
+            int64_t target_ms = progress_ms;
+            if (args.get("position_sec")) {
+                target_ms = std::clamp<int64_t>(args.get("position_sec")->as_i64(0) * 1000LL, 0LL, dur_ms);
+            } else {
+                const int64_t delta_s = args.get("seconds") ? std::clamp<int64_t>(args.get("seconds")->as_i64(0), -600LL, 600LL) : 0LL;
+                if (delta_s == 0) return error("Укажите количество секунд для перемотки.", 400);
+                target_ms = std::clamp<int64_t>(progress_ms + delta_s * 1000LL, 0LL, dur_ms);
+            }
+            input["positionMs"] = Value::make_int(target_ms);
+            command_action = "seek";
         } else {
             const auto& track = field(state, "item");
             if (!station_active || str(track, "type") != "track")

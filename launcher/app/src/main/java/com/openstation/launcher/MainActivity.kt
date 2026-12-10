@@ -83,24 +83,24 @@ class MainActivity : Activity() {
         private const val SETTINGS_TILE_HEIGHT = 54
 
         @Volatile
-        private var activeInstance: MainActivity? = null
+        private var activeInstance: java.lang.ref.WeakReference<MainActivity>? = null
 
         fun showWeatherOverlay(temp: Int, condition: String, conditionText: String, city: String) {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.weatherOverlay.showWeather(temp, condition, conditionText, city)
             }
         }
 
         fun refreshAppsFromService() {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.loadAndRenderApps()
             }
         }
 
         fun triggerStartupShow() {
-            val act = activeInstance ?: return
+            val act = activeInstance?.get() ?: return
             act.runOnUiThread {
                 act.runStartupOrbShow()
             }
@@ -431,7 +431,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        activeInstance = this
+        activeInstance = java.lang.ref.WeakReference(this)
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)
 
@@ -476,9 +476,9 @@ class MainActivity : Activity() {
             addAction(Intent.ACTION_PACKAGE_CHANGED)
             addDataScheme("package")
         }
-        registerReceiver(pkgReceiver, pf)
+        registerReceiverCompat(pkgReceiver, pf, exported = true)
         try {
-            registerReceiver(musicStateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE))
+            registerReceiverCompat(musicStateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
         } catch (_: Throwable) {}
         try {
             val tf = IntentFilter().apply {
@@ -486,7 +486,7 @@ class MainActivity : Activity() {
                 addAction(Intent.ACTION_TIME_CHANGED)
                 addAction(Intent.ACTION_TIMEZONE_CHANGED)
             }
-            registerReceiver(clockReceiver, tf)
+            registerReceiverCompat(clockReceiver, tf, exported = true)
         } catch (_: Throwable) {}
     }
 
@@ -534,6 +534,11 @@ class MainActivity : Activity() {
         refreshMusicSnapshotFromService()
         renderOrbAssistantUi()
         syncHomeWidgetsUi()
+        if (::heroOrbView.isInitialized) {
+            heroOrbView.setAnimationEnabled(
+                heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
+            )
+        }
         handler.removeCallbacks(clockRunnable)
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(widgetEqTickRunnable)
@@ -545,6 +550,7 @@ class MainActivity : Activity() {
     override fun onPause() {
         handler.removeCallbacks(saverIdleRunnable)
         AnimatedSpriteHelper.syncAll(windowActive = false)
+        if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostPause()
         handler.removeCallbacks(okLongPressRunnable)
         LiveOrbState.removeListener(orbStateListener)
@@ -557,7 +563,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         if (::screensaverOverlay.isInitialized) screensaverOverlay.release()
-        if (activeInstance === this) activeInstance = null
+        if (activeInstance?.get() === this) activeInstance = null
         handler.removeCallbacksAndMessages(null)
         LiveOrbState.removeListener(orbStateListener)
         pageAnimator?.cancel()

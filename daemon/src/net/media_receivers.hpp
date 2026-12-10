@@ -29,6 +29,7 @@ public:
 
     json::Value get_all_status();
     HttpResponse handle_post(const HttpRequest& req, const std::function<void()>& on_spotify_started);
+    void sync_dns_and_runtime();
     void join();
 
 private:

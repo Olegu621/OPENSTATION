@@ -151,6 +151,7 @@ int main() {
             {"Tweeters DRC Switch", true},
         };
 
+        int mixer_set_calls = 0;
         DspHostCallbacks host;
         host.send_launcher_dsp = [&](const json::Value& cmd) -> bool {
             launcher_cmds.push_back(cmd);
@@ -163,6 +164,7 @@ int main() {
             return true;
         };
         host.mixer_set_bool = [&](const char* k, bool v) -> bool {
+            ++mixer_set_calls;
             mixer_state[k] = v;
             return true;
         };
@@ -234,6 +236,27 @@ int main() {
         assert(tres["preset"].as_str() == "night");
         assert(launcher_cmds.back()["mbcEnabled"].as_bool(false));
         assert(launcher_cmds.back()["limiter"]["thresholdDb"].as_double(0.0) == -3.0);
+
+        // 4. Changing SW-only parameters must never rewrite mixer switches or I2C registers (no pops/clicks)
+        const int mixer_before_sw = mixer_set_calls;
+        const int i2c_before_sw = mock_bus->write_calls;
+        json::Value sw_upd = json::Value::make_obj();
+        sw_upd["presenceDb"] = json::Value::make_num(3.5);
+        sw_upd["warmthDb"] = json::Value::make_num(1.5);
+        sw_upd["preGainDb"] = json::Value::make_num(1.0);
+        sw_upd["loudnessPct"] = json::Value::make_int(45);
+        sw_upd["compAmountPct"] = json::Value::make_int(60);
+        sw_upd["limiterCeilingDb"] = json::Value::make_num(-1.5);
+        assert(pm.update_settings("dsp", sw_upd, err));
+        assert(mixer_set_calls == mixer_before_sw);
+        assert(mock_bus->write_calls == i2c_before_sw);
+
+        // Changing trebleAirDb (HW tweeter shelf) still never touches ALSA mixer switches
+        json::Value air_upd = json::Value::make_obj();
+        air_upd["trebleAirDb"] = json::Value::make_num(1.5);
+        assert(pm.update_settings("dsp", air_upd, err));
+        assert(mixer_set_calls == mixer_before_sw);
+        assert(mock_bus->write_calls == i2c_before_sw + 1);
     }
 
     std::printf("ALL_DSP_PLUGIN_TESTS_PASSED\n");

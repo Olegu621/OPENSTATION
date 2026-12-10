@@ -6,7 +6,7 @@
 
 namespace openstation {
 
-enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop };
+enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, AlarmStop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop };
 
 struct QuickAction {
     QuickCommand command = QuickCommand::None;
@@ -41,6 +41,21 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"поставь музыку на паузу", QuickCommand::Pause},
     {"останови музыку", QuickCommand::Stop},
     {"остановим музыку", QuickCommand::Stop},
+    {"стоп", QuickCommand::AlarmStop},
+    {"хватит", QuickCommand::AlarmStop},
+    {"выключи", QuickCommand::AlarmStop},
+    {"отбой", QuickCommand::AlarmStop},
+    {"выключи таймер", QuickCommand::AlarmStop},
+    {"отключи таймер", QuickCommand::AlarmStop},
+    {"останови таймер", QuickCommand::AlarmStop},
+    {"стоп таймер", QuickCommand::AlarmStop},
+    {"сбрось таймер", QuickCommand::AlarmStop},
+    {"убери таймер", QuickCommand::AlarmStop},
+    {"выруби таймер", QuickCommand::AlarmStop},
+    {"выключи будильник", QuickCommand::AlarmStop},
+    {"отключи будильник", QuickCommand::AlarmStop},
+    {"останови будильник", QuickCommand::AlarmStop},
+    {"стоп будильник", QuickCommand::AlarmStop},
     {"останови видео", QuickCommand::VideoStop},
     {"домой", QuickCommand::Home},
     {"на главный экран", QuickCommand::Home},
@@ -100,7 +115,8 @@ inline int quick_seek_seconds(std::string_view text) {
     else if (take_prefix(text, "вперед ") || take_prefix(text, "вперёд ")) direction = 1;
     else if (take_suffix(text, " назад")) direction = -1;
     else if (take_suffix(text, " вперед") || take_suffix(text, " вперёд")) direction = 1;
-    if (direction == 0 || !take_prefix(text, "на ")) return 0;
+    if (direction == 0) return 0;
+    take_prefix(text, "на ");
     int unit = 1;
     if (take_suffix(text, " минуту") || take_suffix(text, " минуты") || take_suffix(text, " минут")) {
         unit = 60;

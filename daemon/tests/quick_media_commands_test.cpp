@@ -15,6 +15,9 @@ int main() {
     assert(quick_command_from_transcript("следующее видео").command == QuickCommand::VideoNext);
     assert(quick_command_from_transcript("там можно сделать громче музыку").command == QuickCommand::None);
     assert(quick_command_from_transcript("перемотай назад на двадцать секунд").seconds == -20);
+    assert(quick_command_from_transcript("перемотай на 30 секунд вперёд").seconds == 30);
+    assert(quick_command_from_transcript("перемотай на 20 секунд назад").seconds == -20);
+    assert(quick_command_from_transcript("перемотай вперёд 15 секунд").seconds == 15);
     assert(quick_command_from_transcript("перемотай на две минуты вперёд").seconds == 120);
     assert(quick_command_from_transcript("перемотай вперед на секунду").seconds == 1);
     assert(quick_command_from_transcript("перемотай на 601 секунду назад").command == QuickCommand::None);
@@ -32,6 +35,10 @@ int main() {
     assert(quick_command_from_transcript("следующая радиостанция").command == QuickCommand::RadioNext);
     assert(quick_command_from_transcript("предыдущая станция").command == QuickCommand::RadioPrev);
     assert(quick_command_from_transcript("выключи радио").command == QuickCommand::RadioStop);
+    assert(quick_command_from_transcript("выключи таймер!").command == QuickCommand::AlarmStop);
+    assert(quick_command_from_transcript("стоп").command == QuickCommand::AlarmStop);
+    assert(quick_command_from_transcript("хватит").command == QuickCommand::AlarmStop);
+    assert(quick_command_from_transcript("останови будильник").command == QuickCommand::AlarmStop);
 
     QuietSpeech voiced, unvoiced, silence, noise_floor;
     std::array<int16_t, 320> frame{};

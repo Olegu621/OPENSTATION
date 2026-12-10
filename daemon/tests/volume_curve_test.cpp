@@ -100,8 +100,8 @@ int main() {
     assert(plugin.on_set_enabled(true, err) && pushed.enabled);
     json::Value res = plugin.on_action("whisper", json::Value::make_obj(), st);
     assert(res.get("ok")->as_bool(false));
-    assert(pushed.floor_db == -36 && pushed.blend_pct == 60);
-    assert(st["floorDb"].as_int() == -36 && st["blendPct"].as_int() == 60);
+    assert(pushed.floor_db == -36 && pushed.blend_pct == 75);
+    assert(st["floorDb"].as_int() == -36 && st["blendPct"].as_int() == 75);
     res = plugin.on_action("bogus", json::Value::make_obj(), st);
     assert(!res.get("ok")->as_bool(true));
     st["floorDb"] = json::Value::make_int(-200);

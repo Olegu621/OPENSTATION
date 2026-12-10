@@ -284,6 +284,16 @@ class AliceOrbView @JvmOverloads constructor(
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
+    private val stateWakeListener = LiveOrbState.StateListener {
+        if (!running) return@StateListener
+        val st = LiveOrbState.assistantState
+        if (st != "idle" || LiveOrbState.musicPlaying || LiveOrbState.musicOverall > 0.045f ||
+            compactGlowBoost >= 0.01f || System.currentTimeMillis() < LiveOrbState.previewUntilMs) {
+            removeCallbacks(wakeCheckRunnable)
+            Choreographer.getInstance().removeFrameCallback(this)
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     // 0f on Screen 0 hero, 0..1f during morph -> 1f in docked/overlay bar
     @Volatile
@@ -350,11 +360,13 @@ class AliceOrbView @JvmOverloads constructor(
         running = true
         lastNs = 0L
         removeCallbacks(wakeCheckRunnable)
+        LiveOrbState.addListener(stateWakeListener)
         Choreographer.getInstance().postFrameCallback(this)
     }
 
     private fun stopAnim() {
         running = false
+        LiveOrbState.removeListener(stateWakeListener)
         removeCallbacks(wakeCheckRunnable)
         Choreographer.getInstance().removeFrameCallback(this)
     }
@@ -384,18 +396,26 @@ class AliceOrbView @JvmOverloads constructor(
             LiveOrbState.musicOverall <= 0.045f &&
             compactGlowBoost < 0.01f &&
             System.currentTimeMillis() >= LiveOrbState.previewUntilMs)
-        // Calm idle breathes gently at ~30fps to save Mali-G31 fillrate; active states run at 60fps
-        if (pureIdle && lastDrawNs != 0L && (frameTimeNanos - lastDrawNs) < 28_000_000L) {
-            Choreographer.getInstance().postFrameCallback(this)
+        // Calm idle breathes gently at ~8fps via delayed Runnable instead of waking 60Hz VSync;
+        // active voice/music states run at 60fps and wake immediately on LiveOrbState changes.
+        if (pureIdle && lastDrawNs != 0L && (frameTimeNanos - lastDrawNs) < 115_000_000L) {
+            removeCallbacks(wakeCheckRunnable)
+            val waitMs = ((120_000_000L - (frameTimeNanos - lastDrawNs)) / 1_000_000L).coerceIn(16L, 120L)
+            postDelayed(wakeCheckRunnable, waitMs)
             return
         }
 
-        val dt = if (lastNs == 0L) 0.016f else ((frameTimeNanos - lastNs) * 1e-9f).coerceIn(0.004f, 0.14f)
+        val dt = if (lastNs == 0L) 0.016f else ((frameTimeNanos - lastNs) * 1e-9f).coerceIn(0.004f, 0.16f)
         lastNs = frameTimeNanos
         lastDrawNs = frameTimeNanos
         stepPhysics(dt)
         invalidate()
-        Choreographer.getInstance().postFrameCallback(this)
+        if (pureIdle) {
+            removeCallbacks(wakeCheckRunnable)
+            postDelayed(wakeCheckRunnable, 120L)
+        } else {
+            Choreographer.getInstance().postFrameCallback(this)
+        }
     }
 
     private fun stepPhysics(dt: Float) {

@@ -207,9 +207,15 @@ uint8_t ZigbeeManager::alloc_tid() {
 bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                                          std::vector<uint8_t>& reply_out,
                                          int timeout_ms) {
-    const int fd = uart_fd_;
-    if (fd < 0 || spinel.empty()) return false;
+    if (spinel.empty()) return false;
+    // Serialize request+response waiters across threads since pending_ is single-slot.
+    std::lock_guard<std::mutex> tx_lk(spinel_tx_mu_);
     const uint8_t tid = static_cast<uint8_t>(spinel[0] & 0x0F);
+
+    {
+        std::lock_guard<std::mutex> wlk(uart_write_mu_);
+        if (uart_fd_ < 0) return false;
+    }
 
     {
         std::lock_guard<std::mutex> plk(pending_mu_);
@@ -221,7 +227,11 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
     const auto mux = zigbee::encode_mux_spinel(zigbee::hdlc_encode(spinel));
     {
         std::lock_guard<std::mutex> wlk(uart_write_mu_);
-        if (uart_fd_ < 0) return false;
+        if (uart_fd_ < 0) {
+            std::lock_guard<std::mutex> plk(pending_mu_);
+            pending_.tid = 0;
+            return false;
+        }
         size_t off = 0;
         while (off < mux.size()) {
             ssize_t w = write(uart_fd_, mux.data() + off, mux.size() - off);
@@ -230,6 +240,8 @@ bool ZigbeeManager::send_mux_spinel_wait(const std::vector<uint8_t>& spinel,
                     usleep(1000);
                     continue;
                 }
+                std::lock_guard<std::mutex> plk(pending_mu_);
+                pending_.tid = 0;
                 return false;
             }
             off += static_cast<size_t>(w);
@@ -472,12 +484,16 @@ void ZigbeeManager::worker_loop() {
                         permit_join_until_ms_ = 0;
                         pj_expired = true;
                     }
-                    // Expire stale indirect frames & clear hardware SrcMatch when empty
-                    while (!indirect_queue_.empty() && indirect_queue_.front().expires_steady_ms < now_ms) {
-                        const uint64_t ex_ieee = indirect_queue_.front().dst_ieee;
-                        const uint16_t ex_short = indirect_queue_.front().dst_short;
-                        indirect_queue_.pop_front();
-                        sync_src_match_locked(ex_ieee, ex_short);
+                    // Expire stale indirect frames anywhere in queue & clear hardware SrcMatch when empty
+                    for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
+                        if (qit->expires_steady_ms < now_ms) {
+                            const uint64_t ex_ieee = qit->dst_ieee;
+                            const uint16_t ex_short = qit->dst_short;
+                            qit = indirect_queue_.erase(qit);
+                            sync_src_match_locked(ex_ieee, ex_short);
+                        } else {
+                            ++qit;
+                        }
                     }
                     for (auto& kv : devices_) {
                         const int64_t timeout_s = kv.second.rx_on_when_idle ? 900 : 14400;
@@ -623,16 +639,14 @@ void ZigbeeManager::handle_mac_frame(const zigbee::MacFrame& mac, int8_t rssi, u
                     assigned = it->second.short_addr;
                     status = 0x00;
                     pending_transport_key_[mac.src_ext] = true;
+                    tclk_pending_.erase(mac.src_ext);
                     last_interview_ms_.erase(mac.src_ext);
                     // Drop any stale queued AssocRsp/frames for this re-associating device
-                    for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
-                        if (qit->dst_ieee == mac.src_ext) qit = indirect_queue_.erase(qit);
-                        else ++qit;
-                    }
+                    purge_indirect_for_locked(mac.src_ext, false);
                     rsp = zigbee::build_mac_assoc_response(seq, pid, mac.src_ext, cie, assigned, status);
                     if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
                     indirect_queue_.push_back(IndirectTxEntry{
-                        mac.src_ext, assigned, std::move(rsp), false, now_ms + 15000, true});
+                        mac.src_ext, assigned, std::move(rsp), false, now_ms + 15000, true, now_ms});
                     // Program hardware SrcMatch for BOTH extended (AssocPoll) & short (DataPoll) immediately
                     sync_src_match_locked(mac.src_ext, assigned, true);
                     db_dirty_ = true;
@@ -761,7 +775,13 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         std::lock_guard<std::mutex> lk(state_mu_);
         auto it = devices_.find(dev_ieee);
         if (it == devices_.end()) return;
-        it->second.short_addr = nwk.src_short;
+        if (zigbee::is_valid_device_short_addr(nwk.src_short) && it->second.short_addr != nwk.src_short) {
+            const uint16_t old_short = it->second.short_addr;
+            it->second.short_addr = nwk.src_short;
+            db_dirty_ = true;
+            sync_src_match_locked(dev_ieee, old_short);
+            sync_src_match_locked(dev_ieee, nwk.src_short);
+        }
         it->second.lqi = lqi;
         it->second.rssi = rssi;
         it->second.online = true;
@@ -826,37 +846,25 @@ void ZigbeeManager::handle_aps_frame(ZigbeeDevice& dev,
 void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame& aps) {
     if (aps.payload.empty()) return;
     const uint8_t cmd = aps.payload[0];
-    if (cmd == 0x0E && aps.payload.size() >= 2) { // APS Request Key (0x04 = TCLK for Zigbee 3.0 BDB)
+    if (cmd == 0x08 && aps.payload.size() >= 2) { // APS Request Key (0x04 = TCLK for Zigbee 3.0 BDB)
         if (aps.payload[1] == 0x04) {
             std::array<uint8_t, 16> new_tclk{};
             if (!read_urandom(new_tclk.data(), new_tclk.size())) new_tclk = zigbee::kDefaultTrustCenterLinkKey;
             dev.link_key = new_tclk;
+            tclk_pending_[dev.ieee] = true;
             db_dirty_ = true;
 
-            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing new TCLK", zigbee::ieee_to_hex(dev.ieee).c_str());
+            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing new TCLK (direct)",
+                 zigbee::ieee_to_hex(dev.ieee).c_str());
 
-            // Build Transport Key (KeyType=0x04 TCLK) encrypted with KeyLoadKey (HMAC_MMO("ZigBeeAlliance09", 0x02))
-            std::vector<uint8_t> hdr{0x21, aps_seq_++};
-            const uint8_t wire_sec = 0x38; // KeyID=3(KeyLoad), ExtNonce=1
-            const uint8_t ccm_sec = 0x3D;
-            const size_t sec_off = hdr.size();
-            hdr.push_back(ccm_sec);
-            zigbee::write_le32(hdr, aps_frame_counter_);
-            zigbee::write_le64(hdr, coord_ieee_);
-            std::vector<uint8_t> body{0x05, 0x04};
-            body.insert(body.end(), new_tclk.begin(), new_tclk.end());
-            zigbee::write_le64(body, dev.ieee);
-            zigbee::write_le64(body, coord_ieee_);
-            const uint8_t tag = 0x02;
-            const auto klk = zigbee::zigbee_hmac_mmo(zigbee::kDefaultTrustCenterLinkKey, &tag, 1);
-            const auto nonce = zigbee::make_zigbee_nonce(coord_ieee_, aps_frame_counter_++, ccm_sec);
-            std::vector<uint8_t> cipher;
-            std::array<uint8_t, 4> mic{};
-            zigbee::zigbee_ccm_encrypt(klk, nonce, hdr.data(), hdr.size(), body.data(), body.size(), cipher, mic);
-            hdr[sec_off] = wire_sec;
-            hdr.insert(hdr.end(), cipher.begin(), cipher.end());
-            hdr.insert(hdr.end(), mic.begin(), mic.end());
-            send_nwk_aps_to_device(dev.ieee, hdr, true, !dev.rx_on_when_idle, false);
+            auto hdr = zigbee::build_aps_transport_link_key(
+                aps_seq_++, dev.ieee, coord_ieee_, new_tclk, zigbee::kDefaultTrustCenterLinkKey,
+                aps_frame_counter_++);
+            // Deliver directly into sleepy device's active RX window after RequestKey
+            send_nwk_aps_to_device(dev.ieee, hdr, true, false, false, 10, false, true, false);
+        } else {
+            LOGW("Zigbee", "APS RequestKey unsupported key_type=0x%02X from %s",
+                 aps.payload[1], zigbee::ieee_to_hex(dev.ieee).c_str());
         }
     } else if (cmd == 0x0F && aps.payload.size() >= 10) { // Verify Key Req (Zigbee 3.0 BDB)
         const uint8_t key_type = aps.payload[1];
@@ -867,15 +875,26 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
                     status = 0xAD; // SECURITY_FAIL
                 }
             }
-            LOGI("Zigbee", "APS VerifyKey(TCLK) from %s -> ConfirmKey status=0x%02X",
+            LOGI("Zigbee", "APS VerifyKey(TCLK) from %s -> ConfirmKey status=0x%02X (urgent direct)",
                  zigbee::ieee_to_hex(dev.ieee).c_str(), status);
+            purge_indirect_for_locked(dev.ieee, true);
             auto confirm = zigbee::build_aps_verify_key_confirm(
                 aps_seq_++, dev.ieee, dev.link_key, dev.link_key, aps_frame_counter_++, status, 0x04);
-            send_nwk_aps_to_device(dev.ieee, confirm, true, !dev.rx_on_when_idle, false);
-            if (status == 0x00 && !dev.interviewed) {
-                queue_interview_steps(dev.ieee);
+            send_nwk_aps_to_device(dev.ieee, confirm, true, false, false, 0, false, true, true);
+            if (!dev.rx_on_when_idle) {
+                send_nwk_aps_to_device(dev.ieee, confirm, true, true, false, 0, false, false, true);
+            }
+            if (status == 0x00) {
+                tclk_pending_.erase(dev.ieee);
+                last_interview_ms_.erase(dev.ieee);
+                if (!dev.interviewed) {
+                    queue_interview_steps(dev.ieee);
+                }
             }
         }
+    } else {
+        LOGI("Zigbee", "APS unhandled cmd=0x%02X len=%zu from %s",
+             cmd, aps.payload.size(), zigbee::ieee_to_hex(dev.ieee).c_str());
     }
 }
 
@@ -960,7 +979,13 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
         return;
     }
     if (cluster_id == 0x0013 && zdo_pay.size() >= 12) { // Device_annce
-        dev.short_addr = zigbee::read_le16(zdo_pay.data() + 1);
+        const uint16_t new_short = zigbee::read_le16(zdo_pay.data() + 1);
+        if (zigbee::is_valid_device_short_addr(new_short) && dev.short_addr != new_short) {
+            const uint16_t old_short = dev.short_addr;
+            dev.short_addr = new_short;
+            sync_src_match_locked(dev.ieee, old_short);
+            sync_src_match_locked(dev.ieee, new_short);
+        }
         const uint8_t cap = zdo_pay[11];
         dev.is_ffd = (cap & 0x02) != 0;
         dev.rx_on_when_idle = (cap & 0x08) != 0;
@@ -1009,11 +1034,16 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     }
                 }
                 update_device_category_locked(dev);
-                dev.interviewed = true;
+                const bool tclk_busy = (tclk_pending_.count(dev.ieee) && tclk_pending_[dev.ieee]);
+                dev.interviewed = !tclk_busy;
                 db_dirty_ = true;
-                LOGI("Zigbee", "Simple_Desc_rsp %s ep=%u cat=%s in_clusters=%zu out_clusters=%zu",
+                LOGI("Zigbee", "Simple_Desc_rsp %s ep=%u cat=%s in_clusters=%zu out_clusters=%zu tclk_busy=%d",
                      zigbee::ieee_to_hex(dev.ieee).c_str(), ep, dev.category.c_str(),
-                     dev.in_clusters.size(), dev.out_clusters.size());
+                     dev.in_clusters.size(), dev.out_clusters.size(), tclk_busy ? 1 : 0);
+
+                if (tclk_busy) {
+                    return;
+                }
 
                 // Read Basic cluster Manufacturer & Model
                 if (dev.has_cluster(0x0000)) {
@@ -1032,8 +1062,12 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                         send_zdo_request(dev.ieee, 0x0021, breq);
                     }
                 }
-                // Read Thermostat current state (0x0000 LocalTemp, 0x0012 HeatingSetpoint, 0x001C SystemMode)
+                // Configure Thermostat limits & attribute reporting BEFORE reading attributes
                 if (dev.has_cluster(0x0201)) {
+                    send_zcl_frame(dev, ep, 0x0201, 0x00, 0x02,
+                                   zigbee::build_zcl_write_thermostat_limits_payload(500, 3000));
+                    send_zcl_frame(dev, ep, 0x0201, 0x00, 0x06,
+                                   zigbee::build_zcl_configure_reporting_thermostat_payload());
                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
                 }
                 // Query Tuya MCU datapoints if device exposes 0xEF00
@@ -1256,12 +1290,14 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
                                            bool force_indirect,
                                            bool include_dst_ext,
                                            int delay_before_ms,
-                                           bool include_src_ext) {
+                                           bool include_src_ext,
+                                           bool force_direct,
+                                           bool prioritize) {
     // Expects caller holds state_mu_
     auto it = devices_.find(ieee);
     if (it == devices_.end()) return;
     const uint16_t dst_short = it->second.short_addr;
-    const bool indirect = force_indirect || !it->second.rx_on_when_idle;
+    const bool indirect = !force_direct && (force_indirect || !it->second.rx_on_when_idle);
 
     auto nwk_pkt = zigbee::build_nwk_frame(
         0, dst_short, 0x0000, nwk_seq_++, aps_payload, nwk_secure, nwk_key_,
@@ -1272,9 +1308,18 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
     }
     auto mac_psdu = zigbee::build_mac_data_short(mac_seq_++, pan_id_, dst_short, 0x0000, true, nwk_pkt);
     if (indirect) {
+        const int64_t now_ms = steady_ms_now();
+        for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
+            if (qit->expires_steady_ms < now_ms) qit = indirect_queue_.erase(qit);
+            else ++qit;
+        }
         if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
-        indirect_queue_.push_back(IndirectTxEntry{ieee, dst_short, std::move(mac_psdu), true, steady_ms_now() + 15000, false});
-        sync_src_match_locked(ieee, dst_short);
+        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + 600000, false, now_ms};
+        if (prioritize) indirect_queue_.push_front(std::move(entry));
+        else indirect_queue_.push_back(std::move(entry));
+        sync_src_match_locked(ieee, dst_short, prioritize);
+    } else if (prioritize) {
+        send_raw_mac_frame(mac_psdu, false, 2, delay_before_ms, true, 0);
     } else {
         send_raw_mac_frame(mac_psdu, true, 3, delay_before_ms, false, 3);
     }
@@ -1374,16 +1419,42 @@ void ZigbeeManager::sync_src_match_locked(uint64_t ieee, uint16_t short_addr, bo
     }
 }
 
+void ZigbeeManager::purge_indirect_for_locked(uint64_t ieee, bool keep_assoc_rsp, int64_t min_age_ms) {
+    const int64_t now_ms = steady_ms_now();
+    uint16_t short_hint = 0xFFFF;
+    if (auto dit = devices_.find(ieee); dit != devices_.end()) {
+        short_hint = dit->second.short_addr;
+    }
+    bool removed = false;
+    for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
+        if (qit->dst_ieee == ieee && !(keep_assoc_rsp && qit->is_assoc_rsp) &&
+            (min_age_ms <= 0 || (qit->queued_steady_ms > 0 && (now_ms - qit->queued_steady_ms) >= min_age_ms))) {
+            if (short_hint == 0xFFFF) short_hint = qit->dst_short;
+            qit = indirect_queue_.erase(qit);
+            removed = true;
+        } else {
+            ++qit;
+        }
+    }
+    if (removed) {
+        sync_src_match_locked(ieee, short_hint, false);
+    }
+}
+
 void ZigbeeManager::queue_indirect(uint64_t dst_ieee,
                                    uint16_t dst_short,
                                    std::vector<uint8_t> psdu,
                                    bool csma,
                                    int ttl_ms,
-                                   bool is_assoc_rsp) {
+                                   bool is_assoc_rsp,
+                                   bool prioritize) {
     std::lock_guard<std::mutex> lk(state_mu_);
+    const int64_t now_ms = steady_ms_now();
     if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
-    indirect_queue_.push_back(IndirectTxEntry{dst_ieee, dst_short, std::move(psdu), csma, steady_ms_now() + ttl_ms, is_assoc_rsp});
-    sync_src_match_locked(dst_ieee, dst_short, false);
+    IndirectTxEntry entry{dst_ieee, dst_short, std::move(psdu), csma, now_ms + ttl_ms, is_assoc_rsp, now_ms};
+    if (prioritize) indirect_queue_.push_front(std::move(entry));
+    else indirect_queue_.push_back(std::move(entry));
+    sync_src_match_locked(dst_ieee, dst_short, prioritize);
 }
 
 void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
@@ -1582,15 +1653,16 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             std::vector<uint8_t> pl{0x0A, 0x00}; // 10s
             send_zcl_frame(*d, ep, 0x0003, 0x01, 0x00, pl);
         } else if (cmd == "target_temp" || cmd == "setpoint" || cmd == "temperature") {
-            // Accept either tenths (50..450 -> 5.0..45.0C) or whole degrees (5..45)
-            const double temp_c = (value >= 50 && value <= 450)
-                ? std::clamp(static_cast<double>(value) / 10.0, 5.0, 45.0)
-                : std::clamp(static_cast<double>(value), 5.0, 45.0);
+            const bool is_yndx = zigbee::is_yndx_00518_device(d->model, d->manufacturer, d->name);
+            const double temp_c = zigbee::normalize_thermostat_target_temp(value, is_yndx);
             if (d->has_cluster(0x0201)) {
-                const int16_t cc = static_cast<int16_t>(temp_c * 100.0 + 0.5);
-                std::vector<uint8_t> pl{0x12, 0x00, 0x29}; // WriteAttr OccupiedHeatingSetpoint (int16 0x29)
-                zigbee::write_le16(pl, static_cast<uint16_t>(cc));
-                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, pl);
+                purge_indirect_for_locked(d->ieee, true, 2000);
+                // Ensure Min/MaxHeatSetpointLimit unlock full range (YNDX-00518 defaults max to 22.0C)
+                const int16_t max_lim = (is_yndx || temp_c <= 30.0) ? 3000 : 4500;
+                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
+                               zigbee::build_zcl_write_thermostat_limits_payload(500, max_lim));
+                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
+                               zigbee::build_zcl_write_thermostat_setpoint_payload(temp_c));
             } else if (d->has_cluster(0xEF00)) {
                 // Tuya DP 2 / DP 16 (32-bit BE x10 or degrees)
                 const int32_t v10 = static_cast<int32_t>(temp_c * 10.0 + 0.5);
@@ -1605,20 +1677,18 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
-            d->has_target_temp = true;
-            d->target_temp_c = temp_c;
         } else if (cmd == "hvac_mode") {
             const uint8_t mode_val = (value == 0) ? 0x00 : ((value == 1) ? 0x01 : ((value == 3) ? 0x03 : 0x04));
             if (d->has_cluster(0x0201)) {
+                purge_indirect_for_locked(d->ieee, true, 2000);
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val});
             } else if (d->has_cluster(0xEF00)) {
                 const uint8_t on_b = (mode_val != 0) ? 1 : 0;
                 send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b});
+            } else {
+                if (error_out) *error_out = "unsupported_command";
+                return false;
             }
-            d->has_hvac_mode = true;
-            d->hvac_mode = (mode_val == 0) ? "off" : (mode_val == 1 ? "auto" : (mode_val == 3 ? "cool" : "heat"));
-            d->has_on = true;
-            d->on_state = (mode_val != 0);
         } else if (cmd == "refresh") {
             if (d->has_cluster(0x0006)) send_zcl_frame(*d, ep, 0x0006, 0x00, 0x00, {0x00, 0x00});
             if (d->has_cluster(0x0008)) send_zcl_frame(*d, ep, 0x0008, 0x00, 0x00, {0x00, 0x00});
@@ -1878,6 +1948,9 @@ bool ZigbeeManager::load_network_db() {
             if (auto* cls = item.get("inClusters"); cls && cls->is_arr()) {
                 for (const auto& cv : cls->arr_val) d.in_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+            if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
+                for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
+            }
             devices_[d.ieee] = std::move(d);
         }
     }
@@ -1920,6 +1993,9 @@ bool ZigbeeManager::save_network_db(bool force) {
             Value cls = Value::make_arr();
             for (uint16_t cl : d.in_clusters) cls.push(Value::make_int(cl));
             o["inClusters"] = std::move(cls);
+            Value ocls = Value::make_arr();
+            for (uint16_t cl : d.out_clusters) ocls.push(Value::make_int(cl));
+            o["outClusters"] = std::move(ocls);
             devs.push(std::move(o));
         }
         v["devices"] = std::move(devs);

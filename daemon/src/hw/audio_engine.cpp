@@ -425,9 +425,14 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
 }
 
 void AudioEngine::set_mic_muted(bool muted) {
-    mic_muted_.store(muted);
-    std::lock_guard<std::mutex> lk(cfg_mu_);
-    cfg_.mic_muted = muted;
+    const bool prev = mic_muted_.exchange(muted);
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_.mic_muted = muted;
+    }
+    if (prev != muted) {
+        reopen_capture_.store(true);
+    }
 }
 
 void AudioEngine::set_capture_enabled(bool enabled) {
@@ -1154,7 +1159,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     std::vector<int32_t> raw32(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * ch) : 0);
     CaptureSignalMonitor alsa_mon;
     bool alsa_dead_abort = false;
-    while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+    while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
         if (std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
             LOGI("AudioEngine", "Retrying Yandex VQE after using the ALSA input");
             break;
@@ -1249,10 +1254,11 @@ void AudioEngine::capture_loop() {
             alsa_short_retries = 0;
             last_vqe_silence_err.clear();
         }
-        if (!capture_enabled_.load()) {
+        if (!capture_enabled_.load() || mic_muted_.load()) {
+            const bool muted_pause = mic_muted_.load();
             {
                 std::lock_guard<std::mutex> lk(stat_mu_);
-                capture_backend_ = "paused_for_app";
+                capture_backend_ = muted_pause ? "paused_muted" : "paused_for_app";
             }
             active_channels_.store(0);
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -1292,7 +1298,7 @@ void AudioEngine::capture_loop() {
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);
             }
-            if (!running_.load() || !capture_enabled_.load() || reopen_capture_.load()) continue;
+            if (!running_.load() || !capture_enabled_.load() || mic_muted_.load() || reopen_capture_.load()) continue;
             if (std::chrono::steady_clock::now() - started >= std::chrono::seconds(kVqeRetrySeconds - 2)) {
                 // Recovery window finished; return to AAudio GENERIC (YandexVQE).
                 prefer_alsa_after_silence = false;
@@ -1426,7 +1432,7 @@ void AudioEngine::capture_loop() {
         std::string stall_reason;
         const auto retry_at = std::chrono::steady_clock::now() + std::chrono::seconds(kVqeRetrySeconds);
 
-        while (running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+        while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
             if (!preferred_input && std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
                 LOGI("AudioEngine", "Retrying Yandex VQE after using %s", opened_tag);
                 break;
@@ -1478,7 +1484,7 @@ void AudioEngine::capture_loop() {
         g_aa.stream_requestStop(stream);
         g_aa.stream_close(stream);
         active_channels_.store(0);
-        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !reopen_capture_.load()) {
+        if (try_alsa_on_silence && running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(220));
             ++vqe_silence_streak;
             last_vqe_silence_err = stall_reason;

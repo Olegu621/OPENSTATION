@@ -37,13 +37,12 @@ inline int interpolate_piecewise(int pct, const int pts[][2], size_t n) {
     return pts[n - 1][1];
 }
 
-// Perceptual 0.5 dB-step master register curve calibrated so everyday 15..60%
-// sliders deliver full-bodied loudness while preserving headroom up to 100%.
+// Perceptual 0.5 dB-step master register curve calibrated for smooth indoor control past 10%
+// while keeping night-friendly 1% (-65.5 dB) and full 100% (0.0 dB) headroom.
 inline int curve_base_speaker_reg(int pct) {
     static constexpr int kCurve[][2] = {
-        // 1..5% sit lower than before (users found 1% loud in a quiet room); 10%+ is unchanged.
-        {0, 3}, {1, 124}, {2, 134}, {5, 154}, {10, 179},
-        {20, 195}, {35, 210}, {50, 223}, {70, 237}, {85, 246}, {100, 255}
+        {0, 3}, {1, 124}, {2, 134}, {5, 152}, {10, 173},
+        {20, 185}, {35, 200}, {50, 215}, {70, 232}, {85, 244}, {100, 255}
     };
     return interpolate_piecewise(std::clamp(pct, 0, 100), kCurve, sizeof(kCurve) / sizeof(kCurve[0]));
 }
@@ -81,7 +80,7 @@ inline void compute_amp_curve_regs(int pct, int woofer_trim, int tweeters_trim, 
 constexpr int kQuietFloorDbMin = -48;
 constexpr int kQuietFloorDbMax = -6;
 constexpr int kQuietBlendPctMin = 15;
-constexpr int kQuietBlendPctMax = 90;
+constexpr int kQuietBlendPctMax = 100;
 
 struct QuietLowEnd {
     bool enabled = false;

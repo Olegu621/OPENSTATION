@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "catalogVersion": "2026.12.2",
-  "generatedAt": "2026-12-05T10:28:25Z",
+  "catalogVersion": "2026.12.3",
+  "generatedAt": "2026-12-10T14:25:00Z",
   "apps": [
     {
       "id": "portal_connect",
@@ -738,6 +738,22 @@
       "sizeBytes": 13460885,
       "minSdk": 23,
       "accentColor": "#60A5FA"
+    },
+    {
+      "id": "artemis",
+      "name": "Artemis",
+      "package": "com.limelight.noir",
+      "versionName": "20.2.6",
+      "versionCode": 57,
+      "category": "Игры и эмуляторы",
+      "description": "Продвинутый клиент потокового гейминга и удалённого рабочего стола с ПК (форк Moonlight с низкой задержкой; рекомендуется в паре с сервером Apollo или Sunshine на ПК).",
+      "changelog": "Официальная сборка Artemis v20.2.6 (ClassicOldSong/moonlight-android) для потокового гейминга с ПК в паре с Apollo.",
+      "iconUrl": "https://raw.githubusercontent.com/ClassicOldSong/moonlight-android/moonlight-noir/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png",
+      "downloadUrl": "https://github.com/ClassicOldSong/moonlight-android/releases/download/v20.2.6/artemis-nonRoot_game-release.apk",
+      "sha256": "6735b5fdd790410ea726754235f49757fa594ef01da1e5acadf72690c9423f6c",
+      "sizeBytes": 12082799,
+      "minSdk": 21,
+      "accentColor": "#818CF8"
     },
     {
       "id": "lemuroid",

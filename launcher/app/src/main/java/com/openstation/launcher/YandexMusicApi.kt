@@ -452,8 +452,13 @@ class YandexMusicApi(private val context: Context) {
         }
     }
 
-    fun searchTracks(query: String, limit: Int = 30): List<YmTrack> {
-        val rawQ = query.trim()
+    fun searchTracks(
+        query: String,
+        limit: Int = 30,
+        trackTitle: String = "",
+        artist: String = ""
+    ): List<YmTrack> {
+        val rawQ = YandexMusicSearchPolicy.buildStructuredQuery(query, trackTitle, artist)
         if (rawQ.isEmpty()) return emptyList()
         val lowRaw = rawQ.lowercase()
         val wantsAlbum = lowRaw.contains("альбом") || lowRaw.contains("album")
@@ -464,7 +469,8 @@ class YandexMusicApi(private val context: Context) {
             it.startsWith("подкаст") || it.startsWith("podcast") || it == "выпуск" || it == "выпуска" || it == "эпизод"
         }
         val wantsMyPlaylist = Regex("""\b(мой|моего|мою|мои|моих|свой|своего|свои)\s+плейлист""").containsMatchIn(lowRaw)
-        val explicitTrackHint = Regex("""\b(трек|песню|песня|песни|композицию|композиция|сингл)\b""").containsMatchIn(lowRaw)
+        val explicitTrackHint = trackTitle.isNotBlank() ||
+            Regex("""\b(трек|песню|песня|песни|композицию|композиция|сингл)\b""").containsMatchIn(lowRaw)
 
         val noiseWords = setOf(
             "включи", "поставь", "запусти", "найди", "сыграй", "играй", "слушать",
@@ -488,14 +494,28 @@ class YandexMusicApi(private val context: Context) {
         val encQ = URLEncoder.encode(cleanQ, "UTF-8")
 
         val out = ArrayList<YmTrack>()
+        val candidates = ArrayList<RankedTrackCandidate>()
         val bestTracks = ArrayList<YmTrack>()
         val seenIds = HashSet<String>()
 
-        fun addTrack(tObj: JSONObject?, isBestTrack: Boolean = false) {
-            val tr = YmTrack.fromApiJson(tObj ?: return) ?: return
+        fun addTrack(tObj: JSONObject?, isBestTrack: Boolean = false, isUgc: Boolean = false) {
+            if (tObj == null) return
+            val tr = YmTrack.fromApiJson(tObj) ?: return
             if (!tr.available || tr.title.equals("Промокод Upgrade", ignoreCase = true)) return
+            val likesCount = tObj.optInt("likesCount", 0)
             if (isBestTrack && bestTracks.none { it.id == tr.id }) bestTracks.add(tr)
-            if (seenIds.add(tr.id)) out.add(tr)
+            if (seenIds.add(tr.id)) {
+                out.add(tr)
+                candidates.add(
+                    RankedTrackCandidate(
+                        track = tr,
+                        isBestTrack = isBestTrack,
+                        isUgc = isUgc,
+                        likesCount = likesCount,
+                        originalIndex = candidates.size
+                    )
+                )
+            }
         }
 
         fun extractId(obj: JSONObject?): String {
@@ -526,7 +546,8 @@ class YandexMusicApi(private val context: Context) {
                 bestEntityType = typ
             }
             when (typ) {
-                "track", "ugc_track" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest)
+                "track" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest, isUgc = false)
+                "ugc_track" -> addTrack(container.optJSONObject("track") ?: container, isBestTrack = isBest, isUgc = true)
                 "album" -> {
                     val aObj = container.optJSONObject("album") ?: container
                     val id = extractId(aObj)
@@ -669,8 +690,9 @@ class YandexMusicApi(private val context: Context) {
             if (out.isNotEmpty()) return out
         }
 
-        // Expand best album / playlist / artist into full tracklist
-        if ((wantsAlbum || bestEntityType == "album") && firstAlbumId.isNotEmpty()) {
+        // Expand best album / playlist / artist only when explicitly requested (or as fallback when no tracks matched)
+        val allowBestCollectionOverride = wantsAlbum || wantsPlaylist || out.isEmpty()
+        if ((wantsAlbum || (allowBestCollectionOverride && bestEntityType == "album")) && firstAlbumId.isNotEmpty() && !explicitTrackHint) {
             val albumTracks = ArrayList<YmTrack>()
             val albumSeen = HashSet<String>()
             fetchAlbumTracks(firstAlbumId) { tObj ->
@@ -687,7 +709,7 @@ class YandexMusicApi(private val context: Context) {
                 seenIds.clear()
                 seenIds.addAll(mergedIds)
             }
-        } else if ((wantsPlaylist || bestEntityType == "playlist") && firstPlaylistUid.isNotEmpty()) {
+        } else if ((wantsPlaylist || (allowBestCollectionOverride && bestEntityType == "playlist")) && firstPlaylistUid.isNotEmpty() && !explicitTrackHint) {
             val plTracks = ArrayList<YmTrack>()
             val plSeen = HashSet<String>()
             fetchPlaylistTracks(firstPlaylistUid, firstPlaylistKind) { tObj ->
@@ -728,21 +750,6 @@ class YandexMusicApi(private val context: Context) {
                 seenIds.clear()
                 seenIds.addAll(mergedIds)
             }
-        } else if (cleanedTokens.size >= 2 && out.size > 1) {
-            val qTokens = cleanedTokens.map { it.lowercase() }.filter { it.length >= 2 }
-            val ranked = out.withIndex().sortedByDescending { (idx, tr) ->
-                val hayTitle = tr.title.lowercase()
-                val hayArtist = tr.artists.lowercase()
-                var score = 0
-                for (tok in qTokens) {
-                    if (hayTitle.contains(tok)) score += 3
-                    if (hayArtist.contains(tok)) score += 2
-                }
-                if (hayTitle == normCleanQ) score += 10
-                score * 100 - idx
-            }.map { it.value }
-            out.clear()
-            out.addAll(ranked)
         }
 
         // Fallback: classic /search?type=all if still empty
@@ -774,6 +781,22 @@ class YandexMusicApi(private val context: Context) {
             } catch (t: Throwable) {
                 Log.w(TAG, "classic /search failed: ${t.message}")
             }
+        }
+
+        if (!wantsAlbum && !wantsPlaylist && !isPureArtistQuery && out.size > 1) {
+            val byId = candidates.associateBy { it.track.id }
+            val toRank = out.mapIndexed { idx, tr ->
+                byId[tr.id]?.copy(originalIndex = idx)
+                    ?: RankedTrackCandidate(track = tr, originalIndex = idx)
+            }
+            val ranked = YandexMusicSearchPolicy.rankCandidates(
+                toRank,
+                rawQuery = cleanQ,
+                hintTitle = trackTitle,
+                hintArtist = artist
+            )
+            out.clear()
+            out.addAll(ranked)
         }
 
         return out

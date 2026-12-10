@@ -113,6 +113,7 @@ json::Value MusicPlaybackState::to_json() const {
     o["durationMs"] = Value::make_int(duration_ms);
     o["positionMs"] = Value::make_int(position_ms);
     o["liked"] = Value::make_bool(liked);
+    o["shuffle"] = Value::make_bool(shuffle);
     o["hasAuth"] = Value::make_bool(has_auth);
     o["userLogin"] = Value::make_str(user_login);
     o["hasPlus"] = Value::make_bool(has_plus);
@@ -140,6 +141,7 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
     if (const auto* p = v.get("durationMs"); p && p->is_num()) duration_ms = p->as_i64(duration_ms);
     if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
     if (const auto* p = v.get("liked")) liked = p->as_bool(liked);
+    if (const auto* p = v.get("shuffle")) shuffle = p->as_bool(shuffle);
     if (const auto* p = v.get("hasAuth")) has_auth = p->as_bool(has_auth);
     if (const auto* p = v.get("userLogin"); p && p->is_str()) user_login = p->as_str();
     if (const auto* p = v.get("hasPlus")) has_plus = p->as_bool(has_plus);

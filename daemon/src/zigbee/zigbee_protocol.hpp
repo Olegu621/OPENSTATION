@@ -5,11 +5,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -959,6 +961,38 @@ inline std::vector<uint8_t> build_aps_transport_network_key(uint8_t aps_counter,
     return hdr;
 }
 
+// Builds APS Transport Key (Trust Center Link Key, KeyType=0x04) encrypted with Key-Load key.
+inline std::vector<uint8_t> build_aps_transport_link_key(uint8_t aps_counter,
+                                                         uint64_t dst_ieee_le,
+                                                         uint64_t src_ieee_le,
+                                                         const std::array<uint8_t, 16>& new_tclk,
+                                                         const std::array<uint8_t, 16>& base_tclk,
+                                                         uint32_t aps_frame_counter) {
+    std::vector<uint8_t> hdr{0x21, aps_counter};
+    const uint8_t wire_sec = 0x38; // KeyID=3(KeyLoad), ExtNonce=1
+    const uint8_t ccm_sec = 0x3D;  // Same with SecLevel=5
+    const size_t sec_off = hdr.size();
+    hdr.push_back(ccm_sec);
+    write_le32(hdr, aps_frame_counter);
+    write_le64(hdr, src_ieee_le);
+
+    std::vector<uint8_t> body{0x05, 0x04};
+    body.insert(body.end(), new_tclk.begin(), new_tclk.end());
+    write_le64(body, dst_ieee_le);
+    write_le64(body, src_ieee_le);
+
+    const uint8_t tag = 0x02;
+    const auto klk = zigbee_hmac_mmo(base_tclk, &tag, 1);
+    const auto nonce = make_zigbee_nonce(src_ieee_le, aps_frame_counter, ccm_sec);
+    std::vector<uint8_t> cipher;
+    std::array<uint8_t, 4> mic{};
+    zigbee_ccm_encrypt(klk, nonce, hdr.data(), hdr.size(), body.data(), body.size(), cipher, mic);
+    hdr[sec_off] = wire_sec;
+    hdr.insert(hdr.end(), cipher.begin(), cipher.end());
+    hdr.insert(hdr.end(), mic.begin(), mic.end());
+    return hdr;
+}
+
 inline bool verify_aps_key_hash(const std::array<uint8_t, 16>& key, const uint8_t* expected16) {
     if (!expected16) return false;
     const uint8_t tag = 0x03;
@@ -1250,6 +1284,87 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         }
     }
     return updates;
+}
+
+// ---------------- Thermostat & Addressing Helpers ----------------
+
+inline bool is_valid_device_short_addr(uint16_t short_addr) {
+    return short_addr != 0x0000 && short_addr < 0xFFF8;
+}
+
+inline bool ascii_icontains(std::string_view haystack, std::string_view needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(
+        haystack.begin(), haystack.end(),
+        needle.begin(), needle.end(),
+        [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a)) ==
+                   std::tolower(static_cast<unsigned char>(b));
+        });
+    return it != haystack.end();
+}
+
+inline bool is_yndx_00518_device(std::string_view model,
+                                 std::string_view manufacturer = {},
+                                 std::string_view name = {}) {
+    (void)manufacturer;
+    return ascii_icontains(model, "YNDX-00518") ||
+           ascii_icontains(model, "YNDX00518") ||
+           ascii_icontains(name, "YNDX-00518") ||
+           ascii_icontains(name, "YNDX00518");
+}
+
+inline double normalize_thermostat_target_temp(int value, bool is_yndx_00518) {
+    const double max_c = is_yndx_00518 ? 30.0 : 45.0;
+    const double raw_c = (value >= 50 && value <= 450)
+        ? (static_cast<double>(value) / 10.0)
+        : static_cast<double>(value);
+    return std::clamp(raw_c, 5.0, max_c);
+}
+
+inline std::vector<uint8_t> build_zcl_write_thermostat_limits_payload(int16_t min_centi = 500,
+                                                                      int16_t max_centi = 3000) {
+    std::vector<uint8_t> pl{0x15, 0x00, 0x29};
+    write_le16(pl, static_cast<uint16_t>(min_centi));
+    pl.push_back(0x16);
+    pl.push_back(0x00);
+    pl.push_back(0x29);
+    write_le16(pl, static_cast<uint16_t>(max_centi));
+    return pl;
+}
+
+inline std::vector<uint8_t> build_zcl_write_thermostat_setpoint_payload(double temp_c) {
+    const int16_t cc = static_cast<int16_t>(std::llround(temp_c * 100.0));
+    std::vector<uint8_t> pl{0x12, 0x00, 0x29};
+    write_le16(pl, static_cast<uint16_t>(cc));
+    return pl;
+}
+
+inline std::vector<uint8_t> build_zcl_configure_reporting_thermostat_payload() {
+    std::vector<uint8_t> pl;
+    // 0x0000 LocalTemperature: int16 (0x29), min=10s, max=1800s, change=10 (0.10C)
+    pl.push_back(0x00);
+    write_le16(pl, 0x0000);
+    pl.push_back(0x29);
+    write_le16(pl, 10);
+    write_le16(pl, 1800);
+    write_le16(pl, 10);
+
+    // 0x0012 OccupiedHeatingSetpoint: int16 (0x29), min=1s, max=1800s, change=10 (0.10C)
+    pl.push_back(0x00);
+    write_le16(pl, 0x0012);
+    pl.push_back(0x29);
+    write_le16(pl, 1);
+    write_le16(pl, 1800);
+    write_le16(pl, 10);
+
+    // 0x001C SystemMode: enum8 (0x30), min=1s, max=3600s (discrete)
+    pl.push_back(0x00);
+    write_le16(pl, 0x001C);
+    pl.push_back(0x30);
+    write_le16(pl, 1);
+    write_le16(pl, 3600);
+    return pl;
 }
 
 } // namespace openstation::zigbee

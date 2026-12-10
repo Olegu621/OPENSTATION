@@ -4,6 +4,7 @@
 #include "assistant/offline_asr.hpp"
 #include "assistant/quick_commands.hpp"
 #include "assistant/live_turn_policy.hpp"
+#include "assistant/speaker_classifier.hpp"
 #include "config.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "plugins/plugin_host_types.hpp"
@@ -37,6 +38,7 @@ struct AssistantCallbacks {
     std::function<void(const QuickAction&)> quick_command;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_playback_or_tail_active;
+    std::function<bool()> is_alarm_ringing;
     std::function<void()> play_wake_chime;
     std::function<void()> play_error_chime;
     std::function<void(VoiceVisualState)> set_visual_state;
@@ -171,6 +173,8 @@ private:
     std::atomic<bool> quiet_reply_active_{false};
     std::atomic<int64_t> last_speech_ms_{0};
     std::atomic<int64_t> last_voice_ms_{0};
+    mutable std::mutex speaker_mu_;
+    SpeakerClassifier speaker_classifier_;
     std::atomic<bool> remote_turn_{false};
     std::atomic<bool> remote_recording_{false};
     std::atomic<bool> remote_end_pending_{false};

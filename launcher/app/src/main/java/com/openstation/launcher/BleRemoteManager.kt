@@ -335,7 +335,7 @@ class BleRemoteManager(private val context: Context) {
                         addAction("android.bluetooth.input.profile.action.CONNECTION_STATE_CHANGED")
                         addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                     }
-                    context.registerReceiver(hidReceiver, filter)
+                    context.registerReceiverCompat(hidReceiver, filter, exported = true)
                     hidReceiverRegistered = true
                 } catch (t: Throwable) {
                     Log.w(TAG, "Unable to observe remote connection state", t)
@@ -778,7 +778,9 @@ class BleRemoteManager(private val context: Context) {
                 }
                 bondTimeoutRunnable = waitTimeout
                 try {
-                    context.registerReceiver(waitBr, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED))
+                    context.registerReceiverCompat(
+                        waitBr, IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED), exported = true
+                    )
                     handler.postDelayed(waitTimeout, 3000L)
                     return
                 } catch (_: Throwable) {
@@ -839,7 +841,7 @@ class BleRemoteManager(private val context: Context) {
                 addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
                 addAction(BluetoothDevice.ACTION_PAIRING_REQUEST)
             }
-            context.registerReceiver(br, filter)
+            context.registerReceiverCompat(br, filter, exported = true)
             val timeout = Runnable {
                 if (done.compareAndSet(false, true) && bondReceiver === br) {
                     unregisterBondReceiver()

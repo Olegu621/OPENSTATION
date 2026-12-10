@@ -16,4 +16,8 @@ int main() {
     assert(listening_deadline_expired(0s, 6s, 4, true));
     assert(!listening_deadline_expired(0s, 31s, 30, true));
     assert(listening_deadline_expired(0s, 32s, 30, true));
+    assert(!listening_deadline_expired(0s, 10s, 4, true, true));
+    assert(listening_deadline_expired(0s, 18s, 4, true, true));
+    assert(!listening_deadline_expired(0s, 18s, 4, false, true));
+    assert(listening_deadline_expired(0s, 24s, 4, false, true));
 }

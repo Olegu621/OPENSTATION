@@ -9,9 +9,9 @@ namespace openstation {
 namespace {
 
 constexpr VolumeCurvePreset kPresets[] = {
-    {"soft", "Мягко", -12, 35},
-    {"quiet", "Тихо", -24, 50},
-    {"whisper", "Шёпот", -36, 60},
+    {"soft", "Мягко", -12, 45},
+    {"quiet", "Тихо", -24, 65},
+    {"whisper", "Шёпот", -36, 75},
 };
 
 int setting_int(const std::map<std::string, json::Value>& m, const char* key, int def) {
