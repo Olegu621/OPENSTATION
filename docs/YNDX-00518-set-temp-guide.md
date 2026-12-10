@@ -98,11 +98,11 @@ act.append(minus, plus, tg, tinput, tset);
 ## Сборка и выкатка (только демон)
 
 ```powershell
-cmake --build C:\OpenStation\daemon\build --target openstationd
-llvm-strip --strip-unneeded C:\OpenStation\daemon\build\openstationd   # 61.8 MB -> 5.5 MB
-adb -s 192.168.0.195:5555 push C:\OpenStation\daemon\build\openstationd /data/local/tmp/openstationd.new
-adb -s 192.168.0.195:5555 push C:\OpenStation\daemon\build\swap-osd.sh /data/local/tmp/swap-osd.sh
-adb -s 192.168.0.195:5555 shell "sh /data/local/tmp/swap-osd.sh"
+cmake --build <repo>/daemon/build --target openstationd
+llvm-strip --strip-unneeded <repo>/daemon/build/openstationd   # 61.8 MB -> 5.5 MB
+adb -s <station-ip>:5555 push <repo>/daemon/build/openstationd /data/local/tmp/openstationd.new
+adb -s <station-ip>:5555 push swap-osd.sh /data/local/tmp/swap-osd.sh
+adb -s <station-ip>:5555 shell "sh /data/local/tmp/swap-osd.sh"
 ```
 
 `swap-osd.sh` делает всё сам: rm старого бинаря (иначе Text file busy), cp из
@@ -121,10 +121,10 @@ adb -s 192.168.0.195:5555 shell "sh /data/local/tmp/swap-osd.sh"
 
 1. После перезапуска: `pidof openstationd`; `/proc/<pid>/attr/current` = `u:r:kernel:s0`;
    в `openstationd.log` строка `AudioEngine: Capture started`.
-2. `GET http://192.168.0.195:8080/api/zigbee/status` — устройство online,
+2. `GET http://<station-ip>:8080/api/zigbee/status` — устройство online,
    `state.targetTemperature` = последняя присланная клапаном уставка.
 3. Тест уставки без Алисы:
-   `POST /api/zigbee/device/control {"ieee":"0x603d61fffed4dd2e","command":"target_temp","value":230}`
+   `POST /api/zigbee/device/control {"ieee":"<ieee>","command":"target_temp","value":230}`
    → `ok: true`. Клапан sleepy: кадр лежит в indirect-очереди (TTL 600000 мс) и уйдёт
    на ближайшем poll (раз в минуты; разбудить — короткое нажатие кнопки на крышке,
    удержание запускает поиск сети, его не нажимать). Перезапуск координатора на минуту
@@ -165,7 +165,7 @@ adb -s 192.168.0.195:5555 shell "sh /data/local/tmp/swap-osd.sh"
 - Настройки: `baseTopic` (по умолчанию `openstation/station_max`), `permitJoinSec`
   (длительность окна поиска, 10..254). Действия: `publish_state`, `permit_join`.
 
-Топики MQTT (брокер HA `192.168.0.200:1883`, токен в конфиге станции):
+Топики MQTT (брокер HA `<ha-broker-host>:1883`, токен в конфиге станции):
 
 | Топик | Назначение |
 |---|---|
