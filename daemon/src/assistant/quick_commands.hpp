@@ -12,6 +12,7 @@ struct QuickAction {
     QuickCommand command = QuickCommand::None;
     int seconds = 0;
     std::string query;
+    bool absolute = false; // true: seconds is an absolute target position (clock timecode)
 };
 
 struct QuickPhrase {
@@ -94,25 +95,73 @@ inline int quick_duration_number(std::string_view text) {
 }
 
 inline int quick_seek_seconds(std::string_view text) {
-    if (!take_prefix(text, "перемотай ") && !take_prefix(text, "прокрути ")) return 0;
+    constexpr std::string_view seek_verbs[] = {
+        "перемотай ", "перемотать ", "прокрути ", "прокрутить ", "мотни ", "мотнуть ",
+    };
+    for (auto verb : seek_verbs) {
+        if (take_prefix(text, verb)) break;
+    }
     int direction = 0;
     if (take_prefix(text, "назад ")) direction = -1;
     else if (take_prefix(text, "вперед ") || take_prefix(text, "вперёд ")) direction = 1;
     else if (take_suffix(text, " назад")) direction = -1;
     else if (take_suffix(text, " вперед") || take_suffix(text, " вперёд")) direction = 1;
-    if (direction == 0 || !take_prefix(text, "на ")) return 0;
+    if (direction == 0) direction = 1; // no direction word -> forward
+    if (!take_prefix(text, "на ")) return 0;
     int unit = 1;
-    if (take_suffix(text, " минуту") || take_suffix(text, " минуты") || take_suffix(text, " минут")) {
+    if (take_suffix(text, " час") || take_suffix(text, " часа") || take_suffix(text, " часов")) {
+        unit = 3600;
+    } else if (take_suffix(text, " минуту") || take_suffix(text, " минуты") ||
+               take_suffix(text, " минут") || take_suffix(text, " мин")) {
         unit = 60;
     } else if (!take_suffix(text, " секунду") && !take_suffix(text, " секунды") &&
-               !take_suffix(text, " секунд")) {
-        if (text == "минуту") return direction * 60;
-        if (text == "секунду") return direction;
-        return 0;
+               !take_suffix(text, " секунд") && !take_suffix(text, " сек")) {
+        if (text == "минуту" || text == "минут" || text == "минуты" || text == "мин") return direction * 60;
+        if (text == "секунду" || text == "секунда" || text == "секунды" || text == "сек") return direction;
+        if (text == "час" || text == "часа" || text == "часов") return direction * 3600;
+        const int bare = quick_duration_number(text);
+        if (bare < 1 || bare > 7200) return 0;
+        return direction * bare;
     }
     const int number = quick_duration_number(text);
-    if (number < 1 || number > 600 / unit) return 0;
+    if (number < 1 || number * unit > 7200) return 0;
     return direction * number * unit;
+}
+
+// Absolute clock-timecode seek: "перемотай на 2:30", "на 1:20:00" -> target seconds.
+inline int quick_clock_seconds(std::string_view text) {
+    constexpr std::string_view seek_verbs[] = {
+        "перемотай ", "перемотать ", "прокрути ", "прокрутить ", "мотни ", "мотнуть ",
+    };
+    for (auto verb : seek_verbs) {
+        if (take_prefix(text, verb)) break;
+    }
+    if (!take_prefix(text, "на ")) return -1;
+    int values[3] = {0, 0, 0};
+    int groups = 0;
+    while (!text.empty()) {
+        if (groups > 2) return -1;
+        int value = 0;
+        int digits = 0;
+        while (!text.empty() && text.front() >= '0' && text.front() <= '9') {
+            value = value * 10 + (text.front() - '0');
+            if (value > 999) return -1;
+            text.remove_prefix(1);
+            ++digits;
+        }
+        if (digits == 0) return -1;
+        values[groups++] = value;
+        if (text.empty()) break;
+        if (text.front() != ':') return -1;
+        text.remove_prefix(1);
+    }
+    if (groups < 2) return -1;
+    if (groups == 2) {
+        if (values[0] > 599 || values[1] > 59) return -1;
+        return values[0] * 60 + values[1]; // M:SS
+    }
+    if (values[0] > 99 || values[1] > 59 || values[2] > 59) return -1;
+    return values[0] * 3600 + values[1] * 60 + values[2]; // H:MM:SS
 }
 
 inline QuickAction quick_command_from_transcript(std::string_view transcript) {
@@ -126,6 +175,8 @@ inline QuickAction quick_command_from_transcript(std::string_view transcript) {
     }
     if (const int seconds = quick_seek_seconds(transcript); seconds != 0)
         return {QuickCommand::Seek, seconds, {}};
+    if (const int pos = quick_clock_seconds(transcript); pos >= 0)
+        return {QuickCommand::Seek, pos, {}, true};
     auto query = transcript;
     if ((take_prefix(query, "включи радио ") || take_prefix(query, "поставь радио ") ||
          take_prefix(query, "вруби радио ")) &&
