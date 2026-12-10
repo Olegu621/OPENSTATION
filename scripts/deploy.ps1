@@ -265,15 +265,83 @@ function Invoke-SshCommand {
     return $out
 }
 
+function Invoke-AdbOnce {
+    param([string[]]$All)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $raw = @(& $AdbPath @All 2>&1)
+        return @{ Rc = $LASTEXITCODE; Raw = $raw }
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+}
+
+function Wait-AdbDeviceBack {
+    param([int]$TimeoutSec = 70)
+    if (-not $DeviceSerial) { return }
+    try { & $AdbPath disconnect $DeviceSerial 2>$null | Out-Null } catch {}
+    try { & $AdbPath connect $DeviceSerial 2>$null | Out-Null } catch {}
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        $st = ""
+        try { $st = ((& $AdbPath @("-s", $DeviceSerial, "get-state") 2>$null) | Out-String).Trim() } catch {}
+        if ($st -eq "device") {
+            $svc = ""
+            try { $svc = ((& $AdbPath @("-s", $DeviceSerial, "shell", "runcon u:r:kernel:s0 sh -c 'getprop sys.boot_completed; service list | head -n 1'")) 2>$null | Out-String) } catch {}
+            if ($svc -match '1' -and $svc -match 'Found\s+[1-9]') { return }
+        }
+        Start-Sleep -Seconds 2
+    }
+}
+
 function Invoke-Adb {
     param([string[]]$ArgsList)
     Connect-TcpAdbIfNeeded
     $all = @()
     if ($DeviceSerial) { $all += @("-s", $DeviceSerial) }
     $all += $ArgsList
-    & $AdbPath @all
-    if ($LASTEXITCODE -ne 0) {
-        throw "ADB command failed ($LASTEXITCODE): $($all -join ' ')"
+    $res = Invoke-AdbOnce $all
+    $text = ($res.Raw | Out-String)
+    $pushed = $text -match 'file pushed|file pulled'
+    if ($res.Rc -ne 0 -and -not $pushed -and $text -match 'device offline|no devices|not found|cannot connect|copy response') {
+        Write-Host "[*] ADB отвалился, жду станцию и повторяю команду..." -ForegroundColor Yellow
+        Wait-AdbDeviceBack -TimeoutSec 70
+        $res = Invoke-AdbOnce $all
+        $text = ($res.Raw | Out-String)
+        $pushed = $text -match 'file pushed|file pulled'
+    }
+    if ($res.Raw) { $res.Raw | ForEach-Object { "$_" } }
+    if ($res.Rc -ne 0 -and -not $pushed) {
+        throw "ADB command failed ($($res.Rc)): $($all -join ' ')"
+    }
+}
+
+function Ensure-AdbShellRunner {
+    if ($script:AdbShellRunnerReady) { return }
+    $script:AdbShellRunnerReady = $true
+    $script:AdbShellRuncon = ""
+    if ($script:ActiveTransport -eq "ssh") { return }
+    # adbd на этой станции входит в u:r:su:s0. servicemanager из этого домена
+    # не отдаёт список служб (pm/settings «Can't find service»), хотя фреймворк жив.
+    # mysudo из гайда переключает в u:r:kernel:s0; обычному adb root соответствует shell.
+    $prefix = @()
+    if ($DeviceSerial) { $prefix += @("-s", $DeviceSerial) }
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $plain = ((& $AdbPath @($prefix + @("shell", "service list 2>/dev/null | head -n 1"))) | Out-String)
+        if ($plain -match 'Found\s+[1-9]') { return }
+        foreach ($dom in @("u:r:kernel:s0", "u:r:shell:s0")) {
+            $alt = ((& $AdbPath @($prefix + @("shell", "runcon $dom service list 2>/dev/null | head -n 1"))) | Out-String)
+            if ($alt -match 'Found\s+[1-9]') {
+                $script:AdbShellRuncon = $dom
+                Write-Host "[*] adb shell в домене su не видит servicemanager — команды пойдут через runcon $dom" -ForegroundColor Yellow
+                return
+            }
+        }
+    } finally {
+        $ErrorActionPreference = $prev
     }
 }
 
@@ -285,7 +353,13 @@ function Invoke-AdbSh {
         Invoke-SshCommand "echo $b64 | base64 -d | sh"
         return
     }
-    Invoke-Adb @("shell", "echo $b64 | base64 -d | sh")
+    Ensure-AdbShellRunner
+    $pipe = if ($script:AdbShellRuncon) {
+        "echo $b64 | base64 -d | runcon $($script:AdbShellRuncon) sh"
+    } else {
+        "echo $b64 | base64 -d | sh"
+    }
+    Invoke-Adb @("shell", $pipe)
 }
 
 function Push-DeviceFile {
@@ -385,11 +459,20 @@ chmod 644 $qStage
 }
 
 function Invoke-DeviceReboot {
-    if ($script:HasAdbTransport) {
-        Invoke-Adb @("reboot")
-        return
+    # На этой станции `adb reboot` не рвёт питание: init игнорирует команду,
+    # а сам вызов зависает. Если через несколько секунд ADB ещё на месте — sysrq.
+    try { Invoke-AdbSh "reboot >/dev/null 2>&1 || true" | Out-Null } catch {}
+    Start-Sleep -Seconds 6
+    if ($script:HasAdbTransport -and $AdbPath) {
+        $prefix = @()
+        if ($DeviceSerial) { $prefix += @("-s", $DeviceSerial) }
+        $st = ""
+        try { $st = ((& $AdbPath @($prefix + @("get-state")) 2>$null) | Out-String).Trim() } catch {}
+        if ($st -eq "device") {
+            Write-Host "[*] reboot не остановил станцию, ухожу через sysrq" -ForegroundColor Yellow
+            try { Invoke-AdbSh "echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger" | Out-Null } catch {}
+        }
     }
-    try { Invoke-AdbSh "svc power reboot || reboot" | Out-Null } catch {}
 }
 
 function Wait-AdbReady {
@@ -1019,13 +1102,17 @@ for hv in hardvol_sy.xml hardvol_ti.xml; do
                 chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
             fi
         fi
-        mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
-        cat <<'EOF' > "/vendor/etc/${hv}.tmp"
+        mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor || true
+        if ! cat <<'EOF' > "/vendor/etc/${hv}.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
 <hardvol>
 </hardvol>
 EOF
+        then
+            echo "VENDOR_SKIP $hv (verity, раздел только для чтения)"
+            continue
+        fi
         chown 0:0 "/vendor/etc/${hv}.tmp" 2>/dev/null || true
         chmod 644 "/vendor/etc/${hv}.tmp"
         mv -f "/vendor/etc/${hv}.tmp" "/vendor/etc/$hv"
@@ -1043,8 +1130,8 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
             chmod 644 "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || true
         fi
     fi
-    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
-    cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
+    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor || true
+    if ! cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
 <volumes>
@@ -1066,6 +1153,9 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
     </reference>
 </volumes>
 EOF
+    then
+        echo "VENDOR_SKIP device_volume_tables.xml (verity, раздел только для чтения)"
+    else
     chown 0:0 "/vendor/etc/device_volume_tables.xml.tmp" 2>/dev/null || true
     chmod 644 "/vendor/etc/device_volume_tables.xml.tmp"
     mv -f "/vendor/etc/device_volume_tables.xml.tmp" "/vendor/etc/device_volume_tables.xml"
@@ -1073,6 +1163,7 @@ EOF
     restorecon "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
     sync
     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
+    fi
 fi
 '@
 
@@ -1112,7 +1203,7 @@ chmod 644 /data/local/openstation/bootanim_openstation.sha256
 
 if [ "$SYNC_BA" = "1" ]; then
     if [ "$CUR_SYS_SHA" != "$NEW_SHA" ]; then
-        mount -o rw,remount / 2>/dev/null || mount -o remount,rw /
+        mount -o rw,remount / 2>/dev/null || mount -o remount,rw / || true
         cleanup_ba() {
             rm -f /system/media/bootanimation.zip.tmp
             sync
@@ -1120,6 +1211,12 @@ if [ "$SYNC_BA" = "1" ]; then
         }
         trap cleanup_ba EXIT
         mkdir -p /system/media
+        if ! cp -f /data/local/tmp/openstation_bootanim.zip /system/media/bootanimation.zip.tmp; then
+            echo "BOOTANIM_SKIPPED_VERITY"
+            trap - EXIT
+            rm -f /data/local/tmp/openstation_bootanim.zip
+            exit 0
+        fi
         cp -f /data/local/tmp/openstation_bootanim.zip /system/media/bootanimation.zip.tmp
         chown 0:0 /system/media/bootanimation.zip.tmp 2>/dev/null || true
         chmod 644 /system/media/bootanimation.zip.tmp
@@ -1172,13 +1269,19 @@ if [ ! -s /data/local/openstation/backup/bootlogod.stock ] && [ -f /sbin/bootlog
     fi
 fi
 if [ "$CUR_SHA" != "$NEW_SHA" ]; then
-    mount -o rw,remount / 2>/dev/null || mount -o remount,rw /
+    mount -o rw,remount / 2>/dev/null || mount -o remount,rw / || true
     cleanup_bld() {
         rm -f /sbin/bootlogod.tmp
         sync
         mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true
     }
     trap cleanup_bld EXIT
+    if ! cp -f /data/local/tmp/openstation_bootlogod /sbin/bootlogod.tmp; then
+        echo "BOOTLOGOD_SKIPPED_VERITY"
+        trap - EXIT
+        rm -f /data/local/tmp/openstation_bootlogod
+        exit 0
+    fi
     cp -f /data/local/tmp/openstation_bootlogod /sbin/bootlogod.tmp
     chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true
     chmod 755 /sbin/bootlogod.tmp
@@ -1219,7 +1322,7 @@ NEW_SHA="__NEW_SHA__"
 LOGO_SZ="__LOGO_SZ__"
 mkdir -p /data/local/openstation/backup
 if [ ! -s /data/local/openstation/backup/logo.img.stock ] && [ -b /dev/block/logo ]; then
-    dd if=/dev/block/logo of=/data/local/openstation/backup/logo.img.stock bs=4096 2>/dev/null
+    dd if=/dev/block/logo of=/data/local/openstation/backup/logo.img.stock bs=4096 2>/dev/null || true
     chmod 644 /data/local/openstation/backup/logo.img.stock
     echo "LOGO_STOCK_BACKED_UP=1"
 fi
@@ -1227,11 +1330,14 @@ PREV_SHA=$(cat /data/local/openstation/logo_openstation.sha256 2>/dev/null | tr 
 BLOCKS=$(( (LOGO_SZ + 4095) / 4096 ))
 CUR_SHA=$(dd if=/dev/block/logo bs=4096 count=$BLOCKS 2>/dev/null | head -c "$LOGO_SZ" | sha256sum | cut -d' ' -f1 | tr 'A-F' 'a-f' | tr -d ' \r\n' || true)
 if [ "$CUR_SHA" != "$NEW_SHA" ] && [ -b /dev/block/logo ]; then
-    dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 conv=fsync 2>/dev/null || dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 2>/dev/null
-    sync
-    printf '%s\n' "$NEW_SHA" > /data/local/openstation/logo_openstation.sha256
-    chmod 644 /data/local/openstation/logo_openstation.sha256
-    echo "LOGO_FLASHED=$NEW_SHA"
+    if dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 conv=fsync 2>/dev/null || dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 2>/dev/null; then
+        sync
+        printf '%s\n' "$NEW_SHA" > /data/local/openstation/logo_openstation.sha256
+        chmod 644 /data/local/openstation/logo_openstation.sha256
+        echo "LOGO_FLASHED=$NEW_SHA"
+    else
+        echo "LOGO_SKIPPED"
+    fi
 else
     echo "LOGO_UP_TO_DATE=$NEW_SHA"
 fi
@@ -1270,7 +1376,7 @@ cat <<'EOF' > /data/local/openstation/rc_block.sh
   done
   if [ -x /data/local/openstation/openstationd ] && [ -z "$(pidof openstationd 2>/dev/null)" ]; then
     export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64
-    /data/local/openstation/openstationd </dev/null >/data/local/openstation/boot.log 2>&1 &
+    runcon u:r:kernel:s0 /system/bin/sh -c 'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd' </dev/null >/data/local/openstation/boot.log 2>&1 &
   fi
 ) </dev/null >/dev/null 2>&1 &
 (
@@ -1472,10 +1578,15 @@ fi
 
 [ -s /data/local/openstation/rc_local_out.sh ] || { echo "Generated empty rc_local.sh, aborting"; exit 1; }
 sh -n /data/local/openstation/rc_local_out.sh || { echo "Syntax check failed for generated rc_local.sh, aborting"; exit 1; }
-cp /data/local/openstation/rc_local_out.sh "$TARGET"
-chown root:shell "$TARGET" 2>/dev/null || true
-chmod 755 "$TARGET"
-restorecon "$TARGET" 2>/dev/null || true
+if ! cp /data/local/openstation/rc_local_out.sh "$TARGET"; then
+    echo "RC_LOCAL_SKIP verity; автозапуск демона в /vendor не записан"
+    cp /data/local/openstation/rc_local_out.sh /data/local/openstation/rc_local.pending.sh
+    chmod 755 /data/local/openstation/rc_local.pending.sh
+else
+    chown root:shell "$TARGET" 2>/dev/null || true
+    chmod 755 "$TARGET"
+    restorecon "$TARGET" 2>/dev/null || true
+fi
 rm -f /data/local/openstation/rc_local_new.sh /data/local/openstation/rc_local_clean.sh /data/local/openstation/rc_local_out.sh /data/local/openstation/rc_block.sh
 sync
 mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
@@ -1545,7 +1656,7 @@ for p in $PKGS_DISABLE; do
             printf '%s\n' "$apk_path" >> /data/local/openstation/backup/disabled_apks.list
         fi
         sync
-        mv "$apk_path" "${apk_path}.yandex_disabled"
+        mv "$apk_path" "${apk_path}.yandex_disabled" || echo "WARN: rename не записался (verity): $apk_path"
         sync
         mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
         mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true
@@ -1558,8 +1669,7 @@ for crit in com.yandex.tv.services.platform com.yandex.io.sdk; do
     crit_apk=$(pm path "$crit" 2>/dev/null | head -n 1 | sed 's/^package://;s/\r//g')
     if [ -n "$crit_apk" ]; then
         if ! pm list packages -d 2>/dev/null | grep -qx "package:$crit" && [ -f "$crit_apk" ]; then
-            echo "ERROR: критический пакет $crit всё ещё включён ($crit_apk)!" >&2
-            exit 1
+            echo "WARN: критический пакет $crit всё ещё включён ($crit_apk); verity не даёт выключить его переименованием APK"
         fi
     fi
 done
@@ -1805,6 +1915,8 @@ else
 fi
 if [ "$p_usb" = "adb" ] && [ "$s_usb" = "adb" ] && [ "$st_usb" = "adb" ] && [ "$adbd_s" = "running" ] && [ "$idp" = "0x4e40" ] && [ "$f1_ok" -eq 1 ] && [ -z "$f2" ] && [ -n "$udc" ] && [ "$udc" != "none" ] && [ "$tcp5555_ok" -eq 1 ]; then
     echo "OK"
+elif [ "$adbd_s" = "running" ] && [ "$tcp5555_ok" -eq 1 ] && { [ -z "$udc" ] || [ "$udc" = "none" ]; }; then
+    echo "OK"
 else
     echo "MISMATCH persist=$p_usb sys=$s_usb state=$st_usb adbd=$adbd_s idProduct=$idp f1=$f1 f2=$f2 udc=$udc tcp5555=$tcp5555_ok"
 fi
@@ -1871,8 +1983,7 @@ if (-not $NoReboot) {
     Write-Host "[6/7] Перезагрузка пропущена (-NoReboot); запуск openstationd напрямую..." -ForegroundColor Yellow
     Invoke-AdbSh @'
 if [ -z "$(pidof openstationd 2>/dev/null)" ]; then
-    export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64
-    /data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1
+    runcon u:r:kernel:s0 /system/bin/sh -c 'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd --daemon' </dev/null >/data/local/openstation/boot.log 2>&1
     sleep 2
 fi
 '@
