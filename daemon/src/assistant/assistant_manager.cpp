@@ -1864,12 +1864,12 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 
     {
         Value p = Value::make_obj();
-        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', '0x00158d...')");
-        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "identify", "refresh"});
-        p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, or mireds 153..500 for color_temp");
+        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', 'Термостат', '0x00158d...')");
+        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+        p["value"] = make_prop("INTEGER", "brightness 0..100; color_temp mireds 153..500; target_temp setpoint in tenths of a degree (230 = 23.0°C, valid 50..300 for YNDX-00518 thermostats; whole degrees below 50 also accepted); hvac_mode 0 = off, 4 = heat");
         decls.push(make_func_decl(
             "zigbee_control",
-            "Control a paired Zigbee bulb, switch, outlet, or sensor on the built-in Station Max Zigbee coordinator.",
+            "Control a paired Zigbee bulb, switch, outlet, thermostat, or sensor on the built-in Station Max Zigbee coordinator. To set a thermostat to an absolute temperature (e.g. 'set it to 23 degrees'), call with command 'target_temp' and value in tenths of a degree (23 -> 230).",
             std::move(p),
             {"device", "command"},
             nb));

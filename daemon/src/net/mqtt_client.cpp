@@ -195,6 +195,12 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     LOGI("MQTT", "Connected to %s:%d", c.host.c_str(), c.port);
     subscribe_raw(c.base_topic + "/+/set");
     subscribe_raw(c.base_topic + "/zigbee/+/set");
+    // HA MQTT climate discovery sends commands to .../set_temp and .../set_mode,
+    // which do not match the two wildcard filters above.
+    subscribe_raw(c.base_topic + "/zigbee/+/set_temp");
+    subscribe_raw(c.base_topic + "/zigbee/+/set_mode");
+    // zigbee2mqtt-style command namespace (zigbee bridge plugin).
+    subscribe_raw("zigbee2mqtt/+/set");
     if (c.discovery) publish_discovery(c);
     publish_raw(c.base_topic + "/availability", "online", true);
     return true;
@@ -477,8 +483,16 @@ void MqttClient::worker_loop() {
                     std::string payload(reinterpret_cast<const char*>(body.data() + pl_off),
                                         body.size() - pl_off);
                     std::string prefix = c.base_topic + "/";
-                    if (topic.rfind(prefix, 0) == 0 && cmd_cb_) {
-                        cmd_cb_(topic.substr(prefix.size()), payload);
+                    // Relay base-topic messages (suffix relative to base) plus the
+                    // zigbee2mqtt-style namespace (full topic) for the bridge plugin.
+                    std::string suffix;
+                    if (topic.rfind(prefix, 0) == 0) {
+                        suffix = topic.substr(prefix.size());
+                    } else if (topic.rfind("zigbee2mqtt/", 0) == 0) {
+                        suffix = topic;
+                    }
+                    if (!suffix.empty() && cmd_cb_) {
+                        cmd_cb_(suffix, payload);
                     }
                 }
             }

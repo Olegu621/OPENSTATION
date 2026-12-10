@@ -258,7 +258,7 @@ bool write_text_file_atomic(const char* path, const std::string& content) {
 namespace {
 // Bump the version when the script changes: an older watchdog is replaced on the next start.
 constexpr char kWatchdogTag[] = "openstation-daemon-watchdog";
-constexpr char kWatchdogVersion[] = "openstation-daemon-watchdog v1";
+constexpr char kWatchdogVersion[] = "openstation-daemon-watchdog v2";
 constexpr char kWatchdogScript[] = R"SH(
 D=/data/local/openstation
 miss=0
@@ -283,7 +283,8 @@ while true; do
     tail -n 200 $D/watchdog.log > $D/watchdog.log.tmp && mv -f $D/watchdog.log.tmp $D/watchdog.log
   fi
   echo "$(date '+%F %T') openstationd was not running for a minute; restarting" >> $D/watchdog.log
-  LD_LIBRARY_PATH=$D/lib:/vendor/lib64:/system/lib64 $D/openstationd --daemon </dev/null >>$D/boot.log 2>&1
+  # adb/su cannot open the mic; the kernel domain can. runcon of /system/bin/sh is the allowed entrypoint.
+  runcon u:r:kernel:s0 /system/bin/sh -c "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd --daemon" </dev/null >>$D/boot.log 2>&1
   # A crash loop backs off: 1, 2, 4 ... 10 min between restarts.
   sleep $pause
   [ $pause -lt 600 ] && pause=$((pause*2))
@@ -327,13 +328,15 @@ bool schedule_daemon_restart(int delay_ms) {
     int clamped_ms = std::clamp(delay_ms, 200, 15000);
     double delay_sec = static_cast<double>(clamped_ms) / 1000.0;
     long pid_l = static_cast<long>(getpid());
-    char sh_cmd[640];
+    char sh_cmd[1024];
     snprintf(sh_cmd, sizeof(sh_cmd),
              "sleep %.2f; kill -TERM %ld 2>/dev/null; "
              "i=0; while kill -0 %ld 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; "
              "kill -KILL %ld 2>/dev/null; killall -9 openstationd 2>/dev/null || true; sleep 0.3; "
-             "LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64 "
-             "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1",
+             "runcon u:r:kernel:s0 /system/bin/sh -c "
+             "'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; "
+             "exec /data/local/openstation/openstationd --daemon' "
+             "</dev/null >/data/local/openstation/boot.log 2>&1",
              delay_sec, pid_l, pid_l, pid_l);
     return spawn_detached({"/system/bin/sh", "-c", sh_cmd});
 }

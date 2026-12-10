@@ -4161,17 +4161,47 @@
             .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
             .catch((e) => showToast("Zigbee: " + e.message, true));
         });
-        const tg = document.createElement("button");
-        tg.type = "button";
-        const isOff = st.hvacMode === "off" || st.on === false;
-        tg.className = "btn btn-sm " + (!isOff ? "btn-accent" : "");
-        tg.textContent = isOff ? "Включить" : "Выключить";
-        tg.addEventListener("click", () => {
-          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "hvac_mode", value: isOff ? 4 : 0 })
+        const modesel = document.createElement("select");
+        modesel.className = "btn btn-sm";
+        modesel.style.width = "120px";
+        modesel.style.flex = "0 0 auto";
+        modesel.setAttribute("aria-label", "Режим термостата");
+        modesel.title = "Режим: выкл (клапан перекрыт) / авто (модуляция до целевой) / нагрев (клапан открыт полностью)";
+        for (const opt of [["0", "Выкл"], ["1", "Авто"], ["4", "Нагрев"]]) {
+          const o = document.createElement("option");
+          o.value = opt[0];
+          o.textContent = opt[1];
+          modesel.appendChild(o);
+        }
+        modesel.value = String(st.hvacMode === "auto" ? 1 : ((st.hvacMode === "off" || st.on === false) ? 0 : 4));
+        modesel.addEventListener("change", () => {
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "hvac_mode", value: parseInt(modesel.value, 10) })
             .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
             .catch((e) => showToast("Zigbee: " + e.message, true));
         });
-        act.append(minus, plus, tg);
+        const tinput = document.createElement("input");
+        tinput.type = "number";
+        tinput.min = "5";
+        tinput.max = "40";
+        tinput.step = "0.5";
+        tinput.value = curT.toFixed(1);
+        tinput.style.width = "76px";
+        tinput.title = "Целевая температура, °C";
+        tinput.setAttribute("aria-label", "Целевая температура, °C");
+        const tset = document.createElement("button");
+        tset.type = "button";
+        tset.className = "btn btn-sm btn-accent";
+        tset.textContent = "Установить";
+        tset.addEventListener("click", () => {
+          const t = parseFloat(tinput.value);
+          if (!isFinite(t)) { showToast("Введите температуру числом от 5 до 40", true); return; }
+          const nv = Math.round(Math.max(5.0, Math.min(40.0, t)) * 10);
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
+            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        // Layout: [−0.5°] [target temp] [+0.5°] [mode select] [Установить]
+        act.append(minus, tinput, plus, modesel, tset);
       } else if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
         const tg = document.createElement("button");
         tg.type = "button";

@@ -72,6 +72,7 @@ if(ANDROID)
         src/plugins/volume_curve_plugin.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp
+        src/plugins/zigbee_bridge_plugin.cpp
         src/web/http_ws_server.cpp
         "${WEB_ASSETS_HDR}"
     )

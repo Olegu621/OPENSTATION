@@ -32,6 +32,7 @@
 #include "plugins/alerts_plugin.hpp"
 #include "plugins/live_personas_plugin.hpp"
 #include "plugins/volume_curve_plugin.hpp"
+#include "plugins/zigbee_bridge_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "plugins/plugin_manager.hpp"
@@ -353,7 +354,9 @@ int main(int argc, char** argv) {
             write_text_file_atomic(kLastBootedFwPath, std::string(kFirmwareVersion) + "\n");
         }
     }
-    std::mutex cfg_mu;
+    // Recursive: the MQTT command callback holds cfg_mu across zigbee.control_device,
+    // whose on_device_updated -> publish_zigbee_ha re-locks cfg_mu.
+    std::recursive_mutex cfg_mu;
     std::mutex save_mu;
     auto save_cfg = [&](const DaemonConfig& c) {
         std::lock_guard<std::mutex> lk(save_mu);
@@ -791,7 +794,7 @@ int main(int argc, char** argv) {
             if (g_stop.load()) return;
             std::string route_now;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 if ((cfg.audio.output_route == "hdmi") != enabled) return;
                 route_now = cfg.audio.output_route;
             }
@@ -810,7 +813,7 @@ int main(int argc, char** argv) {
         hdmi_route_worker.request(enabled);
     };
     {
-        std::lock_guard<std::mutex> lk(cfg_mu);
+        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
         request_hdmi_route(cfg.audio.output_route == "hdmi");
     }
 
@@ -827,7 +830,7 @@ int main(int argc, char** argv) {
         std::string route_snap;
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
-            std::lock_guard<std::mutex> clk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> clk(cfg_mu);
             compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = woo;
             cfg.audio.tweeters_volume = twe;
@@ -937,7 +940,7 @@ int main(int argc, char** argv) {
         if (apply_route_now) {
             std::string route_now;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 route_now = cfg.audio.output_route;
             }
             if (route_now != "hdmi") {
@@ -955,7 +958,7 @@ int main(int argc, char** argv) {
         std::string route_snap;
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
         {
-            std::lock_guard<std::mutex> clk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> clk(cfg_mu);
             compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/!ti_codec);
             cfg.audio.woofer_volume = exp_woo;
             cfg.audio.tweeters_volume = exp_twe;
@@ -1383,7 +1386,7 @@ int main(int argc, char** argv) {
         if (g_stop.load() || !android_volume_sync_pending.exchange(false)) return;
         std::string route;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             route = cfg.audio.output_route;
         }
         bool hp = false;
@@ -1471,7 +1474,7 @@ int main(int argc, char** argv) {
     auto toggle_mic_mute_state = [&](bool by_assistant, const bool* explicit_state = nullptr) -> bool {
         DaemonConfig next_c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             cfg.audio.mic_muted = explicit_state ? *explicit_state : !cfg.audio.mic_muted;
             cfg.sanitize_and_validate();
             next_c = cfg;
@@ -1532,7 +1535,7 @@ int main(int argc, char** argv) {
             static const char* kModes[] = {"rainbow", "solid", "breathe", "spinner", "music", "off"};
             DaemonConfig next_c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 int next_i = 0;
                 for (int i = 0; i < 6; ++i) {
                     if (cfg.led_ring.mode == kModes[i]) { next_i = (i + 1) % 6; break; }
@@ -1566,7 +1569,7 @@ int main(int argc, char** argv) {
     inputs.start([&](HwEventType ev) {
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             c = cfg;
         }
         const bool is_passive_ev =
@@ -1644,7 +1647,7 @@ int main(int argc, char** argv) {
                 const bool want_muted = (ev == HwEventType::MuteSyncOn);
                 bool cur_muted = false;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cur_muted = cfg.audio.mic_muted;
                 }
                 if (cur_muted != want_muted) {
@@ -1764,7 +1767,7 @@ int main(int argc, char** argv) {
         std::lock_guard<std::mutex> apply_lk(config_apply_mu);
         DaemonConfig boot_cfg;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             boot_cfg = cfg;
         }
         apply_hw_config(boot_cfg, inputs.headphone_plugged());
@@ -1786,7 +1789,7 @@ int main(int argc, char** argv) {
     {
         int spotter_port = 8080;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             spotter_port = cfg.web_port;
         }
         const std::string port_str = std::to_string(spotter_port);
@@ -1800,7 +1803,7 @@ int main(int argc, char** argv) {
     std::thread geo_thread([&]() {
         bool need_geo = false;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             int64_t age = static_cast<int64_t>(std::time(nullptr)) - cfg.location.resolved_epoch;
             need_geo = cfg.location.auto_detect &&
                        (cfg.location.resolved_city.empty() || age < 0 || age > 21600);
@@ -1814,7 +1817,7 @@ int main(int argc, char** argv) {
             if (geo.ok && !geo.city.empty()) {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.location.resolved_city = geo.city;
                     cfg.location.resolved_country = geo.country;
                     cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
@@ -2065,7 +2068,7 @@ int main(int argc, char** argv) {
             const time_t at = static_cast<time_t>(m * 60);
             struct tm lt {};
             localtime_r(&at, &lt);
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             for (const auto& a : cfg.alarms) {
                 if (!openstation::alarm_matches(a, lt) ||
                     openstation::alarm_already_fired(alarm_fired, a.id, m)) continue;
@@ -2091,7 +2094,7 @@ int main(int argc, char** argv) {
             DaemonConfig c;
             bool disabled_one_shot = false;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 for (auto& a : cfg.alarms) {
                     if (a.id == due.id && a.enabled &&
                         std::none_of(a.days.begin(), a.days.end(), [](bool b) { return b; })) {
@@ -2218,7 +2221,7 @@ int main(int argc, char** argv) {
         if (!first_vol_state_seen.load()) {
             std::string route_snap;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 route_snap = cfg.audio.output_route;
             }
             int probe_pct = volume_osd_pct.load();
@@ -2556,7 +2559,7 @@ int main(int argc, char** argv) {
     acb.get_runtime_context = [&]() -> std::string {
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             c = cfg;
         }
         MusicPlaybackState ms;
@@ -2626,7 +2629,7 @@ int main(int argc, char** argv) {
             double fb_lat = 0.0, fb_lon = 0.0;
             bool auto_det = true;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 auto_det = cfg.location.auto_detect;
                 fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
                 if (cfg.location.city.empty()) {
@@ -2642,7 +2645,7 @@ int main(int argc, char** argv) {
                     fb_lon = geo.lon;
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         cfg.location.resolved_city = geo.city;
                         cfg.location.resolved_country = geo.country;
                         cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
@@ -2685,7 +2688,7 @@ int main(int argc, char** argv) {
         if (name == "get_device_status") {
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 c = cfg;
             }
             res["ok"] = Value::make_bool(true);
@@ -2728,7 +2731,7 @@ int main(int argc, char** argv) {
         if (name == "system_info") {
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 c = cfg;
             }
             res["ok"] = Value::make_bool(true);
@@ -2790,7 +2793,7 @@ int main(int argc, char** argv) {
         if (name == "shell_exec") {
             bool agent_on = false;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 agent_on = cfg.assistant.agent_mode;
             }
             if (!agent_on) {
@@ -2822,7 +2825,7 @@ int main(int argc, char** argv) {
         if (name == "adb_exec") {
             bool agent_on = false;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 agent_on = cfg.assistant.agent_mode;
             }
             if (!agent_on) {
@@ -2984,7 +2987,7 @@ int main(int argc, char** argv) {
                     int trim = std::clamp(static_cast<int>(std::lround((pct - 50) * 0.8)), -40, 40);
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         if (tgt == "woofer") cfg.audio.woofer_trim = trim;
                         if (tgt == "tweeters") cfg.audio.tweeters_trim = trim;
                         if (tgt == "headphones") cfg.audio.headphone_trim = trim;
@@ -2992,7 +2995,7 @@ int main(int argc, char** argv) {
                     }
                     reapply_current_volume_and_route(true, true);
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         c = cfg;
                     }
                     int amp = (tgt == "woofer") ? c.audio.woofer_volume
@@ -3023,7 +3026,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> apply_lock(config_apply_mu);
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 bool preset_given = false;
                 bool bands_given = false;
                 bool bass_given = false;
@@ -3115,7 +3118,7 @@ int main(int argc, char** argv) {
             DaemonConfig c;
             std::string chosen;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 chosen = normalize_voice_name(req_voice, cfg.assistant.voice_name);
                 cfg.assistant.voice_name = chosen;
                 cfg.sanitize_and_validate();
@@ -3132,7 +3135,7 @@ int main(int argc, char** argv) {
         if (name == "set_styles") {
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 const Value* cs = args.get("clock_style") ? args.get("clock_style") : args.get("clockStyle");
                 if (cs && cs->is_str()) {
                     if (!is_valid_clock_style(cs->as_str())) {
@@ -3194,7 +3197,7 @@ int main(int argc, char** argv) {
             bool update_ww = args.get("update_wake_word") ? args.get("update_wake_word")->as_bool(true) : true;
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 cfg.assistant.name = new_name;
                 if (update_ww) {
                     cfg.assistant.kws_keywords = new_name;
@@ -3219,7 +3222,7 @@ int main(int argc, char** argv) {
             bool run_auto = false;
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 if (const auto* ad = args.get("auto_detect"); ad && ad->is_bool()) {
                     cfg.location.auto_detect = ad->as_bool(true);
                 } else if (!has_city || city_val.empty()) {
@@ -3239,7 +3242,7 @@ int main(int argc, char** argv) {
             if (run_auto) {
                 GeoLocationResult geo = detect_location_by_ip(&g_stop);
                 if (geo.ok) {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.location.resolved_city = geo.city;
                     cfg.location.resolved_country = geo.country;
                     cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
@@ -3266,7 +3269,7 @@ int main(int argc, char** argv) {
             bool dirty = false;
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 if (act == "add") {
                     if (note.empty()) {
                         res["ok"] = Value::make_bool(false);
@@ -3322,13 +3325,13 @@ int main(int argc, char** argv) {
             }
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 cfg.audio.output_route = route;
                 cfg.sanitize_and_validate();
             }
             reapply_current_volume_and_route(true, true);
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 c = cfg;
             }
             save_cfg(c);
@@ -3403,7 +3406,7 @@ int main(int argc, char** argv) {
             int sens = args.get("sensitivity") ? std::clamp(args.get("sensitivity")->as_int(85), 10, 100) : 85;
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 cfg.audio.mic_sensitivity = sens;
                 cfg.sanitize_and_validate();
                 c = cfg;
@@ -3420,7 +3423,7 @@ int main(int argc, char** argv) {
         if (name == "set_led_ring") {
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 if (const auto* m = args.get("mode"); m && m->is_str() && is_valid_ring_mode(m->as_str())) {
                     std::string mode = m->as_str();
                     cfg.led_ring.mode = (mode == "spectrum") ? "music" : mode;
@@ -3458,7 +3461,7 @@ int main(int argc, char** argv) {
         if (name == "set_led_screen") {
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 if (const auto* m = args.get("mode"); m && m->is_str() && is_valid_screen_mode(m->as_str())) {
                     cfg.led_screen.mode = m->as_str();
                 }
@@ -4196,7 +4199,7 @@ int main(int argc, char** argv) {
         if (name == "ha_get_states") {
             HomeAssistantConfig ha;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 ha = cfg.home_assistant;
             }
             std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
@@ -4209,7 +4212,7 @@ int main(int argc, char** argv) {
         if (name == "ha_call_service") {
             HomeAssistantConfig ha;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 ha = cfg.home_assistant;
             }
             std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
@@ -4313,6 +4316,24 @@ int main(int argc, char** argv) {
     auto alerts_plugin = std::make_shared<openstation::AlertsPlugin>();
     plugins.register_native_plugin(alerts_plugin);
 
+    // Zigbee -> Home Assistant bridge: MQTT discovery for paired devices, a permit-join
+    // switch for pairing search from HA, and zigbee2mqtt-style state mirrors.
+    auto zigbee_bridge_plugin = std::make_shared<openstation::ZigbeeBridgePlugin>();
+    {
+        openstation::ZigbeeBridgeHost zb_bh;
+        zb_bh.list_devices = [&]() { return zigbee.get_status_json(); };
+        zb_bh.permit_join = [&](int sec) { return zigbee.set_permit_join(sec); };
+        zb_bh.control = [&](const std::string& dev, const std::string& cmd, int val) {
+            std::string err;
+            return zigbee.control_device(dev, cmd, val, &err);
+        };
+        zb_bh.mqtt_publish = [&](const std::string& topic, const std::string& payload, bool retain) {
+            return mqtt.is_connected() && mqtt.publish(topic, payload, retain);
+        };
+        zigbee_bridge_plugin->set_host(std::move(zb_bh));
+    }
+    plugins.register_native_plugin(zigbee_bridge_plugin);
+
     PluginCallbacks pcb;
     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
         if (plugins.has_tool(tname)) {
@@ -4329,7 +4350,7 @@ int main(int argc, char** argv) {
     pcb.on_plugins_changed = [&]() {
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             c = cfg;
         }
         assistant.update_config(c.assistant);
@@ -4366,7 +4387,7 @@ int main(int argc, char** argv) {
     pcb.location = [&]() -> json::Value {
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             c = cfg;
         }
         json::Value loc = json::Value::make_obj();
@@ -4421,7 +4442,7 @@ int main(int argc, char** argv) {
     dsp_host.on_hw_switches_changed = [&](bool weq, bool teq, bool wdrc, bool tdrc) {
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             if (cfg.audio.woofer_eq == weq && cfg.audio.tweeters_eq == teq &&
                 cfg.audio.woofer_drc == wdrc && cfg.audio.tweeters_drc == tdrc) {
                 return;
@@ -4497,7 +4518,7 @@ int main(int argc, char** argv) {
 
     DaemonConfig start_cfg;
     {
-        std::lock_guard<std::mutex> lk(cfg_mu);
+        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
         start_cfg = cfg;
     }
     assistant.start(start_cfg.assistant, std::move(acb));
@@ -4514,7 +4535,7 @@ int main(int argc, char** argv) {
     dcb.play_start_chime = [&]() {
         bool chime = true;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             chime = cfg.assistant.chime_enabled;
         }
         if (chime) audio.play_wake_chime();
@@ -4523,7 +4544,7 @@ int main(int argc, char** argv) {
         audio.play_error_chime();
     };
     dcb.mic_muted = [&]() {
-        std::lock_guard<std::mutex> lk(cfg_mu);
+        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
         return cfg.audio.mic_muted;
     };
     dcb.before_start = [&]() {
@@ -4644,7 +4665,7 @@ fi
             bool to_assistant = false;
             bool to_wyoming = false;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 to_assistant = cfg.assistant.enabled && cfg.assistant.mode == "gemini";
                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
@@ -4673,10 +4694,12 @@ fi
     });
 
     mqtt.start(start_cfg.mqtt, [&](const std::string& topic_suffix, const std::string& payload) {
+        // Plugin bridge (zigbee2mqtt-style topics, permit-join from HA) sees every command.
+        if (zigbee_bridge_plugin) zigbee_bridge_plugin->on_mqtt_message(topic_suffix, payload);
         DaemonConfig next_c;
         bool dirty = false;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             if (topic_suffix == "ring/set") {
                 json::Value v;
                 if (json::Parser::parse(payload, v) && v.is_obj()) {
@@ -4783,7 +4806,7 @@ fi
         if (dirty) {
             std::lock_guard<std::mutex> apply_lk(config_apply_mu);
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 next_c = cfg;
             }
             apply_hw_config(next_c, inputs.headphone_plugged());
@@ -4796,7 +4819,7 @@ fi
         std::string base_topic;
         bool disc = false;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             base_topic = cfg.mqtt.base_topic;
             disc = cfg.mqtt.discovery;
         }
@@ -4828,7 +4851,7 @@ fi
             cfg_j["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex);
             if (comp == "climate") {
                 cfg_j["mode_stat_t"] = Value::make_str(state_topic);
-                cfg_j["mode_stat_tpl"] = Value::make_str("{{ value_json.hvac_mode | default('heat') }}");
+                cfg_j["mode_stat_tpl"] = Value::make_str("{{ value_json.hvac_mode | default('off' if value_json.state == 'OFF' else 'heat') }}");
                 cfg_j["mode_cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set_mode");
                 cfg_j["temp_stat_t"] = Value::make_str(state_topic);
                 cfg_j["temp_stat_tpl"] = Value::make_str("{{ value_json.target_temperature | default(22) }}");
@@ -4840,8 +4863,8 @@ fi
                 cfg_j["temp_step"] = Value::make_num(0.5);
                 Value modes = Value::make_arr();
                 modes.push(Value::make_str("off"));
-                modes.push(Value::make_str("heat"));
                 modes.push(Value::make_str("auto"));
+                modes.push(Value::make_str("heat"));
                 cfg_j["modes"] = std::move(modes);
             } else {
                 cfg_j["stat_t"] = Value::make_str(state_topic);
@@ -4885,14 +4908,17 @@ fi
             http.broadcast_ws_text(evt.dump(-1));
         }
     };
-    zcb.on_device_updated = publish_zigbee_ha;
+    zcb.on_device_updated = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
+        publish_zigbee_ha(ieee_hex, dev);
+        if (zigbee_bridge_plugin) zigbee_bridge_plugin->on_zigbee_device_updated(ieee_hex);
+    };
     zigbee.start(start_cfg.zigbee, zcb);
 
     auto build_status_json = [&]() -> json::Value {
         using json::Value;
         DaemonConfig c;
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             c = cfg;
         }
         auto up = std::chrono::duration_cast<std::chrono::seconds>(
@@ -5306,7 +5332,7 @@ fi
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     const std::string prev_name = cfg.assistant.name;
                     const std::string prev_kws = cfg.assistant.kws_keywords;
                     cfg.from_json(v);
@@ -5318,7 +5344,7 @@ fi
                 }
                 apply_hw_config(c, inputs.headphone_plugged());
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
                 save_cfg(c);
@@ -5657,7 +5683,7 @@ fi
                 double fb_lat = 0.0, fb_lon = 0.0;
                 bool auto_det = true;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     auto_det = cfg.location.auto_detect;
                     fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
                     if (cfg.location.city.empty()) {
@@ -5673,7 +5699,7 @@ fi
                         fb_lon = geo.lon;
                         DaemonConfig c;
                         {
-                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                             cfg.location.resolved_city = geo.city;
                             cfg.location.resolved_country = geo.country;
                             cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
@@ -5704,7 +5730,7 @@ fi
                 }
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.location.auto_detect = true;
                     cfg.location.city.clear();
                     cfg.location.resolved_city = geo.city;
@@ -5734,7 +5760,7 @@ fi
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     bool preset_given = false;
                     bool bands_given = false;
                     bool bass_given = false;
@@ -5791,12 +5817,12 @@ fi
                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         cfg.audio.output_route = route;
                     }
                     reapply_current_volume_and_route(true, true);
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         c = cfg;
                     }
                     save_cfg(c);
@@ -5820,7 +5846,7 @@ fi
                 if (ok) {
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         c = cfg;
                     }
                     mixer.set_bool("Woofer EQ Switch", c.audio.woofer_eq);
@@ -5969,7 +5995,7 @@ fi
                 json::Parser::parse(req.body, v);
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
                 std::string key = c.assistant.gemini_api_key;
@@ -6001,7 +6027,7 @@ fi
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.assistant.agent_mode = en->as_bool(false);
                     cfg.sanitize_and_validate();
                     c = cfg;
@@ -6043,7 +6069,7 @@ fi
             if (req.method == "POST" && req.path == "/api/setup/complete") {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.setup_completed = true;
                     c = cfg;
                 }
@@ -6074,7 +6100,7 @@ fi
             if (req.method == "POST" && req.path == "/api/setup/reset") {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.setup_completed = false;
                     c = cfg;
                 }
@@ -6155,7 +6181,7 @@ fi
             if (req.method == "GET" && req.path == "/api/system/wifi_adb") {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
                 std::string local_ip = MdnsResponder::detect_local_ipv4();
@@ -6174,7 +6200,7 @@ fi
                     if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                         return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                     }
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     if (const auto* ap = v.get("action"); ap && ap->is_str()) {
                         action = ap->as_str();
                         if (action != "repair" && action != "restart" &&
@@ -6210,7 +6236,7 @@ fi
                     }
                     c = cfg;
                 } else {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
 
@@ -6286,7 +6312,7 @@ fi
                         DaemonConfig c;
                         bool updated = false;
                         {
-                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                             if (const auto* rp = v.get("repo"); rp && rp->is_str()) {
                                 cfg.ota.repo = rp->as_str();
                                 updated = true;
@@ -6344,7 +6370,7 @@ fi
                 if (r.ok) {
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         cfg.ota.sync_bootanimation = false;
                         c = cfg;
                     }
@@ -6362,7 +6388,7 @@ fi
                 if (r.ok) {
                     DaemonConfig c;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                         cfg.ota.sync_bootanimation = false;
                         c = cfg;
                     }
@@ -6378,7 +6404,7 @@ fi
             if (req.method == "POST" && req.path == "/api/bootanim/install_ota") {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.ota.sync_bootanimation = true;
                     c = cfg;
                 }
@@ -6549,7 +6575,7 @@ fi
                 if (should_banner) {
                     bool skip_banner_for_track_vis = false;
                     {
-                        std::lock_guard<std::mutex> clk(cfg_mu);
+                        std::lock_guard<std::recursive_mutex> clk(cfg_mu);
                         skip_banner_for_track_vis =
                             cfg.led_screen.auto_music_visualizer &&
                             cfg.led_screen.visualizer_style == "track_title" &&
@@ -6862,7 +6888,7 @@ fi
             if (req.method == "GET" && req.path == "/api/alarms") {
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
                 json::Value out = json::Value::make_obj();
@@ -6885,7 +6911,7 @@ fi
                 }
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.alarms = parsed.alarms;
                     c = cfg;
                 }
@@ -6939,7 +6965,7 @@ fi
                 (req.method == "POST" && req.path == "/api/ha/service")) {
                 HomeAssistantConfig ha;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     ha = cfg.home_assistant;
                 }
                 if (req.path == "/api/ha/service") {
@@ -6985,7 +7011,7 @@ fi
                 }
                 int ch = std::clamp(v.get("channel")->as_int(15), 11, 26);
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     cfg.zigbee.channel = ch;
                     cfg.sanitize_and_validate();
                     save_cfg(cfg);
@@ -7154,7 +7180,7 @@ fi
         });
 
         {
-            std::lock_guard<std::mutex> lk(cfg_mu);
+            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
         ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
@@ -7213,7 +7239,7 @@ fi
         if (!initial_udp_synced && is_udp_port_bound(8086)) {
             DaemonConfig c_init;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
+                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                 c_init = cfg;
             }
             push_eq_to_launcher(c_init);
@@ -7350,7 +7376,7 @@ fi
                 }
                 DaemonConfig c;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
                     c = cfg;
                 }
                 json::Value hw_st = leds.get_status_json();

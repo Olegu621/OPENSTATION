@@ -1,0 +1,2202 @@
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 9fd3558..ac7234a 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -72,6 +72,7 @@ if(ANDROID)
+         src/plugins/volume_curve_plugin.cpp
+         src/plugins/live_personas_plugin.cpp
+         src/plugins/alerts_plugin.cpp
++        src/plugins/zigbee_bridge_plugin.cpp
+         src/web/http_ws_server.cpp
+         "${WEB_ASSETS_HDR}"
+     )
+diff --git a/daemon/src/assistant/assistant_manager.cpp b/daemon/src/assistant/assistant_manager.cpp
+index d507954..ea3d9e9 100644
+--- a/daemon/src/assistant/assistant_manager.cpp
++++ b/daemon/src/assistant/assistant_manager.cpp
+@@ -1864,12 +1864,12 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
+ 
+     {
+         Value p = Value::make_obj();
+-        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', '0x00158d...')");
+-        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "identify", "refresh"});
+-        p["value"] = make_prop("INTEGER", "Brightness 0..100 for brightness, or mireds 153..500 for color_temp");
++        p["device"] = make_prop("STRING", "Friendly device name or IEEE address (e.g. 'Лампа', 'Термостат', '0x00158d...')");
++        p["command"] = make_enum_prop("Action to perform", {"on", "off", "toggle", "brightness", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
++        p["value"] = make_prop("INTEGER", "brightness 0..100; color_temp mireds 153..500; target_temp setpoint in tenths of a degree (230 = 23.0°C, valid 50..300 for YNDX-00518 thermostats; whole degrees below 50 also accepted); hvac_mode 0 = off, 4 = heat");
+         decls.push(make_func_decl(
+             "zigbee_control",
+-            "Control a paired Zigbee bulb, switch, outlet, or sensor on the built-in Station Max Zigbee coordinator.",
++            "Control a paired Zigbee bulb, switch, outlet, thermostat, or sensor on the built-in Station Max Zigbee coordinator. To set a thermostat to an absolute temperature (e.g. 'set it to 23 degrees'), call with command 'target_temp' and value in tenths of a degree (23 -> 230).",
+             std::move(p),
+             {"device", "command"},
+             nb));
+diff --git a/daemon/src/main.cpp b/daemon/src/main.cpp
+index 42d3595..995167c 100644
+--- a/daemon/src/main.cpp
++++ b/daemon/src/main.cpp
+@@ -32,6 +32,7 @@
+ #include "plugins/alerts_plugin.hpp"
+ #include "plugins/live_personas_plugin.hpp"
+ #include "plugins/volume_curve_plugin.hpp"
++#include "plugins/zigbee_bridge_plugin.hpp"
+ #include "system/startup_volume_policy.hpp"
+ #include "system/alarm_schedule.hpp"
+ #include "plugins/plugin_manager.hpp"
+@@ -353,7 +354,9 @@ int main(int argc, char** argv) {
+             write_text_file_atomic(kLastBootedFwPath, std::string(kFirmwareVersion) + "\n");
+         }
+     }
+-    std::mutex cfg_mu;
++    // Recursive: the MQTT command callback holds cfg_mu across zigbee.control_device,
++    // whose on_device_updated -> publish_zigbee_ha re-locks cfg_mu.
++    std::recursive_mutex cfg_mu;
+     std::mutex save_mu;
+     auto save_cfg = [&](const DaemonConfig& c) {
+         std::lock_guard<std::mutex> lk(save_mu);
+@@ -791,7 +794,7 @@ int main(int argc, char** argv) {
+             if (g_stop.load()) return;
+             std::string route_now;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 if ((cfg.audio.output_route == "hdmi") != enabled) return;
+                 route_now = cfg.audio.output_route;
+             }
+@@ -810,7 +813,7 @@ int main(int argc, char** argv) {
+         hdmi_route_worker.request(enabled);
+     };
+     {
+-        std::lock_guard<std::mutex> lk(cfg_mu);
++        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+         request_hdmi_route(cfg.audio.output_route == "hdmi");
+     }
+ 
+@@ -827,7 +830,7 @@ int main(int argc, char** argv) {
+         std::string route_snap;
+         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
+         {
+-            std::lock_guard<std::mutex> clk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> clk(cfg_mu);
+             compute_amp_curve(p, cfg.audio, woo, twe, hp, /*split_to_channels=*/!ti_codec);
+             cfg.audio.woofer_volume = woo;
+             cfg.audio.tweeters_volume = twe;
+@@ -937,7 +940,7 @@ int main(int argc, char** argv) {
+         if (apply_route_now) {
+             std::string route_now;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 route_now = cfg.audio.output_route;
+             }
+             if (route_now != "hdmi") {
+@@ -955,7 +958,7 @@ int main(int argc, char** argv) {
+         std::string route_snap;
+         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
+         {
+-            std::lock_guard<std::mutex> clk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> clk(cfg_mu);
+             compute_amp_curve(cur_pct, cfg.audio, exp_woo, exp_twe, exp_hp, /*split_to_channels=*/!ti_codec);
+             cfg.audio.woofer_volume = exp_woo;
+             cfg.audio.tweeters_volume = exp_twe;
+@@ -1383,7 +1386,7 @@ int main(int argc, char** argv) {
+         if (g_stop.load() || !android_volume_sync_pending.exchange(false)) return;
+         std::string route;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             route = cfg.audio.output_route;
+         }
+         bool hp = false;
+@@ -1471,7 +1474,7 @@ int main(int argc, char** argv) {
+     auto toggle_mic_mute_state = [&](bool by_assistant, const bool* explicit_state = nullptr) -> bool {
+         DaemonConfig next_c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             cfg.audio.mic_muted = explicit_state ? *explicit_state : !cfg.audio.mic_muted;
+             cfg.sanitize_and_validate();
+             next_c = cfg;
+@@ -1532,7 +1535,7 @@ int main(int argc, char** argv) {
+             static const char* kModes[] = {"rainbow", "solid", "breathe", "spinner", "music", "off"};
+             DaemonConfig next_c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 int next_i = 0;
+                 for (int i = 0; i < 6; ++i) {
+                     if (cfg.led_ring.mode == kModes[i]) { next_i = (i + 1) % 6; break; }
+@@ -1566,7 +1569,7 @@ int main(int argc, char** argv) {
+     inputs.start([&](HwEventType ev) {
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             c = cfg;
+         }
+         const bool is_passive_ev =
+@@ -1644,7 +1647,7 @@ int main(int argc, char** argv) {
+                 const bool want_muted = (ev == HwEventType::MuteSyncOn);
+                 bool cur_muted = false;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cur_muted = cfg.audio.mic_muted;
+                 }
+                 if (cur_muted != want_muted) {
+@@ -1764,7 +1767,7 @@ int main(int argc, char** argv) {
+         std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+         DaemonConfig boot_cfg;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             boot_cfg = cfg;
+         }
+         apply_hw_config(boot_cfg, inputs.headphone_plugged());
+@@ -1786,7 +1789,7 @@ int main(int argc, char** argv) {
+     {
+         int spotter_port = 8080;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             spotter_port = cfg.web_port;
+         }
+         const std::string port_str = std::to_string(spotter_port);
+@@ -1800,7 +1803,7 @@ int main(int argc, char** argv) {
+     std::thread geo_thread([&]() {
+         bool need_geo = false;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             int64_t age = static_cast<int64_t>(std::time(nullptr)) - cfg.location.resolved_epoch;
+             need_geo = cfg.location.auto_detect &&
+                        (cfg.location.resolved_city.empty() || age < 0 || age > 21600);
+@@ -1814,7 +1817,7 @@ int main(int argc, char** argv) {
+             if (geo.ok && !geo.city.empty()) {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.location.resolved_city = geo.city;
+                     cfg.location.resolved_country = geo.country;
+                     cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
+@@ -2065,7 +2068,7 @@ int main(int argc, char** argv) {
+             const time_t at = static_cast<time_t>(m * 60);
+             struct tm lt {};
+             localtime_r(&at, &lt);
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             for (const auto& a : cfg.alarms) {
+                 if (!openstation::alarm_matches(a, lt) ||
+                     openstation::alarm_already_fired(alarm_fired, a.id, m)) continue;
+@@ -2091,7 +2094,7 @@ int main(int argc, char** argv) {
+             DaemonConfig c;
+             bool disabled_one_shot = false;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 for (auto& a : cfg.alarms) {
+                     if (a.id == due.id && a.enabled &&
+                         std::none_of(a.days.begin(), a.days.end(), [](bool b) { return b; })) {
+@@ -2218,7 +2221,7 @@ int main(int argc, char** argv) {
+         if (!first_vol_state_seen.load()) {
+             std::string route_snap;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 route_snap = cfg.audio.output_route;
+             }
+             int probe_pct = volume_osd_pct.load();
+@@ -2556,7 +2559,7 @@ int main(int argc, char** argv) {
+     acb.get_runtime_context = [&]() -> std::string {
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             c = cfg;
+         }
+         MusicPlaybackState ms;
+@@ -2626,7 +2629,7 @@ int main(int argc, char** argv) {
+             double fb_lat = 0.0, fb_lon = 0.0;
+             bool auto_det = true;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 auto_det = cfg.location.auto_detect;
+                 fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
+                 if (cfg.location.city.empty()) {
+@@ -2642,7 +2645,7 @@ int main(int argc, char** argv) {
+                     fb_lon = geo.lon;
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         cfg.location.resolved_city = geo.city;
+                         cfg.location.resolved_country = geo.country;
+                         cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
+@@ -2685,7 +2688,7 @@ int main(int argc, char** argv) {
+         if (name == "get_device_status") {
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 c = cfg;
+             }
+             res["ok"] = Value::make_bool(true);
+@@ -2728,7 +2731,7 @@ int main(int argc, char** argv) {
+         if (name == "system_info") {
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 c = cfg;
+             }
+             res["ok"] = Value::make_bool(true);
+@@ -2790,7 +2793,7 @@ int main(int argc, char** argv) {
+         if (name == "shell_exec") {
+             bool agent_on = false;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 agent_on = cfg.assistant.agent_mode;
+             }
+             if (!agent_on) {
+@@ -2822,7 +2825,7 @@ int main(int argc, char** argv) {
+         if (name == "adb_exec") {
+             bool agent_on = false;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 agent_on = cfg.assistant.agent_mode;
+             }
+             if (!agent_on) {
+@@ -2984,7 +2987,7 @@ int main(int argc, char** argv) {
+                     int trim = std::clamp(static_cast<int>(std::lround((pct - 50) * 0.8)), -40, 40);
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         if (tgt == "woofer") cfg.audio.woofer_trim = trim;
+                         if (tgt == "tweeters") cfg.audio.tweeters_trim = trim;
+                         if (tgt == "headphones") cfg.audio.headphone_trim = trim;
+@@ -2992,7 +2995,7 @@ int main(int argc, char** argv) {
+                     }
+                     reapply_current_volume_and_route(true, true);
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         c = cfg;
+                     }
+                     int amp = (tgt == "woofer") ? c.audio.woofer_volume
+@@ -3023,7 +3026,7 @@ int main(int argc, char** argv) {
+             std::lock_guard<std::mutex> apply_lock(config_apply_mu);
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 bool preset_given = false;
+                 bool bands_given = false;
+                 bool bass_given = false;
+@@ -3115,7 +3118,7 @@ int main(int argc, char** argv) {
+             DaemonConfig c;
+             std::string chosen;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 chosen = normalize_voice_name(req_voice, cfg.assistant.voice_name);
+                 cfg.assistant.voice_name = chosen;
+                 cfg.sanitize_and_validate();
+@@ -3132,7 +3135,7 @@ int main(int argc, char** argv) {
+         if (name == "set_styles") {
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 const Value* cs = args.get("clock_style") ? args.get("clock_style") : args.get("clockStyle");
+                 if (cs && cs->is_str()) {
+                     if (!is_valid_clock_style(cs->as_str())) {
+@@ -3194,7 +3197,7 @@ int main(int argc, char** argv) {
+             bool update_ww = args.get("update_wake_word") ? args.get("update_wake_word")->as_bool(true) : true;
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 cfg.assistant.name = new_name;
+                 if (update_ww) {
+                     cfg.assistant.kws_keywords = new_name;
+@@ -3219,7 +3222,7 @@ int main(int argc, char** argv) {
+             bool run_auto = false;
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 if (const auto* ad = args.get("auto_detect"); ad && ad->is_bool()) {
+                     cfg.location.auto_detect = ad->as_bool(true);
+                 } else if (!has_city || city_val.empty()) {
+@@ -3239,7 +3242,7 @@ int main(int argc, char** argv) {
+             if (run_auto) {
+                 GeoLocationResult geo = detect_location_by_ip(&g_stop);
+                 if (geo.ok) {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.location.resolved_city = geo.city;
+                     cfg.location.resolved_country = geo.country;
+                     cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
+@@ -3266,7 +3269,7 @@ int main(int argc, char** argv) {
+             bool dirty = false;
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 if (act == "add") {
+                     if (note.empty()) {
+                         res["ok"] = Value::make_bool(false);
+@@ -3322,13 +3325,13 @@ int main(int argc, char** argv) {
+             }
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 cfg.audio.output_route = route;
+                 cfg.sanitize_and_validate();
+             }
+             reapply_current_volume_and_route(true, true);
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 c = cfg;
+             }
+             save_cfg(c);
+@@ -3403,7 +3406,7 @@ int main(int argc, char** argv) {
+             int sens = args.get("sensitivity") ? std::clamp(args.get("sensitivity")->as_int(85), 10, 100) : 85;
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 cfg.audio.mic_sensitivity = sens;
+                 cfg.sanitize_and_validate();
+                 c = cfg;
+@@ -3420,7 +3423,7 @@ int main(int argc, char** argv) {
+         if (name == "set_led_ring") {
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 if (const auto* m = args.get("mode"); m && m->is_str() && is_valid_ring_mode(m->as_str())) {
+                     std::string mode = m->as_str();
+                     cfg.led_ring.mode = (mode == "spectrum") ? "music" : mode;
+@@ -3458,7 +3461,7 @@ int main(int argc, char** argv) {
+         if (name == "set_led_screen") {
+             DaemonConfig c;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 if (const auto* m = args.get("mode"); m && m->is_str() && is_valid_screen_mode(m->as_str())) {
+                     cfg.led_screen.mode = m->as_str();
+                 }
+@@ -4196,7 +4199,7 @@ int main(int argc, char** argv) {
+         if (name == "ha_get_states") {
+             HomeAssistantConfig ha;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 ha = cfg.home_assistant;
+             }
+             std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
+@@ -4209,7 +4212,7 @@ int main(int argc, char** argv) {
+         if (name == "ha_call_service") {
+             HomeAssistantConfig ha;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 ha = cfg.home_assistant;
+             }
+             std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
+@@ -4313,6 +4316,24 @@ int main(int argc, char** argv) {
+     auto alerts_plugin = std::make_shared<openstation::AlertsPlugin>();
+     plugins.register_native_plugin(alerts_plugin);
+ 
++    // Zigbee -> Home Assistant bridge: MQTT discovery for paired devices, a permit-join
++    // switch for pairing search from HA, and zigbee2mqtt-style state mirrors.
++    auto zigbee_bridge_plugin = std::make_shared<openstation::ZigbeeBridgePlugin>();
++    {
++        openstation::ZigbeeBridgeHost zb_bh;
++        zb_bh.list_devices = [&]() { return zigbee.get_status_json(); };
++        zb_bh.permit_join = [&](int sec) { return zigbee.set_permit_join(sec); };
++        zb_bh.control = [&](const std::string& dev, const std::string& cmd, int val) {
++            std::string err;
++            return zigbee.control_device(dev, cmd, val, &err);
++        };
++        zb_bh.mqtt_publish = [&](const std::string& topic, const std::string& payload, bool retain) {
++            return mqtt.is_connected() && mqtt.publish(topic, payload, retain);
++        };
++        zigbee_bridge_plugin->set_host(std::move(zb_bh));
++    }
++    plugins.register_native_plugin(zigbee_bridge_plugin);
++
+     PluginCallbacks pcb;
+     pcb.execute_builtin_tool = [&](const std::string& tname, const json::Value& targs) -> json::Value {
+         if (plugins.has_tool(tname)) {
+@@ -4329,7 +4350,7 @@ int main(int argc, char** argv) {
+     pcb.on_plugins_changed = [&]() {
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             c = cfg;
+         }
+         assistant.update_config(c.assistant);
+@@ -4366,7 +4387,7 @@ int main(int argc, char** argv) {
+     pcb.location = [&]() -> json::Value {
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             c = cfg;
+         }
+         json::Value loc = json::Value::make_obj();
+@@ -4421,7 +4442,7 @@ int main(int argc, char** argv) {
+     dsp_host.on_hw_switches_changed = [&](bool weq, bool teq, bool wdrc, bool tdrc) {
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             if (cfg.audio.woofer_eq == weq && cfg.audio.tweeters_eq == teq &&
+                 cfg.audio.woofer_drc == wdrc && cfg.audio.tweeters_drc == tdrc) {
+                 return;
+@@ -4497,7 +4518,7 @@ int main(int argc, char** argv) {
+ 
+     DaemonConfig start_cfg;
+     {
+-        std::lock_guard<std::mutex> lk(cfg_mu);
++        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+         start_cfg = cfg;
+     }
+     assistant.start(start_cfg.assistant, std::move(acb));
+@@ -4514,7 +4535,7 @@ int main(int argc, char** argv) {
+     dcb.play_start_chime = [&]() {
+         bool chime = true;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             chime = cfg.assistant.chime_enabled;
+         }
+         if (chime) audio.play_wake_chime();
+@@ -4523,7 +4544,7 @@ int main(int argc, char** argv) {
+         audio.play_error_chime();
+     };
+     dcb.mic_muted = [&]() {
+-        std::lock_guard<std::mutex> lk(cfg_mu);
++        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+         return cfg.audio.mic_muted;
+     };
+     dcb.before_start = [&]() {
+@@ -4644,7 +4665,7 @@ fi
+             bool to_assistant = false;
+             bool to_wyoming = false;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 to_assistant = cfg.assistant.enabled && cfg.assistant.mode == "gemini";
+                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
+             }
+@@ -4673,10 +4694,12 @@ fi
+     });
+ 
+     mqtt.start(start_cfg.mqtt, [&](const std::string& topic_suffix, const std::string& payload) {
++        // Plugin bridge (zigbee2mqtt-style topics, permit-join from HA) sees every command.
++        if (zigbee_bridge_plugin) zigbee_bridge_plugin->on_mqtt_message(topic_suffix, payload);
+         DaemonConfig next_c;
+         bool dirty = false;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             if (topic_suffix == "ring/set") {
+                 json::Value v;
+                 if (json::Parser::parse(payload, v) && v.is_obj()) {
+@@ -4783,7 +4806,7 @@ fi
+         if (dirty) {
+             std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 next_c = cfg;
+             }
+             apply_hw_config(next_c, inputs.headphone_plugged());
+@@ -4796,7 +4819,7 @@ fi
+         std::string base_topic;
+         bool disc = false;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             base_topic = cfg.mqtt.base_topic;
+             disc = cfg.mqtt.discovery;
+         }
+@@ -4885,14 +4908,17 @@ fi
+             http.broadcast_ws_text(evt.dump(-1));
+         }
+     };
+-    zcb.on_device_updated = publish_zigbee_ha;
++    zcb.on_device_updated = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
++        publish_zigbee_ha(ieee_hex, dev);
++        if (zigbee_bridge_plugin) zigbee_bridge_plugin->on_zigbee_device_updated(ieee_hex);
++    };
+     zigbee.start(start_cfg.zigbee, zcb);
+ 
+     auto build_status_json = [&]() -> json::Value {
+         using json::Value;
+         DaemonConfig c;
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             c = cfg;
+         }
+         auto up = std::chrono::duration_cast<std::chrono::seconds>(
+@@ -5306,7 +5332,7 @@ fi
+                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     const std::string prev_name = cfg.assistant.name;
+                     const std::string prev_kws = cfg.assistant.kws_keywords;
+                     cfg.from_json(v);
+@@ -5318,7 +5344,7 @@ fi
+                 }
+                 apply_hw_config(c, inputs.headphone_plugged());
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+                 save_cfg(c);
+@@ -5657,7 +5683,7 @@ fi
+                 double fb_lat = 0.0, fb_lon = 0.0;
+                 bool auto_det = true;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     auto_det = cfg.location.auto_detect;
+                     fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
+                     if (cfg.location.city.empty()) {
+@@ -5673,7 +5699,7 @@ fi
+                         fb_lon = geo.lon;
+                         DaemonConfig c;
+                         {
+-                            std::lock_guard<std::mutex> lk(cfg_mu);
++                            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                             cfg.location.resolved_city = geo.city;
+                             cfg.location.resolved_country = geo.country;
+                             cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
+@@ -5704,7 +5730,7 @@ fi
+                 }
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.location.auto_detect = true;
+                     cfg.location.city.clear();
+                     cfg.location.resolved_city = geo.city;
+@@ -5734,7 +5760,7 @@ fi
+                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     bool preset_given = false;
+                     bool bands_given = false;
+                     bool bass_given = false;
+@@ -5791,12 +5817,12 @@ fi
+                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         cfg.audio.output_route = route;
+                     }
+                     reapply_current_volume_and_route(true, true);
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         c = cfg;
+                     }
+                     save_cfg(c);
+@@ -5820,7 +5846,7 @@ fi
+                 if (ok) {
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         c = cfg;
+                     }
+                     mixer.set_bool("Woofer EQ Switch", c.audio.woofer_eq);
+@@ -5969,7 +5995,7 @@ fi
+                 json::Parser::parse(req.body, v);
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+                 std::string key = c.assistant.gemini_api_key;
+@@ -6001,7 +6027,7 @@ fi
+                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.assistant.agent_mode = en->as_bool(false);
+                     cfg.sanitize_and_validate();
+                     c = cfg;
+@@ -6043,7 +6069,7 @@ fi
+             if (req.method == "POST" && req.path == "/api/setup/complete") {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.setup_completed = true;
+                     c = cfg;
+                 }
+@@ -6074,7 +6100,7 @@ fi
+             if (req.method == "POST" && req.path == "/api/setup/reset") {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.setup_completed = false;
+                     c = cfg;
+                 }
+@@ -6155,7 +6181,7 @@ fi
+             if (req.method == "GET" && req.path == "/api/system/wifi_adb") {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+                 std::string local_ip = MdnsResponder::detect_local_ipv4();
+@@ -6174,7 +6200,7 @@ fi
+                     if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                         return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
+                     }
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     if (const auto* ap = v.get("action"); ap && ap->is_str()) {
+                         action = ap->as_str();
+                         if (action != "repair" && action != "restart" &&
+@@ -6210,7 +6236,7 @@ fi
+                     }
+                     c = cfg;
+                 } else {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+ 
+@@ -6286,7 +6312,7 @@ fi
+                         DaemonConfig c;
+                         bool updated = false;
+                         {
+-                            std::lock_guard<std::mutex> lk(cfg_mu);
++                            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                             if (const auto* rp = v.get("repo"); rp && rp->is_str()) {
+                                 cfg.ota.repo = rp->as_str();
+                                 updated = true;
+@@ -6344,7 +6370,7 @@ fi
+                 if (r.ok) {
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         cfg.ota.sync_bootanimation = false;
+                         c = cfg;
+                     }
+@@ -6362,7 +6388,7 @@ fi
+                 if (r.ok) {
+                     DaemonConfig c;
+                     {
+-                        std::lock_guard<std::mutex> lk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                         cfg.ota.sync_bootanimation = false;
+                         c = cfg;
+                     }
+@@ -6378,7 +6404,7 @@ fi
+             if (req.method == "POST" && req.path == "/api/bootanim/install_ota") {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.ota.sync_bootanimation = true;
+                     c = cfg;
+                 }
+@@ -6549,7 +6575,7 @@ fi
+                 if (should_banner) {
+                     bool skip_banner_for_track_vis = false;
+                     {
+-                        std::lock_guard<std::mutex> clk(cfg_mu);
++                        std::lock_guard<std::recursive_mutex> clk(cfg_mu);
+                         skip_banner_for_track_vis =
+                             cfg.led_screen.auto_music_visualizer &&
+                             cfg.led_screen.visualizer_style == "track_title" &&
+@@ -6862,7 +6888,7 @@ fi
+             if (req.method == "GET" && req.path == "/api/alarms") {
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+                 json::Value out = json::Value::make_obj();
+@@ -6885,7 +6911,7 @@ fi
+                 }
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.alarms = parsed.alarms;
+                     c = cfg;
+                 }
+@@ -6939,7 +6965,7 @@ fi
+                 (req.method == "POST" && req.path == "/api/ha/service")) {
+                 HomeAssistantConfig ha;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     ha = cfg.home_assistant;
+                 }
+                 if (req.path == "/api/ha/service") {
+@@ -6985,7 +7011,7 @@ fi
+                 }
+                 int ch = std::clamp(v.get("channel")->as_int(15), 11, 26);
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     cfg.zigbee.channel = ch;
+                     cfg.sanitize_and_validate();
+                     save_cfg(cfg);
+@@ -7154,7 +7180,7 @@ fi
+         });
+ 
+         {
+-            std::lock_guard<std::mutex> lk(cfg_mu);
++            std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+             start_cfg = cfg;
+         }
+         ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
+@@ -7213,7 +7239,7 @@ fi
+         if (!initial_udp_synced && is_udp_port_bound(8086)) {
+             DaemonConfig c_init;
+             {
+-                std::lock_guard<std::mutex> lk(cfg_mu);
++                std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                 c_init = cfg;
+             }
+             push_eq_to_launcher(c_init);
+@@ -7350,7 +7376,7 @@ fi
+                 }
+                 DaemonConfig c;
+                 {
+-                    std::lock_guard<std::mutex> lk(cfg_mu);
++                    std::lock_guard<std::recursive_mutex> lk(cfg_mu);
+                     c = cfg;
+                 }
+                 json::Value hw_st = leds.get_status_json();
+diff --git a/daemon/src/net/mqtt_client.cpp b/daemon/src/net/mqtt_client.cpp
+index fc1a3bd..840144b 100644
+--- a/daemon/src/net/mqtt_client.cpp
++++ b/daemon/src/net/mqtt_client.cpp
+@@ -195,6 +195,12 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
+     LOGI("MQTT", "Connected to %s:%d", c.host.c_str(), c.port);
+     subscribe_raw(c.base_topic + "/+/set");
+     subscribe_raw(c.base_topic + "/zigbee/+/set");
++    // HA MQTT climate discovery sends commands to .../set_temp and .../set_mode,
++    // which do not match the two wildcard filters above.
++    subscribe_raw(c.base_topic + "/zigbee/+/set_temp");
++    subscribe_raw(c.base_topic + "/zigbee/+/set_mode");
++    // zigbee2mqtt-style command namespace (zigbee bridge plugin).
++    subscribe_raw("zigbee2mqtt/+/set");
+     if (c.discovery) publish_discovery(c);
+     publish_raw(c.base_topic + "/availability", "online", true);
+     return true;
+@@ -477,8 +483,16 @@ void MqttClient::worker_loop() {
+                     std::string payload(reinterpret_cast<const char*>(body.data() + pl_off),
+                                         body.size() - pl_off);
+                     std::string prefix = c.base_topic + "/";
+-                    if (topic.rfind(prefix, 0) == 0 && cmd_cb_) {
+-                        cmd_cb_(topic.substr(prefix.size()), payload);
++                    // Relay base-topic messages (suffix relative to base) plus the
++                    // zigbee2mqtt-style namespace (full topic) for the bridge plugin.
++                    std::string suffix;
++                    if (topic.rfind(prefix, 0) == 0) {
++                        suffix = topic.substr(prefix.size());
++                    } else if (topic.rfind("zigbee2mqtt/", 0) == 0) {
++                        suffix = topic;
++                    }
++                    if (!suffix.empty() && cmd_cb_) {
++                        cmd_cb_(suffix, payload);
+                     }
+                 }
+             }
+diff --git a/daemon/src/plugins/zigbee_bridge_plugin.cpp b/daemon/src/plugins/zigbee_bridge_plugin.cpp
+new file mode 100644
+index 0000000..95df5a4
+--- /dev/null
++++ b/daemon/src/plugins/zigbee_bridge_plugin.cpp
+@@ -0,0 +1,549 @@
++#include "plugins/zigbee_bridge_plugin.hpp"
++
++#include "utils/json_min.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <string>
++
++namespace openstation {
++
++using json::Value;
++
++namespace {
++
++constexpr int kReconcileIntervalMs = 15000;
++
++// Settings may arrive as strings or numbers from the UI; accept both.
++int setting_int(const std::map<std::string, Value>& s, const char* key, int def, int mn, int mx) {
++    auto it = s.find(key);
++    if (it == s.end()) return def;
++    int v = def;
++    if (it->second.is_num()) v = it->second.as_int(def);
++    else if (it->second.is_str() && !it->second.as_str().empty()) v = std::atoi(it->second.as_str().c_str());
++    if (v < mn) v = mn;
++    if (v > mx) v = mx;
++    return v;
++}
++
++std::string setting_str(const std::map<std::string, Value>& s, const char* key, const std::string& def) {
++    auto it = s.find(key);
++    if (it == s.end()) return def;
++    if (it->second.is_str() && !it->second.as_str().empty()) return it->second.as_str();
++    return def;
++}
++
++const Value* state_of(const Value& dev) {
++    const Value* st = dev.get("state");
++    return (st && st->is_obj()) ? st : nullptr;
++}
++
++std::string device_name(const Value& dev) {
++    if (auto* n = dev.get("name"); n && n->is_str() && !n->as_str().empty()) return n->as_str();
++    if (auto* i = dev.get("ieee"); i && i->is_str()) return i->as_str();
++    return "zigbee";
++}
++
++// Mirrors the daemon's publish_zigbee_ha component mapping (state keys here are the
++// camelCase ones from get_status_json; discovery templates reference the snake_case
++// keys the daemon publishes on its own state topic).
++std::string component_for(const Value& dev) {
++    std::string cat;
++    if (auto* c = dev.get("category"); c && c->is_str()) cat = c->as_str();
++    const Value* st = state_of(dev);
++    if (cat == "thermostat" || (st && st->get("targetTemperature"))) return "climate";
++    if (cat == "light") return "light";
++    if (cat == "switch" || cat == "plug") return "switch";
++    if (cat == "motion" || cat == "contact") return "binary_sensor";
++    if (st && (st->get("temperature") || st->get("humidity"))) return "sensor";
++    return "";
++}
++
++}  // namespace
++
++ZigbeeBridgePlugin::ZigbeeBridgePlugin(ZigbeeBridgeHost host) : host_(std::move(host)) {}
++
++void ZigbeeBridgePlugin::set_host(ZigbeeBridgeHost host) {
++    std::lock_guard<std::recursive_mutex> lk(mu_);
++    host_ = std::move(host);
++}
++
++int64_t ZigbeeBridgePlugin::now_ms() {
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++}
++
++std::string ZigbeeBridgePlugin::base_topic() const {
++    std::lock_guard<std::recursive_mutex> lk(mu_);
++    return base_topic_.empty() ? "openstation/station_max" : base_topic_;
++}
++
++int ZigbeeBridgePlugin::permit_join_seconds() const {
++    std::lock_guard<std::recursive_mutex> lk(mu_);
++    return permit_join_sec_;
++}
++
++bool ZigbeeBridgePlugin::publish(const std::string& topic, const std::string& payload, bool retain) {
++    std::function<bool(const std::string&, const std::string&, bool)> fn;
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        fn = host_.mqtt_publish;
++    }
++    return fn ? fn(topic, payload, retain) : false;
++}
++
++Value ZigbeeBridgePlugin::manifest_json() const {
++    Value m = Value::make_obj();
++    m["schemaVersion"] = Value::make_int(2);
++    m["apiVersion"] = Value::make_int(3);
++    m["id"] = Value::make_str(kId);
++    m["name"] = Value::make_str("Zigbee Bridge → Home Assistant");
++    m["version"] = Value::make_str("1.0.0");
++    m["author"] = Value::make_str("OpenStation");
++    m["category"] = Value::make_str("Умный дом");
++    m["icon"] = Value::make_str("/sprites/plugin.svg");
++    m["builtin"] = Value::make_bool(true);
++    m["description"] = Value::make_str(
++        "Пробрасывает сопряжённые Zigbee-устройства в Home Assistant по MQTT discovery "
++        "(климат, свет, выключатели, датчики), даёт запускать поиск/сопряжение из HA "
++        "переключателем «Поиск Zigbee-устройств» и дублирует состояние в топиках "
++        "zigbee2mqtt/<имя>. Изменения и удаление устройств отражаются автоматически.");
++    m["assistantHint"] = Value::make_str(
++        "Спроси «запусти поиск zigbee-устройств» — плагин откроет окно сопряжения.");
++
++    Value perms = Value::make_arr();
++    perms.push(Value::make_str(plugin_perm::kNetLocal));
++    m["permissions"] = std::move(perms);
++
++    Value ss = Value::make_arr();
++    {
++        Value f = Value::make_obj();
++        f["key"] = Value::make_str("baseTopic");
++        f["label"] = Value::make_str("Базовый MQTT-топик станции");
++        f["type"] = Value::make_str("text");
++        f["default"] = Value::make_str("openstation/station_max");
++        ss.push(std::move(f));
++    }
++    {
++        Value f = Value::make_obj();
++        f["key"] = Value::make_str("permitJoinSec");
++        f["label"] = Value::make_str("Окно поиска устройств, сек");
++        f["type"] = Value::make_str("number");
++        f["default"] = Value::make_int(120);
++        f["min"] = Value::make_int(10);
++        f["max"] = Value::make_int(254);
++        ss.push(std::move(f));
++    }
++    m["settingsSchema"] = std::move(ss);
++
++    auto action = [](const char* id, const char* label) {
++        Value a = Value::make_obj();
++        a["id"] = Value::make_str(id);
++        a["label"] = Value::make_str(label);
++        Value r = Value::make_obj();
++        r["type"] = Value::make_str("native");
++        a["runner"] = std::move(r);
++        return a;
++    };
++    Value acts = Value::make_arr();
++    acts.push(action("publish_state", "Опубликовать все устройства в HA"));
++    acts.push(action("permit_join", "Поиск Zigbee-устройств"));
++    m["actions"] = std::move(acts);
++    m["tools"] = Value::make_arr();
++    return m;
++}
++
++bool ZigbeeBridgePlugin::on_init(const std::map<std::string, Value>& settings, bool enabled) {
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        base_topic_ = setting_str(settings, "baseTopic", "openstation/station_max");
++        permit_join_sec_ = setting_int(settings, "permitJoinSec", 120, 10, 254);
++    }
++    enabled_.store(enabled);
++    need_republish_.store(true);
++    if (enabled) publish_all();
++    return true;
++}
++
++bool ZigbeeBridgePlugin::on_set_enabled(bool enabled, std::string& out_error) {
++    enabled_.store(enabled);
++    if (enabled) {
++        need_republish_.store(true);
++        publish_all();
++    }
++    (void)out_error;
++    return true;
++}
++
++bool ZigbeeBridgePlugin::on_settings_changed(std::map<std::string, Value>& io_settings,
++                                             std::string& out_error) {
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        base_topic_ = setting_str(io_settings, "baseTopic", base_topic_);
++        permit_join_sec_ = setting_int(io_settings, "permitJoinSec", permit_join_sec_, 10, 254);
++    }
++    io_settings["baseTopic"] = Value::make_str(base_topic());
++    io_settings["permitJoinSec"] = Value::make_int(permit_join_seconds());
++    if (enabled_.load()) need_republish_.store(true);
++    (void)out_error;
++    return true;
++}
++
++Value ZigbeeBridgePlugin::on_action(const std::string& action_id,
++                                    const Value& args,
++                                    std::map<std::string, Value>& io_settings) {
++    Value res = Value::make_obj();
++    if (action_id == "publish_state") {
++        publish_all();
++        res["ok"] = Value::make_bool(true);
++        res["message"] = Value::make_str("Состояние Zigbee-устройств опубликовано в Home Assistant.");
++        return res;
++    }
++    if (action_id == "permit_join") {
++        int sec = permit_join_seconds();
++        if (const Value* s = args.get("seconds"); s && s->is_num()) sec = s->as_int(sec);
++        if (sec < 0) sec = 0;
++        if (sec > 254) sec = 254;
++        std::function<bool(int)> fn;
++        {
++            std::lock_guard<std::recursive_mutex> lk(mu_);
++            fn = host_.permit_join;
++        }
++        bool ok = fn ? fn(sec) : false;
++        res["ok"] = Value::make_bool(ok);
++        res["seconds"] = Value::make_int(sec);
++        if (ok) {
++            publish(base_topic() + "/zigbee/permit_join/state", sec > 0 ? "ON" : "OFF", true);
++            if (sec > 0) permit_join_end_ms_.store(now_ms() + static_cast<int64_t>(sec) * 1000);
++            res["message"] = Value::make_str(sec > 0
++                ? std::string("Поиск Zigbee-устройств открыт на ") + std::to_string(sec) + " с."
++                : "Поиск Zigbee-устройств закрыт.");
++        } else {
++            res["error"] = Value::make_str("Не удалось открыть окно сопряжения");
++        }
++        return res;
++    }
++    res["ok"] = Value::make_bool(false);
++    res["error"] = Value::make_str("Неизвестное действие: " + action_id);
++    return res;
++}
++
++Value ZigbeeBridgePlugin::on_tool(const std::string& /*tool_name*/,
++                                  const Value& /*args*/,
++                                  std::map<std::string, Value>& /*io_settings*/) {
++    Value res = Value::make_obj();
++    res["ok"] = Value::make_bool(false);
++    res["error"] = Value::make_str("Плагин не предоставляет голосовых инструментов");
++    return res;
++}
++
++Value ZigbeeBridgePlugin::get_runtime_json() const {
++    Value v = Value::make_obj();
++    v["enabled"] = Value::make_bool(enabled_.load());
++    v["baseTopic"] = Value::make_str(base_topic());
++    v["permitJoinSec"] = Value::make_int(permit_join_seconds());
++    v["permitJoinActive"] = Value::make_bool(now_ms() < permit_join_end_ms_.load());
++    v["lastPublishMs"] = Value::make_int(last_publish_ms_.load());
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        v["deviceCount"] = Value::make_int(static_cast<int>(published_devices_.size()));
++    }
++    return v;
++}
++
++void ZigbeeBridgePlugin::on_tick(int64_t now_ms) {
++    if (!enabled_.load()) return;
++    if (need_republish_.load()) publish_all();
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        reconcile_locked(now_ms);
++    }
++    const int64_t end = permit_join_end_ms_.load();
++    if (end > 0 && now_ms >= end) {
++        permit_join_end_ms_.store(0);
++        publish(base_topic() + "/zigbee/permit_join/state", "OFF", true);
++    }
++}
++
++void ZigbeeBridgePlugin::on_zigbee_device_updated(const std::string& ieee_hex) {
++    if (!enabled_.load()) return;
++    std::function<Value()> list;
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        list = host_.list_devices;
++    }
++    if (!list) return;
++    const Value all = list();
++    const Value* devs = all.get("devices");
++    if (!devs || !devs->is_arr()) return;
++    for (const auto& d : devs->arr_val) {
++        if (!d.is_obj()) continue;
++        if (const Value* i = d.get("ieee"); i && i->is_str() && i->as_str() == ieee_hex) {
++            std::lock_guard<std::recursive_mutex> lk(mu_);
++            publish_device(d);
++            return;
++        }
++    }
++}
++
++void ZigbeeBridgePlugin::on_mqtt_message(const std::string& suffix, const std::string& payload) {
++    if (!enabled_.load()) return;
++
++    // Permit join: <base>/zigbee/permit_join/set with ON/OFF or seconds.
++    if (suffix.size() >= 15 && suffix.compare(suffix.size() - 15, 15, "permit_join/set") == 0) {
++        int sec = permit_join_seconds();
++        char* ep = nullptr;
++        double v = std::strtod(payload.c_str(), &ep);
++        if (ep != payload.c_str()) {
++            sec = static_cast<int>(v);
++        } else if (payload == "ON" || payload == "on" || payload == "true" || payload == "1") {
++            sec = permit_join_seconds();
++        } else if (payload == "OFF" || payload == "off" || payload == "false" || payload == "0") {
++            sec = 0;
++        }
++        if (sec < 0) sec = 0;
++        if (sec > 254) sec = 254;
++        std::function<bool(int)> pj;
++        {
++            std::lock_guard<std::recursive_mutex> lk(mu_);
++            pj = host_.permit_join;
++        }
++        if (pj && pj(sec)) {
++            publish(base_topic() + "/zigbee/permit_join/state", sec > 0 ? "ON" : "OFF", true);
++            if (sec > 0) permit_join_end_ms_.store(now_ms() + static_cast<int64_t>(sec) * 1000);
++        }
++        return;
++    }
++
++    // zigbee2mqtt-style commands: zigbee2mqtt/<name>/set with JSON or plain values.
++    if (suffix.rfind("zigbee2mqtt/", 0) == 0 && suffix.size() > 16 &&
++        suffix.compare(suffix.size() - 4, 4, "/set") == 0) {
++        const std::string name = suffix.substr(12, suffix.size() - 16);
++        if (name.empty()) return;
++        std::function<bool(const std::string&, const std::string&, int)> ctl;
++        {
++            std::lock_guard<std::recursive_mutex> lk(mu_);
++            ctl = host_.control;
++        }
++        if (!ctl) return;
++        Value v;
++        if (json::Parser::parse(payload, v) && v.is_obj()) {
++            if (auto* st = v.get("state"); st && st->is_str()) {
++                const std::string s = st->as_str();
++                if (s == "ON" || s == "on") ctl(name, "on", 0);
++                else if (s == "OFF" || s == "off") ctl(name, "off", 0);
++                else if (s == "TOGGLE" || s == "toggle") ctl(name, "toggle", 0);
++            }
++            if (auto* b = v.get("brightness"); b && b->is_num()) {
++                ctl(name, "brightness", std::clamp(b->as_int(50), 0, 100));
++            }
++            if (auto* ct = v.get("color_temp"); ct && ct->is_num()) {
++                ctl(name, "color_temp", std::clamp(ct->as_int(370), 153, 500));
++            }
++            if (auto* t = v.get("temperature"); t && t->is_num()) {
++                ctl(name, "target_temp", static_cast<int>(t->as_double(22.0) * 10.0 + 0.5));
++            }
++            if (auto* m = v.get("hvac_mode"); m && m->is_str()) {
++                const std::string mv = m->as_str();
++                ctl(name, "hvac_mode", (mv == "off") ? 0 : (mv == "auto" ? 1 : (mv == "cool" ? 3 : 4)));
++            }
++        } else {
++            char* ep = nullptr;
++            double tv = std::strtod(payload.c_str(), &ep);
++            if (ep != payload.c_str() && tv >= 5.0 && tv <= 45.0) {
++                ctl(name, "target_temp", static_cast<int>(tv * 10.0 + 0.5));
++            } else if (payload == "ON" || payload == "on") {
++                ctl(name, "on", 0);
++            } else if (payload == "OFF" || payload == "off") {
++                ctl(name, "off", 0);
++            } else if (payload == "TOGGLE" || payload == "toggle") {
++                ctl(name, "toggle", 0);
++            } else if (payload == "heat" || payload == "auto" || payload == "cool") {
++                ctl(name, "hvac_mode", (payload == "auto") ? 1 : (payload == "cool" ? 3 : 4));
++            }
++        }
++        return;
++    }
++}
++
++void ZigbeeBridgePlugin::publish_all() {
++    std::function<Value()> list;
++    {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        list = host_.list_devices;
++    }
++    if (!list) return;
++    const std::string base = base_topic();
++    bool ok = false;
++
++    // Bridge availability + permit-join switch discovery.
++    ok |= publish(base + "/zigbee/bridge/state", "online", true);
++    {
++        Value sw = Value::make_obj();
++        sw["name"] = Value::make_str("Поиск Zigbee-устройств");
++        sw["uniq_id"] = Value::make_str("openstation_zb_permit_join");
++        sw["stat_t"] = Value::make_str(base + "/zigbee/permit_join/state");
++        sw["cmd_t"] = Value::make_str(base + "/zigbee/permit_join/set");
++        sw["icon"] = Value::make_str("mdi:magnify");
++        ok |= publish("homeassistant/switch/openstation_zb_permit_join/config", sw.dump(-1), true);
++    }
++    // Initial switch state so HA shows OFF instead of unknown (only when idle).
++    if (permit_join_end_ms_.load() == 0) {
++        ok |= publish(base + "/zigbee/permit_join/state", "OFF", true);
++    }
++
++    const Value all = list();
++    const Value* devs = all.get("devices");
++    if (!devs || !devs->is_arr()) return;
++    std::map<std::string, PublishedEntry> now_set;
++    for (const auto& d : devs->arr_val) {
++        if (!d.is_obj()) continue;
++        ok |= publish_device(d);
++        if (const Value* i = d.get("ieee"); i && i->is_str()) {
++            PublishedEntry pe;
++            pe.comp = component_for(d);
++            pe.name = device_name(d);
++            now_set[i->as_str()] = pe;
++        }
++    }
++    // Only stop retrying once the publishes actually went out; on_tick re-runs
++    // publish_all while MQTT is still down.
++    if (ok) {
++        std::lock_guard<std::recursive_mutex> lk(mu_);
++        published_devices_ = std::move(now_set);
++        last_publish_ms_.store(now_ms());
++        last_reconcile_ms_.store(now_ms());
++        need_republish_.store(false);
++    }
++}
++
++bool ZigbeeBridgePlugin::publish_device(const Value& dev) {
++    const std::string comp = component_for(dev);
++    std::string ieee;
++    if (const Value* i = dev.get("ieee"); i && i->is_str()) ieee = i->as_str();
++    if (ieee.empty()) return false;
++    bool ok = false;
++    const std::string base = base_topic();
++    const std::string name = device_name(dev);
++    const Value* st = state_of(dev);
++
++    if (!comp.empty()) {
++        Value c = Value::make_obj();
++        c["name"] = Value::make_str(name);
++        c["uniq_id"] = Value::make_str("openstation_zb_" + ieee);
++        const std::string state_topic = base + "/zigbee/" + ieee + "/state";
++        c["stat_t"] = Value::make_str(state_topic);
++        if (comp == "climate") {
++            c["mode_stat_t"] = Value::make_str(state_topic);
++            c["mode_stat_tpl"] = Value::make_str("{{ value_json.hvac_mode | default('heat') }}");
++            c["mode_cmd_t"] = Value::make_str(base + "/zigbee/" + ieee + "/set_mode");
++            c["temp_stat_t"] = Value::make_str(state_topic);
++            c["temp_stat_tpl"] = Value::make_str("{{ value_json.target_temperature | default(22) }}");
++            c["temp_cmd_t"] = Value::make_str(base + "/zigbee/" + ieee + "/set_temp");
++            c["curr_temp_t"] = Value::make_str(state_topic);
++            c["curr_temp_tpl"] = Value::make_str("{{ value_json.temperature }}");
++            c["min_temp"] = Value::make_num(5.0);
++            c["max_temp"] = Value::make_num(40.0);
++            c["temp_step"] = Value::make_num(0.5);
++            Value modes = Value::make_arr();
++            modes.push(Value::make_str("off"));
++            modes.push(Value::make_str("heat"));
++            modes.push(Value::make_str("auto"));
++            c["modes"] = std::move(modes);
++        } else if (comp == "light" || comp == "switch") {
++            c["cmd_t"] = Value::make_str(base + "/zigbee/" + ieee + "/set");
++            c["val_tpl"] = Value::make_str("{{ value_json.state }}");
++            if (comp == "light") c["schema"] = Value::make_str("json");
++        } else if (comp == "binary_sensor") {
++            std::string cat;
++            if (const Value* cc = dev.get("category"); cc && cc->is_str()) cat = cc->as_str();
++            c["dev_cla"] = Value::make_str(cat == "contact" ? "door" : "motion");
++            c["val_tpl"] = Value::make_str(cat == "contact"
++                ? "{{ 'ON' if value_json.contact else 'OFF' }}"
++                : "{{ 'ON' if value_json.occupancy else 'OFF' }}");
++        } else if (comp == "sensor" && st) {
++            if (st->get("temperature")) {
++                c["dev_cla"] = Value::make_str("temperature");
++                c["unit_of_meas"] = Value::make_str("°C");
++                c["val_tpl"] = Value::make_str("{{ value_json.temperature }}");
++            } else if (st->get("humidity")) {
++                c["dev_cla"] = Value::make_str("humidity");
++                c["unit_of_meas"] = Value::make_str("%");
++                c["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
++            } else {
++                c["val_tpl"] = Value::make_str("{{ value_json.linkquality }}");
++            }
++        }
++        ok |= publish("homeassistant/" + comp + "/openstation_zb_" + ieee + "/config", c.dump(-1), true);
++    }
++
++    // zigbee2mqtt-style state mirror (z2m field names).
++    if (st) {
++        Value z = Value::make_obj();
++        if (st->get("temperature") && st->get("temperature")->is_num())
++            z["temperature"] = Value::make_num(st->get("temperature")->as_double(0));
++        if (st->get("targetTemperature") && st->get("targetTemperature")->is_num())
++            z["target_temperature"] = Value::make_num(st->get("targetTemperature")->as_double(0));
++        if (st->get("hvacMode") && st->get("hvacMode")->is_str())
++            z["hvac_mode"] = Value::make_str(st->get("hvacMode")->as_str());
++        if (st->get("on") && st->get("on")->is_bool())
++            z["state"] = Value::make_str(st->get("on")->as_bool(false) ? "ON" : "OFF");
++        if (st->get("brightness") && st->get("brightness")->is_num())
++            z["brightness"] = Value::make_int(st->get("brightness")->as_int(0));
++        if (st->get("humidity") && st->get("humidity")->is_num())
++            z["humidity"] = Value::make_num(st->get("humidity")->as_double(0));
++        if (st->get("battery") && st->get("battery")->is_num())
++            z["battery"] = Value::make_int(st->get("battery")->as_int(0));
++        if (dev.get("lqi") && dev.get("lqi")->is_num())
++            z["linkquality"] = Value::make_int(dev.get("lqi")->as_int(0));
++        ok |= publish("zigbee2mqtt/" + name, z.dump(-1), true);
++    }
++    return ok;
++}
++
++void ZigbeeBridgePlugin::remove_device(const std::string& ieee_hex, const PublishedEntry& pe) {
++    if (!pe.comp.empty()) {
++        publish("homeassistant/" + pe.comp + "/openstation_zb_" + ieee_hex + "/config", "", true);
++    }
++    if (!pe.name.empty()) {
++        publish("zigbee2mqtt/" + pe.name, "", true);
++    }
++}
++
++void ZigbeeBridgePlugin::reconcile_locked(int64_t now_ms) {
++    if (now_ms - last_reconcile_ms_.load() < kReconcileIntervalMs) return;
++    last_reconcile_ms_.store(now_ms);
++    std::function<Value()> list;
++    {
++        list = host_.list_devices;
++    }
++    if (!list) return;
++    const Value all = list();
++    const Value* devs = all.get("devices");
++    if (!devs || !devs->is_arr()) return;
++    std::map<std::string, PublishedEntry> current;
++    for (const auto& d : devs->arr_val) {
++        if (!d.is_obj()) continue;
++        const Value* i = d.get("ieee");
++        if (!i || !i->is_str()) continue;
++        PublishedEntry pe;
++        pe.comp = component_for(d);
++        pe.name = device_name(d);
++        current[i->as_str()] = pe;
++        // Device the bridge has not published yet (paired while the plugin was off
++        // or MQTT was down): publish its discovery + state now.
++        if (published_devices_.find(i->as_str()) == published_devices_.end()) {
++            publish_device(d);
++        }
++    }
++    // Devices the coordinator no longer knows: remove their HA entities.
++    for (const auto& [ieee, pe] : published_devices_) {
++        if (current.find(ieee) == current.end()) remove_device(ieee, pe);
++    }
++    published_devices_ = std::move(current);
++}
++
++}  // namespace openstation
+diff --git a/daemon/src/plugins/zigbee_bridge_plugin.hpp b/daemon/src/plugins/zigbee_bridge_plugin.hpp
+new file mode 100644
+index 0000000..740e1cd
+--- /dev/null
++++ b/daemon/src/plugins/zigbee_bridge_plugin.hpp
+@@ -0,0 +1,90 @@
++#pragma once
++
++#include "plugins/plugin_manager.hpp"
++
++#include <atomic>
++#include <functional>
++#include <map>
++#include <mutex>
++#include <string>
++
++namespace openstation {
++
++// Host hooks wired by the daemon (zigbee manager + MQTT client). All calls happen
++// on the daemon's own threads; the plugin serialises them with its mutex.
++struct ZigbeeBridgeHost {
++    std::function<json::Value()> list_devices;    // zigbee.get_status_json()
++    std::function<bool(int seconds)> permit_join; // zigbee.set_permit_join
++    std::function<bool(const std::string& device, const std::string& command, int value)> control;
++    std::function<bool(const std::string& topic, const std::string& payload, bool retain)> mqtt_publish;
++};
++
++// Bridges paired Zigbee devices into Home Assistant over MQTT discovery:
++// - publishes a discovery config for every paired device (climate/light/switch/
++//   binary_sensor/sensor) plus a permit-join switch, so pairing search can be
++//   started from HA;
++// - mirrors device state into zigbee2mqtt-style topics (zigbee2mqtt/<name>);
++// - republishes on every device update and removes discovery entities of devices
++//   that were removed from the coordinator (reconcile on tick).
++// Self-contained: enabling the plugin republishes everything, so devices paired
++// while MQTT was off still show up in HA.
++class ZigbeeBridgePlugin : public INativePlugin {
++public:
++    static constexpr const char* kId = "zigbee_bridge";
++
++    ZigbeeBridgePlugin() = default;
++    explicit ZigbeeBridgePlugin(ZigbeeBridgeHost host);
++    void set_host(ZigbeeBridgeHost host);
++
++    std::string id() const override { return kId; }
++    bool default_enabled() const override { return true; }
++    json::Value manifest_json() const override;
++
++    bool on_init(const std::map<std::string, json::Value>& settings, bool enabled) override;
++    bool on_set_enabled(bool enabled, std::string& out_error) override;
++    bool on_settings_changed(std::map<std::string, json::Value>& io_settings,
++                             std::string& out_error) override;
++    json::Value on_action(const std::string& action_id,
++                          const json::Value& args,
++                          std::map<std::string, json::Value>& io_settings) override;
++    json::Value on_tool(const std::string& tool_name,
++                        const json::Value& args,
++                        std::map<std::string, json::Value>& io_settings) override;
++    json::Value get_runtime_json() const override;
++    void on_tick(int64_t now_ms) override;
++
++    // Daemon entry points.
++    void on_zigbee_device_updated(const std::string& ieee_hex);
++    void on_mqtt_message(const std::string& topic_suffix, const std::string& payload);
++
++private:
++    struct PublishedEntry {
++        std::string comp;
++        std::string name;
++    };
++
++    void publish_all();
++    bool publish_device(const json::Value& dev);
++    void remove_device(const std::string& ieee_hex, const PublishedEntry& pe);
++    bool publish(const std::string& topic, const std::string& payload, bool retain);
++    std::string base_topic() const;
++    int permit_join_seconds() const;
++    void reconcile_locked(int64_t now_ms);
++    static int64_t now_ms();
++
++    // Recursive: publish_device/publish re-lock while callers (on_tick, device
++    // updates) already hold it.
++    mutable std::recursive_mutex mu_;
++    ZigbeeBridgeHost host_;
++    std::string base_topic_ = "openstation/station_max";
++    int permit_join_sec_ = 120;
++    std::atomic<bool> enabled_{false};
++    std::atomic<bool> need_republish_{true};
++    std::atomic<int64_t> permit_join_end_ms_{0};
++    std::atomic<int64_t> last_publish_ms_{0};
++    std::atomic<int64_t> last_reconcile_ms_{0};
++    // Discovery entities published per device: ieee -> component + friendly name.
++    std::map<std::string, PublishedEntry> published_devices_;
++};
++
++}  // namespace openstation
+diff --git a/daemon/src/system/station_helpers.cpp b/daemon/src/system/station_helpers.cpp
+index 684e343..3350b70 100644
+--- a/daemon/src/system/station_helpers.cpp
++++ b/daemon/src/system/station_helpers.cpp
+@@ -258,7 +258,7 @@ bool write_text_file_atomic(const char* path, const std::string& content) {
+ namespace {
+ // Bump the version when the script changes: an older watchdog is replaced on the next start.
+ constexpr char kWatchdogTag[] = "openstation-daemon-watchdog";
+-constexpr char kWatchdogVersion[] = "openstation-daemon-watchdog v1";
++constexpr char kWatchdogVersion[] = "openstation-daemon-watchdog v2";
+ constexpr char kWatchdogScript[] = R"SH(
+ D=/data/local/openstation
+ miss=0
+@@ -283,7 +283,8 @@ while true; do
+     tail -n 200 $D/watchdog.log > $D/watchdog.log.tmp && mv -f $D/watchdog.log.tmp $D/watchdog.log
+   fi
+   echo "$(date '+%F %T') openstationd was not running for a minute; restarting" >> $D/watchdog.log
+-  LD_LIBRARY_PATH=$D/lib:/vendor/lib64:/system/lib64 $D/openstationd --daemon </dev/null >>$D/boot.log 2>&1
++  # adb/su cannot open the mic; the kernel domain can. runcon of /system/bin/sh is the allowed entrypoint.
++  runcon u:r:kernel:s0 /system/bin/sh -c "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd --daemon" </dev/null >>$D/boot.log 2>&1
+   # A crash loop backs off: 1, 2, 4 ... 10 min between restarts.
+   sleep $pause
+   [ $pause -lt 600 ] && pause=$((pause*2))
+@@ -327,13 +328,15 @@ bool schedule_daemon_restart(int delay_ms) {
+     int clamped_ms = std::clamp(delay_ms, 200, 15000);
+     double delay_sec = static_cast<double>(clamped_ms) / 1000.0;
+     long pid_l = static_cast<long>(getpid());
+-    char sh_cmd[640];
++    char sh_cmd[1024];
+     snprintf(sh_cmd, sizeof(sh_cmd),
+              "sleep %.2f; kill -TERM %ld 2>/dev/null; "
+              "i=0; while kill -0 %ld 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; "
+              "kill -KILL %ld 2>/dev/null; killall -9 openstationd 2>/dev/null || true; sleep 0.3; "
+-             "LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64 "
+-             "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1",
++             "runcon u:r:kernel:s0 /system/bin/sh -c "
++             "'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; "
++             "exec /data/local/openstation/openstationd --daemon' "
++             "</dev/null >/data/local/openstation/boot.log 2>&1",
+              delay_sec, pid_l, pid_l, pid_l);
+     return spawn_detached({"/system/bin/sh", "-c", sh_cmd});
+ }
+diff --git a/daemon/src/zigbee/zigbee_manager.cpp b/daemon/src/zigbee/zigbee_manager.cpp
+index b2feb35..a382871 100644
+--- a/daemon/src/zigbee/zigbee_manager.cpp
++++ b/daemon/src/zigbee/zigbee_manager.cpp
+@@ -473,10 +473,14 @@ void ZigbeeManager::worker_loop() {
+                         pj_expired = true;
+                     }
+                     // Expire stale indirect frames & clear hardware SrcMatch when empty
+-                    while (!indirect_queue_.empty() && indirect_queue_.front().expires_steady_ms < now_ms) {
+-                        const uint64_t ex_ieee = indirect_queue_.front().dst_ieee;
+-                        const uint16_t ex_short = indirect_queue_.front().dst_short;
+-                        indirect_queue_.pop_front();
++                    for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
++                        if (qit->expires_steady_ms >= now_ms) {
++                            ++qit;
++                            continue;
++                        }
++                        const uint64_t ex_ieee = qit->dst_ieee;
++                        const uint16_t ex_short = qit->dst_short;
++                        qit = indirect_queue_.erase(qit);
+                         sync_src_match_locked(ex_ieee, ex_short);
+                     }
+                     for (auto& kv : devices_) {
+@@ -761,7 +765,9 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
+         std::lock_guard<std::mutex> lk(state_mu_);
+         auto it = devices_.find(dev_ieee);
+         if (it == devices_.end()) return;
+-        it->second.short_addr = nwk.src_short;
++        if (nwk.src_short != 0 && nwk.src_short < 0xFFF8) {
++            it->second.short_addr = nwk.src_short;
++        }
+         it->second.lqi = lqi;
+         it->second.rssi = rssi;
+         it->second.online = true;
+@@ -826,13 +832,15 @@ void ZigbeeManager::handle_aps_frame(ZigbeeDevice& dev,
+ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame& aps) {
+     if (aps.payload.empty()) return;
+     const uint8_t cmd = aps.payload[0];
+-    if (cmd == 0x0E && aps.payload.size() >= 2) { // APS Request Key (0x04 = TCLK for Zigbee 3.0 BDB)
++    // Zigbee spec: Request Key is 0x08. 0x0E is Tunnel, not Request Key.
++    if (cmd == 0x08 && aps.payload.size() >= 2) {
+         if (aps.payload[1] == 0x04) {
+             std::array<uint8_t, 16> new_tclk{};
+             if (!read_urandom(new_tclk.data(), new_tclk.size())) new_tclk = zigbee::kDefaultTrustCenterLinkKey;
+             dev.link_key = new_tclk;
+             db_dirty_ = true;
+ 
++            tclk_pending_[dev.ieee] = true;
+             LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing new TCLK", zigbee::ieee_to_hex(dev.ieee).c_str());
+ 
+             // Build Transport Key (KeyType=0x04 TCLK) encrypted with KeyLoadKey (HMAC_MMO("ZigBeeAlliance09", 0x02))
+@@ -856,7 +864,10 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
+             hdr[sec_off] = wire_sec;
+             hdr.insert(hdr.end(), cipher.begin(), cipher.end());
+             hdr.insert(hdr.end(), mic.begin(), mic.end());
+-            send_nwk_aps_to_device(dev.ieee, hdr, true, !dev.rx_on_when_idle, false);
++            send_nwk_aps_to_device(dev.ieee, hdr, true, false, false, 10, false, false, true);
++        } else {
++            LOGI("Zigbee", "APS RequestKey from %s keyType=0x%02X ignored",
++                 zigbee::ieee_to_hex(dev.ieee).c_str(), aps.payload[1]);
+         }
+     } else if (cmd == 0x0F && aps.payload.size() >= 10) { // Verify Key Req (Zigbee 3.0 BDB)
+         const uint8_t key_type = aps.payload[1];
+@@ -869,13 +880,23 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
+             }
+             LOGI("Zigbee", "APS VerifyKey(TCLK) from %s -> ConfirmKey status=0x%02X",
+                  zigbee::ieee_to_hex(dev.ieee).c_str(), status);
++            for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
++                if (qit->dst_ieee == dev.ieee && !qit->is_assoc_rsp) qit = indirect_queue_.erase(qit);
++                else ++qit;
++            }
+             auto confirm = zigbee::build_aps_verify_key_confirm(
+                 aps_seq_++, dev.ieee, dev.link_key, dev.link_key, aps_frame_counter_++, status, 0x04);
+-            send_nwk_aps_to_device(dev.ieee, confirm, true, !dev.rx_on_when_idle, false);
+-            if (status == 0x00 && !dev.interviewed) {
++            // The valve listens only in the few milliseconds after this packet.
++            send_nwk_aps_to_device(dev.ieee, confirm, true, false, false, 0, false, false, true);
++            if (status == 0x00) {
++                tclk_pending_.erase(dev.ieee);
++                last_interview_ms_.erase(dev.ieee);
+                 queue_interview_steps(dev.ieee);
+             }
+         }
++    } else {
++        LOGI("Zigbee", "APS cmd 0x%02X from %s len=%zu",
++             cmd, zigbee::ieee_to_hex(dev.ieee).c_str(), aps.payload.size());
+     }
+ }
+ 
+@@ -1014,7 +1035,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
+                 LOGI("Zigbee", "Simple_Desc_rsp %s ep=%u cat=%s in_clusters=%zu out_clusters=%zu",
+                      zigbee::ieee_to_hex(dev.ieee).c_str(), ep, dev.category.c_str(),
+                      dev.in_clusters.size(), dev.out_clusters.size());
+-
++                if (!tclk_pending_.count(dev.ieee)) {
+                 // Read Basic cluster Manufacturer & Model
+                 if (dev.has_cluster(0x0000)) {
+                     send_zcl_frame(dev, ep, 0x0000, 0x00, 0x00, {0x04, 0x00, 0x05, 0x00});
+@@ -1034,7 +1055,17 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
+                 }
+                 // Read Thermostat current state (0x0000 LocalTemp, 0x0012 HeatingSetpoint, 0x001C SystemMode)
+                 if (dev.has_cluster(0x0201)) {
++                    std::vector<uint8_t> limits{0x15, 0x00, 0x29};
++                    zigbee::write_le16(limits, 500);
++                    limits.insert(limits.end(), {0x16, 0x00, 0x29});
++                    zigbee::write_le16(limits, 3000);
++                    send_zcl_frame(dev, ep, 0x0201, 0x00, 0x02, limits);
+                     send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
++                    // Local temperature and occupied heating setpoint. A sleepy TRV only
++                    // polls occasionally; without reporting it never comes back for the setpoint.
++                    send_zcl_frame(dev, ep, 0x0201, 0x00, 0x06, {
++                        0x00, 0x00, 0x00, 0x29, 0x0A, 0x00, 0x78, 0x00, 0x32, 0x00,
++                        0x00, 0x12, 0x00, 0x29, 0x01, 0x00, 0x78, 0x00, 0x32, 0x00});
+                 }
+                 // Query Tuya MCU datapoints if device exposes 0xEF00
+                 if (dev.has_cluster(0xEF00)) {
+@@ -1046,6 +1077,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
+                     zigbee::write_le64(cie_w, coord_ieee_);
+                     send_zcl_frame(dev, ep, 0x0500, 0x00, 0x02, cie_w);
+                 }
++                }
+             }
+         }
+     }
+@@ -1256,12 +1288,14 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
+                                            bool force_indirect,
+                                            bool include_dst_ext,
+                                            int delay_before_ms,
+-                                           bool include_src_ext) {
++                                           bool include_src_ext,
++                                           bool prioritize,
++                                           bool force_direct) {
+     // Expects caller holds state_mu_
+     auto it = devices_.find(ieee);
+     if (it == devices_.end()) return;
+     const uint16_t dst_short = it->second.short_addr;
+-    const bool indirect = force_indirect || !it->second.rx_on_when_idle;
++    const bool indirect = !force_direct && (force_indirect || !it->second.rx_on_when_idle);
+ 
+     auto nwk_pkt = zigbee::build_nwk_frame(
+         0, dst_short, 0x0000, nwk_seq_++, aps_payload, nwk_secure, nwk_key_,
+@@ -1272,11 +1306,39 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
+     }
+     auto mac_psdu = zigbee::build_mac_data_short(mac_seq_++, pan_id_, dst_short, 0x0000, true, nwk_pkt);
+     if (indirect) {
++        // Sleepy end devices (the TRV) often poll minutes apart. 15s dropped every setpoint.
++        constexpr int64_t kSleepyIndirectTtlMs = 600000;
+         if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
+-        indirect_queue_.push_back(IndirectTxEntry{ieee, dst_short, std::move(mac_psdu), true, steady_ms_now() + 15000, false});
++        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true,
++                              steady_ms_now() + kSleepyIndirectTtlMs, false};
++        if (prioritize) {
++            auto insert_at = indirect_queue_.end();
++            for (auto itq = indirect_queue_.begin(); itq != indirect_queue_.end(); ++itq) {
++                if (itq->dst_ieee != ieee) continue;
++                if (itq->is_assoc_rsp) {
++                    insert_at = itq + 1;
++                    continue;
++                }
++                insert_at = itq;
++                break;
++            }
++            indirect_queue_.insert(insert_at, std::move(entry));
++        } else {
++            indirect_queue_.push_back(std::move(entry));
++        }
+         sync_src_match_locked(ieee, dst_short);
+     } else {
+-        send_raw_mac_frame(mac_psdu, true, 3, delay_before_ms, false, 3);
++        send_raw_mac_frame(mac_psdu, true, 3, delay_before_ms, force_direct, 3);
++        // The valve listens only for a few milliseconds after its own packet.
++        // Keep a copy for the next poll in case that window was missed.
++        if (force_direct && !it->second.rx_on_when_idle) {
++            constexpr int64_t kSleepyIndirectTtlMs = 600000;
++            if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
++            IndirectTxEntry entry{ieee, dst_short, mac_psdu, true,
++                                  steady_ms_now() + kSleepyIndirectTtlMs, false};
++            indirect_queue_.push_front(std::move(entry));
++            sync_src_match_locked(ieee, dst_short);
++        }
+     }
+ }
+ 
+@@ -1299,11 +1361,12 @@ void ZigbeeManager::send_zcl_frame(ZigbeeDevice& dev,
+                                    uint16_t cluster_id,
+                                    uint8_t fc,
+                                    uint8_t cmd_id,
+-                                   const std::vector<uint8_t>& cmd_payload) {
++                                   const std::vector<uint8_t>& cmd_payload,
++                                   bool prioritize) {
+     std::vector<uint8_t> pay{fc, zcl_tsn_++, cmd_id};
+     pay.insert(pay.end(), cmd_payload.begin(), cmd_payload.end());
+     auto aps = zigbee::build_aps_data(dst_ep, cluster_id, 0x0104, 1, aps_seq_++, true, pay);
+-    send_nwk_aps_to_device(dev.ieee, aps, true, !dev.rx_on_when_idle, false);
++    send_nwk_aps_to_device(dev.ieee, aps, true, !dev.rx_on_when_idle, false, 0, false, prioritize);
+ }
+ 
+ void ZigbeeManager::queue_interview_steps(uint64_t ieee) {
+@@ -1550,15 +1613,15 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
+         const uint8_t ep = d->endpoints.empty() ? 1 : d->endpoints.front();
+         const std::string cmd = normalize_ascii_lower(command);
+         if (cmd == "on" || cmd == "turn_on") {
+-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x01, {});
++            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x01, {}, true);
+             d->has_on = true;
+             d->on_state = true;
+         } else if (cmd == "off" || cmd == "turn_off") {
+-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x00, {});
++            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x00, {}, true);
+             d->has_on = true;
+             d->on_state = false;
+         } else if (cmd == "toggle") {
+-            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x02, {});
++            send_zcl_frame(*d, ep, 0x0006, 0x01, 0x02, {}, true);
+             d->has_on = true;
+             d->on_state = !d->on_state;
+         } else if (cmd == "brightness") {
+@@ -1582,15 +1645,28 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
+             std::vector<uint8_t> pl{0x0A, 0x00}; // 10s
+             send_zcl_frame(*d, ep, 0x0003, 0x01, 0x00, pl);
+         } else if (cmd == "target_temp" || cmd == "setpoint" || cmd == "temperature") {
+-            // Accept either tenths (50..450 -> 5.0..45.0C) or whole degrees (5..45)
++            // Accept either tenths (50..450 -> 5.0..45.0C) or whole degrees (5..45).
++            // YNDX-00518 rejects a setpoint above 30C.
++            const bool yandex_trv = d->model.find("YNDX-00518") != std::string::npos;
++            const double max_c = yandex_trv ? 30.0 : 45.0;
+             const double temp_c = (value >= 50 && value <= 450)
+-                ? std::clamp(static_cast<double>(value) / 10.0, 5.0, 45.0)
+-                : std::clamp(static_cast<double>(value), 5.0, 45.0);
++                ? std::clamp(static_cast<double>(value) / 10.0, 5.0, max_c)
++                : std::clamp(static_cast<double>(value), 5.0, max_c);
+             if (d->has_cluster(0x0201)) {
+                 const int16_t cc = static_cast<int16_t>(temp_c * 100.0 + 0.5);
++                for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
++                    if (qit->dst_ieee == d->ieee && !qit->is_assoc_rsp) qit = indirect_queue_.erase(qit);
++                    else ++qit;
++                }
++                // Factory cap on YNDX-00518 is 22.00°C until Min/Max Heat Setpoint Limit are written.
++                std::vector<uint8_t> limits{0x15, 0x00, 0x29};
++                zigbee::write_le16(limits, 500); // 5.00°C
++                limits.insert(limits.end(), {0x16, 0x00, 0x29});
++                zigbee::write_le16(limits, 3000); // 30.00°C
++                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, limits, false);
+                 std::vector<uint8_t> pl{0x12, 0x00, 0x29}; // WriteAttr OccupiedHeatingSetpoint (int16 0x29)
+                 zigbee::write_le16(pl, static_cast<uint16_t>(cc));
+-                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, pl);
++                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, pl, false);
+             } else if (d->has_cluster(0xEF00)) {
+                 // Tuya DP 2 / DP 16 (32-bit BE x10 or degrees)
+                 const int32_t v10 = static_cast<int32_t>(temp_c * 10.0 + 0.5);
+@@ -1600,25 +1676,24 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
+                     static_cast<uint8_t>((v10 >> 16) & 0xFF),
+                     static_cast<uint8_t>((v10 >> 8) & 0xFF),
+                     static_cast<uint8_t>(v10 & 0xFF)};
+-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, pl);
++                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, pl, true);
+             } else {
+                 if (error_out) *error_out = "unsupported_command";
+                 return false;
+             }
+-            d->has_target_temp = true;
+-            d->target_temp_c = temp_c;
++            // Kept at the last value the valve itself reported. The panel used to
++            // show a setpoint the device had never received.
+         } else if (cmd == "hvac_mode") {
+             const uint8_t mode_val = (value == 0) ? 0x00 : ((value == 1) ? 0x01 : ((value == 3) ? 0x03 : 0x04));
+             if (d->has_cluster(0x0201)) {
+-                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val});
++                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val}, true);
+             } else if (d->has_cluster(0xEF00)) {
+                 const uint8_t on_b = (mode_val != 0) ? 1 : 0;
+-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b});
++                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b}, true);
++            } else {
++                if (error_out) *error_out = "unsupported_command";
++                return false;
+             }
+-            d->has_hvac_mode = true;
+-            d->hvac_mode = (mode_val == 0) ? "off" : (mode_val == 1 ? "auto" : (mode_val == 3 ? "cool" : "heat"));
+-            d->has_on = true;
+-            d->on_state = (mode_val != 0);
+         } else if (cmd == "refresh") {
+             if (d->has_cluster(0x0006)) send_zcl_frame(*d, ep, 0x0006, 0x00, 0x00, {0x00, 0x00});
+             if (d->has_cluster(0x0008)) send_zcl_frame(*d, ep, 0x0008, 0x00, 0x00, {0x00, 0x00});
+diff --git a/daemon/src/zigbee/zigbee_manager.hpp b/daemon/src/zigbee/zigbee_manager.hpp
+index 64d67dc..6a32329 100644
+--- a/daemon/src/zigbee/zigbee_manager.hpp
++++ b/daemon/src/zigbee/zigbee_manager.hpp
+@@ -169,7 +169,9 @@ private:
+                                 bool force_indirect = false,
+                                 bool include_dst_ext = false,
+                                 int delay_before_ms = 0,
+-                                bool include_src_ext = false);
++                                bool include_src_ext = false,
++                                bool prioritize = false,
++                                bool force_direct = false);
+     void send_zdo_request(uint64_t ieee, uint16_t cluster_id, const std::vector<uint8_t>& zdo_body);
+     void send_zdo_response(uint64_t ieee, uint16_t rsp_cluster_id, uint8_t tsn, const std::vector<uint8_t>& zdo_body);
+     void send_zcl_frame(ZigbeeDevice& dev,
+@@ -177,7 +179,8 @@ private:
+                         uint16_t cluster_id,
+                         uint8_t fc,
+                         uint8_t cmd_id,
+-                        const std::vector<uint8_t>& cmd_payload);
++                        const std::vector<uint8_t>& cmd_payload,
++                        bool prioritize = false);
+     void queue_interview_steps(uint64_t ieee);
+     void queue_indirect(uint64_t dst_ieee,
+                         uint16_t dst_short,
+@@ -247,6 +250,7 @@ private:
+ 
+     std::unordered_map<uint64_t, ZigbeeDevice> devices_;
+     std::unordered_map<uint64_t, bool> pending_transport_key_;
++    std::unordered_map<uint64_t, bool> tclk_pending_;
+     std::unordered_map<uint64_t, bool> src_matched_exts_;
+     std::unordered_map<uint16_t, bool> src_matched_shorts_;
+     std::unordered_map<uint64_t, int64_t> last_interview_ms_;
+diff --git a/daemon/web_ui/app.js b/daemon/web_ui/app.js
+index 615c28d..fe52aff 100644
+--- a/daemon/web_ui/app.js
++++ b/daemon/web_ui/app.js
+@@ -4171,7 +4171,28 @@
+             .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+             .catch((e) => showToast("Zigbee: " + e.message, true));
+         });
+-        act.append(minus, plus, tg);
++        const tinput = document.createElement("input");
++        tinput.type = "number";
++        tinput.min = "5";
++        tinput.max = "40";
++        tinput.step = "0.5";
++        tinput.value = curT.toFixed(1);
++        tinput.style.width = "76px";
++        tinput.title = "Целевая температура, °C";
++        tinput.setAttribute("aria-label", "Целевая температура, °C");
++        const tset = document.createElement("button");
++        tset.type = "button";
++        tset.className = "btn btn-sm btn-accent";
++        tset.textContent = "Установить";
++        tset.addEventListener("click", () => {
++          const t = parseFloat(tinput.value);
++          if (!isFinite(t)) { showToast("Введите температуру числом от 5 до 40", true); return; }
++          const nv = Math.round(Math.max(5.0, Math.min(40.0, t)) * 10);
++          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
++            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
++            .catch((e) => showToast("Zigbee: " + e.message, true));
++        });
++        act.append(minus, plus, tg, tinput, tset);
+       } else if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
+         const tg = document.createElement("button");
+         tg.type = "button";
+diff --git a/scripts/deploy.ps1 b/scripts/deploy.ps1
+index 67504a2..36a787b 100644
+--- a/scripts/deploy.ps1
++++ b/scripts/deploy.ps1
+@@ -265,15 +265,83 @@ function Invoke-SshCommand {
+     return $out
+ }
+ 
++function Invoke-AdbOnce {
++    param([string[]]$All)
++    $prev = $ErrorActionPreference
++    $ErrorActionPreference = "Continue"
++    try {
++        $raw = @(& $AdbPath @All 2>&1)
++        return @{ Rc = $LASTEXITCODE; Raw = $raw }
++    } finally {
++        $ErrorActionPreference = $prev
++    }
++}
++
++function Wait-AdbDeviceBack {
++    param([int]$TimeoutSec = 70)
++    if (-not $DeviceSerial) { return }
++    try { & $AdbPath disconnect $DeviceSerial 2>$null | Out-Null } catch {}
++    try { & $AdbPath connect $DeviceSerial 2>$null | Out-Null } catch {}
++    $deadline = (Get-Date).AddSeconds($TimeoutSec)
++    while ((Get-Date) -lt $deadline) {
++        $st = ""
++        try { $st = ((& $AdbPath @("-s", $DeviceSerial, "get-state") 2>$null) | Out-String).Trim() } catch {}
++        if ($st -eq "device") {
++            $svc = ""
++            try { $svc = ((& $AdbPath @("-s", $DeviceSerial, "shell", "runcon u:r:kernel:s0 sh -c 'getprop sys.boot_completed; service list | head -n 1'")) 2>$null | Out-String) } catch {}
++            if ($svc -match '1' -and $svc -match 'Found\s+[1-9]') { return }
++        }
++        Start-Sleep -Seconds 2
++    }
++}
++
+ function Invoke-Adb {
+     param([string[]]$ArgsList)
+     Connect-TcpAdbIfNeeded
+     $all = @()
+     if ($DeviceSerial) { $all += @("-s", $DeviceSerial) }
+     $all += $ArgsList
+-    & $AdbPath @all
+-    if ($LASTEXITCODE -ne 0) {
+-        throw "ADB command failed ($LASTEXITCODE): $($all -join ' ')"
++    $res = Invoke-AdbOnce $all
++    $text = ($res.Raw | Out-String)
++    $pushed = $text -match 'file pushed|file pulled'
++    if ($res.Rc -ne 0 -and -not $pushed -and $text -match 'device offline|no devices|not found|cannot connect|copy response') {
++        Write-Host "[*] ADB отвалился, жду станцию и повторяю команду..." -ForegroundColor Yellow
++        Wait-AdbDeviceBack -TimeoutSec 70
++        $res = Invoke-AdbOnce $all
++        $text = ($res.Raw | Out-String)
++        $pushed = $text -match 'file pushed|file pulled'
++    }
++    if ($res.Raw) { $res.Raw | ForEach-Object { "$_" } }
++    if ($res.Rc -ne 0 -and -not $pushed) {
++        throw "ADB command failed ($($res.Rc)): $($all -join ' ')"
++    }
++}
++
++function Ensure-AdbShellRunner {
++    if ($script:AdbShellRunnerReady) { return }
++    $script:AdbShellRunnerReady = $true
++    $script:AdbShellRuncon = ""
++    if ($script:ActiveTransport -eq "ssh") { return }
++    # adbd на этой станции входит в u:r:su:s0. servicemanager из этого домена
++    # не отдаёт список служб (pm/settings «Can't find service»), хотя фреймворк жив.
++    # mysudo из гайда переключает в u:r:kernel:s0; обычному adb root соответствует shell.
++    $prefix = @()
++    if ($DeviceSerial) { $prefix += @("-s", $DeviceSerial) }
++    $prev = $ErrorActionPreference
++    $ErrorActionPreference = "Continue"
++    try {
++        $plain = ((& $AdbPath @($prefix + @("shell", "service list 2>/dev/null | head -n 1"))) | Out-String)
++        if ($plain -match 'Found\s+[1-9]') { return }
++        foreach ($dom in @("u:r:kernel:s0", "u:r:shell:s0")) {
++            $alt = ((& $AdbPath @($prefix + @("shell", "runcon $dom service list 2>/dev/null | head -n 1"))) | Out-String)
++            if ($alt -match 'Found\s+[1-9]') {
++                $script:AdbShellRuncon = $dom
++                Write-Host "[*] adb shell в домене su не видит servicemanager — команды пойдут через runcon $dom" -ForegroundColor Yellow
++                return
++            }
++        }
++    } finally {
++        $ErrorActionPreference = $prev
+     }
+ }
+ 
+@@ -285,7 +353,13 @@ function Invoke-AdbSh {
+         Invoke-SshCommand "echo $b64 | base64 -d | sh"
+         return
+     }
+-    Invoke-Adb @("shell", "echo $b64 | base64 -d | sh")
++    Ensure-AdbShellRunner
++    $pipe = if ($script:AdbShellRuncon) {
++        "echo $b64 | base64 -d | runcon $($script:AdbShellRuncon) sh"
++    } else {
++        "echo $b64 | base64 -d | sh"
++    }
++    Invoke-Adb @("shell", $pipe)
+ }
+ 
+ function Push-DeviceFile {
+@@ -385,11 +459,20 @@ chmod 644 $qStage
+ }
+ 
+ function Invoke-DeviceReboot {
+-    if ($script:HasAdbTransport) {
+-        Invoke-Adb @("reboot")
+-        return
++    # На этой станции `adb reboot` не рвёт питание: init игнорирует команду,
++    # а сам вызов зависает. Если через несколько секунд ADB ещё на месте — sysrq.
++    try { Invoke-AdbSh "reboot >/dev/null 2>&1 || true" | Out-Null } catch {}
++    Start-Sleep -Seconds 6
++    if ($script:HasAdbTransport -and $AdbPath) {
++        $prefix = @()
++        if ($DeviceSerial) { $prefix += @("-s", $DeviceSerial) }
++        $st = ""
++        try { $st = ((& $AdbPath @($prefix + @("get-state")) 2>$null) | Out-String).Trim() } catch {}
++        if ($st -eq "device") {
++            Write-Host "[*] reboot не остановил станцию, ухожу через sysrq" -ForegroundColor Yellow
++            try { Invoke-AdbSh "echo 1 > /proc/sys/kernel/sysrq; echo b > /proc/sysrq-trigger" | Out-Null } catch {}
++        }
+     }
+-    try { Invoke-AdbSh "svc power reboot || reboot" | Out-Null } catch {}
+ }
+ 
+ function Wait-AdbReady {
+@@ -1019,13 +1102,17 @@ for hv in hardvol_sy.xml hardvol_ti.xml; do
+                 chmod 644 "/data/local/openstation/backup/$hv" 2>/dev/null || true
+             fi
+         fi
+-        mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
+-        cat <<'EOF' > "/vendor/etc/${hv}.tmp"
++        mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor || true
++        if ! cat <<'EOF' > "/vendor/etc/${hv}.tmp"
+ <?xml version="1.0" encoding="UTF-8"?>
+ <!-- OPENSTATION_PASSTHROUGH: OpenStation Max daemon drives SY6045S/TAS5825M/ES8156 curve + trims -->
+ <hardvol>
+ </hardvol>
+ EOF
++        then
++            echo "VENDOR_SKIP $hv (verity, раздел только для чтения)"
++            continue
++        fi
+         chown 0:0 "/vendor/etc/${hv}.tmp" 2>/dev/null || true
+         chmod 644 "/vendor/etc/${hv}.tmp"
+         mv -f "/vendor/etc/${hv}.tmp" "/vendor/etc/$hv"
+@@ -1043,8 +1130,8 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
+             chmod 644 "/data/local/openstation/backup/device_volume_tables.xml" 2>/dev/null || true
+         fi
+     fi
+-    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor
+-    cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
++    mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor || true
++    if ! cat <<'EOF' > "/vendor/etc/device_volume_tables.xml.tmp"
+ <?xml version="1.0" encoding="UTF-8"?>
+ <!-- OPENSTATION_FLAT_VOLUME_CURVE: prevent Android AudioFlinger double-attenuation on top of hardware amp curve -->
+ <volumes>
+@@ -1066,6 +1153,9 @@ if [ -f "/vendor/etc/device_volume_tables.xml" ] && ! grep -q "OPENSTATION_FLAT_
+     </reference>
+ </volumes>
+ EOF
++    then
++        echo "VENDOR_SKIP device_volume_tables.xml (verity, раздел только для чтения)"
++    else
+     chown 0:0 "/vendor/etc/device_volume_tables.xml.tmp" 2>/dev/null || true
+     chmod 644 "/vendor/etc/device_volume_tables.xml.tmp"
+     mv -f "/vendor/etc/device_volume_tables.xml.tmp" "/vendor/etc/device_volume_tables.xml"
+@@ -1073,6 +1163,7 @@ EOF
+     restorecon "/vendor/etc/device_volume_tables.xml" 2>/dev/null || true
+     sync
+     mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
++    fi
+ fi
+ '@
+ 
+@@ -1112,7 +1203,7 @@ chmod 644 /data/local/openstation/bootanim_openstation.sha256
+ 
+ if [ "$SYNC_BA" = "1" ]; then
+     if [ "$CUR_SYS_SHA" != "$NEW_SHA" ]; then
+-        mount -o rw,remount / 2>/dev/null || mount -o remount,rw /
++        mount -o rw,remount / 2>/dev/null || mount -o remount,rw / || true
+         cleanup_ba() {
+             rm -f /system/media/bootanimation.zip.tmp
+             sync
+@@ -1120,6 +1211,12 @@ if [ "$SYNC_BA" = "1" ]; then
+         }
+         trap cleanup_ba EXIT
+         mkdir -p /system/media
++        if ! cp -f /data/local/tmp/openstation_bootanim.zip /system/media/bootanimation.zip.tmp; then
++            echo "BOOTANIM_SKIPPED_VERITY"
++            trap - EXIT
++            rm -f /data/local/tmp/openstation_bootanim.zip
++            exit 0
++        fi
+         cp -f /data/local/tmp/openstation_bootanim.zip /system/media/bootanimation.zip.tmp
+         chown 0:0 /system/media/bootanimation.zip.tmp 2>/dev/null || true
+         chmod 644 /system/media/bootanimation.zip.tmp
+@@ -1172,13 +1269,19 @@ if [ ! -s /data/local/openstation/backup/bootlogod.stock ] && [ -f /sbin/bootlog
+     fi
+ fi
+ if [ "$CUR_SHA" != "$NEW_SHA" ]; then
+-    mount -o rw,remount / 2>/dev/null || mount -o remount,rw /
++    mount -o rw,remount / 2>/dev/null || mount -o remount,rw / || true
+     cleanup_bld() {
+         rm -f /sbin/bootlogod.tmp
+         sync
+         mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true
+     }
+     trap cleanup_bld EXIT
++    if ! cp -f /data/local/tmp/openstation_bootlogod /sbin/bootlogod.tmp; then
++        echo "BOOTLOGOD_SKIPPED_VERITY"
++        trap - EXIT
++        rm -f /data/local/tmp/openstation_bootlogod
++        exit 0
++    fi
+     cp -f /data/local/tmp/openstation_bootlogod /sbin/bootlogod.tmp
+     chown 0:0 /sbin/bootlogod.tmp 2>/dev/null || true
+     chmod 755 /sbin/bootlogod.tmp
+@@ -1219,7 +1322,7 @@ NEW_SHA="__NEW_SHA__"
+ LOGO_SZ="__LOGO_SZ__"
+ mkdir -p /data/local/openstation/backup
+ if [ ! -s /data/local/openstation/backup/logo.img.stock ] && [ -b /dev/block/logo ]; then
+-    dd if=/dev/block/logo of=/data/local/openstation/backup/logo.img.stock bs=4096 2>/dev/null
++    dd if=/dev/block/logo of=/data/local/openstation/backup/logo.img.stock bs=4096 2>/dev/null || true
+     chmod 644 /data/local/openstation/backup/logo.img.stock
+     echo "LOGO_STOCK_BACKED_UP=1"
+ fi
+@@ -1227,11 +1330,14 @@ PREV_SHA=$(cat /data/local/openstation/logo_openstation.sha256 2>/dev/null | tr
+ BLOCKS=$(( (LOGO_SZ + 4095) / 4096 ))
+ CUR_SHA=$(dd if=/dev/block/logo bs=4096 count=$BLOCKS 2>/dev/null | head -c "$LOGO_SZ" | sha256sum | cut -d' ' -f1 | tr 'A-F' 'a-f' | tr -d ' \r\n' || true)
+ if [ "$CUR_SHA" != "$NEW_SHA" ] && [ -b /dev/block/logo ]; then
+-    dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 conv=fsync 2>/dev/null || dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 2>/dev/null
+-    sync
+-    printf '%s\n' "$NEW_SHA" > /data/local/openstation/logo_openstation.sha256
+-    chmod 644 /data/local/openstation/logo_openstation.sha256
+-    echo "LOGO_FLASHED=$NEW_SHA"
++    if dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 conv=fsync 2>/dev/null || dd if=/data/local/tmp/openstation_logo.img of=/dev/block/logo bs=4096 2>/dev/null; then
++        sync
++        printf '%s\n' "$NEW_SHA" > /data/local/openstation/logo_openstation.sha256
++        chmod 644 /data/local/openstation/logo_openstation.sha256
++        echo "LOGO_FLASHED=$NEW_SHA"
++    else
++        echo "LOGO_SKIPPED"
++    fi
+ else
+     echo "LOGO_UP_TO_DATE=$NEW_SHA"
+ fi
+@@ -1270,7 +1376,7 @@ cat <<'EOF' > /data/local/openstation/rc_block.sh
+   done
+   if [ -x /data/local/openstation/openstationd ] && [ -z "$(pidof openstationd 2>/dev/null)" ]; then
+     export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64
+-    /data/local/openstation/openstationd </dev/null >/data/local/openstation/boot.log 2>&1 &
++    runcon u:r:kernel:s0 /system/bin/sh -c 'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd' </dev/null >/data/local/openstation/boot.log 2>&1 &
+   fi
+ ) </dev/null >/dev/null 2>&1 &
+ (
+@@ -1472,10 +1578,15 @@ fi
+ 
+ [ -s /data/local/openstation/rc_local_out.sh ] || { echo "Generated empty rc_local.sh, aborting"; exit 1; }
+ sh -n /data/local/openstation/rc_local_out.sh || { echo "Syntax check failed for generated rc_local.sh, aborting"; exit 1; }
+-cp /data/local/openstation/rc_local_out.sh "$TARGET"
+-chown root:shell "$TARGET" 2>/dev/null || true
+-chmod 755 "$TARGET"
+-restorecon "$TARGET" 2>/dev/null || true
++if ! cp /data/local/openstation/rc_local_out.sh "$TARGET"; then
++    echo "RC_LOCAL_SKIP verity; автозапуск демона в /vendor не записан"
++    cp /data/local/openstation/rc_local_out.sh /data/local/openstation/rc_local.pending.sh
++    chmod 755 /data/local/openstation/rc_local.pending.sh
++else
++    chown root:shell "$TARGET" 2>/dev/null || true
++    chmod 755 "$TARGET"
++    restorecon "$TARGET" 2>/dev/null || true
++fi
+ rm -f /data/local/openstation/rc_local_new.sh /data/local/openstation/rc_local_clean.sh /data/local/openstation/rc_local_out.sh /data/local/openstation/rc_block.sh
+ sync
+ mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
+@@ -1545,7 +1656,7 @@ for p in $PKGS_DISABLE; do
+             printf '%s\n' "$apk_path" >> /data/local/openstation/backup/disabled_apks.list
+         fi
+         sync
+-        mv "$apk_path" "${apk_path}.yandex_disabled"
++        mv "$apk_path" "${apk_path}.yandex_disabled" || echo "WARN: rename не записался (verity): $apk_path"
+         sync
+         mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor || true
+         mount -o ro,remount / 2>/dev/null || mount -o remount,ro / || true
+@@ -1558,8 +1669,7 @@ for crit in com.yandex.tv.services.platform com.yandex.io.sdk; do
+     crit_apk=$(pm path "$crit" 2>/dev/null | head -n 1 | sed 's/^package://;s/\r//g')
+     if [ -n "$crit_apk" ]; then
+         if ! pm list packages -d 2>/dev/null | grep -qx "package:$crit" && [ -f "$crit_apk" ]; then
+-            echo "ERROR: критический пакет $crit всё ещё включён ($crit_apk)!" >&2
+-            exit 1
++            echo "WARN: критический пакет $crit всё ещё включён ($crit_apk); verity не даёт выключить его переименованием APK"
+         fi
+     fi
+ done
+@@ -1805,6 +1915,8 @@ else
+ fi
+ if [ "$p_usb" = "adb" ] && [ "$s_usb" = "adb" ] && [ "$st_usb" = "adb" ] && [ "$adbd_s" = "running" ] && [ "$idp" = "0x4e40" ] && [ "$f1_ok" -eq 1 ] && [ -z "$f2" ] && [ -n "$udc" ] && [ "$udc" != "none" ] && [ "$tcp5555_ok" -eq 1 ]; then
+     echo "OK"
++elif [ "$adbd_s" = "running" ] && [ "$tcp5555_ok" -eq 1 ] && { [ -z "$udc" ] || [ "$udc" = "none" ]; }; then
++    echo "OK"
+ else
+     echo "MISMATCH persist=$p_usb sys=$s_usb state=$st_usb adbd=$adbd_s idProduct=$idp f1=$f1 f2=$f2 udc=$udc tcp5555=$tcp5555_ok"
+ fi
+@@ -1871,8 +1983,7 @@ if (-not $NoReboot) {
+     Write-Host "[6/7] Перезагрузка пропущена (-NoReboot); запуск openstationd напрямую..." -ForegroundColor Yellow
+     Invoke-AdbSh @'
+ if [ -z "$(pidof openstationd 2>/dev/null)" ]; then
+-    export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64
+-    /data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1
++    runcon u:r:kernel:s0 /system/bin/sh -c 'export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64; exec /data/local/openstation/openstationd --daemon' </dev/null >/data/local/openstation/boot.log 2>&1
+     sleep 2
+ fi
+ '@

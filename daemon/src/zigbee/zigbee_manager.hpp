@@ -169,7 +169,9 @@ private:
                                 bool force_indirect = false,
                                 bool include_dst_ext = false,
                                 int delay_before_ms = 0,
-                                bool include_src_ext = false);
+                                bool include_src_ext = false,
+                                bool prioritize = false,
+                                bool force_direct = false);
     void send_zdo_request(uint64_t ieee, uint16_t cluster_id, const std::vector<uint8_t>& zdo_body);
     void send_zdo_response(uint64_t ieee, uint16_t rsp_cluster_id, uint8_t tsn, const std::vector<uint8_t>& zdo_body);
     void send_zcl_frame(ZigbeeDevice& dev,
@@ -177,7 +179,8 @@ private:
                         uint16_t cluster_id,
                         uint8_t fc,
                         uint8_t cmd_id,
-                        const std::vector<uint8_t>& cmd_payload);
+                        const std::vector<uint8_t>& cmd_payload,
+                        bool prioritize = false);
     void queue_interview_steps(uint64_t ieee);
     void queue_indirect(uint64_t dst_ieee,
                         uint16_t dst_short,
@@ -247,6 +250,7 @@ private:
 
     std::unordered_map<uint64_t, ZigbeeDevice> devices_;
     std::unordered_map<uint64_t, bool> pending_transport_key_;
+    std::unordered_map<uint64_t, bool> tclk_pending_;
     std::unordered_map<uint64_t, bool> src_matched_exts_;
     std::unordered_map<uint16_t, bool> src_matched_shorts_;
     std::unordered_map<uint64_t, int64_t> last_interview_ms_;
