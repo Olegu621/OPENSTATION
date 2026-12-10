@@ -44,6 +44,7 @@ public:
     void set_music_playing(bool playing);
     void set_music_track_title(const std::string& title);
     void set_ota_progress(bool active, int percent);
+    void set_timer_countdown(int remaining_sec);
     void set_sleep_mode(bool asleep);
     bool is_sleep_mode() const { return sleep_mode_.load(); }
     void trigger_volume_osd(int percent);
@@ -240,6 +241,7 @@ private:
     std::atomic<bool> fb4_present_{false};
     std::atomic<bool> fb5_present_{false};
     std::atomic<bool> sleep_mode_{false};
+    std::atomic<int> timer_remaining_sec_{-1};
 };
 
 } // namespace openstation

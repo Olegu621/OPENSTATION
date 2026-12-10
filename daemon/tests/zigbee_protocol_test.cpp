@@ -241,6 +241,59 @@ int main() {
         assert(u2[1].key == "target_temp" && std::abs(u2[1].num_val - 26.0) < 0.01);
     }
 
+    // 9. YNDX-00518 Thermostat Helpers, TCLK TransportKey & Short-Addr Validation
+    {
+        assert(!is_valid_device_short_addr(0x0000));
+        assert(is_valid_device_short_addr(0x0001));
+        assert(is_valid_device_short_addr(0xFFF7));
+        assert(!is_valid_device_short_addr(0xFFF8));
+        assert(!is_valid_device_short_addr(0xFFFC));
+        assert(!is_valid_device_short_addr(0xFFFF));
+
+        assert(is_yndx_00518_device("YNDX-00518", "Yandex", ""));
+        assert(is_yndx_00518_device("yndx-00518", "", ""));
+        assert(is_yndx_00518_device("", "", "Термостат YNDX-00518"));
+        assert(!is_yndx_00518_device("TS0601", "_TZE200", "Thermostat"));
+
+        assert(std::abs(normalize_thermostat_target_temp(25, true) - 25.0) < 1e-6);
+        assert(std::abs(normalize_thermostat_target_temp(255, true) - 25.5) < 1e-6);
+        assert(std::abs(normalize_thermostat_target_temp(35, true) - 30.0) < 1e-6);
+        assert(std::abs(normalize_thermostat_target_temp(350, true) - 30.0) < 1e-6);
+        assert(std::abs(normalize_thermostat_target_temp(2, true) - 5.0) < 1e-6);
+        assert(std::abs(normalize_thermostat_target_temp(35, false) - 35.0) < 1e-6);
+
+        const auto limits = build_zcl_write_thermostat_limits_payload(500, 3000);
+        assert(limits.size() == 10);
+        assert(read_le16(limits.data()) == 0x0015 && limits[2] == 0x29 && read_le16(limits.data() + 3) == 500);
+        assert(read_le16(limits.data() + 5) == 0x0016 && limits[7] == 0x29 && read_le16(limits.data() + 8) == 3000);
+
+        const auto sp = build_zcl_write_thermostat_setpoint_payload(23.5);
+        assert(sp.size() == 5);
+        assert(read_le16(sp.data()) == 0x0012 && sp[2] == 0x29 && read_le16(sp.data() + 3) == 2350);
+
+        const auto cr = build_zcl_configure_reporting_thermostat_payload();
+        assert(cr.size() == 10 + 10 + 8);
+        assert(cr[0] == 0x00 && read_le16(cr.data() + 1) == 0x0000 && cr[3] == 0x29);
+        assert(cr[10] == 0x00 && read_le16(cr.data() + 11) == 0x0012 && cr[13] == 0x29);
+        assert(cr[20] == 0x00 && read_le16(cr.data() + 21) == 0x001C && cr[23] == 0x30);
+
+        const uint64_t coord = 0x08000000D8730000ULL;
+        const uint64_t dev = 0xA4C1381122D4DD2EULL;
+        const std::array<uint8_t, 16> new_tclk{
+            0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,
+            0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F
+        };
+        const auto tlk = build_aps_transport_link_key(9, dev, coord, new_tclk, kDefaultTrustCenterLinkKey, 42);
+        ApsFrame aps_out;
+        assert(parse_aps_frame(tlk, kDefaultTrustCenterLinkKey, coord, aps_out));
+        assert(aps_out.frame_type == 1 && aps_out.security);
+        assert(aps_out.payload.size() == 34);
+        assert(aps_out.payload[0] == 0x05 && aps_out.payload[1] == 0x04);
+        assert(std::memcmp(aps_out.payload.data() + 2, new_tclk.data(), 16) == 0);
+        assert(read_le64(aps_out.payload.data() + 18) == dev);
+        assert(read_le64(aps_out.payload.data() + 26) == coord);
+    }
+
     std::printf("ZIGBEE_PROTOCOL_TEST_OK\n");
     return 0;
 }

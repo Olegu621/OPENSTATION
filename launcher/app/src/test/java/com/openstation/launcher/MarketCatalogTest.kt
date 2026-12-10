@@ -157,7 +157,8 @@ class MarketCatalogTest {
             "byebyedpi",
             "openvpn",
             "kinotrend",
-            "freezeyou"
+            "freezeyou",
+            "artemis"
         ).forEach { expectedId ->
             assertTrue("Missing expected catalog entry: $expectedId", ids.contains(expectedId))
         }

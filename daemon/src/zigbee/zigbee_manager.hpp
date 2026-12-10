@@ -127,6 +127,7 @@ private:
         bool csma_enabled = false;
         int64_t expires_steady_ms = 0;
         bool is_assoc_rsp = false;
+        int64_t queued_steady_ms = 0;
     };
 
     struct QueuedTx {
@@ -186,8 +187,10 @@ private:
                         uint16_t dst_short,
                         std::vector<uint8_t> psdu,
                         bool csma,
-                        int ttl_ms = 12000,
-                        bool is_assoc_rsp = false);
+                        int ttl_ms = 600000,
+                        bool is_assoc_rsp = false,
+                        bool prioritize = false);
+    void purge_indirect_for_locked(uint64_t ieee, bool keep_assoc_rsp, int64_t min_age_ms = 0);
     void flush_indirect_for(uint64_t src_ext, uint16_t src_short);
     void sync_src_match_locked(uint64_t ieee, uint16_t short_addr, bool urgent_spinel = false);
     bool has_pending_indirect_ext_locked(uint64_t ieee) const;
@@ -219,6 +222,7 @@ private:
 
     int uart_fd_ = -1;
     std::mutex uart_write_mu_;
+    std::mutex spinel_tx_mu_;
     zigbee::MuxParser mux_parser_;
     zigbee::HdlcParser hdlc_parser_;
     std::atomic<uint8_t> next_tid_{1};

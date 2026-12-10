@@ -29,6 +29,42 @@ class YandexMusicPlayer(private val context: Context) {
         private const val TAG = "YmNativePlayer"
         const val ACTION_MUSIC_STATE = "com.openstation.launcher.MUSIC_STATE"
         const val EXTRA_SNAPSHOT_JSON = "snapshot_json"
+
+        internal fun shuffleQueuePreservingAnchor(
+            tracks: List<YmTrack>,
+            anchorIndex: Int
+        ): Pair<List<YmTrack>, Int> {
+            if (tracks.size <= 1) return tracks.toList() to (if (tracks.isEmpty()) -1 else 0)
+            if (anchorIndex in tracks.indices) {
+                val anchor = tracks[anchorIndex]
+                val rest = ArrayList<YmTrack>(tracks.size - 1)
+                for (i in tracks.indices) if (i != anchorIndex) rest.add(tracks[i])
+                rest.shuffle()
+                val out = ArrayList<YmTrack>(tracks.size)
+                out.add(anchor)
+                out.addAll(rest)
+                return out to 0
+            }
+            val copy = tracks.toMutableList()
+            copy.shuffle()
+            return copy to 0
+        }
+
+        internal fun restoreQueuePreservingTrack(
+            unshuffled: List<YmTrack>,
+            currentQueue: List<YmTrack>,
+            currentTrackId: String?
+        ): Pair<List<YmTrack>, Int> {
+            val likedMap = HashMap<String, Boolean>(currentQueue.size)
+            for (t in currentQueue) likedMap[t.id] = t.liked
+            val out = ArrayList<YmTrack>(unshuffled.size)
+            for (t in unshuffled) {
+                val l = likedMap[t.id]
+                out.add(if (l != null && l != t.liked) t.copy(liked = l) else t)
+            }
+            val idx = if (!currentTrackId.isNullOrEmpty()) out.indexOfFirst { it.id == currentTrackId } else -1
+            return out to idx
+        }
     }
 
     val api = YandexMusicApi(context)
@@ -63,6 +99,8 @@ class YandexMusicPlayer(private val context: Context) {
     private val pendingFeedbacks = ArrayList<JSONObject>()
 
     private val queue = ArrayList<YmTrack>()
+    private val unshuffledQueue = ArrayList<YmTrack>()
+    private var shuffleEnabled = false
     private var currentIndex = -1
     private var currentTrack: YmTrack? = null
     private var currentTrackStartElapsed = 0L
@@ -222,6 +260,7 @@ class YandexMusicPlayer(private val context: Context) {
                 durationMs = dur.coerceAtLeast(0L),
                 queueSize = queue.size,
                 currentIndex = currentIndex,
+                shuffle = shuffleEnabled,
                 queuePreview = preview,
                 account = currentAccount,
                 lastError = lastError,
@@ -418,6 +457,7 @@ class YandexMusicPlayer(private val context: Context) {
                     rotorSessionId = batch.sessionId
                     radioStartedSent = false
                     pendingFeedbacks.clear()
+                    unshuffledQueue.clear()
                     queue.clear()
                     queue.addAll(batch.tracks)
                     currentIndex = 0
@@ -443,10 +483,19 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun playQuery(query: String, openUiOnAuthNeeded: Boolean = true) {
-        val q = query.trim()
+    fun playQuery(
+        query: String,
+        openUiOnAuthNeeded: Boolean = true,
+        trackTitle: String = "",
+        artist: String = ""
+    ) {
+        val q = YandexMusicSearchPolicy.buildStructuredQuery(query, trackTitle, artist)
         if (q.isEmpty()) {
             playMyWave("any", "", openUiOnAuthNeeded)
+            return
+        }
+        if (YandexMusicSearchPolicy.isLikedTracksQuery(q, trackTitle, artist)) {
+            playLikedTracks(openUiOnAuthNeeded)
             return
         }
         activatePlayer()
@@ -460,17 +509,15 @@ class YandexMusicPlayer(private val context: Context) {
             }
             emitSnapshot(forceDaemon = true)
             try {
-                val tracks = api.searchTracks(q, limit = 25)
+                val tracks = api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist)
                 if (tracks.isEmpty()) {
                     throw Exception("По запросу «$q» ничего не найдено")
                 }
-                synchronized(lock) {
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
+                val startIdx = synchronized(lock) {
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
             } catch (t: Throwable) {
@@ -498,16 +545,14 @@ class YandexMusicPlayer(private val context: Context) {
         activatePlayer()
         submitWorker {
             val idx = startIndex.coerceIn(0, tracks.size - 1)
-            synchronized(lock) {
+            val startIdx = synchronized(lock) {
                 lastError = ""
                 sourceType = srcType
                 sourceLabel = srcLabel
                 rotorSessionId = if (srcType == "my_wave") rotorSessionId else ""
-                queue.clear()
-                queue.addAll(tracks)
-                currentIndex = idx
+                setFiniteQueueLocked(tracks, idx)
             }
-            startTrackAtLocked(idx)
+            startTrackAtLocked(startIdx)
         }
     }
 
@@ -531,13 +576,11 @@ class YandexMusicPlayer(private val context: Context) {
                 }
                 val tracks = api.getLikedCollection(acct.uid).tracks
                 if (tracks.isEmpty()) throw Exception("Список «Мне нравится» пуст")
-                synchronized(lock) {
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
+                val startIdx = synchronized(lock) {
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
             } catch (t: Throwable) {
@@ -564,14 +607,12 @@ class YandexMusicPlayer(private val context: Context) {
             try {
                 val (title, tracks) = api.getChartTracks()
                 if (tracks.isEmpty()) throw Exception("Чарт пуст")
-                synchronized(lock) {
+                val startIdx = synchronized(lock) {
                     sourceLabel = title
-                    queue.clear()
-                    queue.addAll(tracks)
-                    currentIndex = 0
                     lastError = ""
+                    setFiniteQueueLocked(tracks, 0)
                 }
-                startTrackAtLocked(0)
+                startTrackAtLocked(startIdx)
             } catch (t: Throwable) {
                 synchronized(lock) {
                     isBuffering = false
@@ -617,6 +658,7 @@ class YandexMusicPlayer(private val context: Context) {
             api.clearAuth()
             synchronized(lock) {
                 currentAccount = YmAccount(loggedIn = false)
+                unshuffledQueue.clear()
                 queue.clear()
                 currentTrack = null
                 currentIndex = -1
@@ -828,6 +870,63 @@ class YandexMusicPlayer(private val context: Context) {
 
     fun seekBy(deltaMs: Long) = seek(deltaMs, relative = true)
 
+    fun toggleShuffle() {
+        submitWorker {
+            synchronized(lock) {
+                setShuffleLocked(!shuffleEnabled)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    fun setShuffle(enabled: Boolean) {
+        submitWorker {
+            synchronized(lock) {
+                setShuffleLocked(enabled)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    private fun setFiniteQueueLocked(tracks: List<YmTrack>, startIndex: Int): Int {
+        unshuffledQueue.clear()
+        unshuffledQueue.addAll(tracks)
+        queue.clear()
+        if (shuffleEnabled && tracks.size > 1) {
+            val (shuffled, idx) = shuffleQueuePreservingAnchor(tracks, startIndex.coerceIn(0, tracks.size - 1))
+            queue.addAll(shuffled)
+            currentIndex = idx
+            return idx
+        }
+        queue.addAll(tracks)
+        currentIndex = startIndex.coerceIn(0, queue.size - 1)
+        return currentIndex
+    }
+
+    private fun setShuffleLocked(enabled: Boolean) {
+        if (shuffleEnabled == enabled) return
+        shuffleEnabled = enabled
+        if (queue.size > 1) {
+            if (enabled) {
+                if (sourceType != "my_wave" && unshuffledQueue.isEmpty()) {
+                    unshuffledQueue.addAll(queue)
+                }
+                val (shuffled, idx) = shuffleQueuePreservingAnchor(queue, currentIndex)
+                queue.clear()
+                queue.addAll(shuffled)
+                if (currentIndex in shuffled.indices) currentIndex = idx
+            } else if (unshuffledQueue.isNotEmpty()) {
+                val (restored, idx) = restoreQueuePreservingTrack(unshuffledQueue, queue, currentTrack?.id)
+                queue.clear()
+                queue.addAll(restored)
+                unshuffledQueue.clear()
+                if (idx >= 0) currentIndex = idx
+            }
+        } else if (!enabled) {
+            unshuffledQueue.clear()
+        }
+    }
+
     private fun seek(posMs: Long, relative: Boolean) {
         submitWorker {
             var updated = false
@@ -852,7 +951,7 @@ class YandexMusicPlayer(private val context: Context) {
                 }
             }
             if (updated) {
-                emitSnapshot(forceDaemon = false)
+                emitSnapshot(forceDaemon = true)
             }
         }
     }

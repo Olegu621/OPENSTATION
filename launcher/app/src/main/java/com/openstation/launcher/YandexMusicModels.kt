@@ -185,6 +185,7 @@ data class YmPlayerSnapshot(
     val durationMs: Long = 0L,
     val queueSize: Int = 0,
     val currentIndex: Int = -1,
+    val shuffle: Boolean = false,
     val queuePreview: List<YmTrack> = emptyList(),
     val account: YmAccount = YmAccount(),
     val lastError: String = "",
@@ -205,6 +206,7 @@ data class YmPlayerSnapshot(
             .put("durationMs", durationMs)
             .put("queueSize", queueSize)
             .put("currentIndex", currentIndex)
+            .put("shuffle", shuffle)
             .put("hasAuth", account.loggedIn)
             .put("userUid", account.uid)
             .put("userLogin", account.login)
@@ -265,6 +267,7 @@ data class YmPlayerSnapshot(
                 durationMs = o.optLong("durationMs", 0L),
                 queueSize = o.optInt("queueSize", 0),
                 currentIndex = o.optInt("currentIndex", -1),
+                shuffle = o.optBoolean("shuffle", false),
                 queuePreview = qList,
                 account = acct,
                 lastError = o.optString("error", ""),

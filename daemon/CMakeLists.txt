@@ -182,6 +182,7 @@ if(OPENSTATION_BUILD_TESTS)
         ha_client_test
         hardvol_policy_test
         hdmi_route_worker_test
+        http_origin_policy_test
         hwcomposer_patch_test
         json_min_test
         led_ring_policy_test
@@ -202,6 +203,8 @@ if(OPENSTATION_BUILD_TESTS)
         safe_mode_keys_test
         screen_animation_policy_test
         smart_dns_test
+        speaker_classifier_test
+        spotify_runtime_patch_test
         spotify_track_match_test
         startup_volume_policy_test
         sntp_packet_test

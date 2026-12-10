@@ -77,7 +77,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.75";
+constexpr const char* kFirmwareVersion = "1.6.76";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -2026,13 +2026,15 @@ int main(int argc, char** argv) {
                     is_timer_now = ringing_alarm.is_timer;
                     timer_lbl = ringing_alarm.label;
                 }
-                if (beep_now) {
+                if (beep_now && !assistant.is_active()) {
                     audio.play_timer_alarm();
                     if (is_timer_now) {
                         leds.trigger_flash(255, 140, 0, 1600);
                         leds.trigger_screen_text("ТАЙМЕР: " + (timer_lbl.empty() ? std::string("ВРЕМЯ!") : timer_lbl),
                                                  255, 165, 0, 2600);
                     }
+                } else if (beep_now && is_timer_now) {
+                    leds.trigger_flash(255, 140, 0, 1200);
                 }
                 return;
             }
@@ -2476,6 +2478,13 @@ int main(int argc, char** argv) {
             case QuickCommand::Previous: player_action = "PREV"; media_key = "prev"; break;
             case QuickCommand::Play: player_action = "RESUME"; media_key = "play"; break;
             case QuickCommand::Pause: player_action = "PAUSE"; media_key = "pause"; break;
+            case QuickCommand::AlarmStop: {
+                RingingAlarm stopped;
+                if (stop_ringing_alarm(stopped)) {
+                    leds.trigger_flash(0, 212, 255, 350);
+                }
+                return;
+            }
             case QuickCommand::Stop: {
                 RingingAlarm stopped;
                 if (stop_ringing_alarm(stopped)) {
@@ -2486,7 +2495,7 @@ int main(int argc, char** argv) {
                 media_key = "stop";
                 break;
             }
-            case QuickCommand::Seek: player_action = action.absolute ? "SEEK_TO" : "SEEK_BY"; break;
+            case QuickCommand::Seek: player_action = "SEEK_BY"; break;
             case QuickCommand::VideoNext: media_key = "next"; break;
             case QuickCommand::VideoPrevious: media_key = "prev"; break;
             case QuickCommand::VideoStop: media_key = "stop"; break;
@@ -2501,10 +2510,7 @@ int main(int argc, char** argv) {
             auto payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("music_action");
             payload["action"] = json::Value::make_str(player_action);
-            if (command == QuickCommand::Seek) {
-                if (action.absolute) payload["positionMs"] = json::Value::make_int(action.seconds * 1000);
-                else payload["seconds"] = json::Value::make_int(action.seconds);
-            }
+            if (command == QuickCommand::Seek) payload["seconds"] = json::Value::make_int(action.seconds);
             if (send_udp_json(8086, payload.dump())) return;
         }
         if (media_key) uinput.send_android_action(media_key);
@@ -2523,7 +2529,17 @@ int main(int argc, char** argv) {
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
     };
+    acb.is_alarm_ringing = [&]() -> bool {
+        std::lock_guard<std::mutex> lk(alarm_mu);
+        return alarm_ringing;
+    };
     acb.play_wake_chime = [&]() {
+        bool ringing = false;
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            ringing = alarm_ringing;
+        }
+        if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
     };
     acb.play_error_chime = [&]() {
@@ -2607,6 +2623,15 @@ int main(int argc, char** argv) {
         ctx += zigbee.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Сейчас играет: " + ms.artist + " — " + ms.title + "\n";
+        }
+        {
+            std::lock_guard<std::mutex> lk(alarm_mu);
+            if (alarm_ringing) {
+                ctx += "- ВНИМАНИЕ: Сейчас звенит " +
+                       std::string(ringing_alarm.is_timer ? "таймер" : "будильник") +
+                       (ringing_alarm.label.empty() ? "" : (" (" + ringing_alarm.label + ")")) +
+                       "! Чтобы остановить его на просьбу «стоп/выключи/хватит», вызови manage_timer(action=\"stop\").\n";
+            }
         }
         if (!weather_summary.empty()) {
             ctx += "- Последняя погода: " + weather_summary + "\n";
@@ -3655,6 +3680,8 @@ int main(int argc, char** argv) {
             std::string act = args.get("action") ? args.get("action")->as_str() : "";
             std::string query = args.get("query") ? args.get("query")->as_str() : "";
             std::string mood = args.get("mood") ? args.get("mood")->as_str("any") : "any";
+            std::string track_title = args.get("trackTitle") ? args.get("trackTitle")->as_str() : "";
+            std::string artist = args.get("artist") ? args.get("artist")->as_str() : "";
             bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
 
             const auto* provider_arg = args.get("provider");
@@ -3674,10 +3701,23 @@ int main(int argc, char** argv) {
                         send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
                 }
                 if (ok && (act == "next" || act == "prev" || act == "previous" ||
-                           act == "pause" || act == "stop")) {
+                           act == "pause" || act == "stop" || act == "seek")) {
+                    if (act == "seek") res["silent"] = Value::make_bool(true);
                     res["stopSession"] = Value::make_bool(true);
                 }
                 return res;
+            }
+
+            if (query.empty() && (!track_title.empty() || !artist.empty())) {
+                if (!artist.empty() && !track_title.empty()) {
+                    query = artist + " - " + track_title;
+                } else {
+                    query = !track_title.empty() ? track_title : artist;
+                }
+            }
+            if ((act == "play_query" || act == "play_my_wave") &&
+                is_liked_music_query(query, track_title, artist)) {
+                act = "play_liked";
             }
 
             if (act == "like") {
@@ -3729,6 +3769,8 @@ int main(int argc, char** argv) {
                     const bool says_podcast = query.find("подкаст") != std::string::npos ||
                                               query.find("Подкаст") != std::string::npos;
                     payload["query"] = Value::make_str((podcast && !says_podcast) ? "подкаст " + query : query);
+                    if (!track_title.empty()) payload["trackTitle"] = Value::make_str(track_title);
+                    if (!artist.empty()) payload["artist"] = Value::make_str(artist);
                     payload["openUi"] = Value::make_bool(open_ui);
                 } else {
                     payload["cmd"] = Value::make_str("music_action");
@@ -3794,6 +3836,8 @@ int main(int argc, char** argv) {
 
             std::string player_act;
             std::string uinput_act;
+            int seek_arg_sec = 0;
+            bool has_seek_arg = false;
             if (act == "play_pause") {
                 player_act = "PLAY_PAUSE";
                 uinput_act = "play_pause";
@@ -3813,13 +3857,30 @@ int main(int argc, char** argv) {
                 player_act = "PREV";
                 uinput_act = "prev";
             } else if (act == "seek") {
-                player_act = "SEEK_BY";
-            } else if (act == "seek_to") {
-                player_act = "SEEK_TO";
+                if (const auto* ps = args.get("position_sec")) {
+                    player_act = "SEEK_TO";
+                    seek_arg_sec = std::clamp(ps->as_int(0), 0, 36000);
+                    has_seek_arg = true;
+                } else {
+                    seek_arg_sec = args.get("seconds") ? std::clamp(args.get("seconds")->as_int(0), -600, 600) : 0;
+                    if (seek_arg_sec == 0) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("seconds or position_sec is required for seek");
+                        return res;
+                    }
+                    player_act = "SEEK_BY";
+                    has_seek_arg = true;
+                }
             } else if (act == "like") {
                 player_act = "LIKE";
             } else if (act == "dislike") {
                 player_act = "DISLIKE";
+            } else if (act == "shuffle") {
+                player_act = "SHUFFLE";
+            } else if (act == "shuffle_on") {
+                player_act = "SHUFFLE_ON";
+            } else if (act == "shuffle_off") {
+                player_act = "SHUFFLE_OFF";
             } else {
                 res["ok"] = Value::make_bool(false);
                 res["error"] = Value::make_str("unknown music action");
@@ -3842,20 +3903,12 @@ int main(int argc, char** argv) {
                 Value payload = Value::make_obj();
                 payload["cmd"] = Value::make_str("music_action");
                 payload["action"] = Value::make_str(player_act);
-                if (act == "seek") {
-                    int sec = args.get("seconds") ? args.get("seconds")->as_int(30) : 30;
-                    sec = std::clamp(sec, -7200, 7200);
-                    if (sec == 0) sec = 30;
-                    payload["seconds"] = Value::make_int(sec);
-                } else if (act == "seek_to") {
-                    int pos_ms = args.get("positionMs") ? args.get("positionMs")->as_int(0) : 0;
-                    if (pos_ms < 0) pos_ms = 0;
-                    payload["positionMs"] = Value::make_int(pos_ms);
-                }
+                if (has_seek_arg) payload["seconds"] = Value::make_int(seek_arg_sec);
                 send_udp_json(8086, payload.dump(-1));
 
-                if (act == "next" || act == "prev" || act == "dislike" || act == "like") {
-                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
+                if (act == "next" || act == "prev" || act == "dislike" || act == "like" ||
+                    act == "shuffle" || act == "shuffle_on" || act == "shuffle_off" || act == "seek") {
+                    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(act == "seek" ? 600 : 1600);
                     MusicPlaybackState cur;
                     while (!g_stop.load() && std::chrono::steady_clock::now() < deadline) {
                         {
@@ -3863,7 +3916,9 @@ int main(int argc, char** argv) {
                             cur = music_state;
                         }
                         if (cur.seq > prev_seq) {
-                            if (act == "like") {
+                            if (act == "shuffle" || act == "shuffle_on" || act == "shuffle_off" || act == "seek") {
+                                break;
+                            } else if (act == "like") {
                                 if (cur.liked != prev_liked || !cur.error.empty()) break;
                             } else if ((!cur.buffering && cur.track_id != prev_track_id) || !cur.error.empty()) {
                                 break;
@@ -3886,12 +3941,14 @@ int main(int argc, char** argv) {
                     res["artist"] = Value::make_str(snap.artist);
                 }
                 res["playing"] = Value::make_bool(snap.playing);
+                res["positionMs"] = Value::make_int(snap.position_ms);
                 res["liked"] = Value::make_bool(snap.liked);
+                res["shuffle"] = Value::make_bool(snap.shuffle);
                 if (auth_req) {
                     res["authRequired"] = Value::make_bool(true);
                     res["error"] = Value::make_str(snap.error);
                 } else {
-                    if (act == "next" || act == "prev" || act == "previous" || act == "seek" || act == "seek_to") {
+                    if (act == "next" || act == "prev" || act == "previous" || act == "seek") {
                         res["silent"] = Value::make_bool(true);
                     }
                     res["stopSession"] = Value::make_bool(true);
@@ -4267,7 +4324,16 @@ int main(int argc, char** argv) {
         if (name == "zigbee_control") {
             std::string target = args.get("device") ? args.get("device")->as_str() : "";
             std::string command = args.get("command") ? args.get("command")->as_str() : "";
-            int value = args.get("value") ? args.get("value")->as_int(-1) : -1;
+            int value = -1;
+            if (const auto* val = args.get("value")) {
+                const double val_d = val->as_double(-1.0);
+                if ((command == "target_temp" || command == "setpoint" || command == "temperature") &&
+                    val_d >= 5.0 && val_d <= 45.0 && std::abs(val_d - std::round(val_d)) > 0.01) {
+                    value = static_cast<int>(std::llround(val_d * 10.0));
+                } else {
+                    value = val->as_int(static_cast<int>(std::llround(val_d)));
+                }
+            }
             std::string err;
             bool ok = zigbee.control_device(target, command, value, &err);
             res["ok"] = Value::make_bool(ok);
@@ -5191,7 +5257,9 @@ fi
                 return HttpResponse::json(media_receivers.get_all_status().dump(-1));
             }
             if (req.path == "/api/music/receivers" && req.method == "POST") {
-                return media_receivers.handle_post(req, {});
+                return media_receivers.handle_post(req, [&]() {
+                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                });
             }
             if (req.method == "GET" && req.path == "/api/radio/state") {
                 json::Value out = internet_radio.to_state_json();
@@ -7337,6 +7405,7 @@ fi
             reconcile_volume_if_drifted();
         }
         bool v_act = assistant.is_active() || audio.is_playback_or_tail_active(250);
+        leds.set_timer_countdown(timers.next_remaining_sec());
         if ((v_act && (now - last_voice_udp_tp) >= std::chrono::milliseconds(45)) ||
             (!v_act && prev_voice_active)) {
             float tts = audio.playback_level();
@@ -7367,6 +7436,7 @@ fi
 
         if ((now - last_mqtt_tp) >= std::chrono::seconds(5)) {
             last_mqtt_tp = now;
+            media_receivers.sync_dns_and_runtime();
             ensure_focus_helper();
             reconcile_volume_if_drifted();
             if (!dns_late_probed &&

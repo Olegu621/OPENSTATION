@@ -1,7 +1,10 @@
 package com.openstation.launcher
 
+import android.annotation.TargetApi
 import android.media.audiofx.DynamicsProcessing
+import android.os.Build
 import org.json.JSONObject
+import java.util.WeakHashMap
 import kotlin.math.abs
 
 internal data class PostEqBandSpec(val cutoffHz: Float, val gainDb: Float)
@@ -205,50 +208,102 @@ internal object DspEffectMapper {
         )
     }
 
+    private val lastAppliedByEffect = WeakHashMap<Any, Pair<DspCommand, Boolean>>()
+
+    @TargetApi(Build.VERSION_CODES.P)
     fun applyToDynamicsProcessing(dp: DynamicsProcessing, cmd: DspCommand, fullStages: Boolean) {
-        dp.setInputGainAllChannelsTo(cmd.preGainDb)
+        val prevEntry = synchronized(lastAppliedByEffect) { lastAppliedByEffect[dp] }
+        val prevRaw = prevEntry?.first
+        val prevCmd = if (
+            prevRaw != null &&
+            prevEntry.second == fullStages &&
+            prevRaw.postEqBands.size == cmd.postEqBands.size &&
+            prevRaw.mbcBands.size == cmd.mbcBands.size
+        ) prevRaw else null
+
+        if (prevCmd == null || abs(prevCmd.preGainDb - cmd.preGainDb) > 1e-4f) {
+            dp.setInputGainAllChannelsTo(cmd.preGainDb)
+        }
 
         if (fullStages) {
             val postActive = cmd.enabled && cmd.postEqBands.any { abs(it.gainDb) > 0.02f }
-            val peq = DynamicsProcessing.Eq(true, postActive, cmd.postEqBands.size)
-            cmd.postEqBands.forEachIndexed { idx, spec ->
-                peq.setBand(idx, DynamicsProcessing.EqBand(postActive, spec.cutoffHz, spec.gainDb))
+            val prevPostActive = prevCmd != null && prevCmd.enabled && prevCmd.postEqBands.any { abs(it.gainDb) > 0.02f }
+            if (prevCmd == null || prevPostActive != postActive) {
+                val peq = DynamicsProcessing.Eq(true, postActive, cmd.postEqBands.size)
+                cmd.postEqBands.forEachIndexed { idx, spec ->
+                    peq.setBand(idx, DynamicsProcessing.EqBand(postActive, spec.cutoffHz, spec.gainDb))
+                }
+                dp.setPostEqAllChannelsTo(peq)
+            } else {
+                cmd.postEqBands.forEachIndexed { idx, spec ->
+                    if (prevCmd.postEqBands[idx] != spec) {
+                        dp.setPostEqBandAllChannelsTo(idx, DynamicsProcessing.EqBand(postActive, spec.cutoffHz, spec.gainDb))
+                    }
+                }
             }
-            dp.setPostEqAllChannelsTo(peq)
 
-            val mbc = DynamicsProcessing.Mbc(true, cmd.mbcEnabled, cmd.mbcBands.size)
-            cmd.mbcBands.forEachIndexed { idx, spec ->
-                mbc.setBand(
-                    idx,
-                    DynamicsProcessing.MbcBand(
-                        spec.enabled,
-                        spec.cutoffHz,
-                        spec.attackMs,
-                        spec.releaseMs,
-                        spec.ratio,
-                        spec.thresholdDb,
-                        spec.kneeWidthDb,
-                        -90f,
-                        1f,
-                        spec.preGainDb,
-                        spec.postGainDb
+            if (prevCmd == null || prevCmd.mbcEnabled != cmd.mbcEnabled) {
+                val mbc = DynamicsProcessing.Mbc(true, cmd.mbcEnabled, cmd.mbcBands.size)
+                cmd.mbcBands.forEachIndexed { idx, spec ->
+                    mbc.setBand(
+                        idx,
+                        DynamicsProcessing.MbcBand(
+                            spec.enabled,
+                            spec.cutoffHz,
+                            spec.attackMs,
+                            spec.releaseMs,
+                            spec.ratio,
+                            spec.thresholdDb,
+                            spec.kneeWidthDb,
+                            -90f,
+                            1f,
+                            spec.preGainDb,
+                            spec.postGainDb
+                        )
                     )
-                )
+                }
+                dp.setMbcAllChannelsTo(mbc)
+            } else {
+                cmd.mbcBands.forEachIndexed { idx, spec ->
+                    if (prevCmd.mbcBands[idx] != spec) {
+                        dp.setMbcBandAllChannelsTo(
+                            idx,
+                            DynamicsProcessing.MbcBand(
+                                spec.enabled,
+                                spec.cutoffHz,
+                                spec.attackMs,
+                                spec.releaseMs,
+                                spec.ratio,
+                                spec.thresholdDb,
+                                spec.kneeWidthDb,
+                                -90f,
+                                1f,
+                                spec.preGainDb,
+                                spec.postGainDb
+                            )
+                        )
+                    }
+                }
             }
-            dp.setMbcAllChannelsTo(mbc)
         }
 
-        dp.setLimiterAllChannelsTo(
-            DynamicsProcessing.Limiter(
-                true,
-                cmd.limiter.enabled,
-                0,
-                cmd.limiter.attackMs,
-                cmd.limiter.releaseMs,
-                cmd.limiter.ratio,
-                cmd.limiter.thresholdDb,
-                cmd.limiter.postGainDb
+        if (prevCmd == null || prevCmd.limiter != cmd.limiter) {
+            dp.setLimiterAllChannelsTo(
+                DynamicsProcessing.Limiter(
+                    true,
+                    cmd.limiter.enabled,
+                    0,
+                    cmd.limiter.attackMs,
+                    cmd.limiter.releaseMs,
+                    cmd.limiter.ratio,
+                    cmd.limiter.thresholdDb,
+                    cmd.limiter.postGainDb
+                )
             )
-        )
+        }
+
+        synchronized(lastAppliedByEffect) {
+            lastAppliedByEffect[dp] = cmd to fullStages
+        }
     }
 }

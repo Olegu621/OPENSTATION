@@ -121,7 +121,7 @@ class RadioActivity : Activity() {
         StationAudioService.ensureStarted(this)
         buildUi()
         try {
-            registerReceiver(stateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE))
+            registerReceiverCompat(stateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
         } catch (_: Throwable) {}
 
         val svc = StationAudioService.instance

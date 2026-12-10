@@ -423,19 +423,23 @@
     });
 
     card.querySelectorAll('input[type="range"][data-dsp-key]').forEach((el) => {
+      const applyRange = (debounceMs) => {
+        clearTimeout(dspPushTimer);
+        dspPushTimer = setTimeout(() => {
+          const sNow = collectDspSettingsFromDom(card);
+          sNow.preset = "custom";
+          pushDspSettings(sNow, debounceMs > 0);
+        }, debounceMs);
+      };
       el.addEventListener("input", () => {
         const out = card.querySelector(`[data-dsp-out="${el.dataset.dspKey}"]`);
         if (out) out.textContent = fmtVal(el.value, el.dataset.dspUnit || "");
         card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
           b.classList.toggle("active", b.dataset.dspPreset === "custom");
         });
-        clearTimeout(dspPushTimer);
-        dspPushTimer = setTimeout(() => {
-          const sNow = collectDspSettingsFromDom(card);
-          sNow.preset = "custom";
-          pushDspSettings(sNow, true);
-        }, 120);
+        applyRange(320);
       });
+      el.addEventListener("change", () => applyRange(0));
     });
 
     card.querySelectorAll('input[type="checkbox"][data-dsp-key]').forEach((el) => {

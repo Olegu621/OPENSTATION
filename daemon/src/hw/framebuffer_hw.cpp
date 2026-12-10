@@ -360,6 +360,17 @@ void FramebufferHw::set_voice_state(VoiceVisualState st) {
     if (notify) cv_.notify_all();
 }
 
+void FramebufferHw::set_timer_countdown(int remaining_sec) {
+    const int prev = timer_remaining_sec_.exchange(remaining_sec, std::memory_order_relaxed);
+    if (prev != remaining_sec) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++wake_seq_;
+        }
+        cv_.notify_all();
+    }
+}
+
 void FramebufferHw::set_mic_muted(bool muted) {
     bool notify = false;
     {
@@ -1287,8 +1298,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     }
     const bool asleep = sleep_mode_.load();
     const bool sleep_clock = sleep_shows_clock(asleep, cfg.sleep_show_clock, cfg.mode);
+    const int timer_sec = timer_remaining_sec_.load(std::memory_order_relaxed);
+    const bool timer_active_scr =
+        (timer_sec >= 0) && cfg.timer_countdown && (cfg.mode != "off") && (!asleep || cfg.sleep_show_clock);
     const bool scr_has_override =
-        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active);
+        (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active || (timer_active_scr && !asleep));
     if (asleep && !scr_has_override) {
         bl = sleep_clock ? effective_sleep_clock_backlight(bl, max_bl, cfg.auto_brightness) : 0;
     } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
@@ -1336,6 +1350,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_key = "banner";
     } else if (vstate != VoiceVisualState::Idle) {
         scene_key = "voice:" + std::to_string(static_cast<int>(vstate));
+    } else if (timer_active_scr) {
+        scene_key = "timer";
     } else if (asleep) {
         scene_key = sleep_clock ? ("clock:" + cfg.clock_style) : "sleep";
     } else if (cfg.mode == "off") {
@@ -2749,6 +2765,38 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
     } else if (vstate != VoiceVisualState::Idle) {
         render_face_scene(static_cast<int>(vstate));
+    } else if (timer_active_scr) {
+        int digits[4] = {};
+        bool hours_mode = false;
+        format_timer_countdown_digits(timer_sec, digits, hours_mode);
+        static constexpr const char* kSmallDigits[10][5] = {
+            {"###","#.#","#.#","#.#","###"}, {".##","..#","..#","..#","..#"},
+            {"###","..#","###","#..","###"}, {"###","..#",".##","..#","###"},
+            {"#.#","#.#","###","..#","..#"}, {"###","#..","###","..#","###"},
+            {"###","#..","###","#.#","###"}, {"###","..#","..#","..#","..#"},
+            {"###","#.#","###","#.#","###"}, {"###","#.#","###","..#","###"}
+        };
+        const Rgb tcol = hours_mode ? Rgb{0, 215, 255} : Rgb{255, 178, 36};
+        const int x0 = (static_cast<int>(W) - 17) / 2;
+        const int y0 = std::max(0, (static_cast<int>(H) - 7) / 2);
+        const int xs[4] = {x0, x0 + 4, x0 + 10, x0 + 14};
+        for (int i = 0; i < 4; ++i) {
+            for (int y = 0; y < 5; ++y) {
+                for (int x = 0; x < 3; ++x) {
+                    if (kSmallDigits[digits[i]][y][x] == '#') pset(xs[i] + x, y0 + y, tcol);
+                }
+            }
+        }
+        const float phase = 0.5f + 0.5f * std::cos(static_cast<float>(t_sec * kPi * 2.0));
+        const Rgb ccol = scale_rgb(tcol, hours_mode ? 0.85f : (0.35f + 0.65f * phase));
+        pset(x0 + 8, y0 + 1, ccol);
+        pset(x0 + 8, y0 + 3, ccol);
+        if (H >= 14) {
+            const int pulse_x = x0 + 4 + static_cast<int>(std::floor(std::fmod(std::max(0.0, t_sec * 6.0), 9.0)));
+            for (int x = x0 + 4; x <= x0 + 12; ++x) {
+                pset(x, y0 + 7, scale_rgb(tcol, x == pulse_x ? 0.70f : 0.14f));
+            }
+        }
     } else if (cfg.mode == "off" || (asleep && !sleep_clock)) {
         // target remains black, crossfades smoothly off
     } else if (music_vis_active && !asleep) {
@@ -3193,11 +3241,14 @@ void FramebufferHw::worker_loop() {
             bool bt_active_lk = (now < bt_until_);
             bool task_active_lk = (now < task_icon_until_);
             bool music_active = (music_playing_ || now < music_stop_grace_until_) && scfg.auto_music_visualizer && scfg.mode != "off";
+            bool timer_scr_active = (timer_remaining_sec_.load(std::memory_order_relaxed) >= 0) &&
+                                    scfg.timer_countdown && scfg.mode != "off";
             bool transient_active = (voice_state_ != VoiceVisualState::Idle) || mic_muted_ ||
                                     (now < osd_until_) || (now < flash_until_) ||
                                     (now < cal_until_) || (now < scr_text_until_) ||
                                     startup_active_lk || bt_active_lk || task_active_lk ||
-                                    trans_active || weather_active || music_active || ota_active_;
+                                    trans_active || weather_active || music_active || ota_active_ ||
+                                    timer_scr_active;
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
             bool scr_has = fb5_present_.load();
             // Every style with a breathing colon / moving element renders at full rate so the pulse is
@@ -3212,7 +3263,8 @@ void FramebufferHw::worker_loop() {
             bool active_scr_motion = music_active || trans_active || weather_active || startup_active_lk ||
                                      bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
                                      clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
-                                     (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping;
+                                     (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping ||
+                                     timer_scr_active;
             int sleep_ms = active_scr_motion ? 20 : 55;
             if (!transient_active && ring_static && scr_static && !bl_ramping && !clock_flipping) {
                 sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;

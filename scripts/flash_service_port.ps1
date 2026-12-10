@@ -269,8 +269,9 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.73.zip" }
-        $dlUrl = "https://github.com/$Repo/releases/latest/download/$fileName"
+        $fallbackTag = "v1.6.73"
+        if (-not $fileName) { $fileName = "OpenStationMax-ROM-$fallbackTag.zip" }
+        $dlUrl = "https://github.com/$Repo/releases/download/$fallbackTag/$fileName"
     }
     if (-not $resolvedSha256 -and $ExpectedSha256 -and ($fileName -eq $ExpectedFileName)) {
         $resolvedSha256 = $ExpectedSha256.ToLowerInvariant()

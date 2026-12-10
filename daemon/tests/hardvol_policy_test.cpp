@@ -9,9 +9,9 @@ int main() {
     // Ergonomic speaker curve endpoints and midpoints
     assert(curve_base_speaker_reg(0) == 3);
     assert(curve_base_speaker_reg(1) == 124);
-    assert(curve_base_speaker_reg(10) == 179);
-    assert(curve_base_speaker_reg(20) == 195);
-    assert(curve_base_speaker_reg(50) == 223);
+    assert(curve_base_speaker_reg(10) == 173);
+    assert(curve_base_speaker_reg(20) == 185);
+    assert(curve_base_speaker_reg(50) == 215);
     assert(curve_base_speaker_reg(100) == 255);
 
     // Out-of-bounds clamping & monotonic non-decreasing behavior across 0..100%
@@ -22,6 +22,10 @@ int main() {
     for (int p = 1; p <= 100; ++p) {
         assert(curve_base_speaker_reg(p) >= curve_base_speaker_reg(p - 1));
         assert(curve_base_headphone_reg(p) >= curve_base_headphone_reg(p - 1));
+    }
+    // Smooth progression after 10%: each 1% step stays within <= 2 register steps (1.0 dB).
+    for (int p = 11; p <= 100; ++p) {
+        assert(curve_base_speaker_reg(p) - curve_base_speaker_reg(p - 1) <= 2);
     }
 
     // Channel unity / AudioFlinger -4.25 dB compensation constants
@@ -36,7 +40,7 @@ int main() {
     assert(woo == 3 && twe == 3 && hp == 0);
 
     compute_amp_curve_regs(50, 0, 0, 0, woo, twe, hp);
-    assert(woo == 223 && twe == 223 && hp == 166);
+    assert(woo == 215 && twe == 215 && hp == 166);
 
     compute_amp_curve_regs(100, 40, -40, 40, woo, twe, hp);
     assert(woo == 255 && twe == 215 && hp == 236);

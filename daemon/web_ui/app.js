@@ -238,7 +238,8 @@
         clockStyle: $("clockStyle")?.value || "classic",
         visualizerStyle: $("visualizerStyle")?.value || "pulse_bars",
         autoMusicVisualizer: $("autoMusicVisualizer") ? $("autoMusicVisualizer").checked : true,
-        sleepShowClock: $("scrSleepClock") ? $("scrSleepClock").checked : true
+        sleepShowClock: $("scrSleepClock") ? $("scrSleepClock").checked : true,
+        timerCountdown: $("scrTimerCountdown") ? $("scrTimerCountdown").checked : true
       };
       if ($("scrAutoBri")) ls.autoBrightness = $("scrAutoBri").checked;
       if ($("scrSpeed")) ls.scrollSpeed = parseInt($("scrSpeed").value, 10);
@@ -299,6 +300,7 @@
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
       if ($("astFreeBargeIn")) ast.freeBargeIn = $("astFreeBargeIn").checked;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
+      if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
       if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
       ast.memoryNotes = currentMemoryNotes;
@@ -507,6 +509,15 @@
     if (lk) {
       lk.classList.toggle("liked", !!m.liked);
     }
+    const shuf = $("btnMusicShuffle");
+    if (shuf) {
+      const shOn = !!m.shuffle;
+      shuf.classList.toggle("active", shOn);
+      shuf.setAttribute("aria-pressed", shOn ? "true" : "false");
+    }
+    document.querySelectorAll('[data-mini="like"]').forEach((e) => {
+      e.classList.toggle("liked", !!m.liked);
+    });
 
     document.querySelectorAll('[data-mini="title"]').forEach((e) => {
       e.textContent = m.title || (isRadio ? (m.sourceLabel || "Интернет-радио") : "Моя волна");
@@ -837,6 +848,26 @@
       bag.textContent = agentOn ? "Агент ADB: ВКЛ" : "Агент ADB: выкл";
       bag.className = "badge " + (agentOn ? "live" : "");
     }
+    const bsp = $("badgeSpeakerProfile");
+    if (bsp) {
+      const sp = ast?.speakerProfile || {};
+      if (sp.enabled === false) {
+        bsp.textContent = "Собеседник: выкл";
+        bsp.className = "badge";
+      } else if (sp.category === "male") {
+        bsp.textContent = `Собеседник: Мужчина (${sp.pitchHz || "--"} Гц)`;
+        bsp.className = "badge ok";
+      } else if (sp.category === "female") {
+        bsp.textContent = `Собеседник: Женщина (${sp.pitchHz || "--"} Гц)`;
+        bsp.className = "badge ok";
+      } else if (sp.category === "child") {
+        bsp.textContent = `Собеседник: Ребёнок (${sp.pitchHz || "--"} Гц)`;
+        bsp.className = "badge live";
+      } else {
+        bsp.textContent = "Собеседник: --";
+        bsp.className = "badge";
+      }
+    }
     const ban = $("aliceStatusBanner");
     if (ban) {
       if (ast?.lastError) {
@@ -1137,6 +1168,7 @@
       }
       if ($("autoMusicVisualizer")) $("autoMusicVisualizer").checked = cfg.ledScreen?.autoMusicVisualizer !== false;
       if ($("scrSleepClock")) $("scrSleepClock").checked = cfg.ledScreen?.sleepShowClock !== false;
+      if ($("scrTimerCountdown")) $("scrTimerCountdown").checked = cfg.ledScreen?.timerCountdown !== false;
       if ($("scrBri")) {
         $("scrBri").value = cfg.ledScreen?.brightness ?? 100;
         if ($("lblScrBri")) $("lblScrBri").textContent = $("scrBri").value;
@@ -1223,6 +1255,7 @@
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfg.assistant.echoGuard !== false;
         if ($("astFreeBargeIn")) $("astFreeBargeIn").checked = cfg.assistant.freeBargeIn === true;
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfg.assistant.quietWhisperReply === true;
+        if ($("astSpeakerRecognition")) $("astSpeakerRecognition").checked = cfg.assistant.speakerRecognition !== false;
         if ($("astAgentMode")) $("astAgentMode").checked = cfg.assistant.agentMode !== false;
         if ($("astFollowUp")) $("astFollowUp").value = cfg.assistant.followUpSec ?? 4;
         if ($("astMaxSess")) $("astMaxSess").value = cfg.assistant.maxSessionSec ?? 120;
@@ -1643,12 +1676,12 @@
 
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
-    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
+    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
-    "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper",
+    "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
@@ -1769,6 +1802,7 @@
   if ($("btnMusicPlayPause")) $("btnMusicPlayPause").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_PAUSE" }));
   if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "NEXT" }));
   if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "LIKE" }));
+  if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
   function searchAndPlayMusic() {
@@ -3572,6 +3606,15 @@
       if (t) t.click();
     });
   });
+  document.querySelectorAll(".mini-player .mini-cover, .mini-player .mini-meta").forEach((el) => {
+    el.addEventListener("click", () => {
+      const m = state?.music || {};
+      if (m.sourceType === "radio") openRadioFromLink = true;
+      else if (currentMusicProvider === "radio") renderMusicProvider("yandex");
+      switchTab("music");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    });
+  });
 
   if ($("btnMusicTvLogin")) {
     $("btnMusicTvLogin").addEventListener("click", () => sendMusicCmd({ cmd: "launch_music", tab: "auth", openLogin: true }, "Экран входа открыт на ТВ"));
@@ -4141,6 +4184,8 @@
       act.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;";
       if (d.category === "thermostat" || typeof st.targetTemperature === "number") {
         const curT = typeof st.targetTemperature === "number" ? st.targetTemperature : 22.0;
+        const isYndx = /YNDX[-]?00518/i.test(String(d.model || "") + " " + String(d.name || ""));
+        const maxT = isYndx ? 30.0 : 40.0;
         const minus = document.createElement("button");
         minus.type = "button";
         minus.className = "btn btn-sm";
@@ -4156,7 +4201,29 @@
         plus.className = "btn btn-sm";
         plus.textContent = "+0.5°";
         plus.addEventListener("click", () => {
-          const nv = Math.round(Math.min(40.0, curT + 0.5) * 10);
+          const nv = Math.round(Math.min(maxT, curT + 0.5) * 10);
+          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
+            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
+            .catch((e) => showToast("Zigbee: " + e.message, true));
+        });
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.min = "5";
+        inp.max = String(maxT);
+        inp.step = "0.5";
+        inp.value = curT.toFixed(1);
+        inp.style.cssText = "width:64px;height:30px;padding:0 6px;border-radius:8px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:0.85rem;";
+        const setBtn = document.createElement("button");
+        setBtn.type = "button";
+        setBtn.className = "btn btn-sm";
+        setBtn.textContent = "Установить";
+        setBtn.addEventListener("click", () => {
+          const v = parseFloat(inp.value);
+          if (!Number.isFinite(v) || v < 5.0 || v > maxT) {
+            showToast("Температура должна быть от 5 до " + maxT + " °C", true);
+            return;
+          }
+          const nv = Math.round(v * 10);
           api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "target_temp", value: nv })
             .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
             .catch((e) => showToast("Zigbee: " + e.message, true));

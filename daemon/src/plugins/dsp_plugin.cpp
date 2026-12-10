@@ -74,7 +74,19 @@ public:
             return false;
         }
 
-        // Mute & unlock EQ I2C access on both amplifiers before coefficient writes.
+        if (writes.empty()) {
+            ::close(fd);
+            return true;
+        }
+        bool need_tw = false;
+        bool need_wo = false;
+        for (const auto& w : writes) {
+            if (std::get<0>(w) == kAmpTweeters) need_tw = true;
+            else if (std::get<0>(w) == kAmpWoofer) need_wo = true;
+        }
+
+        // Mute only the amplifier(s) being updated: let SY6045S soft-mute (0x06=08) ramp down
+        // before powering down / unlocking EQ RAM (0x22=30, 0x03=5f), then settle before unmuting.
         auto sysfs_cmd = [](int amp, int reg, const std::string& hex) -> bool {
             FILE* f = std::fopen(sysfs_settings_path(amp).c_str(), "w");
             if (!f) return false;
@@ -86,17 +98,22 @@ public:
             return std::fclose(f) == 0;
         };
 
+        auto amp_active = [&](int amp) {
+            return (amp == kAmpTweeters && need_tw) || (amp == kAmpWoofer && need_wo);
+        };
         bool ok = true;
         for (int amp : {kAmpTweeters, kAmpWoofer}) {
-            if (!sysfs_cmd(amp, 0x06, "08") || !sysfs_cmd(amp, 0x22, "30")) {
+            if (!amp_active(amp)) continue;
+            if (!sysfs_cmd(amp, 0x06, "08")) {
                 ok = false;
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
         if (ok) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
             for (int amp : {kAmpTweeters, kAmpWoofer}) {
-                if (!sysfs_cmd(amp, 0x03, "5f")) {
+                if (!amp_active(amp)) continue;
+                if (!sysfs_cmd(amp, 0x22, "30") || !sysfs_cmd(amp, 0x03, "5f")) {
                     ok = false;
                     break;
                 }
@@ -110,14 +127,22 @@ public:
                 }
             }
         }
+        auto restore_reg = [&](int amp, int reg) {
+            auto it = restore_ctrl.find({amp, reg});
+            return (it != restore_ctrl.end() && it->second.size() == 2)
+                       ? it->second
+                       : (reg == 0x03 ? "5e" : "00");
+        };
         for (int amp : {kAmpTweeters, kAmpWoofer}) {
-            for (int reg : {0x03, 0x22, 0x06}) {
-                auto it = restore_ctrl.find({amp, reg});
-                const std::string val = (it != restore_ctrl.end() && it->second.size() == 2)
-                                            ? it->second
-                                            : (reg == 0x03 ? "5e" : "00");
-                if (!sysfs_cmd(amp, reg, val)) ok = false;
+            if (!amp_active(amp)) continue;
+            for (int reg : {0x03, 0x22}) {
+                if (!sysfs_cmd(amp, reg, restore_reg(amp, reg))) ok = false;
             }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        for (int amp : {kAmpTweeters, kAmpWoofer}) {
+            if (!amp_active(amp)) continue;
+            if (!sysfs_cmd(amp, 0x06, restore_reg(amp, 0x06))) ok = false;
         }
 
         std::map<std::pair<int, int>, std::string> after;
@@ -831,14 +856,22 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
         launcher_synced_ = false;
     }
 
-    // 2. ALSA hardware switches on SY6045S
+    // 2. ALSA hardware switches on SY6045S: write only when the switch state actually differs
+    // so dragging SW EQ/MBC sliders or clicking presets never toggles the amp filter relays/clicks.
     const bool want_hw_eq = enabled_ ? cfg_.hw_eq_switch : true;
     const bool want_hw_drc = enabled_ ? cfg_.hw_limiter : true;
     if (host_.mixer_set_bool) {
-        host_.mixer_set_bool("Woofer EQ Switch", want_hw_eq);
-        host_.mixer_set_bool("Tweeters EQ Switch", want_hw_eq);
-        host_.mixer_set_bool("Woofer DRC Switch", want_hw_drc);
-        host_.mixer_set_bool("Tweeters DRC Switch", want_hw_drc);
+        auto set_switch_if_changed = [&](const char* ctrl, bool want) {
+            bool cur = want;
+            const bool known = host_.mixer_get_bool && host_.mixer_get_bool(ctrl, cur);
+            if (!known || cur != want) {
+                host_.mixer_set_bool(ctrl, want);
+            }
+        };
+        set_switch_if_changed("Woofer EQ Switch", want_hw_eq);
+        set_switch_if_changed("Tweeters EQ Switch", want_hw_eq);
+        set_switch_if_changed("Woofer DRC Switch", want_hw_drc);
+        set_switch_if_changed("Tweeters DRC Switch", want_hw_drc);
     }
     if (host_.on_hw_switches_changed) {
         host_.on_hw_switches_changed(want_hw_eq, want_hw_eq, want_hw_drc, want_hw_drc);
@@ -885,17 +918,16 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     }
 
     const auto desired = build_sy6045s_registers(cfg_, enabled_);
-    bool already_match = true;
+    std::vector<std::tuple<int, int, std::string>> changed_writes;
     for (const auto& w : desired) {
         auto it = before.find({std::get<0>(w), std::get<1>(w)});
         if (it == before.end() || it->second != std::get<2>(w)) {
-            already_match = false;
-            break;
+            changed_writes.push_back(w);
         }
     }
 
     const bool want_hw_biquads = enabled_ && cfg_.hw_dsp && cfg_.preset != "stock";
-    if (!already_match) {
+    if (!changed_writes.empty()) {
         std::map<std::pair<int, int>, std::string> restore_ctrl;
         for (int amp : {kAmpTweeters, kAmpWoofer}) {
             for (int reg : {0x03, 0x06, 0x22}) {
@@ -903,7 +935,7 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
             }
         }
         std::string werr;
-        if (!bus_->write_updates(desired, restore_ctrl, werr)) {
+        if (!bus_->write_updates(changed_writes, restore_ctrl, werr)) {
             hw_verified_ = false;
             hw_active_ = false;
             hw_status_ = "write_failed";

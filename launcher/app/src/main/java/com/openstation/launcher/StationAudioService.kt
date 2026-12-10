@@ -1,5 +1,6 @@
 package com.openstation.launcher
 
+import android.annotation.TargetApi
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -21,6 +22,7 @@ import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Visualizer
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -106,7 +108,7 @@ class StationAudioService : Service() {
         private set
     private var udpSocket: DatagramSocket? = null
     private var specUdpSocket: DatagramSocket? = null
-    private var dynProc: DynamicsProcessing? = null
+    private var dynProc: Any? = null
     private var dynHasFullDsp: Boolean = false
     private var legacyEq: Equalizer? = null
     private var legacyBass: BassBoost? = null
@@ -434,7 +436,7 @@ class StationAudioService : Service() {
                 addAction(ACTION_VOLUME_CHANGED)
                 addAction(ACTION_STREAM_MUTE_CHANGED)
             }
-            registerReceiver(volumeReceiver, vf)
+            registerReceiverCompat(volumeReceiver, vf, exported = true)
         } catch (t: Throwable) {
             Log.w(TAG, "register volumeReceiver failed: ${t.message}")
         }
@@ -446,12 +448,14 @@ class StationAudioService : Service() {
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED)
             }
-            registerReceiver(btEventReceiver, bf)
+            registerReceiverCompat(btEventReceiver, bf, exported = true)
         } catch (t: Throwable) {
             Log.w(TAG, "register btEventReceiver failed: ${t.message}")
         }
         try {
-            registerReceiver(btVolumeReceiver, IntentFilter(BtVolumeSyncPolicy.ACTION_AVRCP_VOLUME_EVENT))
+            registerReceiverCompat(
+                btVolumeReceiver, IntentFilter(BtVolumeSyncPolicy.ACTION_AVRCP_VOLUME_EVENT), exported = false
+            )
         } catch (t: Throwable) {
             Log.w(TAG, "register btVolumeReceiver failed: ${t.message}")
         }
@@ -460,7 +464,7 @@ class StationAudioService : Service() {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_SCREEN_OFF)
             }
-            registerReceiver(screenStateReceiver, sf)
+            registerReceiverCompat(screenStateReceiver, sf, exported = true)
             val pm = getSystemService(PowerManager::class.java)
             if (pm != null) reportScreenStateToDaemon(pm.isInteractive)
         } catch (t: Throwable) {
@@ -552,6 +556,27 @@ class StationAudioService : Service() {
     }
 
     private fun initEqualizer() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && initDynamicsProcessing()) {
+            return
+        }
+
+        try {
+            val eq = Equalizer(0, 0)
+            eq.enabled = true
+            legacyEq = eq
+            val bb = BassBoost(0, 0)
+            bb.enabled = true
+            legacyBass = bb
+            eqBackend = "Equalizer+BassBoost"
+            Log.i(TAG, "Initialized legacy Equalizer + BassBoost on session 0")
+        } catch (t: Throwable) {
+            eqBackend = "disabled"
+            Log.e(TAG, "Failed to init any global audio EQ effect: ${t.message}")
+        }
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun initDynamicsProcessing(): Boolean {
         try {
             val cfg = DynamicsProcessing.Config.Builder(
                 DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
@@ -567,7 +592,7 @@ class StationAudioService : Service() {
             dynHasFullDsp = true
             eqBackend = "DynamicsProcessing(API28+MBC)"
             Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq+Limiter) on session 0")
-            return
+            return true
         } catch (t: Throwable) {
             Log.w(TAG, "Full multi-stage DynamicsProcessing unavailable (${t.message}), trying PreEq+Limiter")
         }
@@ -587,28 +612,17 @@ class StationAudioService : Service() {
             dynHasFullDsp = false
             eqBackend = "DynamicsProcessing(API28)"
             Log.i(TAG, "Initialized global DynamicsProcessing (PreEq+Limiter) on session 0")
-            return
+            return true
         } catch (t: Throwable) {
             Log.w(TAG, "DynamicsProcessing session 0 unavailable (${t.message}), trying Equalizer+BassBoost")
         }
-
-        try {
-            val eq = Equalizer(0, 0)
-            eq.enabled = true
-            legacyEq = eq
-            val bb = BassBoost(0, 0)
-            bb.enabled = true
-            legacyBass = bb
-            eqBackend = "Equalizer+BassBoost"
-            Log.i(TAG, "Initialized legacy Equalizer + BassBoost on session 0")
-        } catch (t: Throwable) {
-            eqBackend = "disabled"
-            Log.e(TAG, "Failed to init any global audio EQ effect: ${t.message}")
-        }
+        return false
     }
 
     private fun releaseEffects() {
-        try { dynProc?.release() } catch (_: Throwable) {}
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try { (dynProc as? DynamicsProcessing)?.release() } catch (_: Throwable) {}
+        }
         dynProc = null
         try { legacyEq?.release() } catch (_: Throwable) {}
         legacyEq = null
@@ -618,6 +632,17 @@ class StationAudioService : Service() {
 
     fun applyEqPreset(preset: String) {
         applyEq(preset, null, 20)
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun applyPreEqToDynamicsProcessing(effectiveBands: FloatArray): Boolean {
+        val dp = dynProc as? DynamicsProcessing ?: return false
+        val eq = DynamicsProcessing.Eq(true, true, bandFreqs.size)
+        for (i in bandFreqs.indices) {
+            eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], effectiveBands[i]))
+        }
+        dp.setPreEqAllChannelsTo(eq)
+        return true
     }
 
     fun applyEq(preset: String, customBands: FloatArray? = null, bassBoostPct: Int = 20) {
@@ -633,18 +658,13 @@ class StationAudioService : Service() {
             else -> floatArrayOf(1.0f, 1.5f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f) // "balanced"
         } }
 
-        try {
-            dynProc?.let { dp ->
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynProc != null) {
+            try {
                 val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct)
-                val eq = DynamicsProcessing.Eq(true, true, bandFreqs.size)
-                for (i in bandFreqs.indices) {
-                    eq.setBand(i, DynamicsProcessing.EqBand(true, bandFreqs[i], effectiveBands[i]))
-                }
-                dp.setPreEqAllChannelsTo(eq)
-                return
+                if (applyPreEqToDynamicsProcessing(effectiveBands)) return
+            } catch (t: Throwable) {
+                Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
             }
-        } catch (t: Throwable) {
-            Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
         }
 
         try {
@@ -903,8 +923,10 @@ class StationAudioService : Service() {
                 }
                 "play_query" -> {
                     val q = obj.optString("query", "")
+                    val trackTitle = obj.optString("trackTitle", "")
+                    val artist = obj.optString("artist", "")
                     val openUi = obj.optBoolean("openUi", false)
-                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true)
+                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle, artist = artist)
                     if (openUi) openYandexMusicActivity("search")
                 }
                 "music_oauth" -> {
@@ -923,10 +945,10 @@ class StationAudioService : Service() {
                     val act = obj.optString("action", "")
                     if (act == "SEEK_BY") {
                         val seconds = obj.optInt("seconds", 0)
-                        if (seconds in -7200..7200 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
+                        if (seconds in -600..600 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
                     } else if (act == "SEEK_TO") {
-                        val positionMs = obj.optLong("positionMs", 0L)
-                        if (positionMs > 0) musicPlayer.seekTo(positionMs)
+                        val seconds = obj.optInt("seconds", -1)
+                        if (seconds in 0..36000) musicPlayer.seekTo(seconds * 1000L)
                     } else if (act.isNotEmpty()) {
                         handleMusicAction(act)
                     }
@@ -1264,6 +1286,9 @@ class StationAudioService : Service() {
             "MOVE_BACKWARD", "PREV", "PREVIOUS" -> musicPlayer.prev()
             "LIKE" -> musicPlayer.toggleLikeCurrent()
             "DISLIKE" -> musicPlayer.dislikeCurrent()
+            "SHUFFLE", "SHUFFLE_TOGGLE" -> musicPlayer.toggleShuffle()
+            "SHUFFLE_ON" -> musicPlayer.setShuffle(true)
+            "SHUFFLE_OFF" -> musicPlayer.setShuffle(false)
             "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
             "PLAY_CHART", "CHART" -> musicPlayer.playChartTracks()
             "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
@@ -1411,17 +1436,21 @@ class StationAudioService : Service() {
         } catch (_: Throwable) {}
     }
 
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun applyDspCommandApi28(dp: DynamicsProcessing, cmd: DspCommand) {
+        DspEffectMapper.applyToDynamicsProcessing(dp, cmd, dynHasFullDsp)
+        Log.i(
+            TAG,
+            "Applied DSP plugin: enabled=${cmd.enabled}, preset=${cmd.preset}, " +
+                "mbc=${cmd.mbcEnabled}, full=$dynHasFullDsp, limiter=${cmd.limiter.thresholdDb}dB"
+        )
+    }
+
     private fun applyDspCommand(obj: JSONObject) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         val cmd = DspEffectMapper.parseDspCommand(obj)
         try {
-            dynProc?.let { dp ->
-                DspEffectMapper.applyToDynamicsProcessing(dp, cmd, dynHasFullDsp)
-                Log.i(
-                    TAG,
-                    "Applied DSP plugin: enabled=${cmd.enabled}, preset=${cmd.preset}, " +
-                        "mbc=${cmd.mbcEnabled}, full=$dynHasFullDsp, limiter=${cmd.limiter.thresholdDb}dB"
-                )
-            }
+            (dynProc as? DynamicsProcessing)?.let { dp -> applyDspCommandApi28(dp, cmd) }
         } catch (t: Throwable) {
             Log.w(TAG, "DSP apply error: ${t.message}")
         }

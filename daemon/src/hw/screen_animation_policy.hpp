@@ -845,6 +845,28 @@ inline bool sleep_shows_clock(bool asleep, bool sleep_show_clock, const std::str
     return asleep && sleep_show_clock && mode != "off";
 }
 
+// Formats remaining timer seconds as {d0, d1, d2, d3} for 4-digit MM:SS (< 1h) or HH:MM (>= 1h) on the 25x16 matrix.
+inline void format_timer_countdown_digits(int remaining_sec, int (&digits)[4], bool& out_hours_mode) {
+    const int sec = std::max(0, remaining_sec);
+    if (sec >= 3600) {
+        out_hours_mode = true;
+        const int h = std::min(99, sec / 3600);
+        const int m = (sec % 3600) / 60;
+        digits[0] = h / 10;
+        digits[1] = h % 10;
+        digits[2] = m / 10;
+        digits[3] = m % 10;
+    } else {
+        out_hours_mode = false;
+        const int m = sec / 60;
+        const int s = sec % 60;
+        digits[0] = m / 10;
+        digits[1] = m % 10;
+        digits[2] = s / 10;
+        digits[3] = s % 10;
+    }
+}
+
 // Night/standby clock brightness when HDMI is off: gently dimmed (max ~32% of panel max)
 // so the clock stays readable in a dark room without glaring, never turning completely black.
 inline int effective_sleep_clock_backlight(int normal_bl, int max_bl, bool auto_brightness) {

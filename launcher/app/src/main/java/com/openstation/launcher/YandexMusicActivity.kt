@@ -166,10 +166,10 @@ class YandexMusicActivity : Activity() {
         handleIntentExtras(intent)
 
         try {
-            registerReceiver(stateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE))
+            registerReceiverCompat(stateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
         } catch (_: Throwable) {}
         try {
-            registerReceiver(networkReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION))
+            registerReceiverCompat(networkReceiver, IntentFilter(ConnectivityManager.CONNECTIVITY_ACTION), exported = true)
         } catch (_: Throwable) {}
 
         refreshFromService()

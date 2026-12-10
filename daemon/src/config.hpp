@@ -42,6 +42,7 @@ struct LedScreenConfig {
     std::string visualizer_style = "pulse_bars"; // pulse_bars, beat_wave, bass_nova, mirror_meter, spark_burst, vu_plasma, track_title, stock_wave, stock_pads, stock_bricks, stock_fluid
     bool auto_music_visualizer = true;   // smooth auto morph orb + LED screen when music plays
     bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
+    bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
@@ -130,6 +131,7 @@ struct AssistantConfig {
     bool echo_guard = true;
     bool free_barge_in = false;
     bool quiet_whisper_reply = false;
+    bool speaker_recognition = true;
     int pre_roll_ms = 450;
     int follow_up_sec = 4;
     int max_session_sec = 120;

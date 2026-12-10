@@ -1,18 +1,22 @@
 #include "net/media_receivers.hpp"
 
 #include "net/http_client.hpp"
+#include "net/spotify_runtime_patch.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <mbedtls/sha256.h>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <unistd.h>
+#include <vector>
 
 namespace openstation {
 namespace {
@@ -70,9 +74,120 @@ ShellResult receiver_command(const MediaReceiverSpec& receiver, const std::strin
     return run_argv_with_timeout({"/system/bin/sh", script, action}, action == "status" ? 4 : 22, 256);
 }
 
+bool read_file_exact(const std::string& path, std::string& out, size_t max_bytes) {
+    FILE* f = ::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    struct stat st {};
+    if (::fstat(::fileno(f), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<size_t>(st.st_size) > max_bytes) {
+        ::fclose(f);
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t off = 0;
+    while (off < out.size()) {
+        size_t n = ::fread(&out[off], 1, out.size() - off, f);
+        if (n == 0) break;
+        off += n;
+    }
+    ::fclose(f);
+    if (off != out.size()) return false;
+    return true;
+}
+
+bool write_file_mode_atomic(const std::string& path, const std::string& content, mode_t mode) {
+    const std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    if (fd < 0) return false;
+    ::fchmod(fd, mode);
+    size_t off = 0;
+    bool ok = true;
+    while (off < content.size()) {
+        ssize_t n = ::write(fd, content.data() + off, content.size() - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            ok = false;
+            break;
+        }
+        off += static_cast<size_t>(n);
+    }
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
+    if (!ok || ::rename(tmp.c_str(), path.c_str()) != 0) {
+        ::unlink(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+void write_tmp_resolv_conf_from_android_props() {
+    std::vector<std::string> dns;
+    const char* props[] = {"net.dns1", "net.dns2", "net.dns3", "net.dns4"};
+    for (const char* p : props) {
+        char val[PROP_VALUE_MAX] {};
+        if (__system_property_get(p, val) > 0) {
+            dns.emplace_back(val);
+        }
+    }
+    const std::string want = build_resolv_conf_content(dns);
+    std::string cur;
+    if (read_file_exact("/tmp/resolv.conf", cur, 4096) && cur == want) {
+        ::chmod("/tmp/resolv.conf", 0644);
+        return;
+    }
+    write_file_mode_atomic("/tmp/resolv.conf", want, 0644);
+}
+
+void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_patched_running) {
+    if (is_airplay(receiver) || !trusted_path(receiver.root, true)) return;
+    write_tmp_resolv_conf_from_android_props();
+
+    const std::string root = receiver.root;
+    const std::string bin_path = root + "/librespot";
+    bool binary_patched = false;
+    if (trusted_path(bin_path.c_str(), false)) {
+        std::string bin;
+        if (read_file_exact(bin_path, bin, 32ULL * 1024ULL * 1024ULL)) {
+            bool mod = false;
+            if (patch_librespot_resolv_path_bytes(bin, &mod) && mod) {
+                if (write_file_mode_atomic(bin_path, bin, 0700)) {
+                    binary_patched = true;
+                    LOGI("Receivers", "Patched librespot DNS resolv path to /tmp/resolv.conf");
+                }
+            }
+        }
+    }
+
+    const std::string ev_path = root + "/event.sh";
+    const std::string want_ev = spotify_receiver_event_script();
+    std::string cur_ev;
+    if (!read_file_exact(ev_path, cur_ev, 32768) || cur_ev != want_ev) {
+        write_file_mode_atomic(ev_path, want_ev, 0700);
+    }
+
+    const std::string ctl_path = root + "/control.sh";
+    const std::string want_ctl = spotify_receiver_control_script();
+    std::string cur_ctl;
+    bool ctl_updated = false;
+    if (!read_file_exact(ctl_path, cur_ctl, 32768) || cur_ctl != want_ctl) {
+        ctl_updated = write_file_mode_atomic(ctl_path, want_ctl, 0700);
+    }
+
+    if (restart_if_patched_running && (binary_patched || ctl_updated)) {
+        const auto st = receiver_command(receiver, "status");
+        if (st.exit_code == 0 && trim_ws_copy(st.output) == "running") {
+            LOGI("Receivers", "Restarting Spotify Connect after DNS/runtime fix");
+            receiver_command(receiver, "stop");
+            receiver_command(receiver, "start");
+        }
+    }
+}
+
 } // namespace
 
-MediaReceiverManager::MediaReceiverManager(const std::atomic<bool>& shutdown) : shutdown_(shutdown) {}
+MediaReceiverManager::MediaReceiverManager(const std::atomic<bool>& shutdown) : shutdown_(shutdown) {
+    sync_dns_and_runtime();
+}
 
 MediaReceiverManager::~MediaReceiverManager() {
     join();
@@ -177,12 +292,26 @@ const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& rece
         }
         if (!error && !trusted_receiver(receiver))
             error = "Не удалось проверить установленный приёмник";
-        if (!error && !is_airplay(receiver) && receiver_command(receiver, "start").exit_code != 0)
-            error = "Spotify Connect установлен, но не запустился. Нажмите «Включить»";
+        if (!error && !is_airplay(receiver)) {
+            prepare_spotify_runtime(receiver, false);
+            if (receiver_command(receiver, "start").exit_code != 0)
+                error = "Spotify Connect установлен, но не запустился. Нажмите «Включить»";
+        }
     }
     std::error_code cleanup_error;
     if (!stage.empty()) std::filesystem::remove_all(stage, cleanup_error);
     return error;
+}
+
+void MediaReceiverManager::sync_dns_and_runtime() {
+    write_tmp_resolv_conf_from_android_props();
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& receiver : kReceivers) {
+        if (!is_airplay(receiver) && trusted_receiver(receiver)) {
+            prepare_spotify_runtime(receiver, true);
+            break;
+        }
+    }
 }
 
 json::Value MediaReceiverManager::get_all_status() {
@@ -243,6 +372,9 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req, const std
         return HttpResponse::json("{\"error\":\"Сначала установите приёмник\"}", 404);
     }
     errors_.erase(receiver->id);
+    if (!is_airplay(*receiver) && action == "start") {
+        prepare_spotify_runtime(*receiver, false);
+    }
     const auto result = receiver_command(*receiver, action);
     auto value = receiver_status_locked(*receiver);
     const auto* state = value.get("state");
