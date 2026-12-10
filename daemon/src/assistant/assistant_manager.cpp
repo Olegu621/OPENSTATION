@@ -1319,6 +1319,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
               "Если просят только исполнителя, передай artist, а trackTitle пропусти. "
               "если попросили настроение волны («бодрую/весёлую/спокойную/грустную волну») — action=\"play_my_wave\" с mood. "
               "Для «дальше/следующий» -> next, «назад/предыдущий» -> prev: СТРОГО вызывай music_control МОЛЧА и НИЧЕГО НЕ ПРОИЗНОСИ В ГОЛОС (не говори «включаю следующий трек», «переключаю» или любые другие фразы подтверждения — сразу молча переключай трек!). "
+              "Для перемотки внутри текущего трека: «перемотай/прокрути на N секунд (минут, часов)» -> music_control(action=\"seek\", seconds=N), назад — отрицательное число; абсолютная позиция («на 2:30») -> music_control(action=\"seek_to\", positionMs=N). Перемотку выполняй молча и НЕ подменяй её next/prev — next/prev это смена трека, а не перемотка! "
               "Для «лайк/нравится» -> like, «дизлайк/не нравится» -> dislike, "
               "«мои лайки/избранное» -> play_liked, «пауза/стоп» -> pause/stop, «открой яндекс музыку» -> open.\n"
               "- Блютуз (bluetooth_control): на команды «включи блютуз», «включить блютуз», «подключи телефон по блютуз», «режим блютуз», «вруби блютуз» "
@@ -1758,8 +1759,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         Value p = Value::make_obj();
         p["action"] = make_enum_prop(
             "Music player action: 'play_my_wave' for general 'включи музыку' / My Wave, "
-            "'play_query' with 'query' for specific artist/track, or transport/feedback commands.",
-            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open"});
+            "'play_query' with 'query' for specific artist/track, 'seek'/'seek_to' to seek inside the "
+            "current track, or transport/feedback commands.",
+            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "seek", "seek_to", "like", "dislike", "play_liked", "open"});
         p["provider"] = make_enum_prop("Explicit service; omit to use the selected music service", {"yandex", "spotify"});
         p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
         p["query"] = make_prop("STRING",
@@ -1773,6 +1775,8 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         p["artist"] = make_prop("STRING", "Spotify artist or band in its original spelling, e.g. Daft Punk");
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});
         p["open_ui"] = make_prop("BOOLEAN", "Open full-screen Yandex Music UI on TV (default false)");
+        p["seconds"] = make_prop("NUMBER", "For action='seek': offset in seconds inside the current track; negative rewinds (30 = forward 30 s, -30 = back 30 s). Default 30");
+        p["positionMs"] = make_prop("NUMBER", "For action='seek_to': absolute target position in milliseconds (e.g. 150000 for 2:30)");
         decls.push(make_func_decl(
             "music_control",
             "Search, play, and control Yandex Music or Spotify. My Wave is available for Yandex Music.",

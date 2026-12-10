@@ -17,7 +17,16 @@ int main() {
     assert(quick_command_from_transcript("перемотай назад на двадцать секунд").seconds == -20);
     assert(quick_command_from_transcript("перемотай на две минуты вперёд").seconds == 120);
     assert(quick_command_from_transcript("перемотай вперед на секунду").seconds == 1);
-    assert(quick_command_from_transcript("перемотай на 601 секунду назад").command == QuickCommand::None);
+    assert(quick_command_from_transcript("перемотай на 601 секунду назад").seconds == -601);
+    assert(quick_command_from_transcript("перемотай на 7201 секунду").command == QuickCommand::None);
+    const auto fwd = quick_command_from_transcript("перемотать на 30 секунд вперед");
+    assert(fwd.command == QuickCommand::Seek && fwd.seconds == 30 && !fwd.absolute);
+    const auto no_dir = quick_command_from_transcript("перемотай на 30 секунд");
+    assert(no_dir.command == QuickCommand::Seek && no_dir.seconds == 30);
+    assert(quick_command_from_transcript("мотни на минуту").seconds == 60);
+    assert(quick_command_from_transcript("перемотай на час назад").seconds == -3600);
+    const auto clock = quick_command_from_transcript("перемотай на 2:30");
+    assert(clock.command == QuickCommand::Seek && clock.seconds == 150 && clock.absolute);
     assert(quick_command_from_transcript("перемотай на много секунд назад").command == QuickCommand::None);
     assert(quick_command_from_transcript("включи на ютубе").command == QuickCommand::None);
     const auto search = quick_command_from_transcript("найди на ютубе северное сияние");

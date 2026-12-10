@@ -2486,7 +2486,7 @@ int main(int argc, char** argv) {
                 media_key = "stop";
                 break;
             }
-            case QuickCommand::Seek: player_action = "SEEK_BY"; break;
+            case QuickCommand::Seek: player_action = action.absolute ? "SEEK_TO" : "SEEK_BY"; break;
             case QuickCommand::VideoNext: media_key = "next"; break;
             case QuickCommand::VideoPrevious: media_key = "prev"; break;
             case QuickCommand::VideoStop: media_key = "stop"; break;
@@ -2501,7 +2501,10 @@ int main(int argc, char** argv) {
             auto payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("music_action");
             payload["action"] = json::Value::make_str(player_action);
-            if (command == QuickCommand::Seek) payload["seconds"] = json::Value::make_int(action.seconds);
+            if (command == QuickCommand::Seek) {
+                if (action.absolute) payload["positionMs"] = json::Value::make_int(action.seconds * 1000);
+                else payload["seconds"] = json::Value::make_int(action.seconds);
+            }
             if (send_udp_json(8086, payload.dump())) return;
         }
         if (media_key) uinput.send_android_action(media_key);
@@ -3809,6 +3812,10 @@ int main(int argc, char** argv) {
             } else if (act == "prev" || act == "previous") {
                 player_act = "PREV";
                 uinput_act = "prev";
+            } else if (act == "seek") {
+                player_act = "SEEK_BY";
+            } else if (act == "seek_to") {
+                player_act = "SEEK_TO";
             } else if (act == "like") {
                 player_act = "LIKE";
             } else if (act == "dislike") {
@@ -3835,6 +3842,16 @@ int main(int argc, char** argv) {
                 Value payload = Value::make_obj();
                 payload["cmd"] = Value::make_str("music_action");
                 payload["action"] = Value::make_str(player_act);
+                if (act == "seek") {
+                    int sec = args.get("seconds") ? args.get("seconds")->as_int(30) : 30;
+                    sec = std::clamp(sec, -7200, 7200);
+                    if (sec == 0) sec = 30;
+                    payload["seconds"] = Value::make_int(sec);
+                } else if (act == "seek_to") {
+                    int pos_ms = args.get("positionMs") ? args.get("positionMs")->as_int(0) : 0;
+                    if (pos_ms < 0) pos_ms = 0;
+                    payload["positionMs"] = Value::make_int(pos_ms);
+                }
                 send_udp_json(8086, payload.dump(-1));
 
                 if (act == "next" || act == "prev" || act == "dislike" || act == "like") {
@@ -3874,7 +3891,7 @@ int main(int argc, char** argv) {
                     res["authRequired"] = Value::make_bool(true);
                     res["error"] = Value::make_str(snap.error);
                 } else {
-                    if (act == "next" || act == "prev" || act == "previous") {
+                    if (act == "next" || act == "prev" || act == "previous" || act == "seek" || act == "seek_to") {
                         res["silent"] = Value::make_bool(true);
                     }
                     res["stopSession"] = Value::make_bool(true);

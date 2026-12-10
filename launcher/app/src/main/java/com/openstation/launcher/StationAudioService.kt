@@ -923,7 +923,10 @@ class StationAudioService : Service() {
                     val act = obj.optString("action", "")
                     if (act == "SEEK_BY") {
                         val seconds = obj.optInt("seconds", 0)
-                        if (seconds in -600..600 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
+                        if (seconds in -7200..7200 && seconds != 0) musicPlayer.seekBy(seconds * 1000L)
+                    } else if (act == "SEEK_TO") {
+                        val positionMs = obj.optLong("positionMs", 0L)
+                        if (positionMs > 0) musicPlayer.seekTo(positionMs)
                     } else if (act.isNotEmpty()) {
                         handleMusicAction(act)
                     }
