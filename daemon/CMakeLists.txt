@@ -84,18 +84,22 @@ if(ANDROID)
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
 
-    target_compile_options(openstationd PRIVATE
-        -O2
-        -Wall
-        -Wextra
-        -Wno-unused-parameter
-        -ffunction-sections
-        -fdata-sections
-    )
-
-    target_link_options(openstationd PRIVATE
-        -Wl,--gc-sections
-    )
+    if(MSVC)
+        target_compile_options(openstationd PRIVATE /O2 /W4 /wd4100)
+        target_link_options(openstationd PRIVATE /OPT:REF /OPT:ICF)
+    else()
+        target_compile_options(openstationd PRIVATE
+            -O2
+            -Wall
+            -Wextra
+            -Wno-unused-parameter
+            -ffunction-sections
+            -fdata-sections
+        )
+        target_link_options(openstationd PRIVATE
+            -Wl,--gc-sections
+        )
+    endif()
 
     target_link_libraries(openstationd PRIVATE
         mbedtls
@@ -113,18 +117,22 @@ if(ANDROID)
         OUTPUT_NAME "bootlogod"
     )
 
-    target_compile_options(openstation_bootlogod PRIVATE
-        -O2
-        -Wall
-        -Wextra
-        -ffunction-sections
-        -fdata-sections
-    )
-
-    target_link_options(openstation_bootlogod PRIVATE
-        -static
-        -Wl,--gc-sections
-    )
+    if(MSVC)
+        target_compile_options(openstation_bootlogod PRIVATE /O2 /W4 /wd4100)
+        target_link_options(openstation_bootlogod PRIVATE /OPT:REF /OPT:ICF)
+    else()
+        target_compile_options(openstation_bootlogod PRIVATE
+            -O2
+            -Wall
+            -Wextra
+            -ffunction-sections
+            -fdata-sections
+        )
+        target_link_options(openstation_bootlogod PRIVATE
+            -static
+            -Wl,--gc-sections
+        )
+    endif()
 
     target_link_libraries(openstation_bootlogod PRIVATE
         m
@@ -142,10 +150,18 @@ if(OPENSTATION_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         )
-        target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
-        if(OPENSTATION_ENABLE_SANITIZERS)
-            target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
-            target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /UNDEBUG /W4 /wd4100)
+            if(OPENSTATION_ENABLE_SANITIZERS)
+                target_compile_options(${name} PRIVATE /fsanitize=address)
+                target_link_options(${name} PRIVATE /fsanitize=address)
+            endif()
+        else()
+            target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
+            if(OPENSTATION_ENABLE_SANITIZERS)
+                target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+                target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+            endif()
         endif()
         add_test(NAME ${name} COMMAND ${name})
     endfunction()
