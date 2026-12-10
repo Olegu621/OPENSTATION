@@ -395,6 +395,7 @@ json::Value DaemonConfig::to_json() const {
     ls["clockStyle"] = Value::make_str(led_screen.clock_style);
     ls["visualizerStyle"] = Value::make_str(led_screen.visualizer_style);
     ls["autoMusicVisualizer"] = Value::make_bool(led_screen.auto_music_visualizer);
+    ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
     ls["text"] = Value::make_str(led_screen.text);
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
@@ -578,6 +579,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("clockStyle"); x && x->is_str()) led_screen.clock_style = x->as_str();
         if (auto* x = ls->get("visualizerStyle"); x && x->is_str()) led_screen.visualizer_style = x->as_str();
         if (auto* x = ls->get("autoMusicVisualizer"); x && x->is_bool()) led_screen.auto_music_visualizer = x->as_bool();
+        if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
         if (auto* x = ls->get("text"); x && x->is_str()) led_screen.text = x->as_str();
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();

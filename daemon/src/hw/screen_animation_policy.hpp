@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace openstation {
@@ -838,6 +839,20 @@ inline void step_snake_arena(SnakeArenaState& s, int w, int h, float dt_sec) {
             s.body.pop_back();
         }
     }
+}
+
+inline bool sleep_shows_clock(bool asleep, bool sleep_show_clock, const std::string& mode) {
+    return asleep && sleep_show_clock && mode != "off";
+}
+
+// Night/standby clock brightness when HDMI is off: gently dimmed (max ~32% of panel max)
+// so the clock stays readable in a dark room without glaring, never turning completely black.
+inline int effective_sleep_clock_backlight(int normal_bl, int max_bl, bool auto_brightness) {
+    const int hi = std::max(1, max_bl);
+    const int min_bl = std::max(1, hi / 20);
+    const int night_cap = std::max(min_bl, (hi * 32) / 100);
+    if (normal_bl <= 0 && !auto_brightness) return 0;
+    return std::clamp(normal_bl, min_bl, night_cap);
 }
 
 } // namespace openstation

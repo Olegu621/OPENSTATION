@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "1.6.74",
+  "version": "1.6.75",
   "autonomous": true,
-  "changelog": "Исправления: погода отвечает мгновенно, а не через 6–7 секунд (голосом, в пульте и на экране); снова работает поиск онлайн-радио; починены Вести FM и Relax FM Chillout; веб-пульт на телефоне больше не шире экрана; после OTA станция больше не пытается переустановить лаунчер во время перезагрузки.",
-  "buildTimeUtc": "2026-12-09T13:10:58Z",
+  "changelog": "OpenStation Max v1.6.75: починено аппаратное масштабирование видео в VLC, MX Player и Кинопоиске (hwcomposer /dev/amvideo, #21); системный голосовой ввод Android TV (NUM и др.); удержание фокуса в модалках Маркета; верхняя прокрутка и увеличенный QR на экране «Станция»; часы на матричном экранчике в спящем режиме; отключение HDMI-экрана и пауза музыки по кнопке питания.",
+  "buildTimeUtc": "2026-12-10T02:43:33Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 5460536,
-      "sha256": "6d900fbb761166c5eaf57e248b73f27daa71be53c583c337e80bcf819929a773",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/openstationd"
+      "size": 5484504,
+      "sha256": "f7181f22f3f2bb5ddd1c8e31f93d5e63c20bd7988678d9fb3228bfcb98115307",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 658240,
       "sha256": "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30337328,
-      "sha256": "5fd939c59514f1449d3f53104355422077bde8ea4c465f2f192ce343262c8df0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/OpenStationLauncher.apk"
+      "size": 30354652,
+      "sha256": "ef84fe610c47b65d8a29bead15523e29711429a0a1c1af5325a083936a530f1d",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 818703,
       "sha256": "e52df66d84f776b0b7cfe453549bf3c7aab94caa4cd845c4a3d0087f3a9346c1",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6708019,
       "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.74/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.75/logo.img"
     }
   }
 }

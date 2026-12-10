@@ -72,6 +72,7 @@ class MarketActivity : Activity() {
     private lateinit var tvDaemonPill: TextView
     private lateinit var tvCatalogSourceHint: TextView
     private val tabButtons = LinkedHashMap<MarketTab, TextView>()
+    private lateinit var mainContentCol: LinearLayout
     private lateinit var tabStage: FrameLayout
     private lateinit var btnRefreshTop: TextView
 
@@ -209,6 +210,7 @@ class MarketActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
+        mainContentCol = mainCol
 
         mainCol.addView(buildTopHeader())
 
@@ -1316,12 +1318,18 @@ class MarketActivity : Activity() {
     // MODALS (Frosted Liquid Glass Overlays — no ugly gray TV AlertDialogs)
     // -----------------------------------------------------------------------------------------
     private fun showModal(content: View, anchorView: View?, widthDp: Int = 620) {
-        lastModalAnchor = anchorView
+        lastModalAnchor = anchorView ?: currentFocus
+        if (::mainContentCol.isInitialized) {
+            mainContentCol.clearFocus()
+            mainContentCol.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        modalScrim.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
         modalScrim.removeAllViews()
         val card = FrameLayout(this).apply {
             setBackgroundResource(R.drawable.bg_card_bork_hero)
             setPadding(dp(24), dp(22), dp(24), dp(22))
             isClickable = true
+            isFocusable = false
             layoutParams = FrameLayout.LayoutParams(
                 dp(widthDp),
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1333,13 +1341,41 @@ class MarketActivity : Activity() {
         modalScrim.visibility = View.VISIBLE
         modalScrim.alpha = 0f
         modalScrim.animate().alpha(1f).setDuration(140L).start()
+        modalScrim.post {
+            if (modalScrim.visibility != View.VISIBLE) return@post
+            val cur = currentFocus
+            var inModal = false
+            var p = cur
+            while (p != null) {
+                if (p === modalScrim) {
+                    inModal = true
+                    break
+                }
+                p = p.parent as? View
+            }
+            if (!inModal) {
+                if (!modalScrim.requestFocus()) {
+                    card.isFocusable = true
+                    card.requestFocus()
+                }
+            }
+        }
     }
 
     private fun closeModal() {
         modalScrim.visibility = View.GONE
         modalScrim.removeAllViews()
-        lastModalAnchor?.requestFocus()
+        if (::mainContentCol.isInitialized) {
+            mainContentCol.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        }
+        val anchor = lastModalAnchor
         lastModalAnchor = null
+        if (anchor != null && anchor.isAttachedToWindow && anchor.isFocusable && anchor.requestFocus()) {
+            return
+        }
+        if (::mainContentCol.isInitialized) {
+            mainContentCol.requestFocus()
+        }
     }
 
     private fun openAppDetailModal(app: MarketApp, anchor: View) {

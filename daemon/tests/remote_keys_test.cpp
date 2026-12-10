@@ -103,5 +103,14 @@ int main() {
     pwr.note_cec_power_tx(15000);
     assert(pwr.on_remote_power_press(true, 15500) == PowerTracker::Decision::Ignore);
     assert(pwr.on_remote_power_press(true, 17000) == PowerTracker::Decision::EnterSleep);
+    // 5. While awake, if Android handles hardware KEY_POWER first and fires ACTION_SCREEN_OFF 40ms
+    // before InputMonitor sees KEY_POWER, complete sleep instead of immediately waking HDMI back up.
+    pwr.on_screen_state_reported(true, 20000);
+    assert(pwr.is_awake());
+    pwr.on_screen_state_reported(false, 22000);
+    assert(pwr.on_remote_power_press(false, 22040) == PowerTracker::Decision::EnterSleep);
+    assert(!pwr.is_awake());
+    // Subsequent genuine press >850ms later wakes normally
+    assert(pwr.on_remote_power_press(false, 23500) == PowerTracker::Decision::CompleteWake);
     return 0;
 }

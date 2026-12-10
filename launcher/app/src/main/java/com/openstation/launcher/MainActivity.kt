@@ -258,6 +258,8 @@ class MainActivity : Activity() {
     private lateinit var weatherOverlay: WeatherOverlayView
 
     // Screen 2: Duo Clock, QR & BORK Station 3D visual
+    private lateinit var stationCardTop: FrameLayout
+    private lateinit var qrColCard: LinearLayout
     private lateinit var tvClock: TextView
     private lateinit var tvDate: TextView
     private lateinit var tvIpLine: TextView
@@ -1913,7 +1915,16 @@ class MainActivity : Activity() {
     // SCREEN 2: BORK × Duo Max Hardware Showcase + QR + Hardware Tiles + Android TV Settings
     // -----------------------------------------------------------------------------------------
     private fun buildScreen2StationSettings(): ScrollView {
-        val scroll = ScrollView(this).apply {
+        val scroll = object : ScrollView(this) {
+            override fun computeScrollDeltaToGetChildRectOnScreen(rect: android.graphics.Rect): Int {
+                val heroBottom = if (::stationCardTop.isInitialized) stationCardTop.bottom else dp(184)
+                val firstRowFitsFromTop = rect.bottom + dp(8) <= height
+                if (rect.top <= heroBottom + dp(68) && (rect.top <= heroBottom || firstRowFitsFromTop)) {
+                    return -scrollY
+                }
+                return super.computeScrollDeltaToGetChildRectOnScreen(rect)
+            }
+        }.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
             clipToPadding = false
@@ -1929,7 +1940,8 @@ class MainActivity : Activity() {
             setPadding(dp(26), dp(4), dp(26), dp(22))
         }
 
-        col.addView(buildStationCard())
+        stationCardTop = buildStationCard()
+        col.addView(stationCardTop)
 
         // Below the card: applications on the left, plugins on the right
         val split = LinearLayout(this).apply {
@@ -2006,7 +2018,7 @@ class MainActivity : Activity() {
             )
             elevation = dp(6).toFloat()
             clipChildren = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(178))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(184))
         }
         card.outlineProvider = object : ViewOutlineProvider() {
             override fun getOutline(view: View, outline: Outline) {
@@ -2097,6 +2109,7 @@ class MainActivity : Activity() {
         btnStationSettings = makeTextIconPill(R.drawable.ic_settings, "Настройки OpenStation", gold = true) {
             showOpenStationSettings()
         }.apply {
+            id = View.generateViewId()
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)).apply {
                 marginEnd = dp(10)
             }
@@ -2104,6 +2117,7 @@ class MainActivity : Activity() {
         applyFocusScale(btnStationSettings)
         actions.addView(btnStationSettings)
         btnOtaUpdate = TextView(this).apply {
+            id = View.generateViewId()
             text = "OTA"
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 12f
@@ -2121,12 +2135,28 @@ class MainActivity : Activity() {
         info.addView(actions)
         row.addView(info)
 
-        // Web remote: big scannable QR with the address under it
+        // Web remote: big scannable QR with the address under it (clickable for a zoomed QR dialog)
         val qrCol = LinearLayout(this).apply {
+            id = View.generateViewId()
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            LiquidGlassKit.applyGlass(
+                this,
+                radiusDp = 16f,
+                baseTint = Color.argb(0, 12, 20, 36),
+                focusTint = Color.argb(120, 22, 42, 74),
+                normalStroke = Color.argb(0, 255, 255, 255),
+                focusStroke = UiTokens.FOCUS_STROKE,
+                refractStrength = 0.7f
+            )
+            isFocusable = true
+            isClickable = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            setOnClickListener { showWebRemoteQrModal() }
         }
+        qrColCard = qrCol
+        applyFocusScale(qrCol)
         val qrFrame = FrameLayout(this).apply {
             setPadding(dp(6), dp(6), dp(6), dp(6))
             background = GradientDrawable().apply {
@@ -2146,7 +2176,7 @@ class MainActivity : Activity() {
             textSize = 11.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(0, dp(6), 0, 0)
+            setPadding(0, dp(5), 0, 0)
         })
         tvIpLine = TextView(this).apply {
             text = "127.0.0.1:8080"
@@ -2157,7 +2187,87 @@ class MainActivity : Activity() {
         }
         qrCol.addView(tvIpLine)
         row.addView(qrCol)
+
+        btnStationSettings.nextFocusUpId = btnStationSettings.id
+        btnStationSettings.nextFocusRightId = btnOtaUpdate.id
+        btnOtaUpdate.nextFocusUpId = btnOtaUpdate.id
+        btnOtaUpdate.nextFocusLeftId = btnStationSettings.id
+        btnOtaUpdate.nextFocusRightId = qrCol.id
+        qrCol.nextFocusUpId = qrCol.id
+        qrCol.nextFocusLeftId = btnOtaUpdate.id
+
+        for (heroBtn in arrayOf<View>(btnStationSettings, btnOtaUpdate, qrCol)) {
+            val prevFocusListener = heroBtn.onFocusChangeListener
+            heroBtn.onFocusChangeListener = View.OnFocusChangeListener { v, hasFocus ->
+                prevFocusListener?.onFocusChange(v, hasFocus)
+                if (hasFocus && ::page2Scroll.isInitialized) {
+                    page2Scroll.post { page2Scroll.smoothScrollTo(0, 0) }
+                }
+            }
+        }
         return card
+    }
+
+    private fun showWebRemoteQrModal() {
+        val ip = cachedLocalIp ?: detectLocalIp(force = true)
+        val url = SetupAddress.webUrl(ip)
+        val panel = makeModalGlassPanel(440).apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+        panel.addView(TextView(this).apply {
+            text = "Веб-пульт OpenStation"
+            setTextColor(UiTokens.TEXT_PRIMARY)
+            textSize = 20f
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            gravity = Gravity.CENTER
+        })
+        panel.addView(TextView(this).apply {
+            text = if (url != null) "Отсканируйте QR-код камерой телефона" else "Подключите станцию к Wi-Fi или Ethernet"
+            setTextColor(UiTokens.TEXT_MUTED)
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(16))
+        })
+        if (url != null) {
+            val bigFrame = FrameLayout(this).apply {
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#F8FAFC"))
+                    cornerRadius = dp(18).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(14)
+                }
+            }
+            bigFrame.addView(ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(230), dp(230))
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageBitmap(QrGenerator.generateBitmap(url, 360))
+            })
+            panel.addView(bigFrame)
+            panel.addView(TextView(this).apply {
+                text = url
+                setTextColor(UiTokens.ACCENT)
+                textSize = 15.5f
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+            })
+            panel.addView(TextView(this).apply {
+                text = "или http://station-max.local:8080"
+                setTextColor(UiTokens.TEXT_SECONDARY)
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(0, dp(3), 0, dp(16))
+            })
+        }
+        val btnClose = makeTextIconPill(0, "Закрыть", gold = true) {
+            closeHomeCustomizationMenu()
+        }.apply {
+            setPadding(dp(22), dp(8), dp(22), dp(8))
+        }
+        applyFocusScale(btnClose)
+        panel.addView(btnClose)
+        presentOverlayModal(panel, btnClose)
     }
 
     /**
@@ -2327,10 +2437,17 @@ class MainActivity : Activity() {
             })
             return
         }
-        for (p in items) {
+        for ((idx, p) in items.withIndex()) {
             val row = makePluginRow(p)
             row.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(62)).apply {
                 bottomMargin = dp(8)
+            }
+            if (idx == 0) {
+                row.nextFocusUpId = when {
+                    ::qrColCard.isInitialized -> qrColCard.id
+                    ::btnOtaUpdate.isInitialized -> btnOtaUpdate.id
+                    else -> View.NO_ID
+                }
             }
             list.addView(row)
             if (p.id == focusedId) row.requestFocus()
@@ -2644,6 +2761,7 @@ class MainActivity : Activity() {
         if (clamped == 1) {
             renderMusicSnapshot(latestMusicSnap, forceViews = true)
         } else if (clamped == 2) {
+            if (::page2Scroll.isInitialized) page2Scroll.scrollTo(0, 0)
             refreshPluginsAsync()
             updateClock(force = true)
             updateNetworkHeader(cachedLocalIp, force = true)
@@ -3069,14 +3187,17 @@ class MainActivity : Activity() {
 
             setOnClickListener { onClick() }
 
-            val iv = ImageView(this@MainActivity).apply {
-                val d = getDrawable(iconRes)?.mutate()
-                if (d != null && gold) d.setTint(Color.parseColor("#0B0F17"))
-                setImageDrawable(d)
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
-                    marginEnd = dp(6)
+            if (iconRes != 0) {
+                val iv = ImageView(this@MainActivity).apply {
+                    val d = getDrawable(iconRes)?.mutate()
+                    if (d != null && gold) d.setTint(Color.parseColor("#0B0F17"))
+                    setImageDrawable(d)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply {
+                        marginEnd = dp(6)
+                    }
                 }
+                addView(iv)
             }
             val tv = TextView(this@MainActivity).apply {
                 text = label
@@ -3085,7 +3206,6 @@ class MainActivity : Activity() {
                 typeface = if (gold) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 maxLines = 1
             }
-            addView(iv)
             addView(tv)
         }
 
@@ -3224,8 +3344,20 @@ class MainActivity : Activity() {
 
         val stationGridW = ((screenW - dp(UiTokens.GAP)) * STATION_APPS_WEIGHT).toInt()
         val stationColW = maxOf(dp(110), (stationGridW / STATION_GRID_COLUMNS) - tileMargin * 2)
-        for (app in visible) {
+        for ((idx, app) in visible.withIndex()) {
             addAppTileToGrid(appsGrid, app, stationColW, tileMargin, screen1TileViews)
+            if (idx < STATION_GRID_COLUMNS && idx < appsGrid.childCount) {
+                val upId = if (idx < 2 && ::btnStationSettings.isInitialized) {
+                    btnStationSettings.id
+                } else if (::btnOtaUpdate.isInitialized) {
+                    btnOtaUpdate.id
+                } else {
+                    View.NO_ID
+                }
+                if (upId != View.NO_ID) {
+                    appsGrid.getChildAt(idx).nextFocusUpId = upId
+                }
+            }
             if (::drawerAppsGrid.isInitialized) {
                 addAppTileToGrid(drawerAppsGrid, app, colW, tileMargin, drawerTileViews)
             }

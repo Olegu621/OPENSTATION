@@ -1048,6 +1048,29 @@ if [ -f "$BUILD/payload/meta/post_fix_misc.sh" ]; then
     chcon u:object_r:vendor_file:s0 "$MNT/bin/post_fix_misc.sh" 2>/dev/null || true
 fi
 
+# Патч /vendor/lib64/hw/hwcomposer.amlogic.so (Issue #21): разрешить переход к LegacyVideoPlane (/dev/amvideo)
+# когда ioctl 0x451e на /dev/graphics/fb4 (кольцо OpenStation) возвращает ENOTTY, чтобы работало аппаратное масштабирование видео
+HWC64_TGT="$MNT/lib64/hw/hwcomposer.amlogic.so"
+if [ -f "$HWC64_TGT" ]; then
+    HWC64_SZ=$(wc -c < "$HWC64_TGT" 2>/dev/null | tr -d ' \r\n')
+    HWC64_SHA=$(sha256sum "$HWC64_TGT" 2>/dev/null | cut -d' ' -f1 | tr 'A-Z' 'a-z')
+    if [ "$HWC64_SZ" = "332848" ] && [ "$HWC64_SHA" = "edab7038f9414c086ed84ec5351ea1eef808dfa9b20dac164bb49a5a416b931c" ]; then
+        cp -f "$HWC64_TGT" "$BUILD/hwcomposer64.orig"
+        /vendor/xbin/busybox printf '\xc0\x08' | /vendor/xbin/busybox dd of="$HWC64_TGT" bs=1 seek=115448 count=2 conv=notrunc 2>/dev/null
+        HWC64_NEW_SHA=$(sha256sum "$HWC64_TGT" 2>/dev/null | cut -d' ' -f1 | tr 'A-Z' 'a-z')
+        if [ "$HWC64_NEW_SHA" != "959da6c669210a7241824f464f277898c80617a48561ddf7fe8ba6cbd970984e" ]; then
+            cp -f "$BUILD/hwcomposer64.orig" "$HWC64_TGT"
+            rm -f "$BUILD/hwcomposer64.orig"
+            echo "hwcomposer64 patch SHA-256 mismatch: $HWC64_NEW_SHA" >&2
+            exit 1
+        fi
+        rm -f "$BUILD/hwcomposer64.orig"
+        chown 0:0 "$HWC64_TGT"
+        chmod 644 "$HWC64_TGT"
+        chcon u:object_r:vendor_file:s0 "$HWC64_TGT" 2>/dev/null || true
+    fi
+fi
+
 # Патч /vendor/bin/multiwifi.sh: заполняем пустую ветку Intel (актуально при загрузке с dt_id=rev375f на платах 0008/00052 с Intel 7265)
 MW_TGT="$MNT/bin/multiwifi.sh"
 if [ -f "$MW_TGT" ]; then

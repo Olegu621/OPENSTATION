@@ -32,6 +32,7 @@ json::Value build_misc_repair_json(int64_t uptime_sec);
 void startup_misc_and_wireless_hardware();
 
 bool ensure_hardvol_passthrough_active(AlsaMixer& mixer);
+bool ensure_hwcomposer_video_scaling_fix_active();
 // True when /vendor/etc/device_volume_tables.xml carries OpenStation's flat 0 dB curve.
 bool android_flat_volume_curve_active();
 // Quiet low end of the volume curve ("Плавная громкость" plugin); thread-safe.

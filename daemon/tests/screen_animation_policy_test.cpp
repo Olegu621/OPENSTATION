@@ -242,5 +242,23 @@ int main() {
         assert(any_mint);
     }
 
+    // 9. Sleep mode front LED clock policy (clock stays visible softly dimmed unless mode == "off" or disabled)
+    {
+        assert(sleep_shows_clock(true, true, "clock"));
+        assert(sleep_shows_clock(true, true, "face"));
+        assert(!sleep_shows_clock(true, true, "off"));
+        assert(!sleep_shows_clock(true, false, "clock"));
+        assert(!sleep_shows_clock(false, true, "clock"));
+
+        // Manual 100% (bl=255, max=255) is gently capped at <= 32% (81) during sleep
+        const int cap_manual = effective_sleep_clock_backlight(255, 255, false);
+        assert(cap_manual >= 12 && cap_manual <= 81);
+        // Zero manual brightness without auto-brightness still honors dark room off
+        assert(effective_sleep_clock_backlight(0, 255, false) == 0);
+        // Low adaptive lux stays readable above floor (>= 5%)
+        const int floor_auto = effective_sleep_clock_backlight(2, 255, true);
+        assert(floor_auto >= 12);
+    }
+
     return 0;
 }

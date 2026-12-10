@@ -1,9 +1,12 @@
 #include "hw/hardvol_policy.hpp"
 
 #include "hw/alsa_card_discovery.hpp"
+#include "hw/hwcomposer_patch.hpp"
 #include "hw/rtw_sdio_heal.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
+
+#include <mbedtls/sha256.h>
 
 #include <algorithm>
 #include <chrono>
@@ -12,11 +15,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <errno.h>
 #include <net/if.h>
 #include <sys/klog.h>
 #include <sys/stat.h>
 #include <sys/system_properties.h>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace openstation {
@@ -637,6 +642,168 @@ fi
         return true;
     }
     LOGW("Audio", "Audio XML policy migration failed (rc=%d, out=%s)", sr.exit_code, sr.output.c_str());
+    return false;
+}
+
+namespace {
+
+std::string hwc_sha256_hex(const uint8_t* data, size_t len) {
+    unsigned char digest[32] = {};
+    if (!data || len == 0 || mbedtls_sha256(data, len, digest, 0) != 0) return {};
+    static const char* kHex = "0123456789abcdef";
+    std::string out(64, '0');
+    for (size_t i = 0; i < 32; ++i) {
+        out[i * 2] = kHex[(digest[i] >> 4) & 0xF];
+        out[i * 2 + 1] = kHex[digest[i] & 0xF];
+    }
+    return out;
+}
+
+bool read_vendor_bin_bounded(const char* path, size_t max_bytes, std::vector<uint8_t>& out) {
+    out.clear();
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    uint8_t buf[16384];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        if (out.size() + n > max_bytes) {
+            fclose(f);
+            out.clear();
+            return false;
+        }
+        out.insert(out.end(), buf, buf + n);
+    }
+    fclose(f);
+    return !out.empty();
+}
+
+bool write_bin_atomic(const char* path, const std::vector<uint8_t>& data, mode_t mode) {
+    std::string tmp = std::string(path) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    size_t off = 0;
+    while (off < data.size()) {
+        size_t n = fwrite(data.data() + off, 1, data.size() - off, f);
+        if (n == 0) {
+            fclose(f);
+            unlink(tmp.c_str());
+            return false;
+        }
+        off += n;
+    }
+    fflush(f);
+    fsync(fileno(f));
+    fclose(f);
+    chmod(tmp.c_str(), mode);
+    if (rename(tmp.c_str(), path) != 0) {
+        unlink(tmp.c_str());
+        return false;
+    }
+    chmod(path, mode);
+    return true;
+}
+
+}  // namespace
+
+bool ensure_hwcomposer_video_scaling_fix_active() {
+    std::vector<uint8_t> data;
+    if (!read_vendor_bin_bounded(hw::kHwc64Path, 2 * 1024 * 1024, data)) {
+        return false;
+    }
+    const std::string cur_sha = hwc_sha256_hex(data.data(), data.size());
+    if (cur_sha.empty()) return false;
+
+    std::vector<uint8_t> patched = data;
+    const hw::HwcPatchStatus st = hw::apply_hwcomposer_video_scaling_patch(patched, cur_sha);
+    if (st == hw::HwcPatchStatus::AlreadyPatched) {
+        return false;
+    }
+    if (st != hw::HwcPatchStatus::PatchedOk) {
+        LOGI("Video", "Skipping HWC scaling patch (%s size=%zu sha=%.12s)",
+             hw::kHwc64Path, data.size(), cur_sha.c_str());
+        return false;
+    }
+
+    const std::string post_sha = hwc_sha256_hex(patched.data(), patched.size());
+    if (post_sha != hw::kHwc64PatchedSha256) {
+        LOGW("Video", "HWC post-patch SHA-256 mismatch (got %.12s); aborting", post_sha.c_str());
+        return false;
+    }
+
+    mkdir("/data/local/openstation", 0755);
+    mkdir("/data/local/openstation/backup", 0755);
+    std::vector<uint8_t> existing_bak;
+    if (!read_vendor_bin_bounded(hw::kHwc64BackupPath, 2 * 1024 * 1024, existing_bak) ||
+        hwc_sha256_hex(existing_bak.data(), existing_bak.size()) != hw::kHwc64StockSha256) {
+        if (!write_bin_atomic(hw::kHwc64BackupPath, data, 0644)) {
+            LOGW("Video", "Failed saving stock HWC backup to %s", hw::kHwc64BackupPath);
+        }
+    }
+
+    if (!write_bin_atomic(hw::kHwc64PatchedStagingPath, patched, 0644)) {
+        LOGW("Video", "Failed writing staged HWC patch to %s", hw::kHwc64PatchedStagingPath);
+        return false;
+    }
+
+    const bool ota_busy = file_exists_plain("/data/local/openstation/ota_apply.sh");
+    const std::string cmd =
+        std::string("RESTART_HWC=") + (hw::should_restart_hwcomposer_after_patch(true, ota_busy) ? "1" : "0") +
+        "\nTGT=\"" + hw::kHwc64Path + "\"\nPATCH_TMP=\"" + hw::kHwc64PatchedStagingPath + "\"\nEXP_SHA=\"" +
+        hw::kHwc64PatchedSha256 + "\"\n" + R"SH(
+file_sha() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 | tr 'A-Z' 'a-z'; }
+persist_ok=0; bind_ok=0
+if mount -o rw,remount /vendor 2>/dev/null || mount -o remount,rw /vendor 2>/dev/null; then
+    if cp -f "$PATCH_TMP" "${TGT}.tmp" 2>/dev/null; then
+        chown 0:0 "${TGT}.tmp" 2>/dev/null || true
+        chmod 644 "${TGT}.tmp" 2>/dev/null || true
+        chcon u:object_r:vendor_file:s0 "${TGT}.tmp" 2>/dev/null || true
+        mv -f "${TGT}.tmp" "$TGT" 2>/dev/null || rm -f "${TGT}.tmp" 2>/dev/null || true
+        chown 0:0 "$TGT" 2>/dev/null || true
+        chmod 644 "$TGT" 2>/dev/null || true
+        chcon u:object_r:vendor_file:s0 "$TGT" 2>/dev/null || true
+        restorecon "$TGT" 2>/dev/null || true
+    fi
+    sync
+    mount -o ro,remount /vendor 2>/dev/null || mount -o remount,ro /vendor 2>/dev/null || true
+    if [ "$(file_sha "$TGT")" = "$EXP_SHA" ]; then
+        persist_ok=1
+    fi
+fi
+if [ "$persist_ok" -eq 0 ]; then
+    mount -o bind "$PATCH_TMP" "$TGT" 2>/dev/null || true
+    chcon u:object_r:vendor_file:s0 "$TGT" 2>/dev/null || true
+    if [ "$(file_sha "$TGT")" = "$EXP_SHA" ]; then
+        bind_ok=1
+    fi
+else
+    rm -f "$PATCH_TMP" 2>/dev/null || true
+fi
+restarted=0
+if [ "$persist_ok" -eq 1 ] || [ "$bind_ok" -eq 1 ]; then
+    if [ "$RESTART_HWC" -eq 1 ]; then
+        h_pid=$(pidof android.hardware.graphics.composer@2.2-service 2>/dev/null)
+        h_svc=$(getprop init.svc.vendor.hwcomposer-2-2 2>/dev/null | tr -d '\r\n')
+        if [ -n "$h_pid" ] || [ "$h_svc" = "running" ]; then
+            setprop ctl.restart vendor.hwcomposer-2-2 2>/dev/null || {
+                stop vendor.hwcomposer-2-2 2>/dev/null || true
+                sleep 0.3
+                start vendor.hwcomposer-2-2 2>/dev/null || true
+            }
+            restarted=1
+        fi
+    fi
+    echo "HWC_PATCH_OK:persist=$persist_ok,bind=$bind_ok,restarted=$restarted"
+else
+    echo "HWC_PATCH_FAIL"
+fi
+)SH";
+
+    ShellResult sr = run_shell_with_timeout(cmd, 20, 1024);
+    if (sr.output.find("HWC_PATCH_OK:") != std::string::npos) {
+        LOGI("Video", "Applied HWC /dev/amvideo aspect scaling fix (%s)", trim_ws_copy(sr.output).c_str());
+        return true;
+    }
+    LOGW("Video", "HWC scaling fix failed (rc=%d, out=%s)", sr.exit_code, trim_ws_copy(sr.output).c_str());
     return false;
 }
 

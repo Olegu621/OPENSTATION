@@ -195,6 +195,10 @@ public:
     void on_screen_state_reported(bool awake, int64_t now_ms) {
         if (!screen_awake_ && awake) {
             last_screen_on_ms_ = now_ms;
+            last_screen_off_ms_ = 0;
+        } else if (screen_awake_ && !awake) {
+            last_screen_off_ms_ = now_ms;
+            last_screen_on_ms_ = 0;
         }
         screen_awake_ = awake;
     }
@@ -202,6 +206,7 @@ public:
     void note_other_wake(int64_t now_ms) {
         screen_awake_ = true;
         last_screen_on_ms_ = 0;
+        last_screen_off_ms_ = 0;
         (void)now_ms;
     }
 
@@ -218,17 +223,27 @@ public:
         }
         last_toggle_ms_ = now_ms;
 
+        // If Android just went to sleep (< 900ms ago) from this same hardware KEY_POWER press
+        // before InputMonitor saw it, complete sleep instead of immediately waking HDMI back up.
+        if (!screen_awake_ &&
+            last_screen_off_ms_ > 0 && (now_ms - last_screen_off_ms_) >= 0 && (now_ms - last_screen_off_ms_) < 900) {
+            last_screen_off_ms_ = 0;
+            return Decision::EnterSleep;
+        }
+
         // If Android was asleep or literally just woke up (< 900ms ago) due to hardware KEY_POWER,
         // complete the wakeup path instead of toggling back to sleep.
         if (!screen_awake_ ||
             (last_screen_on_ms_ > 0 && (now_ms - last_screen_on_ms_) >= 0 && (now_ms - last_screen_on_ms_) < 900)) {
             screen_awake_ = true;
             last_screen_on_ms_ = 0;
+            last_screen_off_ms_ = 0;
             return Decision::CompleteWake;
         }
 
         screen_awake_ = false;
         last_screen_on_ms_ = 0;
+        last_screen_off_ms_ = 0;
         return Decision::EnterSleep;
     }
 
@@ -236,12 +251,14 @@ public:
         screen_awake_ = awake;
         last_toggle_ms_ = now_ms;
         last_screen_on_ms_ = 0;
+        last_screen_off_ms_ = 0;
     }
 
 private:
     bool screen_awake_ = true;
     int64_t last_toggle_ms_ = 0;
     int64_t last_screen_on_ms_ = 0;
+    int64_t last_screen_off_ms_ = 0;
     int64_t last_cec_tx_ms_ = 0;
 };
 

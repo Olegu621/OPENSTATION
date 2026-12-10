@@ -1286,11 +1286,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         bl = std::clamp(static_cast<int>(norm * max_bl), 1, max_bl);
     }
     const bool asleep = sleep_mode_.load();
+    const bool sleep_clock = sleep_shows_clock(asleep, cfg.sleep_show_clock, cfg.mode);
     const bool scr_has_override =
         (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active || task_active || weather_active || ota_active);
     if (asleep && !scr_has_override) {
-        bl = 0;
-    } else if ((scr_has_override || music_vis_active) && bl < std::max(1, max_bl / 3)) {
+        bl = sleep_clock ? effective_sleep_clock_backlight(bl, max_bl, cfg.auto_brightness) : 0;
+    } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
     }
     // Ease the backlight instead of jumping: notifications raising the floor, auto-brightness steps
@@ -1336,7 +1337,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (vstate != VoiceVisualState::Idle) {
         scene_key = "voice:" + std::to_string(static_cast<int>(vstate));
     } else if (asleep) {
-        scene_key = "sleep";
+        scene_key = sleep_clock ? ("clock:" + cfg.clock_style) : "sleep";
     } else if (cfg.mode == "off") {
         scene_key = "off";
     } else if (music_vis_active) {
@@ -2748,11 +2749,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
     } else if (vstate != VoiceVisualState::Idle) {
         render_face_scene(static_cast<int>(vstate));
-    } else if (asleep || cfg.mode == "off") {
+    } else if (cfg.mode == "off" || (asleep && !sleep_clock)) {
         // target remains black, crossfades smoothly off
-    } else if (music_vis_active) {
+    } else if (music_vis_active && !asleep) {
         render_visualizer(cfg.visualizer_style, col);
-    } else if (cfg.mode == "clock") {
+    } else if (cfg.mode == "clock" || sleep_clock) {
         auto sys_now = std::chrono::system_clock::now();
         std::time_t tt = std::chrono::system_clock::to_time_t(sys_now);
         auto sec_tp = std::chrono::system_clock::from_time_t(tt);

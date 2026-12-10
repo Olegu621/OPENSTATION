@@ -6,8 +6,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "1.6.74",
-    [string]$Changelog = "Исправлено зависание и тишина микрофонов на части YNDX-0008 (tlv320adc3101 / замёрзший VQE-буфер): добавлено определение залипшего AAudio DMA, отбраковка мёртвых ALSA PCM (D0c +-1 LSB) с переходом на живой 16-канальный PDM D1c, выбор режима захвата (aaudio / alsa_16ch / alsa_pcm1) в веб-интерфейсе; интегрированы голосовое управление и выбор плеера Spotify (Connect / Spotify TV) и мобильное приложение OpenStation Mobile (mobile/).",
+    [string]$Version = "1.6.75",
+    [string]$Changelog = "OpenStation Max v1.6.75: починено аппаратное масштабирование видео в VLC, MX Player и Кинопоиске (hwcomposer /dev/amvideo, #21); системный голосовой ввод Android TV (NUM и др.); удержание фокуса в модалках Маркета; верхняя прокрутка и увеличенный QR на экране «Станция»; часы на матричном экранчике в спящем режиме; отключение HDMI-экрана и пауза музыки по кнопке питания.",
     [switch]$Clean,
     [switch]$RebuildIme
 )

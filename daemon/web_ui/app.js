@@ -237,7 +237,8 @@
         brightness: parseInt($("scrBri")?.value ?? "100", 10),
         clockStyle: $("clockStyle")?.value || "classic",
         visualizerStyle: $("visualizerStyle")?.value || "pulse_bars",
-        autoMusicVisualizer: $("autoMusicVisualizer") ? $("autoMusicVisualizer").checked : true
+        autoMusicVisualizer: $("autoMusicVisualizer") ? $("autoMusicVisualizer").checked : true,
+        sleepShowClock: $("scrSleepClock") ? $("scrSleepClock").checked : true
       };
       if ($("scrAutoBri")) ls.autoBrightness = $("scrAutoBri").checked;
       if ($("scrSpeed")) ls.scrollSpeed = parseInt($("scrSpeed").value, 10);
@@ -1135,6 +1136,7 @@
         sel.value = Array.from(sel.options).some((o) => o.value === vs) ? vs : "pulse_bars";
       }
       if ($("autoMusicVisualizer")) $("autoMusicVisualizer").checked = cfg.ledScreen?.autoMusicVisualizer !== false;
+      if ($("scrSleepClock")) $("scrSleepClock").checked = cfg.ledScreen?.sleepShowClock !== false;
       if ($("scrBri")) {
         $("scrBri").value = cfg.ledScreen?.brightness ?? 100;
         if ($("lblScrBri")) $("lblScrBri").textContent = $("scrBri").value;
@@ -1641,7 +1643,7 @@
 
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
-    "scrMode", "scrText", "scrColor", "scrAutoBri", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
+    "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",

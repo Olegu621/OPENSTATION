@@ -14,6 +14,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
@@ -345,19 +347,29 @@ class StationAudioService : Service() {
     }
 
     private fun pauseMediaForSleep() {
-        val radioWasPlaying = radioPlayer.isActiveOwner() && radioPlayer.getSnapshot().playing
-        val musicWasPlaying = musicPlayer.getSnapshot().playing
         radioPlayer.pause()
         musicPlayer.pause()
-        if (!radioWasPlaying && !musicWasPlaying) {
-            try {
-                if (audioManager.isMusicActive) {
-                    val now = SystemClock.uptimeMillis()
-                    audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-                    audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-                }
-            } catch (_: Throwable) {}
-        }
+        try {
+            if (audioManager.isMusicActive) {
+                val now = SystemClock.uptimeMillis()
+                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build()
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setOnAudioFocusChangeListener {}
+                    .build()
+                audioManager.requestAudioFocus(req)
+                Handler(Looper.getMainLooper()).postDelayed({
+                    try {
+                        audioManager.abandonAudioFocusRequest(req)
+                    } catch (_: Throwable) {}
+                }, 400L)
+            }
+        } catch (_: Throwable) {}
     }
 
     private val volumeReceiver = object : BroadcastReceiver() {

@@ -76,7 +76,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.74";
+constexpr const char* kFirmwareVersion = "1.6.75";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -125,6 +125,7 @@ using openstation::run_argv_with_timeout;
 using openstation::run_shell_with_timeout;
 using openstation::run_cmd_capture;
 using openstation::ensure_hardvol_passthrough_active;
+using openstation::ensure_hwcomposer_video_scaling_fix_active;
 using openstation::trim_ws_copy;
 using openstation::is_valid_dns_host;
 using openstation::probe_gemini_live_json;
@@ -293,6 +294,7 @@ int main(int argc, char** argv) {
             if (strcmp(boot, "1") == 0) {
                 grant_post_install_app_permissions("com.openstation.launcher", false);
                 ensure_openstation_ime_active(false, 8);
+                ensure_openstation_voice_recognizer_active();
                 ShellResult fz = run_argv_with_timeout(
                     {"/system/bin/pm", "path", "--user", "0", "cf.playhi.freezeyou"}, 5);
                 if (fz.exit_code == 0 && fz.output.find("package:") != std::string::npos) {
@@ -575,6 +577,7 @@ int main(int argc, char** argv) {
 
     std::mutex power_mu;
     openstation::RemotePowerStateTracker power_tracker(true);
+    std::function<void()> pause_sleep_media_cb;
 
     auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
         const int64_t now_ms = steady_ms_now();
@@ -585,7 +588,7 @@ int main(int argc, char** argv) {
         }
         if (asleep) {
             LOGI("Power", "Entering sleep mode (send_cec=%d)", send_cec ? 1 : 0);
-            if (assistant.is_active()) assistant.stop_session();
+            if (assistant.is_active()) assistant.stop_session("power_sleep");
             if (wyoming.is_streaming()) wyoming.stop_session();
             if (is_udp_port_bound(8086)) {
                 json::Value cmd = json::Value::make_obj();
@@ -593,6 +596,7 @@ int main(int argc, char** argv) {
                 cmd["asleep"] = json::Value::make_bool(true);
                 send_udp_json(8086, cmd.dump(-1));
             }
+            if (pause_sleep_media_cb) pause_sleep_media_cb();
             leds.set_sleep_mode(true);
             uinput.send_key(142); // KEY_SLEEP
             if (send_cec) {
@@ -662,6 +666,7 @@ int main(int argc, char** argv) {
              mixer.cards_summary().c_str());
     }
     ensure_hardvol_passthrough_active(mixer);
+    ensure_hwcomposer_video_scaling_fix_active();
     // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
     std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
         openstation::android_flat_volume_curve_active())};
@@ -1050,6 +1055,7 @@ int main(int argc, char** argv) {
                 LOGI("AlsaMixer", "Hardware card '%s' (card %d) appeared; initializing mixer and routes",
                      mixer.card_id().c_str(), mixer.card_index());
                 ensure_hardvol_passthrough_active(mixer);
+    ensure_hwcomposer_video_scaling_fix_active();
                 sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
                     openstation::android_flat_volume_curve_active()));
                 reapply_current_volume_and_route(true, true);
@@ -2282,6 +2288,12 @@ int main(int argc, char** argv) {
 
     SpotifyMusic spotify_music(g_stop);
     InternetRadio internet_radio(g_stop);
+    pause_sleep_media_cb = [&]() {
+        audio.clear_playback_queue();
+        leds.set_music_playing(false);
+        uinput.send_android_action("pause");
+        std::thread([&spotify_music] { spotify_music.pause_if_playing(); }).detach();
+    };
 
     auto current_radio_station_id = [&]() -> std::string {
         std::lock_guard<std::mutex> lk(music_mu);
@@ -5927,7 +5939,8 @@ fi
                     return HttpResponse::json("{\"ok\":true}");
                 }
                 if (req.method == "GET" && req.path == "/api/dictation/status") {
-                    return HttpResponse::json(dictation.status_json().dump(-1));
+                    const std::string session_q = url_decode_str(get_query_param(req.query, "session"));
+                    return HttpResponse::json(dictation.status_json(session_q).dump(-1));
                 }
             }
             if (req.method == "POST" && req.path == "/api/assistant/text") {
@@ -6239,6 +6252,11 @@ fi
                 {
                     std::lock_guard<std::mutex> lk(power_mu);
                     power_tracker.on_screen_state_reported(awake, steady_ms_now());
+                }
+                if (!awake) {
+                    if (assistant.is_active()) assistant.stop_session("screen_off");
+                    if (wyoming.is_streaming()) wyoming.stop_session();
+                    if (pause_sleep_media_cb) pause_sleep_media_cb();
                 }
                 leds.set_sleep_mode(!awake);
                 json::Value out = json::Value::make_obj();

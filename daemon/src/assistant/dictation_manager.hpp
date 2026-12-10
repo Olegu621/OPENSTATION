@@ -49,7 +49,7 @@ public:
     void set_keyboard_shown(bool shown);
     bool keyboard_shown() const { return keyboard_shown_.load(); }
 
-    json::Value status_json();
+    json::Value status_json(const std::string& filter_session = "");
 
 private:
     void worker();
@@ -76,6 +76,12 @@ private:
     std::string done_session_;
     std::string done_text_;
     std::string last_error_;
+    std::string live_session_;
+    std::string live_state_ = "idle";
+    std::string live_text_;
+    std::string live_reason_;
+    std::string live_error_;
+    float live_level_ = 0.0f;
 
     std::atomic<bool> capturing_{false};
     std::atomic<bool> keyboard_shown_{false};

@@ -74,6 +74,12 @@ bool DictationManager::begin(const std::string& session, std::string& error) {
         // A new keyboard session supersedes a forgotten one (e.g. the keyboard was restarted).
         if (!active_session_.empty()) cancel_requested_ = true;
         pending_session_ = session;
+        live_session_ = session;
+        live_state_ = asr_.is_ready() ? "starting" : "loading";
+        live_text_.clear();
+        live_reason_.clear();
+        live_error_.clear();
+        live_level_ = 0.0f;
     }
     cv_.notify_all();
     // The worker may be busy loading the model (~20 s after boot): tell the keyboard right away.
@@ -109,8 +115,10 @@ void DictationManager::cancel(const std::string& session) {
         std::lock_guard<std::mutex> lk(mu_);
         if (pending_session_ == session) {
             pending_session_.clear();
+            if (live_session_ == session) live_state_ = "cancelled";
         } else if (active_session_ == session) {
             cancel_requested_ = true;
+            if (live_session_ == session) live_state_ = "cancelled";
         } else {
             return;
         }
@@ -152,13 +160,35 @@ void DictationManager::set_keyboard_shown(bool shown) {
     cv_.notify_all();
 }
 
-json::Value DictationManager::status_json() {
+json::Value DictationManager::status_json(const std::string& filter_session) {
     json::Value o = json::Value::make_obj();
     {
         std::lock_guard<std::mutex> lk(mu_);
         o["running"] = json::Value::make_bool(running_);
         o["active"] = json::Value::make_bool(!active_session_.empty() || !pending_session_.empty());
         o["lastError"] = json::Value::make_str(last_error_);
+        if (filter_session.empty() || filter_session == live_session_) {
+            o["session"] = json::Value::make_str(live_session_);
+            o["state"] = json::Value::make_str(live_state_);
+            o["text"] = json::Value::make_str(live_text_);
+            o["level"] = json::Value::make_num(std::round(live_level_ * 100.0f) / 100.0);
+            o["reason"] = json::Value::make_str(live_reason_);
+            o["error"] = json::Value::make_str(live_error_);
+        } else if (filter_session == done_session_) {
+            o["session"] = json::Value::make_str(done_session_);
+            o["state"] = json::Value::make_str("final");
+            o["text"] = json::Value::make_str(done_text_);
+            o["level"] = json::Value::make_num(0.0);
+            o["reason"] = json::Value::make_str("done");
+            o["error"] = json::Value::make_str("");
+        } else {
+            o["session"] = json::Value::make_str(filter_session);
+            o["state"] = json::Value::make_str("unknown");
+            o["text"] = json::Value::make_str("");
+            o["level"] = json::Value::make_num(0.0);
+            o["reason"] = json::Value::make_str("");
+            o["error"] = json::Value::make_str("");
+        }
     }
     o["recording"] = json::Value::make_bool(capturing_.load());
     o["keyboardShown"] = json::Value::make_bool(keyboard_shown_.load());
@@ -227,6 +257,17 @@ void DictationManager::publish_done(const std::string& session, const std::strin
 
 void DictationManager::emit(const std::string& session, const char* state, const std::string& text,
                             const char* reason, float level, const std::string& error) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        live_session_ = session;
+        live_state_ = state ? state : "";
+        if (!text.empty() || (state && (std::strcmp(state, "final") == 0 || std::strcmp(state, "listening") == 0))) {
+            live_text_ = text;
+        }
+        live_reason_ = reason ? reason : "";
+        live_error_ = error;
+        live_level_ = (level >= 0.0f) ? level : 0.0f;
+    }
     if (!cb_.send_event) return;
     json::Value e = json::Value::make_obj();
     e["cmd"] = json::Value::make_str("dictation");

@@ -961,6 +961,24 @@ bool ensure_openstation_ime_active(bool force_select, int wait_reg_sec) {
     return true;
 }
 
+bool ensure_openstation_voice_recognizer_active() {
+    static constexpr const char kOpenStationRecognizer[] =
+        "com.openstation.launcher/.OpenStationRecognitionService";
+    ShellResult cur_res = run_argv_with_timeout(
+        {"/system/bin/settings", "get", "secure", "voice_recognition_service"}, 4);
+    if (cur_res.exit_code != 0) return false;
+    const std::string cur = trim_ws_copy(cur_res.output);
+    // Keep any user-installed Google/custom speech service untouched; only fill when unset.
+    if (!cur.empty() && cur != "null") return true;
+    ShellResult put_res = run_argv_with_timeout(
+        {"/system/bin/settings", "put", "secure", "voice_recognition_service", kOpenStationRecognizer}, 4);
+    const bool ok = (put_res.exit_code == 0);
+    if (ok) {
+        LOGI("Speech", "Set default voice_recognition_service -> %s", kOpenStationRecognizer);
+    }
+    return ok;
+}
+
 json::Value get_openstation_ime_status_json() {
     using json::Value;
     Value out = Value::make_obj();
