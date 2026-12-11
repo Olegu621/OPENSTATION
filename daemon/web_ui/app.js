@@ -687,7 +687,10 @@
         ? ota.changedComponents.map((c) => COMPONENT_RU[c] || c)
         : [];
       const changedList = changedRu.length ? ` (${changedRu.join(", ")})` : "";
-      if (st === "checking") {
+      if (st === "manual") {
+        ban.textContent = ota.progressText;
+        ban.className = "status-banner";
+      } else if (st === "checking") {
         setSpriteText(ban, "hourglass", ota.progressText || "Проверка обновлений...");
         ban.className = "status-banner warn";
       } else if (st === "downloading" || st === "verifying" || st === "installing" || st === "restarting") {
@@ -725,7 +728,11 @@
         cl.style.display = "none";
       }
     }
-    if ($("btnOtaCheck")) $("btnOtaCheck").disabled = !!ota.busy;
+    const manualUpdate = ota.state === "manual";
+    if ($("btnOtaCheck")) {
+      $("btnOtaCheck").disabled = !!ota.busy || manualUpdate;
+      $("btnOtaCheck").hidden = manualUpdate;
+    }
     if ($("btnOtaInstall")) {
       $("btnOtaInstall").disabled = !!ota.busy;
       $("btnOtaInstall").style.display = (ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
@@ -733,7 +740,7 @@
     }
     if ($("btnOtaReinstall")) {
       $("btnOtaReinstall").disabled = !!ota.busy;
-      $("btnOtaReinstall").style.display = (!ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
+      $("btnOtaReinstall").style.display = (!manualUpdate && !ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
     }
   }
 

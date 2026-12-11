@@ -65,7 +65,7 @@ std::string sanitize_hostname(const std::string& raw) {
     }
     while (!out.empty() && out.front() == '-') out.erase(out.begin());
     while (!out.empty() && out.back() == '-') out.pop_back();
-    return out.empty() ? std::string("station-max") : out;
+    return out.empty() ? std::string(kDefaultHostname) : out;
 }
 
 std::string sanitize_topic(const std::string& raw) {
@@ -215,6 +215,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(audio.capture_mode, {"aaudio", "alsa_16ch", "alsa_pcm1"})) {
         audio.capture_mode = "aaudio";
     }
+    if (kStation1Build && audio.capture_mode == "aaudio") audio.capture_mode = "alsa_16ch";
     audio.primary_mic_channel = std::clamp(audio.primary_mic_channel, -1, 15);
     audio.loopback_channel = std::clamp(audio.loopback_channel, 0, 15);
 

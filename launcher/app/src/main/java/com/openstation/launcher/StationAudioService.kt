@@ -15,8 +15,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.provider.Settings
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
@@ -88,7 +86,7 @@ class StationAudioService : Service() {
         fun ensureStarted(context: Context) {
             try {
                 val i = Intent(context, StationAudioService::class.java)
-                context.startForegroundService(i)
+                context.startPlaybackService(i)
             } catch (t: Throwable) {
                 Log.w(TAG, "startForegroundService failed: ${t.message}")
             }
@@ -356,18 +354,11 @@ class StationAudioService : Service() {
                 val now = SystemClock.uptimeMillis()
                 audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
                 audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener {}
-                    .build()
-                audioManager.requestAudioFocus(req)
+                val focus = PlaybackFocus(audioManager, {}, acceptsDelayedFocus = false)
+                focus.request()
                 Handler(Looper.getMainLooper()).postDelayed({
                     try {
-                        audioManager.abandonAudioFocusRequest(req)
+                        focus.abandon()
                     } catch (_: Throwable) {}
                 }, 400L)
             }
@@ -538,15 +529,18 @@ class StationAudioService : Service() {
         super.onDestroy()
     }
 
+    @Suppress("DEPRECATION")
     private fun startForegroundNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.service_notif_channel),
-            NotificationManager.IMPORTANCE_LOW
-        )
-        nm.createNotificationChannel(ch)
-        val notif = Notification.Builder(this, CHANNEL_ID)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID, getString(R.string.service_notif_channel), NotificationManager.IMPORTANCE_LOW
+            )
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            Notification.Builder(this).setPriority(Notification.PRIORITY_LOW)
+        }
+        val notif = builder
             .setContentTitle(getString(R.string.service_notif_title))
             .setContentText(getString(R.string.service_notif_text))
             .setSmallIcon(R.drawable.ic_launcher_open)

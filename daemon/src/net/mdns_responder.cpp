@@ -1,5 +1,6 @@
 #include "net/mdns_responder.hpp"
 #include "net/local_address.hpp"
+#include "system/device_profile.hpp"
 #include "utils/logger.hpp"
 
 #include <arpa/inet.h>
@@ -9,6 +10,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <vector>
@@ -79,7 +81,7 @@ std::string sanitize_label(const std::string& s) {
     while (!out.empty() && out.back() == '-') out.pop_back();
     if (out.size() > 63) out.resize(63);
     while (!out.empty() && out.back() == '-') out.pop_back();
-    return (out.size() < 2) ? "station-max" : out;
+    return (out.size() < 2) ? kDefaultHostname : out;
 }
 
 } // namespace
@@ -89,21 +91,50 @@ MdnsResponder::~MdnsResponder() {
 }
 
 std::string MdnsResponder::detect_local_ipv4() {
+    LocalAddressChoice chosen;
+    auto consider = [&](const char* name, const sockaddr_in& addr, unsigned int flags) {
+        char ip[INET_ADDRSTRLEN] = {};
+        const bool physical = name && (strncmp(name, "wlan", 4) == 0 || strncmp(name, "eth", 3) == 0);
+        if (inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip))) {
+            chosen.consider(ip, ntohl(addr.sin_addr.s_addr), flags & IFF_UP,
+                            flags & IFF_RUNNING, flags & IFF_LOOPBACK, physical);
+        }
+    };
+#if defined(__ANDROID__) && __ANDROID_API__ < 24
+    const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return {};
+    std::vector<ifreq> interfaces(16);
+    for (;;) {
+        ifconf list{};
+        list.ifc_len = static_cast<int>(interfaces.size() * sizeof(ifreq));
+        list.ifc_req = interfaces.data();
+        if (ioctl(fd, SIOCGIFCONF, &list) != 0) break;
+        if (list.ifc_len + static_cast<int>(sizeof(ifreq)) >=
+            static_cast<int>(interfaces.size() * sizeof(ifreq)) && interfaces.size() < 1024) {
+            interfaces.resize(interfaces.size() * 2);
+            continue;
+        }
+        for (int i = 0; i < list.ifc_len / static_cast<int>(sizeof(ifreq)); ++i) {
+            const auto& iface = interfaces[i];
+            if (iface.ifr_addr.sa_family != AF_INET) continue;
+            ifreq flags = iface;
+            if (ioctl(fd, SIOCGIFFLAGS, &flags) != 0) continue;
+            sockaddr_in addr{};
+            std::memcpy(&addr, &iface.ifr_addr, sizeof(addr));
+            consider(iface.ifr_name, addr, flags.ifr_flags);
+        }
+        break;
+    }
+    close(fd);
+#else
     struct ifaddrs* ifa = nullptr;
     if (getifaddrs(&ifa) != 0) return "";
-    LocalAddressChoice chosen;
     for (struct ifaddrs* p = ifa; p != nullptr; p = p->ifa_next) {
         if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
-        char buf[INET_ADDRSTRLEN] = {0};
-        auto* sin = reinterpret_cast<struct sockaddr_in*>(p->ifa_addr);
-        if (inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf))) {
-            const bool physical = p->ifa_name &&
-                (strncmp(p->ifa_name, "wlan", 4) == 0 || strncmp(p->ifa_name, "eth", 3) == 0);
-            chosen.consider(buf, ntohl(sin->sin_addr.s_addr), p->ifa_flags & IFF_UP,
-                            p->ifa_flags & IFF_RUNNING, p->ifa_flags & IFF_LOOPBACK, physical);
-        }
+        consider(p->ifa_name, *reinterpret_cast<const sockaddr_in*>(p->ifa_addr), p->ifa_flags);
     }
     freeifaddrs(ifa);
+#endif
     return chosen.ip;
 }
 

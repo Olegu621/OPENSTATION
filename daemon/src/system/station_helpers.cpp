@@ -5,6 +5,7 @@
 #include "net/http_client.hpp"
 #include "ota/apk_path.hpp"
 #include "system/app_permission_policy.hpp"
+#include "system/device_profile.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -329,14 +330,16 @@ bool schedule_daemon_restart(int delay_ms) {
     int clamped_ms = std::clamp(delay_ms, 200, 15000);
     double delay_sec = static_cast<double>(clamped_ms) / 1000.0;
     long pid_l = static_cast<long>(getpid());
+    const char* executable = kStation1Build ? "/data/local/openstation/bin/openstationd"
+                                            : "/data/local/openstation/openstationd";
     char sh_cmd[640];
     snprintf(sh_cmd, sizeof(sh_cmd),
              "sleep %.2f; kill -TERM %ld 2>/dev/null; "
              "i=0; while kill -0 %ld 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; "
              "kill -KILL %ld 2>/dev/null; killall -9 openstationd 2>/dev/null || true; sleep 0.3; "
              "LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64 "
-             "/data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1",
-             delay_sec, pid_l, pid_l, pid_l);
+             "%s --daemon </dev/null >/data/local/openstation/boot.log 2>&1",
+             delay_sec, pid_l, pid_l, pid_l, executable);
     return spawn_detached({"/system/bin/sh", "-c", sh_cmd});
 }
 

@@ -36,6 +36,7 @@
 #include "system/alarm_schedule.hpp"
 #include "plugins/plugin_manager.hpp"
 #include "system/apps_catalog_policy.hpp"
+#include "system/device_profile.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/json_min.hpp"
 #include "utils/logger.hpp"
@@ -135,18 +136,39 @@ using openstation::probe_android_stream_music;
 } // namespace
 
 int main(int argc, char** argv) {
+    using namespace openstation;
+
+#if __ANDROID_API__ >= 26
     // Enable jemalloc 10s dirty-page decay on Android Bionic so periodic ONNX Runtime inference
     // reuses heap pages instead of churning madvise/minor page faults on every audio chunk.
     mallopt(M_DECAY_TIME, 1);
+#endif
 
     // A launcher may leave SIGCHLD ignored (dispositions are inherited across fork/exec);
     // under SIG_IGN waitpid() fails with ECHILD and every child status check below would
     // report a successful command as failed. The daemon reaps all of its children itself.
     signal(SIGCHLD, SIG_DFL);
 
+    if constexpr (kStation1Build) {
+        const std::string_view command = argc == 2 ? argv[1] : "";
+        if (command != "--version" && command != "-v" && command != "--device-target") {
+            char device[PROP_VALUE_MAX] = {};
+            char sdk[PROP_VALUE_MAX] = {};
+            __system_property_get("ro.product.device", device);
+            __system_property_get("ro.build.version.sdk", sdk);
+            if (!is_station_1(device, sdk)) {
+                fprintf(stderr, "OpenStation 1 requires tulip-d1 / SDK 23; found %s / %s\n", device, sdk);
+                return 1;
+            }
+        }
+    }
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
             printf("openstationd %s\n", kFirmwareVersion);
+            return 0;
+        }
+        if (strcmp(argv[i], "--device-target") == 0) {
+            puts(kStation1Build ? kStation1Device.data() : kStationMaxDevice.data());
             return 0;
         }
         if (strcmp(argv[i], "--probe-audio") == 0) {
@@ -249,10 +271,10 @@ int main(int argc, char** argv) {
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
 
-    using namespace openstation;
     Logger::instance().init("/data/local/openstation/openstationd.log");
-    LOGI("Main", "=== OpenStation Max Daemon v%s starting ===", kFirmwareVersion);
-    std::thread misc_startup_thread(startup_misc_and_wireless_hardware);
+    LOGI("Main", "=== %s Daemon v%s starting ===", kStationName, kFirmwareVersion);
+    std::thread misc_startup_thread;
+    if (!kStation1Build) misc_startup_thread = std::thread(startup_misc_and_wireless_hardware);
     std::thread remove_test_tts([] {
         constexpr char marker[] = "/data/local/openstation/.legacy_test_tts_removed";
         constexpr char package[] = "com.k2fsa.sherpa.onnx.tts.engine";
@@ -308,7 +330,7 @@ int main(int argc, char** argv) {
 
     DaemonConfig cfg;
     const bool loaded_cfg = cfg.load();
-    if (loaded_cfg && !file_exists_plain(kVqeInputMigratedPath)) {
+    if (!kStation1Build && loaded_cfg && !file_exists_plain(kVqeInputMigratedPath)) {
         // Older installers seeded direct ALSA. Prefer the stock VQE input
         // once on upgrade. Explicit changes after this migration are retained.
         bool saved = true;
@@ -337,7 +359,7 @@ int main(int argc, char** argv) {
         }
         if (saved) write_text_file_atomic(kVoiceTimeoutMigratedPath, "1\n");
     }
-    if (!file_exists_plain(kStockAgentMigratedPath)) {
+    if (!kStation1Build && !file_exists_plain(kStockAgentMigratedPath)) {
         if (!cfg.assistant.agent_mode) {
             cfg.assistant.agent_mode = true;
             cfg.save();
@@ -655,7 +677,7 @@ int main(int argc, char** argv) {
         });
     };
 
-    repair_jtag_audio_conflict_if_needed();
+    if (!kStation1Build) repair_jtag_audio_conflict_if_needed();
     for (int attempt = 0; attempt < 25 && !g_stop.load(); ++attempt) {
         if (mixer.init(-1)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
@@ -665,8 +687,10 @@ int main(int argc, char** argv) {
              "AMLAUGESOUND card unavailable after boot wait (cards=%s); audio hardware or DTB/misc may be mismatched",
              mixer.cards_summary().c_str());
     }
-    ensure_hardvol_passthrough_active(mixer);
-    ensure_hwcomposer_video_scaling_fix_active();
+    if (!kStation1Build) {
+        ensure_hardvol_passthrough_active(mixer);
+        ensure_hwcomposer_video_scaling_fix_active();
+    }
     // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
     std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
         openstation::android_flat_volume_curve_active())};
@@ -803,6 +827,7 @@ int main(int argc, char** argv) {
         });
 
     auto request_hdmi_route = [&](bool enabled) {
+        if (kStation1Build) return;
         const int desired = enabled ? 1 : 0;
         if (hdmi_requested_state.exchange(desired) != desired) {
             hdmi_policy_failed.store(false);
@@ -822,6 +847,13 @@ int main(int argc, char** argv) {
                                     int* out_woo = nullptr,
                                     int* out_twe = nullptr,
                                     int* out_hp = nullptr) {
+        if (kStation1Build) {
+            audio.set_playback_volume_percent(pct);
+            if (out_woo) *out_woo = 0;
+            if (out_twe) *out_twe = 0;
+            if (out_hp) *out_hp = 0;
+            return;
+        }
         int p = std::clamp(pct, 0, 100);
         int woo = 3, twe = 3, hp = 0;
         std::string route_snap;
@@ -934,7 +966,7 @@ int main(int argc, char** argv) {
             cur_pct = volume_osd_pct.load();
             apply_curve_unlocked(cur_pct, force_vol, apply_route_now, apply_route_now);
         }
-        if (apply_route_now) {
+        if (apply_route_now && !kStation1Build) {
             std::string route_now;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -1049,6 +1081,7 @@ int main(int argc, char** argv) {
     };
 
     auto reconcile_volume_if_drifted = [&]() {
+        if (kStation1Build) return;
         if (!mixer.is_open()) {
             const auto probe = openstation::hw::probe_live_asound();
             if (probe.has_hw_card() && mixer.init(-1)) {
@@ -1174,13 +1207,15 @@ int main(int argc, char** argv) {
         leds.update_config(c.led_ring, c.led_screen);
         leds.set_mic_muted(c.audio.mic_muted);
 
-        mixer.set_bool("Woofer EQ Switch", c.audio.woofer_eq);
-        mixer.set_bool("Woofer DRC Switch", c.audio.woofer_drc);
-        mixer.set_bool("Tweeters EQ Switch", c.audio.tweeters_eq);
-        mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
-        mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", c.audio.pdm_gain, 0);
-        mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(c.audio.pdm_filter));
-        mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+        if (!kStation1Build) {
+            mixer.set_bool("Woofer EQ Switch", c.audio.woofer_eq);
+            mixer.set_bool("Woofer DRC Switch", c.audio.woofer_drc);
+            mixer.set_bool("Tweeters EQ Switch", c.audio.tweeters_eq);
+            mixer.set_bool("Tweeters DRC Switch", c.audio.tweeters_drc);
+            mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", c.audio.pdm_gain, 0);
+            mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(c.audio.pdm_filter));
+            mixer.set_enum("Loopback Enable", c.audio.loopback_enable ? "Enable" : "Disable");
+        }
         reapply_current_volume_and_route(true, true);
 
         audio.update_config(c.audio);
@@ -1768,7 +1803,7 @@ int main(int argc, char** argv) {
             boot_cfg = cfg;
         }
         apply_hw_config(boot_cfg, inputs.headphone_plugged());
-        if (!file_exists_plain(kDspRestoredPath)) {
+        if (!kStation1Build && !file_exists_plain(kDspRestoredPath)) {
             std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
             if (mixer.reload_amp_defaults()) {
                 mixer.set_bool("Woofer EQ Switch", boot_cfg.audio.woofer_eq);
@@ -2760,7 +2795,7 @@ int main(int argc, char** argv) {
                 c = cfg;
             }
             res["ok"] = Value::make_bool(true);
-            res["device"] = Value::make_str("Yandex Station Max (yandexstation_2 / S905X2)");
+            res["device"] = Value::make_str(kDeviceDescription);
             res["hostname"] = Value::make_str(c.device_hostname);
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             auto daemon_up = std::chrono::duration_cast<std::chrono::seconds>(
@@ -4371,7 +4406,7 @@ int main(int argc, char** argv) {
     };
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
-    plugins.register_native_plugin(dsp_plugin);
+    if (!kStation1Build) plugins.register_native_plugin(dsp_plugin);
     // "Плавная громкость": quiet low end of the volume slider. Settings changes re-apply the current
     // volume at once (same percent, so a pending startup ramp is unaffected); saved settings loaded by
     // plugins.init() only update the curve, and the regular volume apply picks them up.
@@ -4388,7 +4423,7 @@ int main(int argc, char** argv) {
         vch.current_pct = [&]() { return volume_osd_pct.load(); };
         volume_curve_plugin->set_host(std::move(vch));
     }
-    plugins.register_native_plugin(volume_curve_plugin);
+    if (!kStation1Build) plugins.register_native_plugin(volume_curve_plugin);
 
     // Host API v3 built-in plugins: live personas + 24/7 alerts.
     auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
@@ -4750,10 +4785,12 @@ fi
         http.broadcast_ws_audio(pcm, samples);
     });
 
-    mdns.start(start_cfg.device_hostname, start_cfg.web_port, start_cfg.wyoming.port);
-    adb_mgr.start(start_cfg.network, start_cfg.device_hostname, [&](int adb_port) {
-        mdns.update_adb_port(adb_port);
-    });
+    if (!kStation1Build) {
+        mdns.start(start_cfg.device_hostname, start_cfg.web_port, start_cfg.wyoming.port);
+        adb_mgr.start(start_cfg.network, start_cfg.device_hostname, [&](int adb_port) {
+            mdns.update_adb_port(adb_port);
+        });
+    }
 
     mqtt.start(start_cfg.mqtt, [&](const std::string& topic_suffix, const std::string& payload) {
         DaemonConfig next_c;
@@ -4969,7 +5006,7 @@ fi
         }
     };
     zcb.on_device_updated = publish_zigbee_ha;
-    zigbee.start(start_cfg.zigbee, zcb);
+    if (!kStation1Build) zigbee.start(start_cfg.zigbee, zcb);
 
     auto build_status_json = [&]() -> json::Value {
         using json::Value;
@@ -4988,7 +5025,7 @@ fi
         root["uptimeSec"] = Value::make_int(up);
         root["firmwareVersion"] = Value::make_str(kFirmwareVersion);
         root["autonomous"] = Value::make_bool(true);
-        root["device"] = Value::make_str("Yandex Station Max (yandexstation_2 / S905X2)");
+        root["device"] = Value::make_str(kDeviceDescription);
         {
             std::lock_guard<std::mutex> lk(dns_mu);
             root["privateDnsMode"] = Value::make_str(private_dns_mode_cache);
@@ -5167,7 +5204,7 @@ fi
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
     LocalHomeAssistant local_home_assistant(kFirmwareVersion);
-    local_home_assistant.start();
+    if (!kStation1Build) local_home_assistant.start();
     auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));
@@ -5226,7 +5263,10 @@ fi
                 }
                 return response;
             }
-            if (req.path == "/api/ha/local") return local_home_assistant.handle(req);
+            if (req.path == "/api/ha/local") {
+                if (kStation1Build) return HttpResponse::json("{\"ok\":false,\"error\":\"Local Home Assistant is unavailable on Station 1\"}", 404);
+                return local_home_assistant.handle(req);
+            }
             if (req.path == "/api/music/receivers" && req.method == "GET") {
                 return HttpResponse::json(media_receivers.get_all_status().dump(-1));
             }
@@ -5534,6 +5574,9 @@ fi
                 );
                 bt["deviceName"] = json::Value::make_str("OpenStation Max");
                 return HttpResponse::json(bt.dump(-1));
+            }
+            if (kStation1Build && req.path.rfind("/api/misc/", 0) == 0) {
+                return HttpResponse::json("{\"ok\":false,\"error\":\"Station Max maintenance is unavailable on Station 1\"}", 404);
             }
             if (req.method == "GET" && req.path == "/api/misc/status") {
                 refresh_misc_repair_status(/*allow_power_up=*/false);
@@ -6250,6 +6293,9 @@ fi
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/system/wifi_adb") {
+                if (kStation1Build) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Configure ADB through the existing Station 1 setup\"}", 404);
+                }
                 std::string action = "repair";
                 bool cfg_dirty = false;
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -6364,7 +6410,7 @@ fi
                 return HttpResponse::json(ota.get_status_json().dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/ota/check") {
-                if (!req.body.empty()) {
+                if (!kStation1Build && !req.body.empty()) {
                     json::Value v;
                     if (json::Parser::parse(req.body, v) && v.is_obj()) {
                         std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -7207,7 +7253,7 @@ fi
                         toggle_mic_mute_state(false);
                     }
                 }
-            })) {
+            }, kStation1Build)) {
             http_started = true;
             break;
         }
@@ -7223,7 +7269,7 @@ fi
             openstation::format_daemon_ready_marker(static_cast<long>(getpid()), kFirmwareVersion);
         write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
         // From here on a crash no longer leaves the station without OpenStation until a reboot.
-        openstation::ensure_daemon_watchdog();
+        if (!kStation1Build) openstation::ensure_daemon_watchdog();
         dns_init_thread = std::thread([&]() { refresh_private_dns_cache(); });
         // Joined at shutdown: it touches leds/power_tracker, which a detached thread could outlive.
         power_sync_thread = std::thread([&] {
@@ -7422,8 +7468,10 @@ fi
                 }
                 if (empty_dns) refresh_private_dns_cache();
                 dns_late_probed = true;
-                if (misc_late_thread.joinable()) misc_late_thread.join();
-                misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
+                if (!kStation1Build) {
+                    if (misc_late_thread.joinable()) misc_late_thread.join();
+                    misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
+                }
             }
             static bool zb_ha_synced = false;
             if (mqtt.is_connected()) {

@@ -39,6 +39,7 @@ public:
 
     void update_config(const AudioConfig& cfg);
     void set_mic_muted(bool muted);
+    void set_playback_volume_percent(int percent) { playback_volume_percent_.store(percent); }
     void set_capture_enabled(bool enabled);
     bool capture_enabled() const { return capture_enabled_.load(); }
     void request_capture_reopen(bool reset_recovery_backoff = false);
@@ -116,6 +117,7 @@ private:
     std::atomic<uint64_t> playback_epoch_{0};
     std::atomic<int64_t> last_playback_end_ms_{0};
     std::atomic<float> playback_rms_{0.0f};
+    std::atomic<int> playback_volume_percent_{0};
     std::atomic<bool> aaudio_loaded_{false};
     std::atomic<int> active_channels_{0};
     std::atomic<int> active_sample_rate_{0};

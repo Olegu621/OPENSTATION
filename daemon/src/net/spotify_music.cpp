@@ -97,7 +97,21 @@ std::string base64url(const unsigned char* bytes, size_t count) {
 
 std::string random_string() {
     unsigned char bytes[32];
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+    const int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return {};
+    size_t read_bytes = 0;
+    while (read_bytes < sizeof(bytes)) {
+        const ssize_t count = read(fd, bytes + read_bytes, sizeof(bytes) - read_bytes);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        read_bytes += static_cast<size_t>(count);
+    }
+    close(fd);
+    if (read_bytes != sizeof(bytes)) return {};
+#else
     if (getrandom(bytes, sizeof(bytes), 0) != static_cast<ssize_t>(sizeof(bytes))) return {};
+#endif
     return base64url(bytes, sizeof(bytes));
 }
 

@@ -195,7 +195,7 @@ class AesCtrProxyServer {
                 return
             }
 
-            val upLen = conn.contentLengthLong
+            val upLen = conn.responseLength
             val upRange = conn.getHeaderField("Content-Range")
             var totalSize: Long = -1L
             if (!upRange.isNullOrBlank() && upRange.contains("/")) {

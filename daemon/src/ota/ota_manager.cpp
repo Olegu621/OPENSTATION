@@ -2,6 +2,7 @@
 #include "ota/apk_path.hpp"
 #include "ota/ota_health.hpp"
 #include "net/http_client.hpp"
+#include "system/device_profile.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -20,6 +21,7 @@
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/system_properties.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -27,6 +29,8 @@
 namespace openstation {
 
 namespace {
+
+constexpr const char* kStation1UpdateMessage = "OpenStation 1 обновляется отдельным пакетом через ADB.";
 
 constexpr const char* kDaemonBinPath = "/data/local/openstation/openstationd";
 constexpr const char* kLocalManifestPath = "/data/local/openstation/firmware_manifest.json";
@@ -917,6 +921,11 @@ void OtaManager::start(const std::string& current_version,
         cfg_ = cfg;
         broadcast_cb_ = std::move(broadcast_cb);
         stop_req_.store(false);
+        if (kStation1Build) {
+            state_ = "manual";
+            progress_text_ = kStation1UpdateMessage;
+            return;
+        }
         std::string raw_last_err;
         if (read_file_bytes(kOtaLastErrorPath, raw_last_err, 4096)) {
             last_ota_error_ = openstation::parse_last_ota_error(raw_last_err);
@@ -1135,9 +1144,9 @@ json::Value OtaManager::get_status_json() const {
     Value o = Value::make_obj();
     o["state"] = Value::make_str(state_);
     o["busy"] = Value::make_bool(op_active_.load());
-    o["autoCheck"] = Value::make_bool(cfg_.auto_check);
-    o["repo"] = Value::make_str(cfg_.repo);
-    o["branch"] = Value::make_str(cfg_.branch);
+    o["autoCheck"] = Value::make_bool(!kStation1Build && cfg_.auto_check);
+    o["repo"] = Value::make_str(kStation1Build ? "Olegu621/OPENSTATION" : cfg_.repo);
+    o["branch"] = Value::make_str(kStation1Build ? "station-1" : cfg_.branch);
     o["installedVersion"] = Value::make_str(installed_version_);
     o["installedBuildTime"] = Value::make_str(installed_build_time_);
     o["latestVersion"] = Value::make_str(latest_version_);
@@ -1195,6 +1204,16 @@ json::Value OtaManager::get_bootanim_status_json() const {
 
 bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     out_err.clear();
+    if (kStation1Build) {
+        out_err = kStation1UpdateMessage;
+        return false;
+    }
+    char device[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.product.device", device);
+    if (device != kStationMaxDevice) {
+        out_err = "Этот OTA-канал предназначен для Станции Макс.";
+        return false;
+    }
     OtaConfig c_snap;
     std::string inst_ver;
     {
@@ -1243,7 +1262,7 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     }
 
     std::string dev = mv.get("device") ? mv.get("device")->as_str("") : "";
-    if (dev != "yandexstation_2") {
+    if (!accepts_max_ota(device, dev)) {
         out_err = "Манифест для другого устройства (" + dev + ")";
         return false;
     }
@@ -1455,6 +1474,7 @@ void OtaManager::run_check_sync(bool auto_startup) {
 }
 
 bool OtaManager::check_now() {
+    if (kStation1Build) return false;
     if (op_active_.exchange(true)) return false;
 
     std::thread prev;
@@ -1639,6 +1659,7 @@ void OtaManager::repair_mismatched_apks_on_boot() {
 }
 
 OtaInstallStartResult OtaManager::start_install(bool force) {
+    if (kStation1Build) return {false, kStation1UpdateMessage};
     if (op_active_.exchange(true)) {
         return {false, "Обновление или проверка уже выполняются"};
     }

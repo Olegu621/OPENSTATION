@@ -250,6 +250,9 @@ std::string version_from_file(const char* file) {
 std::string installed_version() {
     const auto recorded = version_from_file("/runtime/release.json");
     if (!recorded.empty()) return recorded;
+#if defined(__ANDROID__) && __ANDROID_API__ < 28
+    return {};
+#else
     // The test installer predates the release metadata.
     glob_t files{};
     std::string version;
@@ -265,6 +268,7 @@ std::string installed_version() {
     }
     globfree(&files);
     return version;
+#endif
 }
 
 bool listening() {

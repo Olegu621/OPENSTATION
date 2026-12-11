@@ -2,6 +2,7 @@ package com.openstation.launcher
 
 import android.content.Context
 import android.graphics.ImageDecoder
+import android.graphics.drawable.Animatable
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
 import android.os.Build
@@ -24,7 +25,8 @@ object AnimatedSpriteHelper {
 
     private class SpriteEntry(
         val resId: Int,
-        val drawable: AnimatedImageDrawable
+        val drawable: Drawable,
+        val animation: Animatable
     )
 
     private val entries = WeakHashMap<ImageView, SpriteEntry>()
@@ -55,31 +57,31 @@ object AnimatedSpriteHelper {
             // Album artwork may have replaced this ImageView's drawable directly.
             // Restore the cached sprite before reusing it.
             if (view.drawable !== prev.drawable) view.setImageDrawable(prev.drawable)
-            syncView(view, prev.drawable)
+            syncView(view, prev)
             return
         }
-        prev?.drawable?.stop()
+        prev?.animation?.stop()
 
         val d = loadDrawable(view.context, resId, autoStart = false)
         view.setImageDrawable(d)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d is AnimatedImageDrawable) {
+        if (d is Animatable) {
             val isNewView = !entries.containsKey(view)
-            entries[view] = SpriteEntry(resId, d)
+            entries[view] = SpriteEntry(resId, d, d)
             if (isNewView) {
                 attachedViews.add(WeakReference(view))
                 view.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                     override fun onViewAttachedToWindow(v: View) {
                         val entry = entries[view] ?: return
-                        syncView(view, entry.drawable)
+                        syncView(view, entry)
                     }
 
                     override fun onViewDetachedFromWindow(v: View) {
-                        entries[view]?.drawable?.stop()
+                        entries[view]?.animation?.stop()
                     }
                 })
             }
             view.post {
-                entries[view]?.let { syncView(view, it.drawable) }
+                entries[view]?.let { syncView(view, it) }
             }
         } else {
             entries.remove(view)
@@ -97,7 +99,7 @@ object AnimatedSpriteHelper {
             }
             val entry = entries[v]
             if (entry != null) {
-                syncView(v, entry.drawable)
+                syncView(v, entry)
             }
         }
     }
@@ -110,16 +112,16 @@ object AnimatedSpriteHelper {
         syncAll()
     }
 
-    private fun syncView(view: ImageView, drawable: AnimatedImageDrawable) {
-        val shouldAnimate = view.drawable === drawable &&
+    private fun syncView(view: ImageView, sprite: SpriteEntry) {
+        val shouldAnimate = view.drawable === sprite.drawable &&
             globalWindowActive &&
             view.isAttachedToWindow &&
             view.windowVisibility == View.VISIBLE &&
             isEffectivelyVisible(view)
         if (shouldAnimate) {
-            if (!drawable.isRunning) drawable.start()
+            if (!sprite.animation.isRunning) sprite.animation.start()
         } else {
-            if (drawable.isRunning) drawable.stop()
+            if (sprite.animation.isRunning) sprite.animation.stop()
         }
     }
 

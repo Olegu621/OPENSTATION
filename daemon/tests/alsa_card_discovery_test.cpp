@@ -143,5 +143,15 @@ int main() {
     }
 #endif
 
+    LiveAsoundProbe station1;
+    station1.cards = {{0, "HDMI", "HDMI"}, {1, "speaker", "Speaker codec"}, {3, "snddaudio0", "Microphone array"}};
+    station1.hw_card = station1.cards.front();
+    station1.pcm_entries = {{1, 0, "TDM", true, false}, {3, 0, "snddaudio0", false, true}};
+    assert(station1_pcm_card(station1, true) == 3);
+    assert(station1_pcm_card(station1, false) == 1);
+    station1.cards.push_back({2, "snddaudio1", "Speaker codec"});
+    station1.pcm_entries.push_back({2, 0, "snddaudio1", true, false});
+    assert(station1_pcm_card(station1, false) == 2);
+
     return 0;
 }

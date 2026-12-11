@@ -731,7 +731,8 @@ class SetupWizardActivity : Activity() {
         otaHeroView = WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.OTA).apply {
             layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(12) }
         }
-        tvOtaVersionPill = makeStatusBadge("OpenStation Max v$curFwVersion")
+        val product = if (BuildConfig.STATION_1) "OpenStation 1" else "OpenStation Max"
+        tvOtaVersionPill = makeStatusBadge("$product v$curFwVersion")
         heroCol.addView(otaHeroView)
         heroCol.addView(tvOtaVersionPill)
 
@@ -743,7 +744,9 @@ class SetupWizardActivity : Activity() {
         }
         tvOtaTitle = makeScreenTitle("Шаг 3 · Обновление прошивки (OTA)")
         rightCol.addView(tvOtaTitle)
-        rightCol.addView(makeScreenSub("Станция проверяет и устанавливает обновления напрямую с GitHub без ПК."))
+        val updateHint = if (BuildConfig.STATION_1) "Для этой модели используется отдельное обновление через ADB."
+            else "Станция проверяет и устанавливает обновления напрямую с GitHub без ПК."
+        rightCol.addView(makeScreenSub(updateHint))
 
         tvOtaStatus = TextView(this).apply {
             text = "Текущая версия: v$curFwVersion"
@@ -775,6 +778,7 @@ class SetupWizardActivity : Activity() {
         }.apply {
             SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6, Color.parseColor("#0B0F17"))
             (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
+            if (BuildConfig.STATION_1) visibility = View.GONE
         }
 
         btnOtaInstall = makeActionPill("Установить обновление", goldHighlight = true) {
@@ -1063,7 +1067,7 @@ class SetupWizardActivity : Activity() {
             val p = makeChoicePill(lbl) {
                 curEq = id
                 try {
-                    startForegroundService(Intent(this, StationAudioService::class.java).apply {
+                    startPlaybackService(Intent(this, StationAudioService::class.java).apply {
                         action = StationAudioService.ACTION_SET_EQ
                         putExtra(StationAudioService.EXTRA_PRESET, id)
                     })
@@ -1830,6 +1834,7 @@ class SetupWizardActivity : Activity() {
             "Шаг 3 · Обновление прошивки (OTA)"
         }
         val (otaIco, otaMsg) = when {
+            BuildConfig.STATION_1 -> 0 to "Установлена OpenStation 1 v$curFwVersion."
             curOtaBusy -> R.drawable.ic_sp_hourglass to "${curOtaProgressText.ifBlank { "Загрузка обновления..." }} ($curOtaPct%)"
             curOtaUpdateAvailable && curOtaLatest.isNotBlank() ->
                 R.drawable.ic_sp_download to "Доступна новая версия v$curOtaLatest\n${curOtaChangelog.ifBlank { "Улучшения стабильности и новые функции" }}"
@@ -1840,7 +1845,7 @@ class SetupWizardActivity : Activity() {
             else -> 0 to "Текущая версия: v$curFwVersion · Нажмите «Проверить обновления»."
         }
         SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7)
-        btnOtaInstall.visibility = if (curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
+        btnOtaInstall.visibility = if (!BuildConfig.STATION_1 && curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
         btnOtaCheck.isEnabled = !curOtaBusy
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 

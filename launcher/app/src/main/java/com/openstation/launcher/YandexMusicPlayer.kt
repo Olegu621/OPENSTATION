@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.media.AudioAttributes
-import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.MediaPlayer
@@ -77,7 +76,7 @@ class YandexMusicPlayer(private val context: Context) {
     private val lock = Any()
     private var mediaPlayer: MediaPlayer? = null
     private var mediaSession: MediaSession? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: PlaybackFocus? = null
 
     private var isPlaying = false
     private var isPaused = false
@@ -380,17 +379,8 @@ class YandexMusicPlayer(private val context: Context) {
 
     private fun requestFocusLocked(): Boolean {
         return try {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(true)
-                .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener(focusListener)
-                .build().also { focusRequest = it }
-            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val focus = focusRequest ?: PlaybackFocus(audioManager, focusListener).also { focusRequest = it }
+            focus.request() == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         } catch (_: Throwable) {
             true
         }
@@ -398,7 +388,7 @@ class YandexMusicPlayer(private val context: Context) {
 
     private fun abandonFocusLocked() {
         try {
-            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            focusRequest?.abandon()
         } catch (_: Throwable) {}
     }
 

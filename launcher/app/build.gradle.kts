@@ -5,6 +5,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val station1 = providers.gradleProperty("openstationStation1").map(String::toBooleanStrict).orElse(false).get()
 val keystorePropsFile = rootProject.file("keystore.properties")
 val keystoreProps = Properties()
 if (keystorePropsFile.exists()) {
@@ -17,10 +18,11 @@ android {
 
     defaultConfig {
         applicationId = "com.openstation.launcher"
-        minSdk = 26
+        minSdk = if (station1) 23 else 26
         targetSdk = 28
         versionCode = 84
         versionName = "1.6.76"
+        buildConfigField("boolean", "STATION_1", station1.toString())
     }
 
     buildFeatures {

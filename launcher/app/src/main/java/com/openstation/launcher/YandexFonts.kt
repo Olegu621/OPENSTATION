@@ -2,6 +2,7 @@ package com.openstation.launcher
 
 import android.content.Context
 import android.graphics.Typeface
+import android.os.Build
 
 /**
  * Cached Yandex Sans typefaces bundled in res/font (sourced from Nebula donor UI).
@@ -14,8 +15,9 @@ object YandexFonts {
     @Volatile private var txtMedium: Typeface? = null
 
     private fun loadFont(ctx: Context, resId: Int, fallback: Typeface): Typeface {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return fallback
         return try {
-            ctx.applicationContext.resources.getFont(resId) ?: fallback
+            ctx.applicationContext.resources.getFont(resId)
         } catch (_: Throwable) {
             fallback
         }

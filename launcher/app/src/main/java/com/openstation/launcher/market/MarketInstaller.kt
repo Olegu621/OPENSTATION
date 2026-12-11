@@ -1,5 +1,7 @@
 package com.openstation.launcher.market
 
+import com.openstation.launcher.responseLength
+
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -439,7 +441,7 @@ object MarketInstaller {
             if (code !in 200..299) {
                 throw IllegalStateException("Ошибка загрузки HTTP $code")
             }
-            val headerLen = conn.contentLengthLong
+            val headerLen = conn.responseLength
             val total = if (headerLen > 0L) headerLen else expectedSize
             val buf = ByteArray(65_536)
             var downloaded = 0L

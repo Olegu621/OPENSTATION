@@ -81,7 +81,7 @@ class BleRemoteManager(private val context: Context) {
     @Volatile private var hidConnectedAddress: String? = null
     @Volatile private var hidProxy: BluetoothProfile? = null
     private var hidProxyRequested = false
-    private val connectedAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val connectedAddresses = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
     private val activeGatts = LinkedHashSet<BluetoothGatt>()
     private var hidReceiverRegistered = false
 

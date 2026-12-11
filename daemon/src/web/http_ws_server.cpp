@@ -127,7 +127,7 @@ HttpWsServer::~HttpWsServer() {
     stop();
 }
 
-bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb) {
+bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb, bool loopback_only) {
     if (running_.load()) stop();
     port_ = port;
     api_cb_ = std::move(api_cb);
@@ -143,7 +143,7 @@ bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb) {
 
     struct sockaddr_in addr {};
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_addr.s_addr = htonl(loopback_only ? INADDR_LOOPBACK : INADDR_ANY);
     addr.sin_port = htons(static_cast<uint16_t>(port_));
     if (bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
         LOGE("HttpServer", "bind(:%d) failed: %s", port_, strerror(errno));
@@ -160,7 +160,7 @@ bool HttpWsServer::start(int port, ApiHandler api_cb, WsCmdHandler ws_cb) {
 
     running_.store(true);
     accept_thread_ = std::thread(&HttpWsServer::accept_loop, this);
-    LOGI("HttpServer", "Listening on http://0.0.0.0:%d", port_);
+    LOGI("HttpServer", "Listening on http://%s:%d", loopback_only ? "127.0.0.1" : "0.0.0.0", port_);
     return true;
 }
 

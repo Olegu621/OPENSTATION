@@ -484,7 +484,7 @@ object YandexMusicServer {
                     if (code < 400) conn.inputStream else conn.errorStream
                 }
 
-                val declaredLen = conn.contentLengthLong
+                val declaredLen = conn.responseLength
                 // Buffer normal responses <= 8 MB so Content-Length matches decompressed bytes;
                 // stream larger media payloads directly with Connection: close.
                 if (inpStream == null) {

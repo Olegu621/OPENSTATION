@@ -1,5 +1,7 @@
 #pragma once
 
+#include "system/device_profile.hpp"
+
 #include <array>
 #include <cstdint>
 #include <mutex>
@@ -74,7 +76,7 @@ struct AudioConfig {
     int startup_volume = 2;            // 0..100% volume at daemon start, ramps to the target on first sound
     int startup_max_volume = 30;       // 1..100% loudest volume the station may come up at after power-on
     bool mic_muted = false;
-    std::string capture_mode = "aaudio"; // aaudio (stock 1ch 16k libyandexvqe hardware DSP), alsa_16ch, or alsa_pcm1 (prefer D1c)
+    std::string capture_mode = kStation1Build ? "alsa_16ch" : "aaudio";
     int primary_mic_channel = -1;      // 0..15 or -1 = 7-mic array beamform average
     int loopback_channel = 8;          // reference channel in 16ch frame (calibrated empirically)
 };
@@ -142,7 +144,7 @@ struct AssistantConfig {
 struct WyomingConfig {
     bool enabled = true;
     int port = 10700;
-    std::string device_name = "Station Max";
+    std::string device_name = kStation1Build ? "Station 1" : "Station Max";
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     int vad_threshold = 450;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
@@ -154,15 +156,15 @@ struct MqttConfig {
     int port = 1883;
     std::string username;
     std::string password;
-    std::string base_topic = "openstation/station_max";
+    std::string base_topic = kStation1Build ? "openstation/station_1" : "openstation/station_max";
     bool discovery = true;
 };
 
 struct OtaConfig {
-    bool auto_check = true;
-    bool sync_bootanimation = true;
+    bool auto_check = !kStation1Build;
+    bool sync_bootanimation = !kStation1Build;
     std::string repo = "Olegu621/OPENSTATION";
-    std::string branch = "main";
+    std::string branch = kStation1Build ? "station-1" : "main";
 };
 
 struct NetworkConfig {
@@ -186,7 +188,7 @@ struct HomeAssistantConfig {
 };
 
 struct ZigbeeConfig {
-    bool enabled = true;
+    bool enabled = !kStation1Build;
     int channel = 15;      // IEEE 802.15.4 channel 11..26
     int tx_power_dbm = 8;  // Radio TX power dBm (-20..20)
 };
@@ -194,7 +196,7 @@ struct ZigbeeConfig {
 struct DaemonConfig {
     std::string path = "/data/local/openstation/config.json";
     int web_port = 8080;
-    std::string device_hostname = "station-max";
+    std::string device_hostname = kDefaultHostname;
     bool setup_completed = false;
     LedRingConfig led_ring;
     LedScreenConfig led_screen;

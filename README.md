@@ -1,3 +1,7 @@
+# Сборка для Яндекс Станции 1
+
+Ветка `station-1` предназначена для **YNDX-0001 (`tulip-d1`)**. См. [статус поддержки, сборку и проверку](docs/STATION_1.md). Инструкция для Станции Макс ниже относится к [`main`](https://github.com/Olegu621/OPENSTATION/tree/main).
+
 <div align="center">
 
 # OpenStation Max

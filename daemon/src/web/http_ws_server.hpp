@@ -54,7 +54,7 @@ public:
     HttpWsServer() = default;
     ~HttpWsServer();
 
-    bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb);
+    bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb, bool loopback_only = false);
     void stop();
 
     void broadcast_ws_text(const std::string& text);

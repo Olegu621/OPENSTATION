@@ -2125,6 +2125,7 @@ class MainActivity : Activity() {
         btnOtaUpdate = TextView(this).apply {
             id = View.generateViewId()
             text = "OTA"
+            if (BuildConfig.STATION_1) visibility = View.GONE
             setTextColor(Color.parseColor("#E2E8F0"))
             textSize = 12f
             typeface = Typeface.DEFAULT_BOLD
@@ -4225,7 +4226,7 @@ class MainActivity : Activity() {
             return
         }
         try {
-            startForegroundService(Intent(this, StationAudioService::class.java).apply {
+            startPlaybackService(Intent(this, StationAudioService::class.java).apply {
                 action = StationAudioService.ACTION_MUSIC_CMD
                 putExtra("cmd", cmd)
                 if (extraAction.isNotEmpty()) putExtra("action", extraAction)
@@ -4551,7 +4552,7 @@ class MainActivity : Activity() {
         syncPills()
         syncHomeWidgetsUi()
         try {
-            startForegroundService(Intent(this, StationAudioService::class.java).apply {
+            startPlaybackService(Intent(this, StationAudioService::class.java).apply {
                 action = StationAudioService.ACTION_SET_EQ
                 putExtra(StationAudioService.EXTRA_PRESET, next)
             })
@@ -6720,7 +6721,7 @@ class MainActivity : Activity() {
                     val f = java.io.File(ai.sourceDir)
                     if (f.exists()) String.format(Locale.US, "%.1f МБ", f.length() / (1024f * 1024f)) else "—"
                 } catch (_: Throwable) { "—" }
-                details.add("Версия" to "${pi.versionName ?: "—"} (${pi.longVersionCode})")
+                details.add("Версия" to "${pi.versionName ?: "—"} (${pi.compatVersionCode})")
                 details.add("Тип" to if (isSys) "Системный пакет" else "Установленное APK")
                 details.add("Формат" to if (app.leanback) "Android TV (Leanback)" else "Обычное Android")
                 details.add("Target SDK" to "API ${ai.targetSdkVersion}")

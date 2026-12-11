@@ -1,6 +1,7 @@
 # Build outputs & Gradle caches
 daemon/build/
 daemon/build_tests/
+daemon/build-yst1/
 build/
 */build/
 */*/build/

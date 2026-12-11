@@ -338,6 +338,22 @@ struct LiveAsoundProbe {
     bool has_hw_card() const { return hw_card.has_value(); }
 };
 
+inline int station1_pcm_card(const LiveAsoundProbe& probe, bool capture) {
+    const char* name = capture ? "snddaudio0" : "snddaudio1";
+    for (const auto& card : probe.cards) {
+        if (contains_ci(card.id, name) || contains_ci(card.name, name)) return card.index;
+    }
+    for (const auto& pcm : probe.pcm_entries) {
+        if ((capture ? pcm.has_capture : pcm.has_playback) && contains_ci(pcm.name, name)) return pcm.card;
+    }
+    // Stock Station 1 starts the speaker clock with tinyplay on card 1, device 0.
+    if (!capture && std::any_of(probe.pcm_entries.begin(), probe.pcm_entries.end(),
+            [](const AlsaPcmEntry& pcm) { return pcm.card == 1 && pcm.device == 0 && pcm.has_playback; })) {
+        return 1;
+    }
+    return probe.hw_card_index();
+}
+
 inline LiveAsoundProbe probe_live_asound(
     const char* cards_path = "/proc/asound/cards",
     const char* pcm_path = "/proc/asound/pcm") {

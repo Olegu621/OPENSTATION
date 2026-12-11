@@ -12,6 +12,7 @@ else()
 endif()
 option(OPENSTATION_BUILD_TESTS "Build daemon unit tests and register with CTest" ${_default_build_tests})
 option(OPENSTATION_ENABLE_SANITIZERS "Enable ASan + UBSan on unit tests" OFF)
+option(OPENSTATION_STATION_1 "Build OpenStation for tulip-d1 (Android 23, arm64)" OFF)
 
 # Static MbedTLS 3.6.7 for TLS/WSS Gemini Live client & HTTP client
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -82,6 +83,13 @@ if(ANDROID)
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
+
+    if(OPENSTATION_STATION_1)
+        if(NOT ANDROID_ABI STREQUAL "arm64-v8a" OR NOT ANDROID_PLATFORM STREQUAL "android-23")
+            message(FATAL_ERROR "Station 1 requires arm64-v8a and Android API 23")
+        endif()
+        target_compile_definitions(openstationd PRIVATE OPENSTATION_STATION_1=1)
+    endif()
 
     target_compile_options(openstationd PRIVATE
         -O2
@@ -194,6 +202,7 @@ if(OPENSTATION_BUILD_TESTS)
         voice_gain_policy_test
         wake_word_policy_test
         wake_word_tokens_test
+        device_profile_test
     )
     foreach(t IN LISTS OPENSTATION_HEADER_ONLY_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)

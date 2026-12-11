@@ -386,9 +386,9 @@ bool AudioEngine::start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumC
     out16k_acc_.reserve(1024);
     out16k_head_ = 0;
 
-    bool ok = g_aa.load();
+    bool ok = !kStation1Build && g_aa.load();
     aaudio_loaded_.store(ok);
-    if (!ok) {
+    if (!ok && !kStation1Build) {
         LOGW("AudioEngine", "Failed to initialize libaaudio.so; falling back to direct ALSA I/O");
     }
 
@@ -917,7 +917,8 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                                              const std::string& capture_mode, bool* out_live_audio) {
     if (out_live_audio) *out_live_audio = false;
     const auto asound_probe = hw::probe_live_asound();
-    if (!asound_probe.has_hw_card()) {
+    const int hw_card = kStation1Build ? hw::station1_pcm_card(asound_probe, true) : asound_probe.hw_card_index();
+    if (hw_card < 0) {
         if (out_errno) *out_errno = ENOENT;
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
@@ -927,7 +928,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
             hw_card_index_ = -1;
             cards_summary_ = asound_probe.cards_summary;
             aaudio_capture_error_ = aaudio_err;
-            capture_error_detail_ = "AMLAUGESOUND card absent (cards=" + asound_probe.cards_summary + ")" +
+            capture_error_detail_ = "ALSA capture card absent (cards=" + asound_probe.cards_summary + ")" +
                                     (aaudio_err.empty() ? "" : "; aaudio: " + aaudio_err);
         }
         static auto last_missing_log = std::chrono::steady_clock::time_point::min();
@@ -941,7 +942,6 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         return false;
     }
 
-    const int hw_card = asound_probe.hw_card_index();
     const int force_dev = (capture_mode == "alsa_pcm1") ? 1 : -1;
     const auto candidates = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, hw_card, force_dev);
 
@@ -1820,7 +1820,8 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
 bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
                                      const std::string& aaudio_err) {
     const auto asound_probe = hw::probe_live_asound();
-    if (!asound_probe.has_hw_card()) {
+    const int hw_card = kStation1Build ? hw::station1_pcm_card(asound_probe, false) : asound_probe.hw_card_index();
+    if (hw_card < 0) {
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
             playback_error_ = "no_pcm_device";
@@ -1828,7 +1829,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             hw_card_index_ = -1;
             cards_summary_ = asound_probe.cards_summary;
             aaudio_playback_error_ = aaudio_err;
-            playback_error_detail_ = "AMLAUGESOUND card absent (cards=" + asound_probe.cards_summary + ")" +
+            playback_error_detail_ = "ALSA playback card absent (cards=" + asound_probe.cards_summary + ")" +
                                      (aaudio_err.empty() ? "" : "; aaudio: " + aaudio_err);
         }
         LOGW("AudioEngine", "Fallback ALSA playback skipped: no hardware card (cards=%s, aaudio=%s)",
@@ -1840,9 +1841,8 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     bool prefer_hdmi = false;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        prefer_hdmi = (cfg_.output_route == "hdmi");
+        prefer_hdmi = !kStation1Build && (cfg_.output_route == "hdmi");
     }
-    const int hw_card = asound_probe.hw_card_index();
     const auto candidates = hw::select_playback_pcm_candidates(asound_probe.pcm_entries, hw_card, prefer_hdmi);
 
     struct PlayAttempt { int fmt; unsigned int period; };
@@ -1978,7 +1978,14 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             size_t avail = total_frames - off;
             size_t to_send = std::min<size_t>(period, avail);
             const int16_t* ptr = buf.data() + off * 2;
-            if (to_send < period) {
+            if (kStation1Build) {
+                const int gain = std::clamp(playback_volume_percent_.load(), 0, 100);
+                for (size_t sample = 0; sample < to_send * 2; ++sample) {
+                    pad_buf[sample] = static_cast<int16_t>(static_cast<int>(ptr[sample]) * gain / 100);
+                }
+                std::fill(pad_buf.begin() + to_send * 2, pad_buf.end(), 0);
+                ptr = pad_buf.data();
+            } else if (to_send < period) {
                 std::fill(pad_buf.begin(), pad_buf.end(), 0);
                 std::memcpy(pad_buf.data(), ptr, to_send * 2 * sizeof(int16_t));
                 ptr = pad_buf.data();
@@ -1986,7 +1993,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             if (!write_alsa_period(ptr)) {
                 return false;
             }
-            emit_playback_metrics_and_ref(buf.data() + off * 2, to_send, need_spec,
+            emit_playback_metrics_and_ref(ptr, to_send, need_spec,
                                           reference_sum, reference_samples, mono16k, playback_reference);
             off += to_send;
             last_playback_end_ms_.store(steady_now_ms());
