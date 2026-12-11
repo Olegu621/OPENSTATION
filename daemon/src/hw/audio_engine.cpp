@@ -2370,10 +2370,8 @@ json::Value AudioEngine::get_status_json() {
 void AudioEngine::run_cli_probe() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("=== OpenStation Audio Probe ===\n");
-    if (!g_aa.load()) {
-        printf("ERROR: cannot load libaaudio.so\n");
-        return;
-    }
+    const bool probe_aaudio = !kStation1Build && g_aa.load();
+    if (!probe_aaudio) printf("AAudio unavailable; checking direct ALSA capture\n");
 
     const int cfgs[][3] = {
         {16, 48000, AAUDIO_INPUT_PRESET_UNPROCESSED},
@@ -2382,6 +2380,7 @@ void AudioEngine::run_cli_probe() {
         {1, 16000, AAUDIO_INPUT_PRESET_GENERIC},
     };
     for (const auto& c : cfgs) {
+        if (!probe_aaudio) break;
         AAudioStream* s = open_aaudio_input(c[0], c[1], c[2]);
         printf("Try AAudio ch=%d rate=%d preset=%d -> %s\n",
                c[0], c[1], c[2], s ? "OK" : "FAIL");
@@ -2421,13 +2420,14 @@ void AudioEngine::run_cli_probe() {
     }
 
     const auto asound_probe = hw::probe_live_asound();
+    const int capture_card = kStation1Build ? hw::station1_pcm_card(asound_probe, true)
+                                            : asound_probe.hw_card_index();
     const std::string i2c_codecs = hw::scan_sysfs_i2c_audio_codecs();
-    printf("ALSA cards: %s (primary hw card=%d)\n",
-           asound_probe.cards_summary.c_str(), asound_probe.hw_card_index());
+    printf("ALSA cards: %s (capture card=%d)\n", asound_probe.cards_summary.c_str(), capture_card);
     printf("I2C audio codecs: %s\n", i2c_codecs.empty() ? "none" : i2c_codecs.c_str());
 
-    if (asound_probe.has_hw_card()) {
-        const auto cands = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, asound_probe.hw_card_index());
+    if (capture_card >= 0) {
+        const auto cands = hw::select_capture_pcm_candidates(asound_probe.pcm_entries, capture_card);
         for (const auto& cand : cands) {
             errno = 0;
             unsigned int probe_per = 1024;
@@ -2464,7 +2464,7 @@ void AudioEngine::run_cli_probe() {
             }
         }
     } else {
-        printf("Raw ALSA capture skipped: AMLAUGESOUND card missing\n");
+        printf("Raw ALSA capture skipped: hardware capture card missing\n");
     }
     usleep(80000);
 }
