@@ -142,7 +142,11 @@ if(OPENSTATION_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
             "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         )
-        target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /UNDEBUG /W4)
+        else()
+            target_compile_options(${name} PRIVATE -UNDEBUG -Wall -Wextra -Wno-unused-parameter)
+        endif()
         if(OPENSTATION_ENABLE_SANITIZERS)
             target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
             target_link_options(${name} PRIVATE -fsanitize=address,undefined)
@@ -223,7 +227,11 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(zigbee_protocol_test
         tests/zigbee_protocol_test.cpp
     )
-    target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
+    if(MSVC)
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto)
+    else()
+        target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
+    endif()
 
     if(UNIX AND NOT APPLE)
         openstation_add_test(mqtt_bridge_test

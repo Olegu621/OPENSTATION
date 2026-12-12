@@ -18,6 +18,8 @@ int main() {
         } radio;
         handle_mqtt_command("zigbee/abcd/set_mode", "cool", radio);
         handle_mqtt_command("zigbee/abcd/set_mode", "off", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "OFF", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "heat", radio);
         handle_mqtt_command("zigbee/abcd/set_temp", "22.5", radio);
         handle_mqtt_command("zigbee/abcd/set", R"({"temperature":5,"hvac_mode":"auto"})", radio);
         handle_mqtt_command("zigbee/abcd/set", R"({"state":"ON","brightness":254})", radio);
@@ -26,8 +28,9 @@ int main() {
         handle_mqtt_command("zigbee/abcd/set_temp", "22C", radio);
         handle_mqtt_command("zigbee/abcd/set_mode", "unknown", radio);
         handle_mqtt_command("zigbee/abcd/other/set", "ON", radio);
-        assert((radio.events == std::vector<std::string>{"hvac_mode:3", "hvac_mode:0", "target_temp:225",
-                "target_temp:50", "hvac_mode:1", "on:-1", "brightness:100", "off:-1"}));
+        assert((radio.events == std::vector<std::string>{"hvac_mode:3", "hvac_mode:0", "hvac_mode:0",
+                "hvac_mode:4", "target_temp:225", "target_temp:50", "hvac_mode:1", "on:-1",
+                "brightness:100", "off:-1"}));
     }
 
     {

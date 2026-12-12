@@ -1234,6 +1234,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_target_temp = true;
             dev.target_temp_c = u.num_val;
         } else if (u.key == "hvac_mode") {
+            if (dev.has_hvac_mode && dev.has_cluster(0x0006)) continue;
             dev.has_hvac_mode = true;
             dev.hvac_mode = u.str_val;
             if (!dev.has_on) dev.has_on = true;
@@ -1683,6 +1684,8 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
+            d->has_target_temp = true;
+            d->target_temp_c = temp_c;
         } else if (cmd == "hvac_mode") {
             if (!zigbee::valid_hvac_mode(value)) {
                 if (error_out) *error_out = "invalid_hvac_mode";
@@ -1709,6 +1712,10 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
+            d->has_on = true;
+            d->on_state = (mode_val != 0);
+            d->has_hvac_mode = true;
+            d->hvac_mode = (mode_val == 0) ? "off" : ((mode_val == 1) ? "auto" : ((mode_val == 3) ? "cool" : "heat"));
         } else if (cmd == "refresh") {
             if (d->has_cluster(0x0006)) send_zcl_frame(*d, ep, 0x0006, 0x00, 0x00, {0x00, 0x00});
             if (d->has_cluster(0x0008)) send_zcl_frame(*d, ep, 0x0008, 0x00, 0x00, {0x00, 0x00});
