@@ -2,6 +2,12 @@
 #include <cassert>
 
 int main() {
+    using openstation::allow_remote_track_shortcut;
+    assert(allow_remote_track_shortcut("  mCurrentFocus=Window{ad6d322 u0 com.openstation.launcher/.MainActivity}"));
+    assert(allow_remote_track_shortcut("mCurrentFocus=null"));
+    assert(!allow_remote_track_shortcut("mCurrentFocus=Window{123 u0 org.browser/.Browser}"));
+    assert(!allow_remote_track_shortcut("mCurrentFocus=Window{123 u0 org.com.openstation.launcher/.Helper}"));
+    assert(!allow_remote_track_shortcut(""));
     assert(openstation::is_remote_assistant_key("Yandex Remote", KEY_SEARCH));
     assert(openstation::is_remote_assistant_key("YNDX-0006", KEY_VOICECOMMAND));
     assert(!openstation::is_remote_assistant_key("Generic Remote", KEY_SEARCH));

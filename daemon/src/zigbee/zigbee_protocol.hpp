@@ -1314,6 +1314,22 @@ inline bool is_yndx_00518_device(std::string_view model,
            ascii_icontains(name, "YNDX00518");
 }
 
+// Only supersede earlier writes for the same property. A sleeping valve
+// may still be waiting for its mode change when a new setpoint arrives.
+enum class PendingWrite : uint8_t { Other, Setpoint, Mode };
+
+template <typename Queue>
+void replace_pending_write(Queue& queue, uint64_t ieee, PendingWrite kind) {
+    if (kind == PendingWrite::Other) return;
+    queue.erase(std::remove_if(queue.begin(), queue.end(), [&](const auto& entry) {
+        return entry.dst_ieee == ieee && !entry.is_assoc_rsp && entry.kind == kind;
+    }), queue.end());
+}
+
+inline bool valid_hvac_mode(int value) {
+    return value == 0 || value == 1 || value == 3 || value == 4;
+}
+
 inline double normalize_thermostat_target_temp(int value, bool is_yndx_00518) {
     const double max_c = is_yndx_00518 ? 30.0 : 45.0;
     const double raw_c = (value >= 50 && value <= 450)

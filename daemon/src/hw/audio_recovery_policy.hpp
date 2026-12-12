@@ -86,6 +86,9 @@ struct CaptureSignalMonitor {
             if (stats.sample_count == 0 && !mic_muted) {
                 ++consecutive_zero_chunks;
                 ++consecutive_flat_chunks;
+                consecutive_live_chunks = 0;
+                consecutive_frozen_chunks = 0;
+                has_prev = false;
             } else {
                 reset();
             }
@@ -144,6 +147,26 @@ struct CaptureSignalMonitor {
     bool dead_raw_alsa(int limit = 150) const {
         return consecutive_flat_chunks >= limit || consecutive_frozen_chunks >= limit;
     }
+};
+
+// ALSA can report a failed read either through ioctl or snd_xferi.result.
+// Avoid a tight retry loop on a device which no longer delivers frames.
+struct CaptureReadGuard {
+    int empty_reads = 0;
+    int recoveries = 0;
+
+    int inspect(int64_t frames, int io_error, size_t capacity) {
+        if (io_error == EINTR) return EINTR;
+        if (io_error) return io_error;
+        if (frames < 0) return frames >= -4095 ? static_cast<int>(-frames) : EIO;
+        if (static_cast<uint64_t>(frames) > capacity) return EIO;
+        if (frames == 0) return ++empty_reads >= 50 ? EIO : 0;
+        empty_reads = 0;
+        recoveries = 0;
+        return 0;
+    }
+
+    bool can_restart() { return ++recoveries <= 3; }
 };
 
 inline const char* capture_error_code(int err) {

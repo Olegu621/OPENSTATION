@@ -470,6 +470,7 @@ bool spawn_detached_script(const std::string& script_path) {
     if (p1 < 0) return false;
     if (p1 == 0) {
         pid_t p2 = fork();
+        if (p2 < 0) _exit(1);
         if (p2 == 0) {
             setsid();
             int nfd = open("/dev/null", O_RDWR);
@@ -486,8 +487,9 @@ bool spawn_detached_script(const std::string& script_path) {
         _exit(0);
     }
     int st = 0;
-    while (waitpid(p1, &st, 0) < 0 && errno == EINTR) {}
-    return true;
+    pid_t waited;
+    do { waited = waitpid(p1, &st, 0); } while (waited < 0 && errno == EINTR);
+    return waited == p1 && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
     std::string escape_sh_single(const std::string& s) {
@@ -941,13 +943,14 @@ void OtaManager::start(const std::string& current_version,
     std::lock_guard<std::mutex> tlk(thread_mu_);
     auto_thread_ = std::thread([this]() {
         // Wait for any just-finished ota_apply.sh and Android PackageManager boot completion
-        for (int i = 0; i < 50 && !stop_req_.load(); ++i) {
+        bool boot_done = false;
+        for (int i = 0; i < 240 && !stop_req_.load(); ++i) {
             bool apply_gone = (access(kOtaApplyScriptPath, F_OK) != 0);
             int bc_rc = -1;
             std::string bc_out;
-            bool boot_done = apply_gone &&
-                             run_shell_capture("getprop sys.boot_completed", 3, bc_rc, bc_out) &&
-                             bc_out.find('1') != std::string::npos;
+            boot_done = apply_gone &&
+                        run_shell_capture("getprop sys.boot_completed", 3, bc_rc, bc_out) &&
+                        bc_rc == 0 && trim_ota_ws(bc_out) == "1";
             if (boot_done && i >= 10) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
@@ -961,13 +964,14 @@ void OtaManager::start(const std::string& current_version,
         std::string powerctl;
         run_shell_capture("getprop sys.powerctl", 3, pc_rc, powerctl);
         const bool shutting_down = powerctl.find_first_not_of(" \t\r\n") != std::string::npos;
-        if (apply_running || shutting_down) {
-            LOGI("OTA", "Skipping boot APK check (%s)", apply_running ? "OTA apply in progress" : "shutdown requested");
+        if (!boot_done || apply_running || shutting_down) {
+            LOGI("OTA", "Skipping boot APK check (%s)", apply_running ? "OTA apply in progress" :
+                 (shutting_down ? "shutdown requested" : "Android startup incomplete"));
         } else if (!op_active_.exchange(true)) {
             repair_mismatched_apks_on_boot();
             op_active_.store(false);
         }
-        if (shutting_down) return;
+        if (!boot_done || apply_running || shutting_down) return;
 
         // Wait remaining brief delay so Wi-Fi & DNS stabilize cleanly before auto-check
         for (int i = 0; i < 60 && !stop_req_.load(); ++i) {
@@ -1315,27 +1319,26 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     auto probe_live_pkg_sha = [](const char* pkg, bool& out_missing) -> std::string {
         int prc = -1;
         std::string paths;
-        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 8, prc, paths) || prc != 0) {
-            out_missing = true;
-            return "";
-        }
-        const std::string base = base_apk_path_from_pm(paths);
-        if (base.empty()) {
-            out_missing = true;
-            return "";
-        }
         out_missing = false;
+        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 8, prc, paths)) return "";
+        const std::string base = base_apk_path_from_pm(paths);
+        if (prc != 0 || base.empty()) {
+            bool installed = false;
+            std::string version;
+            out_missing = parse_dumpsys_package(pkg, installed, version) && !installed;
+            return "";
+        }
         return OtaManager::compute_file_sha256(base);
     };
     bool live_launcher_missing = false;
     const std::string live_launcher_sha = probe_live_pkg_sha("com.openstation.launcher", live_launcher_missing);
     const bool live_launcher_missing_or_mismatch =
-        !rl.sha256.empty() && (live_launcher_missing || live_launcher_sha != rl.sha256);
+        !rl.sha256.empty() && (live_launcher_missing || (!live_launcher_sha.empty() && live_launcher_sha != rl.sha256));
 
     bool live_ime_missing = false;
     const std::string live_ime_sha = probe_live_pkg_sha("com.openstation.ime", live_ime_missing);
     const bool live_ime_missing_or_mismatch =
-        !ri.sha256.empty() && (live_ime_missing || live_ime_sha != ri.sha256);
+        !ri.sha256.empty() && (live_ime_missing || (!live_ime_sha.empty() && live_ime_sha != ri.sha256));
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1541,27 +1544,20 @@ void OtaManager::repair_mismatched_apks_on_boot() {
         parse_dumpsys_package("com.openstation.launcher", launcher_ok, launcher_ver, &launcher_has_market);
     bool check_ime = has_ime_art && parse_dumpsys_package("com.openstation.ime", ime_ok, ime_ver);
 
-    auto apk_matches_expected = [&](const char* pkg, const std::string& expected_sha) -> bool {
+    auto installed_sha = [](const char* pkg) -> std::string {
         int rc = -1;
         std::string paths;
-        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 10, rc, paths) || rc != 0) {
-            return false;
-        }
+        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 10, rc, paths) || rc != 0) return "";
         const std::string base = base_apk_path_from_pm(paths);
-        return !base.empty() && compute_file_sha256(base) == expected_sha;
+        return base.empty() ? std::string() : compute_file_sha256(base);
     };
 
-    bool repair_launcher = check_launcher &&
+    const bool suspect_launcher = check_launcher &&
         (!launcher_ok || !launcher_has_market || (!launcher_ver.empty() && compare_semver(launcher_ver, manifest_ver) < 0));
-    if (repair_launcher && launcher_ok && apk_matches_expected("com.openstation.launcher", launcher_art.sha256)) {
-        LOGI("OTA", "Installed launcher matches manifest SHA-256; no repair needed");
-        repair_launcher = false;
-    }
-
-    bool repair_ime = check_ime && !apk_matches_expected("com.openstation.ime", ime_art.sha256);
-    if (check_ime && !ime_ok) {  // confirmed absent, not merely "PackageManager did not answer"
-        repair_ime = true;
-    }
+    const bool repair_launcher = needs_boot_apk_repair(suspect_launcher, launcher_ok,
+        suspect_launcher && launcher_ok ? installed_sha("com.openstation.launcher") : "", launcher_art.sha256);
+    const bool repair_ime = needs_boot_apk_repair(check_ime, ime_ok,
+        check_ime && ime_ok ? installed_sha("com.openstation.ime") : "", ime_art.sha256);
     if (!repair_launcher && !repair_ime) {
         openstation::ensure_openstation_ime_active(false, 6);
         return;
@@ -1924,7 +1920,13 @@ void OtaManager::run_install_sync(bool force) {
             }
             emit_status();
             std::this_thread::sleep_for(std::chrono::seconds(1));
-            run_shell_capture("/system/bin/reboot", 5, dummy_rc, dummy_out);
+            if (!run_shell_capture("/system/bin/reboot", 5, dummy_rc, dummy_out) || dummy_rc != 0) {
+                std::string powerctl;
+                run_shell_capture("getprop sys.powerctl", 3, dummy_rc, powerctl);
+                if (trim_ota_ws(powerctl).empty()) {
+                    fail_ota("Обновление установлено. Не удалось запустить перезагрузку станции.");
+                }
+            }
             return;
         }
 
@@ -2172,7 +2174,12 @@ void OtaManager::run_install_sync(bool force) {
     script += "  rm -rf /data/local/openstation/ota_tmp\n";
     script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/openstationd.prev /data/local/openstation/ota_last_error.txt\n";
     if (reboot_after_apply) {
-        script += "  sync && sleep 2 && /system/bin/reboot\n";
+        script += "  sync && sleep 2 && /system/bin/reboot || {\n";
+        script += "    if [ -z \"$(getprop sys.powerctl)\" ]; then\n";
+        script += "      echo 'Обновление установлено. Не удалось запустить перезагрузку станции.' | tee /data/local/openstation/ota_last_error.txt\n";
+        script += "      exit 1\n";
+        script += "    fi\n";
+        script += "  }\n";
     }
     script += "else\n";
     script += "  echo 'Update incomplete or rolled back; preserving ota_tmp and ota_last_error.txt for diagnostics'\n";

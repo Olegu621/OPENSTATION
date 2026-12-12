@@ -71,6 +71,13 @@ int main() {
         }
     }
 
+    // A slow boot or a failed pm path call must not trigger self-heal.
+    assert(!needs_boot_apk_repair(false, false, "", "aaa"));
+    assert(!needs_boot_apk_repair(true, true, "", "aaa"));
+    assert(!needs_boot_apk_repair(true, true, "aaa", "aaa"));
+    assert(needs_boot_apk_repair(true, true, "bbb", "aaa"));
+    assert(needs_boot_apk_repair(true, false, "", "aaa"));
+
     // 4. Component change detection helper
     {
         assert(!should_flag_ota_apk_component(true, "aaa", "", 1));

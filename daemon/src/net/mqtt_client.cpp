@@ -48,13 +48,14 @@ MqttClient::~MqttClient() {
     stop();
 }
 
-void MqttClient::start(const MqttConfig& cfg, CommandCallback cmd_cb) {
+void MqttClient::start(const MqttConfig& cfg, CommandCallback cmd_cb, SyncCallback sync_cb) {
     if (running_.load()) stop();
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_ = cfg;
     }
     cmd_cb_ = std::move(cmd_cb);
+    sync_cb_ = std::move(sync_cb);
     running_.store(true);
     worker_ = std::thread(&MqttClient::worker_loop, this);
 }
@@ -76,6 +77,8 @@ void MqttClient::update_config(const MqttConfig& cfg) {
                    cfg_.username != cfg.username ||
                    cfg_.password != cfg.password ||
                    cfg_.base_topic != cfg.base_topic ||
+                   cfg_.zigbee_mirror != cfg.zigbee_mirror ||
+                   cfg_.zigbee_pairing != cfg.zigbee_pairing ||
                    cfg_.discovery != cfg.discovery);
         if (changed) {
             cfg_ = cfg;
@@ -195,6 +198,13 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     LOGI("MQTT", "Connected to %s:%d", c.host.c_str(), c.port);
     subscribe_raw(c.base_topic + "/+/set");
     subscribe_raw(c.base_topic + "/zigbee/+/set");
+    subscribe_raw(c.base_topic + "/zigbee/+/set_mode");
+    subscribe_raw(c.base_topic + "/zigbee/+/set_temp");
+    if (c.zigbee_mirror) {
+        subscribe_raw("zigbee2mqtt/+/set");
+        subscribe_raw("zigbee2mqtt/+/set_temp");
+        subscribe_raw("zigbee2mqtt/+/set_mode");
+    }
     if (c.discovery) publish_discovery(c);
     publish_raw(c.base_topic + "/availability", "online", true);
     return true;
@@ -376,6 +386,7 @@ void MqttClient::worker_loop() {
     };
 
     auto last_ping = std::chrono::steady_clock::now();
+    auto next_sync = last_ping;
     uint64_t active_gen = 0;
     while (running_.load()) {
         MqttConfig c;
@@ -398,6 +409,7 @@ void MqttClient::worker_loop() {
             continue;
         }
 
+        bool reconnected = false;
         if (!connected_.load()) {
             disconnect_broker();
             active_gen = 0;
@@ -416,6 +428,13 @@ void MqttClient::worker_loop() {
             }
             active_gen = snap_gen;
             last_ping = std::chrono::steady_clock::now();
+            reconnected = true;
+        }
+
+        // Reconcile on this worker only. Radio callbacks never block on a socket.
+        if (sync_cb_ && (reconnected || std::chrono::steady_clock::now() >= next_sync)) {
+            sync_cb_(c, reconnected);
+            next_sync = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         }
 
         int fd = -1;
@@ -477,8 +496,15 @@ void MqttClient::worker_loop() {
                     std::string payload(reinterpret_cast<const char*>(body.data() + pl_off),
                                         body.size() - pl_off);
                     std::string prefix = c.base_topic + "/";
-                    if (topic.rfind(prefix, 0) == 0 && cmd_cb_) {
-                        cmd_cb_(topic.substr(prefix.size()), payload);
+                    const bool retained = (hdr_b & 1) != 0;
+                    if (cmd_cb_ && topic.rfind(prefix, 0) == 0) {
+                        const auto suffix = topic.substr(prefix.size());
+                        if (suffix == "zigbee/permit_join/set" && !c.zigbee_pairing) continue;
+                        if (retained && suffix.rfind("zigbee/", 0) == 0) continue;
+                        cmd_cb_(suffix, payload);
+                    } else if (cmd_cb_ && !retained && c.zigbee_mirror &&
+                               topic.rfind("zigbee2mqtt/", 0) == 0) {
+                        cmd_cb_(topic, payload);
                     }
                 }
             }

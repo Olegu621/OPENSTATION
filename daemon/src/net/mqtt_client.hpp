@@ -15,10 +15,12 @@ class MqttClient {
 public:
     using CommandCallback = std::function<void(const std::string& topic_suffix, const std::string& payload)>;
 
+    using SyncCallback = std::function<void(const MqttConfig& cfg, bool reconnected)>;
+
     MqttClient() = default;
     ~MqttClient();
 
-    void start(const MqttConfig& cfg, CommandCallback cmd_cb);
+    void start(const MqttConfig& cfg, CommandCallback cmd_cb, SyncCallback sync_cb = {});
     void stop();
     void update_config(const MqttConfig& cfg);
 
@@ -47,6 +49,7 @@ private:
     std::atomic<bool> cfg_dirty_{false};
 
     CommandCallback cmd_cb_;
+    SyncCallback sync_cb_;
     std::atomic<bool> running_{false};
     std::atomic<bool> connected_{false};
     int sock_fd_ = -1;

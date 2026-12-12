@@ -1292,7 +1292,8 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
                                            int delay_before_ms,
                                            bool include_src_ext,
                                            bool force_direct,
-                                           bool prioritize) {
+                                           bool prioritize,
+                                           zigbee::PendingWrite kind) {
     // Expects caller holds state_mu_
     auto it = devices_.find(ieee);
     if (it == devices_.end()) return;
@@ -1314,7 +1315,7 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
             else ++qit;
         }
         if (indirect_queue_.size() > 64) indirect_queue_.pop_front();
-        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + 600000, false, now_ms};
+        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + 600000, false, now_ms, kind};
         if (prioritize) indirect_queue_.push_front(std::move(entry));
         else indirect_queue_.push_back(std::move(entry));
         sync_src_match_locked(ieee, dst_short, prioritize);
@@ -1344,11 +1345,13 @@ void ZigbeeManager::send_zcl_frame(ZigbeeDevice& dev,
                                    uint16_t cluster_id,
                                    uint8_t fc,
                                    uint8_t cmd_id,
-                                   const std::vector<uint8_t>& cmd_payload) {
+                                   const std::vector<uint8_t>& cmd_payload,
+                                   zigbee::PendingWrite kind) {
     std::vector<uint8_t> pay{fc, zcl_tsn_++, cmd_id};
     pay.insert(pay.end(), cmd_payload.begin(), cmd_payload.end());
     auto aps = zigbee::build_aps_data(dst_ep, cluster_id, 0x0104, 1, aps_seq_++, true, pay);
-    send_nwk_aps_to_device(dev.ieee, aps, true, !dev.rx_on_when_idle, false);
+    send_nwk_aps_to_device(dev.ieee, aps, true, !dev.rx_on_when_idle, false,
+                           0, false, false, false, kind);
 }
 
 void ZigbeeManager::queue_interview_steps(uint64_t ieee) {
@@ -1655,14 +1658,15 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
         } else if (cmd == "target_temp" || cmd == "setpoint" || cmd == "temperature") {
             const bool is_yndx = zigbee::is_yndx_00518_device(d->model, d->manufacturer, d->name);
             const double temp_c = zigbee::normalize_thermostat_target_temp(value, is_yndx);
+            constexpr auto kind = zigbee::PendingWrite::Setpoint;
+            zigbee::replace_pending_write(indirect_queue_, d->ieee, kind);
             if (d->has_cluster(0x0201)) {
-                purge_indirect_for_locked(d->ieee, true, 2000);
                 // Ensure Min/MaxHeatSetpointLimit unlock full range (YNDX-00518 defaults max to 22.0C)
                 const int16_t max_lim = (is_yndx || temp_c <= 30.0) ? 3000 : 4500;
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
-                               zigbee::build_zcl_write_thermostat_limits_payload(500, max_lim));
+                               zigbee::build_zcl_write_thermostat_limits_payload(500, max_lim), kind);
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
-                               zigbee::build_zcl_write_thermostat_setpoint_payload(temp_c));
+                               zigbee::build_zcl_write_thermostat_setpoint_payload(temp_c), kind);
             } else if (d->has_cluster(0xEF00)) {
                 // Tuya DP 2 / DP 16 (32-bit BE x10 or degrees)
                 const int32_t v10 = static_cast<int32_t>(temp_c * 10.0 + 0.5);
@@ -1672,19 +1676,33 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                     static_cast<uint8_t>((v10 >> 16) & 0xFF),
                     static_cast<uint8_t>((v10 >> 8) & 0xFF),
                     static_cast<uint8_t>(v10 & 0xFF)};
-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, pl);
+                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, pl, kind);
             } else {
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
         } else if (cmd == "hvac_mode") {
-            const uint8_t mode_val = (value == 0) ? 0x00 : ((value == 1) ? 0x01 : ((value == 3) ? 0x03 : 0x04));
+            if (!zigbee::valid_hvac_mode(value)) {
+                if (error_out) *error_out = "invalid_hvac_mode";
+                return false;
+            }
+            const auto mode_val = static_cast<uint8_t>(value);
+            const bool yndx = zigbee::is_yndx_00518_device(d->model, d->manufacturer, d->name);
+            if (yndx && value == 3) {
+                if (error_out) *error_out = "unsupported_hvac_mode";
+                return false;
+            }
+            constexpr auto kind = zigbee::PendingWrite::Mode;
+            zigbee::replace_pending_write(indirect_queue_, d->ieee, kind);
             if (d->has_cluster(0x0201)) {
-                purge_indirect_for_locked(d->ieee, true, 2000);
-                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val});
+                send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02, {0x1C, 0x00, 0x30, mode_val}, kind);
+                if (yndx && d->has_cluster(0x0006) && (value == 0 || value == 4)) {
+                    const uint8_t on = value == 4 ? 1 : 0;
+                    send_zcl_frame(*d, ep, 0x0006, 0x01, on, {}, kind);
+                }
             } else if (d->has_cluster(0xEF00)) {
                 const uint8_t on_b = (mode_val != 0) ? 1 : 0;
-                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b});
+                send_zcl_frame(*d, ep, 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x01, 0x00, 0x01, on_b}, kind);
             } else {
                 if (error_out) *error_out = "unsupported_command";
                 return false;

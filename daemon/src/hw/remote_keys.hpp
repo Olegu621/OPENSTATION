@@ -12,6 +12,11 @@
 #endif
 
 namespace openstation {
+inline bool allow_remote_track_shortcut(const std::string& focus) {
+    return focus.find(" com.openstation.launcher/") != std::string::npos ||
+           focus.find("mCurrentFocus=null") != std::string::npos;
+}
+
 inline bool is_remote_assistant_key(const std::string& name, int code) {
     const bool yandex_remote = name.find("Yandex Remote") != std::string::npos ||
                                name.find("YNDX-0006") != std::string::npos;

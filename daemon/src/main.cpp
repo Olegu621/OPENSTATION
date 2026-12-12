@@ -23,6 +23,7 @@
 #include "net/local_home_assistant.hpp"
 #include "net/media_receivers.hpp"
 #include "net/mqtt_client.hpp"
+#include "net/zigbee_mqtt.hpp"
 #include "net/spotify_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
@@ -76,7 +77,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "1.6.76";
+constexpr const char* kFirmwareVersion = "1.6.77";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -1710,12 +1711,17 @@ int main(int argc, char** argv) {
                 }
                 break;
             }
-            case HwEventType::RemoteLeftLong: {
-                execute_input_action(c.input.remote_left_long, c);
-                break;
-            }
+            case HwEventType::RemoteLeftLong:
             case HwEventType::RemoteRightLong: {
-                execute_input_action(c.input.remote_right_long, c);
+                const auto& action = ev == HwEventType::RemoteLeftLong
+                    ? c.input.remote_left_long : c.input.remote_right_long;
+                if (action == "prev" || action == "next") {
+                    // Android also delivers DPAD repeats to the focused app (e.g. a browser).
+                    const auto focus = run_shell_with_timeout(
+                        "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus", 1, 512);
+                    if (!allow_remote_track_shortcut(focus.output)) break;
+                }
+                execute_input_action(action, c);
                 break;
             }
             case HwEventType::RemoteBackLong: {
@@ -4755,7 +4761,31 @@ fi
         mdns.update_adb_port(adb_port);
     });
 
+    ZigbeeCallbacks zcb;
+    zcb.broadcast_event = [&](const json::Value& evt) {
+        if (http.ws_client_count() > 0) {
+            http.broadcast_ws_text(evt.dump(-1));
+        }
+    };
+    zigbee.start(start_cfg.zigbee, zcb);
+
+    zigbee::RetainedTopics zb_topics;
     mqtt.start(start_cfg.mqtt, [&](const std::string& topic_suffix, const std::string& payload) {
+        // Keep device I/O outside the configuration lock.
+        if (topic_suffix == "zigbee/permit_join/set") {
+            const int seconds = zigbee::pairing_seconds(payload);
+            if (seconds >= 0) zigbee.set_permit_join(seconds);
+            return;
+        }
+        if (topic_suffix.rfind("zigbee2mqtt/", 0) == 0) {
+            const auto mapped = zigbee::mirror_command(topic_suffix, zigbee.list_devices());
+            if (!mapped.empty()) zigbee::handle_mqtt_command(mapped, payload, zigbee);
+            return;
+        }
+        if (topic_suffix.rfind("zigbee/", 0) == 0) {
+            zigbee::handle_mqtt_command(topic_suffix, payload, zigbee);
+            return;
+        }
         DaemonConfig next_c;
         bool dirty = false;
         {
@@ -4803,60 +4833,6 @@ fi
                     cfg.audio.output_route = payload;
                     dirty = true;
                 }
-            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 11 &&
-                       topic_suffix.rfind("/set") == topic_suffix.size() - 4) {
-                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 11);
-                json::Value v;
-                if (json::Parser::parse(payload, v) && v.is_obj()) {
-                    if (auto* st = v.get("state"); st && st->is_str()) {
-                        std::string sv = st->as_str();
-                        if (sv == "ON" || sv == "on") zigbee.control_device(ieee, "on");
-                        else if (sv == "OFF" || sv == "off") zigbee.control_device(ieee, "off");
-                        else if (sv == "TOGGLE" || sv == "toggle") zigbee.control_device(ieee, "toggle");
-                    }
-                    if (auto* br = v.get("brightness"); br && br->is_num()) {
-                        int pct = std::clamp(br->as_int(), 0, 254) * 100 / 254;  // clamp first: as_int() may be INT_MAX
-                        zigbee.control_device(ieee, "brightness", pct);
-                    }
-                    if (auto* ct = v.get("color_temp"); ct && ct->is_num()) {
-                        zigbee.control_device(ieee, "color_temp", ct->as_int());
-                    }
-                    if (auto* tt = v.get("temperature"); tt && tt->is_num()) {
-                        zigbee.control_device(ieee, "target_temp", static_cast<int>(tt->as_double() * 10.0 + 0.5));
-                    }
-                    if (auto* mode = v.get("hvac_mode"); mode && mode->is_str()) {
-                        std::string mv = mode->as_str();
-                        int mval = (mv == "off") ? 0 : (mv == "auto" ? 1 : (mv == "cool" ? 3 : 4));
-                        zigbee.control_device(ieee, "hvac_mode", mval);
-                    }
-                } else {
-                    if (payload == "ON" || payload == "on") zigbee.control_device(ieee, "on");
-                    else if (payload == "OFF" || payload == "off") zigbee.control_device(ieee, "off");
-                    else if (payload == "TOGGLE" || payload == "toggle") zigbee.control_device(ieee, "toggle");
-                    else if (payload == "heat" || payload == "auto" || payload == "cool" || payload == "off") {
-                        int mval = (payload == "off") ? 0 : (payload == "auto" ? 1 : (payload == "cool" ? 3 : 4));
-                        zigbee.control_device(ieee, "hvac_mode", mval);
-                    } else {
-                        char* ep = nullptr;
-                        double tv = std::strtod(payload.c_str(), &ep);
-                        if (ep && ep != payload.c_str() && tv >= 5.0 && tv <= 45.0) {
-                            zigbee.control_device(ieee, "target_temp", static_cast<int>(tv * 10.0 + 0.5));
-                        }
-                    }
-                }
-            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 16 &&
-                       topic_suffix.rfind("/set_temp") == topic_suffix.size() - 9) {
-                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 16);
-                char* ep = nullptr;
-                double tv = std::strtod(payload.c_str(), &ep);
-                if (ep && ep != payload.c_str() && tv >= 5.0 && tv <= 45.0) {
-                    zigbee.control_device(ieee, "target_temp", static_cast<int>(tv * 10.0 + 0.5));
-                }
-            } else if (topic_suffix.rfind("zigbee/", 0) == 0 && topic_suffix.size() > 16 &&
-                       topic_suffix.rfind("/set_mode") == topic_suffix.size() - 9) {
-                std::string ieee = topic_suffix.substr(7, topic_suffix.size() - 16);
-                int mval = (payload == "off" || payload == "OFF") ? 0 : ((payload == "auto") ? 1 : 4);
-                zigbee.control_device(ieee, "hvac_mode", mval);
             }
             if (dirty) {
                 cfg.sanitize_and_validate();
@@ -4872,104 +4848,11 @@ fi
             apply_hw_config(next_c, inputs.headphone_plugged());
             save_cfg(next_c);
         }
+    }, [&](const MqttConfig& mc, bool reconnected) {
+        const auto desired = zigbee::make_topics(mc, zigbee.list_devices(), zigbee.is_permit_join_active());
+        zb_topics.sync(mc.host, mc.port, desired, reconnected,
+                       [&](const auto& topic, const auto& data) { return mqtt.publish(topic, data, true); });
     });
-
-    auto publish_zigbee_ha = [&](const std::string& ieee_hex, const ZigbeeDevice& dev) {
-        if (!mqtt.is_connected()) return;
-        std::string base_topic;
-        bool disc = false;
-        {
-            std::lock_guard<std::mutex> lk(cfg_mu);
-            base_topic = cfg.mqtt.base_topic;
-            disc = cfg.mqtt.discovery;
-        }
-        using json::Value;
-        Value st = Value::make_obj();
-        if (dev.has_on) st["state"] = Value::make_str(dev.on_state ? "ON" : "OFF");
-        if (dev.has_brightness) st["brightness"] = Value::make_int(std::clamp(dev.brightness_pct * 254 / 100, 0, 254));
-        if (dev.has_color_temp) st["color_temp"] = Value::make_int(dev.color_temp_mireds);
-        if (dev.has_temp) st["temperature"] = Value::make_num(dev.temperature_c);
-        if (dev.has_target_temp) st["target_temperature"] = Value::make_num(dev.target_temp_c);
-        if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
-        if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
-        if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
-        if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
-        if (dev.has_occupancy) st["occupancy"] = Value::make_bool(dev.occupancy);
-        if (dev.has_power) st["power"] = Value::make_num(dev.power_w);
-        st["linkquality"] = Value::make_int(dev.lqi);
-        std::string state_topic = base_topic + "/zigbee/" + ieee_hex + "/state";
-        mqtt.publish(state_topic, st.dump(-1), true);
-
-        if (disc) {
-            std::string comp = (dev.category == "thermostat" || dev.has_target_temp) ? "climate"
-                             : (dev.category == "light") ? "light"
-                             : (dev.category == "switch" || dev.category == "plug") ? "switch"
-                             : (dev.category == "motion" || dev.category == "contact") ? "binary_sensor"
-                             : "sensor";
-            Value cfg_j = Value::make_obj();
-            cfg_j["name"] = Value::make_str(dev.name);
-            cfg_j["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex);
-            if (comp == "climate") {
-                cfg_j["mode_stat_t"] = Value::make_str(state_topic);
-                cfg_j["mode_stat_tpl"] = Value::make_str("{{ value_json.hvac_mode | default('heat') }}");
-                cfg_j["mode_cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set_mode");
-                cfg_j["temp_stat_t"] = Value::make_str(state_topic);
-                cfg_j["temp_stat_tpl"] = Value::make_str("{{ value_json.target_temperature | default(22) }}");
-                cfg_j["temp_cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set_temp");
-                cfg_j["curr_temp_t"] = Value::make_str(state_topic);
-                cfg_j["curr_temp_tpl"] = Value::make_str("{{ value_json.temperature }}");
-                cfg_j["min_temp"] = Value::make_num(5.0);
-                cfg_j["max_temp"] = Value::make_num(40.0);
-                cfg_j["temp_step"] = Value::make_num(0.5);
-                Value modes = Value::make_arr();
-                modes.push(Value::make_str("off"));
-                modes.push(Value::make_str("heat"));
-                modes.push(Value::make_str("auto"));
-                cfg_j["modes"] = std::move(modes);
-            } else {
-                cfg_j["stat_t"] = Value::make_str(state_topic);
-                if (comp == "light" || comp == "switch") {
-                    cfg_j["cmd_t"] = Value::make_str(base_topic + "/zigbee/" + ieee_hex + "/set");
-                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
-                    if (comp == "light") cfg_j["schema"] = Value::make_str("json");
-                } else if (dev.has_temp) {
-                    cfg_j["dev_cla"] = Value::make_str("temperature");
-                    cfg_j["unit_of_meas"] = Value::make_str("°C");
-                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.temperature }}");
-                } else if (dev.has_humidity) {
-                    cfg_j["dev_cla"] = Value::make_str("humidity");
-                    cfg_j["unit_of_meas"] = Value::make_str("%");
-                    cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
-                } else if (dev.has_contact) {
-                    cfg_j["dev_cla"] = Value::make_str("door");
-                    cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
-                } else if (dev.has_occupancy) {
-                    cfg_j["dev_cla"] = Value::make_str("motion");
-                    cfg_j["val_tpl"] = Value::make_str("{{ 'ON' if value_json.occupancy else 'OFF' }}");
-                }
-            }
-            mqtt.publish("homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config", cfg_j.dump(-1), true);
-            if (dev.has_battery) {
-                Value bj = Value::make_obj();
-                bj["name"] = Value::make_str(dev.name + " Battery");
-                bj["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex + "_bat");
-                bj["stat_t"] = Value::make_str(state_topic);
-                bj["dev_cla"] = Value::make_str("battery");
-                bj["unit_of_meas"] = Value::make_str("%");
-                bj["val_tpl"] = Value::make_str("{{ value_json.battery }}");
-                mqtt.publish("homeassistant/sensor/openstation_zb_" + ieee_hex + "_bat/config", bj.dump(-1), true);
-            }
-        }
-    };
-
-    ZigbeeCallbacks zcb;
-    zcb.broadcast_event = [&](const json::Value& evt) {
-        if (http.ws_client_count() > 0) {
-            http.broadcast_ws_text(evt.dump(-1));
-        }
-    };
-    zcb.on_device_updated = publish_zigbee_ha;
-    zigbee.start(start_cfg.zigbee, zcb);
 
     auto build_status_json = [&]() -> json::Value {
         using json::Value;
@@ -6322,10 +6205,12 @@ fi
                 return HttpResponse::json(spawned ? "{\"ok\":true}" : "{\"ok\":false}", spawned ? 200 : 500);
             }
             if (req.method == "POST" && req.path == "/api/system/reboot") {
-                spawn_detached({
+                const bool spawned = spawn_detached({
                     "/system/bin/sh", "-c",
-                    "sleep 0.6; /system/bin/svc power reboot || /system/bin/reboot"
+                    "sleep 0.6; /system/bin/timeout 12 /system/bin/svc power reboot || "
+                    "[ -n \"$(getprop sys.powerctl)\" ] || /system/bin/reboot"
                 });
+                if (!spawned) return HttpResponse::json("{\"ok\":false,\"error\":\"reboot_launch_failed\"}", 500);
                 return HttpResponse::json("{\"ok\":true}");
             }
             if (req.method == "POST" && req.path == "/api/system/screen_state") {
@@ -7425,16 +7310,7 @@ fi
                 if (misc_late_thread.joinable()) misc_late_thread.join();
                 misc_late_thread = std::thread([]() { refresh_misc_repair_status(/*allow_power_up=*/true); });
             }
-            static bool zb_ha_synced = false;
             if (mqtt.is_connected()) {
-                if (!zb_ha_synced) {
-                    zb_ha_synced = true;
-                    for (const auto& zd : zigbee.list_devices()) {
-                        if (zd.interviewed || zd.has_temp || zd.has_target_temp || zd.has_on) {
-                            publish_zigbee_ha(openstation::zigbee::ieee_to_hex(zd.ieee), zd);
-                        }
-                    }
-                }
                 DaemonConfig c;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);
@@ -7514,8 +7390,8 @@ fi
     media_receivers.join();
     if (remove_test_tts.joinable()) remove_test_tts.join();
     if (remote_voice_thread.joinable()) remote_voice_thread.join();
-    zigbee.stop();
     mqtt.stop();
+    zigbee.stop();
     adb_mgr.stop();
     mdns.stop();
     leds.stop();

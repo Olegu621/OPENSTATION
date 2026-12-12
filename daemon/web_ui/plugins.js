@@ -8,6 +8,43 @@
   let currentModalPluginId = "";
   let dspPushTimer = null;
   let dspBusy = false;
+  let dspRevision = 0;
+  let refreshRevision = 0;
+  const dspQueue = [];
+
+  // Coalesce adjacent slider snapshots, but keep toggle/reset actions in order.
+  function scheduleDspWrite(send, delay = 0, snapshot = false) {
+    const revision = ++dspRevision;
+    clearTimeout(dspPushTimer);
+    dspPushTimer = null;
+    if (snapshot && dspQueue[dspQueue.length - 1]?.snapshot) dspQueue.pop();
+    dspQueue.push({ revision, send, snapshot });
+    if (delay) {
+      dspPushTimer = setTimeout(() => {
+        dspPushTimer = null;
+        drainDspWrites();
+      }, delay);
+    }
+    drainDspWrites();
+  }
+
+  async function drainDspWrites() {
+    if (dspBusy) return;
+    dspBusy = true;
+    try {
+      while (dspQueue.length) {
+        if (dspQueue.length === 1 && dspPushTimer) break;
+        const { revision, send } = dspQueue.shift();
+        try {
+          await send(() => revision === dspRevision);
+        } catch (err) {
+          toast("Ошибка DSP: " + err.message, true);
+        }
+      }
+    } finally {
+      dspBusy = false;
+    }
+  }
 
   const DSP_PRESETS = [
     { id: "studio", label: "Studio Hi-Fi" },
@@ -362,84 +399,79 @@
 
     syncDspDomValues(card, pl);
 
-    const pushDspSettings = async (overrideSettings = null, quiet = false) => {
-      if (dspBusy) return;
-      dspBusy = true;
-      try {
-        const payload = overrideSettings || collectDspSettingsFromDom(card);
-        const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings: payload });
+    const pushDspSettings = (delay = 0) => {
+      // Snapshot before another touch can temporarily move a different slider.
+      const settings = collectDspSettingsFromDom(card);
+      settings.preset = "custom";
+      scheduleDspWrite(async (isLatest) => {
+        const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings });
+        if (!isLatest()) return;
         if (res.plugin) {
           updateDspPluginInPlace(res.plugin);
           syncDspDomValues(card, res.plugin);
         }
-        if (!quiet) toast("Параметры DSP применены");
-      } catch (err) {
-        toast("Ошибка DSP: " + err.message, true);
-      } finally {
-        dspBusy = false;
-      }
+        if (!delay) toast("Параметры DSP применены");
+      }, delay, true);
     };
 
-    card.querySelector(".js-dsp-enable")?.addEventListener("change", async (e) => {
+    card.querySelector(".js-dsp-enable")?.addEventListener("change", (e) => {
       const next = Boolean(e.target.checked);
       e.target.disabled = true;
-      try {
-        const res = await reqJson("/api/plugins/toggle", "POST", { id: "dsp", enabled: next });
-        if (res.plugin) {
-          updateDspPluginInPlace(res.plugin);
-          syncDspDomValues(card, res.plugin);
+      scheduleDspWrite(async (isLatest) => {
+        try {
+          const res = await reqJson("/api/plugins/toggle", "POST", { id: "dsp", enabled: next });
+          if (isLatest() && res.plugin) {
+            updateDspPluginInPlace(res.plugin);
+            syncDspDomValues(card, res.plugin);
+          }
+          toast(next ? "DSP процессор включён" : "DSP в режиме байпаса (чистый тракт)");
+        } catch (err) {
+          e.target.checked = !next;
+          toast(err.message, true);
+        } finally {
+          e.target.disabled = false;
         }
-        toast(next ? "DSP процессор включён" : "DSP в режиме байпаса (чистый тракт)");
-      } catch (err) {
-        e.target.checked = !next;
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
+      });
     });
 
     card.querySelectorAll(".dsp-presets-bar .seg").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const preset = btn.dataset.dspPreset;
         if (!preset) return;
-        if (!card.querySelector(".js-dsp-enable")?.checked) {
-          await reqJson("/api/plugins/toggle", "POST", { id: "dsp", enabled: true });
-        }
-        try {
+        scheduleDspWrite(async (isLatest) => {
+          if (!card.querySelector(".js-dsp-enable")?.checked) {
+            await reqJson("/api/plugins/toggle", "POST", { id: "dsp", enabled: true });
+          }
           const res = await reqJson("/api/plugins/action", "POST", {
             id: "dsp",
             actionId: "set_preset",
             args: { preset }
           });
+          if (!isLatest()) return;
           if (res.plugin) {
             updateDspPluginInPlace(res.plugin);
             syncDspDomValues(card, res.plugin);
           }
           toast("Профиль DSP: " + btn.textContent);
-        } catch (err) {
-          toast("Ошибка профиля DSP: " + err.message, true);
-        }
+        }, 0);
       });
     });
 
     card.querySelectorAll('input[type="range"][data-dsp-key]').forEach((el) => {
-      const applyRange = (debounceMs) => {
-        clearTimeout(dspPushTimer);
-        dspPushTimer = setTimeout(() => {
-          const sNow = collectDspSettingsFromDom(card);
-          sNow.preset = "custom";
-          pushDspSettings(sNow, debounceMs > 0);
-        }, debounceMs);
-      };
       el.addEventListener("input", () => {
+        if (Number(el.dataset.touchScrollUntil || 0) > Date.now()) return;
         const out = card.querySelector(`[data-dsp-out="${el.dataset.dspKey}"]`);
         if (out) out.textContent = fmtVal(el.value, el.dataset.dspUnit || "");
         card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
           b.classList.toggle("active", b.dataset.dspPreset === "custom");
         });
-        applyRange(320);
+        if (el.dataset.touchPending === "1") return;
+        pushDspSettings(320);
       });
-      el.addEventListener("change", () => applyRange(0));
+      el.addEventListener("change", () => {
+        if (Number(el.dataset.touchScrollUntil || 0) > Date.now() || el.dataset.touchPending === "1") return;
+        pushDspSettings();
+      });
     });
 
     card.querySelectorAll('input[type="checkbox"][data-dsp-key]').forEach((el) => {
@@ -450,30 +482,32 @@
             return;
           }
         }
-        pushDspSettings(null, false);
+        pushDspSettings();
       });
     });
 
     card.querySelectorAll(".js-dsp-act").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
         const actionId = btn.dataset.dspAct;
         btn.disabled = true;
-        try {
-          const res = await reqJson("/api/plugins/action", "POST", { id: "dsp", actionId, args: {} });
-          if (res.plugin) {
-            updateDspPluginInPlace(res.plugin);
-            syncDspDomValues(card, res.plugin);
+        scheduleDspWrite(async (isLatest) => {
+          try {
+            const res = await reqJson("/api/plugins/action", "POST", { id: "dsp", actionId, args: {} });
+            if (isLatest() && res.plugin) {
+              updateDspPluginInPlace(res.plugin);
+              syncDspDomValues(card, res.plugin);
+            }
+            if (actionId === "verify_hw") {
+              toast(res.hwVerified ? "SY6045S регистры проверены и совпадают" : (res.hwSupported ? "Обнаружено расхождение регистров" : "I2C усилитель не найден"));
+            } else {
+              toast("DSP сброшен в профиль Studio Hi-Fi");
+            }
+          } catch (err) {
+            toast(err.message, true);
+          } finally {
+            btn.disabled = false;
           }
-          if (actionId === "verify_hw") {
-            toast(res.hwVerified ? "SY6045S регистры проверены и совпадают" : (res.hwSupported ? "Обнаружено расхождение регистров" : "I2C усилитель не найден"));
-          } else {
-            toast("DSP сброшен в профиль Studio Hi-Fi");
-          }
-        } catch (err) {
-          toast(err.message, true);
-        } finally {
-          btn.disabled = false;
-        }
+        });
       });
     });
 
@@ -595,6 +629,7 @@
         <div class="hint js-pb-status"></div>
       </div>`;
     document.body.appendChild(modal);
+    guardTouchScrollControls(modal);
     const q = (cls) => modal.querySelector(cls);
     const status = q(".js-pb-status");
     q(".js-pb-temp").addEventListener("input", (e) => {
@@ -1096,9 +1131,14 @@
     $("pluginDetailModal").style.display = "flex";
   }
 
-  async function refresh() {
+  async function refresh(background = false) {
+    const request = ++refreshRevision;
+    const revision = dspRevision;
     try {
-      dataState = await reqJson("/api/plugins");
+      const data = await reqJson("/api/plugins");
+      if (request !== refreshRevision || revision !== dspRevision || dspBusy || dspPushTimer ||
+          (background === true && userIsEditing())) return;
+      dataState = data;
       render();
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
@@ -1183,6 +1223,204 @@
     }
   });
 
+  let activeTouchRollback = null;
+  document.addEventListener("scroll", () => {
+    if (activeTouchRollback) activeTouchRollback();
+  }, { capture: true, passive: true });
+
+  // Cancel accidental slider drags and checkbox clicks triggered while scrolling vertically by finger.
+  function guardTouchScrollControls(root) {
+    if (!root || root.dataset.touchScrollGuarded === "1") return;
+    root.dataset.touchScrollGuarded = "1";
+
+    let active = null;
+    const blocked = new WeakMap();
+
+    const getBlockedState = (el) => {
+      if (!el) return null;
+      const st = blocked.get(el);
+      if (!st || Date.now() >= st.until) return null;
+      return st;
+    };
+
+    const resolveControl = (target) => {
+      if (!(target instanceof Element)) return null;
+      if (target.matches('input[type="range"]')) return { el: target, kind: "range" };
+      if (target.matches('input[type="checkbox"]')) return { el: target, kind: "checkbox" };
+      const lbl = target.closest("label, .pl-switch");
+      if (lbl) {
+        let cb = lbl.querySelector('input[type="checkbox"]');
+        if (!cb && lbl.htmlFor) cb = document.getElementById(lbl.htmlFor);
+        if (cb && cb.type === "checkbox") return { el: cb, label: lbl, kind: "checkbox" };
+      }
+      return null;
+    };
+
+    const restoreSavedState = (st) => {
+      if (!st) return;
+      const { el, kind, startVal, startChecked, origOutText, outEl, dspCard, origPreset } = st;
+      if (kind === "range") {
+        if (startVal !== null && el.value !== startVal) el.value = startVal;
+        if (outEl && origOutText !== null) outEl.textContent = origOutText;
+        if (dspCard && origPreset) {
+          dspCard.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
+            b.classList.toggle("active", b.dataset.dspPreset === origPreset);
+          });
+        }
+      } else if (kind === "checkbox" && startChecked !== null && el.checked !== startChecked) {
+        el.checked = startChecked;
+      }
+    };
+
+    const rollbackActive = () => {
+      if (!active || active.gesture === "scroll") return;
+      active.gesture = "scroll";
+      if (activeTouchRollback === rollbackActive) activeTouchRollback = null;
+      const { el, label, kind } = active;
+      delete el.dataset.touchPending;
+      const until = Date.now() + 450;
+      const snapshot = { ...active, until };
+      blocked.set(el, snapshot);
+      if (label) blocked.set(label, snapshot);
+      if (kind === "range") {
+        el.dataset.touchScrollUntil = String(until);
+      }
+      restoreSavedState(snapshot);
+    };
+
+    root.addEventListener("touchstart", (e) => {
+      if (e.touches.length !== 1) {
+        rollbackActive();
+        active = null;
+        return;
+      }
+      const ctrl = resolveControl(e.target);
+      if (!ctrl || ctrl.el.disabled) {
+        active = null;
+        if (activeTouchRollback === rollbackActive) activeTouchRollback = null;
+        return;
+      }
+      const t = e.touches[0];
+      const el = ctrl.el;
+      // Suppress a delayed synthetic click, never the next intentional gesture.
+      blocked.delete(el);
+      const label = ctrl.label || el.closest("label, .pl-switch");
+      if (label) blocked.delete(label);
+      const dspCard = el.closest(".dsp-studio-card");
+      const outEl = ctrl.kind === "range"
+        ? (el.closest(".dsp-row, .form-row")?.querySelector("output")
+           || (el.dataset.dspKey ? root.querySelector(`[data-dsp-out="${el.dataset.dspKey}"]`) : null))
+        : null;
+      active = {
+        el,
+        label,
+        kind: ctrl.kind,
+        gesture: "pending",
+        startX: t.clientX,
+        startY: t.clientY,
+        startVal: ctrl.kind === "range" ? el.value : null,
+        startChecked: ctrl.kind === "checkbox" ? el.checked : null,
+        origOutText: outEl ? outEl.textContent : null,
+        outEl,
+        dspCard,
+        origPreset: dspCard?.querySelector(".dsp-presets-bar .seg.active")?.dataset.dspPreset || null,
+      };
+      if (ctrl.kind === "range") {
+        el.dataset.touchPending = "1";
+        delete el.dataset.touchScrollUntil;
+      }
+      activeTouchRollback = rollbackActive;
+    }, { capture: true, passive: true });
+
+    root.addEventListener("touchmove", (e) => {
+      if (!active || active.gesture !== "pending" || !e.touches.length) return;
+      const t = e.touches[0];
+      const dx = Math.abs(t.clientX - active.startX);
+      const dy = Math.abs(t.clientY - active.startY);
+      if (active.kind === "range") {
+        if (dy > 6 && dy > dx * 1.15) {
+          rollbackActive();
+        } else if (dx >= 7 && dx > dy * 1.15) {
+          active.gesture = "slide";
+          if (activeTouchRollback === rollbackActive) activeTouchRollback = null;
+          delete active.el.dataset.touchPending;
+          active.el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      } else if (dy > 7 || Math.hypot(dx, dy) > 10) {
+        rollbackActive();
+      }
+    }, { capture: true, passive: true });
+
+    const finishTouch = (cancelled) => {
+      if (!active) return;
+      const prev = active;
+      active = null;
+      if (activeTouchRollback === rollbackActive) activeTouchRollback = null;
+      if (cancelled && prev.gesture !== "slide") {
+        active = prev;
+        rollbackActive();
+        active = null;
+        return;
+      }
+      if (prev.kind === "range") {
+        delete prev.el.dataset.touchPending;
+        if (prev.gesture === "pending" && prev.el.value !== prev.startVal) {
+          prev.el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+    };
+
+    root.addEventListener("touchend", () => finishTouch(false), { capture: true, passive: true });
+    root.addEventListener("touchcancel", () => finishTouch(true), { capture: true, passive: true });
+
+    root.addEventListener("input", (e) => {
+      const t = e.target;
+      if (active && active.el === t) {
+        if (active.gesture === "pending") {
+          e.stopImmediatePropagation();
+          return;
+        }
+        if (active.gesture === "scroll") {
+          e.stopImmediatePropagation();
+          restoreSavedState(active);
+          return;
+        }
+      }
+      const st = getBlockedState(t);
+      if (st) {
+        e.stopImmediatePropagation();
+        restoreSavedState(st);
+      }
+    }, { capture: true });
+
+    root.addEventListener("change", (e) => {
+      const t = e.target;
+      if (active && active.el === t && active.gesture === "scroll") {
+        e.stopImmediatePropagation();
+        restoreSavedState(active);
+        return;
+      }
+      const st = getBlockedState(t);
+      if (st) {
+        e.stopImmediatePropagation();
+        restoreSavedState(st);
+      }
+    }, { capture: true });
+
+    root.addEventListener("click", (e) => {
+      const lbl = e.target instanceof Element ? e.target.closest("label, .pl-switch") : null;
+      const st = getBlockedState(e.target) || getBlockedState(lbl);
+      if (st) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        restoreSavedState(st);
+      }
+    }, { capture: true });
+  }
+
+  guardTouchScrollControls(tabEl);
+  guardTouchScrollControls($("pluginDetailModal"));
+
   window.osPlugins = { refresh };
   if (tabEl.classList.contains("active")) refresh();
   else refreshAlertBannerOnly();
@@ -1190,12 +1428,12 @@
   // Re-rendering the cards wipes whatever is being typed, so a live refresh is skipped
   // while the user edits a field on this tab or has the persona editor open.
   function userIsEditing() {
-    if (document.querySelector(".pl-persona-modal")) return true;
+    if (dspBusy || dspPushTimer || activeTouchRollback || document.querySelector(".pl-persona-modal")) return true;
     const a = document.activeElement;
     return Boolean(a && tabEl.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
   }
   setInterval(() => {
-    if (tabEl.classList.contains("active") && !userIsEditing()) refresh();
+    if (tabEl.classList.contains("active") && !userIsEditing()) refresh(true);
     else refreshAlertBannerOnly();
   }, 15000);
 })();

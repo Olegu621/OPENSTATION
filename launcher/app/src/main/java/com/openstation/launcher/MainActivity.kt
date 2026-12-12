@@ -1,6 +1,7 @@
 package com.openstation.launcher
 
 import android.Manifest
+import android.os.Build
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
@@ -323,6 +324,7 @@ class MainActivity : Activity() {
     private lateinit var btnHomePlayPause: IconBtnViews
     private lateinit var btnHomeNext: IconBtnViews
     private lateinit var btnHomeLike: IconBtnViews
+    private lateinit var btnHomeShuffle: IconBtnViews
     private lateinit var btnHomeOpen: LinearLayout
     private var lastHomeCoverUrl = ""
     private var homeCoverBitmap: Bitmap? = null
@@ -374,6 +376,7 @@ class MainActivity : Activity() {
     private var lastMusicChipStr = ""
     private var lastDockMusicStr = ""
     private var lastTrackLiked: Boolean? = null
+    private var lastTrackShuffle: Boolean? = null
     private var lastPlayPauseIconKey = ""
 
     private val orbStateListener = LiveOrbState.StateListener {
@@ -435,9 +438,13 @@ class MainActivity : Activity() {
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)
 
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 101)
+        val requiredPermissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            requiredPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+            requiredPermissions.add(Manifest.permission.BLUETOOTH_SCAN)
         }
+        val missing = requiredPermissions.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), 101)
         StationAudioService.ensureStarted(this)
         AliceOrbFrames.preloadAsync(this)
 
@@ -776,7 +783,8 @@ class MainActivity : Activity() {
                                     (::btnHomePrev.isInitialized && cur === btnHomePrev.root) ||
                                     (::btnHomePlayPause.isInitialized && cur === btnHomePlayPause.root) ||
                                     (::btnHomeNext.isInitialized && cur === btnHomeNext.root) ||
-                                    (::btnHomeLike.isInitialized && cur === btnHomeLike.root)
+                                    (::btnHomeLike.isInitialized && cur === btnHomeLike.root) ||
+                                    (::btnHomeShuffle.isInitialized && cur === btnHomeShuffle.root)
                                 ))
                                 val upNext = if (cur == null || atTopHero || cur === tvStatusLine || cur === tvTopWeather) {
                                     null
@@ -1782,7 +1790,8 @@ class MainActivity : Activity() {
         btnHomePlayPause = makeIconBtn(R.drawable.ic_play, Color.WHITE) { sendMusicAction("PLAY_PAUSE") }
         btnHomeNext = makeIconBtn(R.drawable.ic_next, Color.WHITE) { sendMusicAction("NEXT") }
         btnHomeLike = makeIconBtn(R.drawable.ic_heart_outline, null) { sendMusicAction("LIKE") }
-        val transport = listOf(btnHomePrev to 52, btnHomePlayPause to 64, btnHomeNext to 52, btnHomeLike to 52)
+        btnHomeShuffle = makeIconBtn(R.drawable.ic_shuffle, Color.parseColor("#CBD5E1")) { sendMusicAction("SHUFFLE") }
+        val transport = listOf(btnHomePrev to 52, btnHomePlayPause to 64, btnHomeNext to 52, btnHomeLike to 52, btnHomeShuffle to 52)
         for ((b, size) in transport) {
             b.root.layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginEnd = dp(12) }
             (b.icon.layoutParams as? FrameLayout.LayoutParams)?.let {
@@ -4204,6 +4213,15 @@ class MainActivity : Activity() {
                     setTint(Color.WHITE)
                 }
                 btnHomePlayPause.icon.setImageDrawable(ppIcon)
+            }
+            btnHomeShuffle.root.visibility = if (snap.sourceType == "radio") View.GONE else View.VISIBLE
+            if (forceViews || lastTrackShuffle != snap.shuffle) {
+                lastTrackShuffle = snap.shuffle
+                btnHomeShuffle.root.isSelected = snap.shuffle
+                val shIcon = getDrawable(R.drawable.ic_shuffle)?.mutate()?.apply {
+                    setTint(Color.parseColor(if (snap.shuffle) "#38BDF8" else "#CBD5E1"))
+                }
+                btnHomeShuffle.icon.setImageDrawable(shIcon)
             }
         }
     }
@@ -6720,7 +6738,9 @@ class MainActivity : Activity() {
                     val f = java.io.File(ai.sourceDir)
                     if (f.exists()) String.format(Locale.US, "%.1f МБ", f.length() / (1024f * 1024f)) else "—"
                 } catch (_: Throwable) { "—" }
-                details.add("Версия" to "${pi.versionName ?: "—"} (${pi.longVersionCode})")
+                @Suppress("DEPRECATION")
+                val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+                details.add("Версия" to "${pi.versionName ?: "—"} ($versionCode)")
                 details.add("Тип" to if (isSys) "Системный пакет" else "Установленное APK")
                 details.add("Формат" to if (app.leanback) "Android TV (Leanback)" else "Обычное Android")
                 details.add("Target SDK" to "API ${ai.targetSdkVersion}")

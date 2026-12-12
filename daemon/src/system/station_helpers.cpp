@@ -203,6 +203,7 @@ bool spawn_detached(const std::vector<std::string>& args) {
     if (pid < 0) return false;
     if (pid == 0) {
         pid_t pid2 = fork();
+        if (pid2 < 0) _exit(1);
         if (pid2 == 0) {
             setsid();
             int nullfd = open("/dev/null", O_RDWR);
@@ -223,8 +224,9 @@ bool spawn_detached(const std::vector<std::string>& args) {
         _exit(0);
     }
     int st = 0;
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-    return true;
+    pid_t waited;
+    do { waited = waitpid(pid, &st, 0); } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0;
 }
 
 bool file_exists_plain(const char* path) {

@@ -1158,6 +1158,8 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     std::vector<int16_t> buf(static_cast<size_t>(period) * ch);
     std::vector<int32_t> raw32(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * ch) : 0);
     CaptureSignalMonitor alsa_mon;
+    CaptureReadGuard reads;
+    int read_error = 0;
     bool alsa_dead_abort = false;
     while (running_.load() && capture_enabled_.load() && !mic_muted_.load() && !reopen_capture_.load()) {
         if (std::chrono::steady_clock::now() >= retry_at && input_retry_allowed()) {
@@ -1167,16 +1169,23 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         struct snd_xferi xfer {};
         xfer.buf = (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE) ? static_cast<void*>(raw32.data()) : static_cast<void*>(buf.data());
         xfer.frames = period;
-        if (ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer) < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EPIPE || errno == ESTRPIPE) {
-                if (errno == ESTRPIPE) ioctl(fd, SNDRV_PCM_IOCTL_RESUME);
-                ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
-                ioctl(fd, SNDRV_PCM_IOCTL_START);
-                continue;
+        const int rc = ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &xfer);
+        const int err = reads.inspect(xfer.result, rc < 0 ? errno : 0, period);
+        if (err == EINTR) continue;
+        if (err != 0) {
+            if ((err == EPIPE || err == ESTRPIPE) && reads.can_restart()) {
+                if (err == ESTRPIPE && ioctl(fd, SNDRV_PCM_IOCTL_RESUME) == 0) continue;
+                if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0 && ioctl(fd, SNDRV_PCM_IOCTL_START) == 0) continue;
+                read_error = errno;
+            } else {
+                read_error = err;
             }
-            LOGW("AudioEngine", "ALSA read error: %s", strerror(errno));
+            LOGW("AudioEngine", "ALSA read error: %s", strerror(read_error));
             break;
+        }
+        if (xfer.result == 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            continue;
         }
         if (xfer.result > 0) {
             const size_t got_frames = static_cast<size_t>(xfer.result);
@@ -1207,8 +1216,13 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     ::close(fd);
     active_channels_.store(0);
-    if (alsa_dead_abort) {
-        if (out_errno) *out_errno = EIO;
+    if (alsa_dead_abort || read_error) {
+        const int err = alsa_dead_abort ? EIO : read_error;
+        if (out_errno) *out_errno = err;
+        if (out_live_audio) *out_live_audio = false;
+        std::lock_guard<std::mutex> lk(stat_mu_);
+        capture_error_ = capture_error_code(err);
+        capture_error_detail_ = alsa_dead_abort ? "ALSA: flat/frozen PCM" : std::string("ALSA read: ") + strerror(err);
         return false;
     }
     return true;
@@ -1279,6 +1293,9 @@ void AudioEngine::capture_loop() {
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);
             } else if (!alsa_ok && alsa_err != 0) {
+                // A failed automatic fallback must not pin us to a dead PCM device.
+                alsa_pinned_after_vqe_failure = false;
+                prev_alsa_was_live = false;
                 trigger_hal_recovery_if_needed(classify_capture_errno(alsa_err));
             }
             if (running_.load() && capture_enabled_.load() && !reopen_capture_.load() && !alsa_ok) {
@@ -1292,8 +1309,8 @@ void AudioEngine::capture_loop() {
             int alsa_err = 0;
             bool alsa_live = false;
             const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_vqe_silence_err, mode, &alsa_live);
-            if (alsa_ok && alsa_live) {
-                prev_alsa_was_live = true;
+            prev_alsa_was_live = alsa_ok && alsa_live;
+            if (prev_alsa_was_live) {
                 recovery_tracker.on_healthy_audio();
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);
@@ -1386,8 +1403,8 @@ void AudioEngine::capture_loop() {
             int alsa_err = 0;
             bool alsa_live = false;
             const bool alsa_ok = run_alsa_capture_session(kVqeRetrySeconds, &alsa_err, last_aaudio_err, mode, &alsa_live);
-            if (alsa_ok && alsa_live) {
-                prev_alsa_was_live = true;
+            prev_alsa_was_live = alsa_ok && alsa_live;
+            if (prev_alsa_was_live) {
                 recovery_tracker.on_healthy_audio();
                 hal_recovery_exhausted_.store(false);
                 hal_recovery_gave_up_.store(false);

@@ -43,6 +43,7 @@ jobs:
           for f in daemon/web_ui/*.js; do
             node --check "$f"
           done
+          node --test daemon/tests/web_controls_test.js
 
   daemon-ndk-build:
     name: Android arm64 NDK daemon build

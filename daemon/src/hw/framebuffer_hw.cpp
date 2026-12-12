@@ -803,23 +803,37 @@ void FramebufferHw::flush_fb(FbDevice& dev) {
     }
 }
 
-void FramebufferHw::write_backlight(const std::string& bl_path, int value, int max_val) {
+bool FramebufferHw::write_backlight(const std::string& bl_path, int value, int max_val) {
     std::string p = bl_path + "/brightness";
     int fd = open(p.c_str(), O_WRONLY | O_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return false;
     max_val = std::max(1, max_val);
     int clamped = std::clamp(value, 0, max_val);
     char tmp[16];
     int len = snprintf(tmp, sizeof(tmp), "%d\n", clamped);
-    write(fd, tmp, len);
+    const auto written = write(fd, tmp, len);
     ::close(fd);
+    return written == len;
 }
 
 void FramebufferHw::poll_sensors() {
-    std::string lux_s;
-    if (read_trimmed_file("/sys/bus/iio/devices/iio:device0/in_intensity_input", lux_s)) {
-        double lux = strtod(lux_s.c_str(), nullptr);
+    // IIO indices depend on probe order. Prefer the usual path, then look
+    // for the Max ambient light sensor if another device was registered first.
+    auto read_lux = [&](const std::string& dir) {
+        std::string raw;
+        double lux;
+        if (!read_trimmed_file(dir + "/in_intensity_input", raw) || !parse_ambient_lux(raw, lux))
+            return false;
         last_lux_.store(lux);
+        return true;
+    };
+    const std::string base = "/sys/bus/iio/devices/iio:device";
+    if (!read_lux(base + "0")) {
+        for (int i = 1; i < 8; ++i) {
+            const auto dir = base + std::to_string(i);
+            std::string name;
+            if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) break;
+        }
     }
     std::string temp_s;
     if (read_trimmed_file("/sys/class/thermal/thermal_zone0/temp", temp_s)) {
@@ -900,8 +914,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
     const std::string eff_ring_mode = asleep ? std::string("off") : cfg.mode;
     const int hw_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
     eff_brightness_.store(hw_bl);
-    if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0) {
-        write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_);
+    if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0 &&
+        write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_)) {
         last_fb4_bl_ = hw_bl;
     }
 
@@ -1315,8 +1329,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     scr_bl_smooth_ = smooth_backlight_step(scr_bl_smooth_, static_cast<float>(bl), static_cast<float>(dt_sec));
     int bl_out = std::clamp(static_cast<int>(std::lround(scr_bl_smooth_)), 0, max_bl);
     if (bl > 0 && bl_out < 1) bl_out = 1;
-    if (last_fb5_bl_ < 0 || bl_out != last_fb5_bl_) {
-        write_backlight(fb5_.bl_path, bl_out, max_bl);
+    if ((last_fb5_bl_ < 0 || bl_out != last_fb5_bl_) &&
+        write_backlight(fb5_.bl_path, bl_out, max_bl)) {
         last_fb5_bl_ = bl_out;
     }
 

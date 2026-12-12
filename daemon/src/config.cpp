@@ -512,6 +512,8 @@ json::Value DaemonConfig::to_json() const {
     mq["password"] = Value::make_str(mqtt.password);
     mq["baseTopic"] = Value::make_str(mqtt.base_topic);
     mq["discovery"] = Value::make_bool(mqtt.discovery);
+    mq["zigbeeMirror"] = Value::make_bool(mqtt.zigbee_mirror);
+    mq["zigbeePairing"] = Value::make_bool(mqtt.zigbee_pairing);
     root["mqtt"] = std::move(mq);
 
     Value ot = Value::make_obj();
@@ -726,6 +728,8 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = mq->get("username"); x && x->is_str()) mqtt.username = x->as_str();
         if (auto* x = mq->get("password"); x && x->is_str() && !x->as_str().empty()) mqtt.password = x->as_str();
         if (auto* x = mq->get("baseTopic"); x && x->is_str()) mqtt.base_topic = x->as_str();
+        if (auto* x = mq->get("zigbeeMirror"); x && x->is_bool()) mqtt.zigbee_mirror = x->as_bool();
+        if (auto* x = mq->get("zigbeePairing"); x && x->is_bool()) mqtt.zigbee_pairing = x->as_bool();
         if (auto* x = mq->get("discovery"); x && x->is_bool()) mqtt.discovery = x->as_bool();
     }
 

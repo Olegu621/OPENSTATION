@@ -254,6 +254,7 @@ class StationAudioService : Service() {
 
     private val btEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
+            if (!checkBluetoothPermission()) return
             val action = intent?.action ?: return
             if (action == BluetoothAdapter.ACTION_STATE_CHANGED || action == BluetoothAdapter.ACTION_SCAN_MODE_CHANGED) {
                 if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
@@ -980,6 +981,7 @@ class StationAudioService : Service() {
     }
 
     private fun applyDiscoverableNow(adapter: BluetoothAdapter, durationSec: Int) {
+        if (!checkBluetoothPermission()) return
         try {
             if (adapter.name != "OpenStation Max") {
                 adapter.name = "OpenStation Max"
@@ -1006,6 +1008,7 @@ class StationAudioService : Service() {
         try {
             val ok = adapter.getProfileProxy(this, object : BluetoothProfile.ServiceListener {
                 override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    if (!checkBluetoothPermission()) return
                     a2dpSinkProxy = proxy
                     val connected = try { proxy.connectedDevices ?: emptyList() } catch (_: Throwable) { emptyList() }
                     val audioConnected = connected.firstOrNull { isAudioClassicDevice(it) }
@@ -1030,6 +1033,7 @@ class StationAudioService : Service() {
     }
 
     private fun isAudioClassicDevice(dev: BluetoothDevice?): Boolean {
+        if (!checkBluetoothPermission()) return false
         if (dev == null) return false
         val devName = try { dev.name.orEmpty() } catch (_: Throwable) { "" }
         if (bleRemoteManager?.isYandexRemoteName(devName) == true) return false
@@ -1041,6 +1045,7 @@ class StationAudioService : Service() {
     }
 
     private fun applyA2dpProfileEnabled(adapter: BluetoothAdapter, enableA2dp: Boolean) {
+        if (!checkBluetoothPermission()) return
         ensureA2dpSinkProxy(adapter)
         val proxy = a2dpSinkProxy
         val prio = if (enableA2dp) 100 else 0 // BluetoothProfile.PRIORITY_ON / PRIORITY_OFF
@@ -1073,6 +1078,7 @@ class StationAudioService : Service() {
     }
 
     private fun handleBluetoothCommand(action: String, durationSec: Int) {
+        if (!checkBluetoothPermission()) return
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter()
             if (adapter == null) {
@@ -1089,7 +1095,14 @@ class StationAudioService : Service() {
                     if (!adapter.isEnabled) {
                         pendingBtDiscoverableSec = dur
                         pendingBtDiscoverableUntilMs = SystemClock.elapsedRealtime() + 25000L
-                        adapter.enable()
+                        if (!adapter.enable()) {
+                            pendingBtDiscoverableSec = 0
+                            a2dpModeEnabled = false
+                            btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
+                            Log.w(TAG, "Bluetooth adapter rejected enable request")
+                            syncBluetoothAdapterState()
+                            return
+                        }
                         Log.i(TAG, "Bluetooth adapter enabling (queued A2DP DISCOVERABLE $dur sec)...")
                     } else {
                         pendingBtDiscoverableSec = 0
@@ -1362,6 +1375,7 @@ class StationAudioService : Service() {
     }
 
     private fun syncBluetoothAdapterState() {
+        if (!checkBluetoothPermission(scan = true)) return
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val state = adapter.state

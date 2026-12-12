@@ -43,7 +43,7 @@ set -eu
 umask 077
 cd /data/local/tmp/openstation-home-assistant
 export GODEBUG=netdns=cgo
-exec /data/local/openstation/ha-installer check latest-release.json > update.log 2>&1
+exec /proc/self/fd/3 check latest-release.json > update.log 2>&1
 )SH";
 constexpr char kStage[] = R"SH(
 set -eu
@@ -52,7 +52,7 @@ cd /data/local/tmp/openstation-home-assistant
 rm -rf -- runtime.next
 mkdir runtime.next
 export GODEBUG=netdns=cgo GOMEMLIMIT=192MiB
-if ! /system/bin/nice -n 10 /data/local/openstation/ha-installer stage runtime.next > update.log 2>&1; then
+if ! /system/bin/nice -n 10 /proc/self/fd/3 stage runtime.next > update.log 2>&1; then
     rm -rf -- runtime.next
     exit 1
 fi
@@ -339,10 +339,18 @@ pid_t spawn_shell(const char* command) {
     if (fd_limit < 0 || fd_limit > INT_MAX) return -1;
     const pid_t child = fork();
     if (child != 0) return child;
+    // The pinned installer lives under a root-only directory. Open it before
+    // switching to shell and pass only its read-only descriptor to sh/nice.
+    const bool installer_job = command == kCheck || command == kStage;
+    if (installer_job) {
+        const int installer = open(kInstaller, O_RDONLY | O_NOFOLLOW);
+        if (installer < 0 || dup2(installer, 3) < 0) _exit(126);
+        if (installer != 3) close(installer);
+    }
     // Older Android kernels require AID_INET even for listening on loopback.
     if (setsid() < 0 || setgroups(1, &kInetGroup) < 0 || setgid(kShellId) < 0 || setuid(kShellId) < 0)
         _exit(126);
-    for (int fd = STDERR_FILENO + 1; fd < fd_limit; ++fd) close(fd);
+    for (int fd = installer_job ? 4 : STDERR_FILENO + 1; fd < fd_limit; ++fd) close(fd);
     const int fd = open("/dev/null", O_RDWR);
     if (fd < 0) _exit(126);
     for (int stream : {STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO}) {

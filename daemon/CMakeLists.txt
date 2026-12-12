@@ -215,6 +215,10 @@ if(OPENSTATION_BUILD_TESTS)
     target_link_libraries(zigbee_protocol_test PRIVATE mbedcrypto m)
 
     if(UNIX AND NOT APPLE)
+        openstation_add_test(mqtt_bridge_test
+            tests/mqtt_bridge_test.cpp
+            src/net/mqtt_client.cpp
+        )
         openstation_add_test(framebuffer_scroll_test
             tests/framebuffer_scroll_test.cpp
             src/hw/framebuffer_hw.cpp

@@ -18,6 +18,20 @@ class YandexMusicShuffleTest {
     )
 
     @Test
+    fun waveRefillFiltersDuplicatesAndPreservesAppendedSongsOnRestore() {
+        val original = listOf(mkTrack("a"), mkTrack("b"))
+        val (mixed, index) = YandexMusicPlayer.shuffleQueuePreservingAnchor(original, 1)
+        val batch = listOf(mkTrack("a"), mkTrack("c"), mkTrack("c"), mkTrack("d"))
+        val added = YandexMusicPlayer.newWaveTracks(mixed, index, batch)
+        assertEquals(listOf("c", "d"), added.map { it.id })
+        val (restored, position) = YandexMusicPlayer.restoreQueuePreservingTrack(
+            original + added, mixed + added.reversed(), "d"
+        )
+        assertEquals(listOf("a", "b", "c", "d"), restored.map { it.id })
+        assertEquals(3, position)
+    }
+
+    @Test
     fun shufflePreservesAnchorAtZeroAndAllTracks() {
         val original = (1..8).map { mkTrack("t$it") }
         val (shuffled, idx) = YandexMusicPlayer.shuffleQueuePreservingAnchor(original, anchorIndex = 3)

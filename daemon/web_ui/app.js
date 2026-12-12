@@ -319,6 +319,8 @@
     if (want("mqtt") && $("mqttEn")) {
       payload.mqtt = {
         enabled: $("mqttEn").checked,
+        zigbeeMirror: !!$("mqttZbMirror")?.checked,
+        zigbeePairing: !!$("mqttZbPairing")?.checked,
         host: $("mqttHost")?.value.trim() || "",
         port: parseInt($("mqttPort")?.value ?? "1883", 10) || 1883,
         username: $("mqttUser")?.value || "",
@@ -493,10 +495,8 @@
     const ta = $("playerTrackArtist");
     if (ta) ta.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
     const cov = $("playerCoverImg");
-    const safeCov = safeMediaUrl(m.coverUrl);
-    if (cov && safeCov) {
-      cov.src = safeCov;
-    }
+    const safeCov = safeMediaUrl(m.coverUrl) || (isRadio ? "/sprites/antenna.svg" : "/sprites/vinyl.png");
+    if (cov && cov.getAttribute("src") !== safeCov) cov.src = safeCov;
     const pi = $("playerPlayIcon");
     if (pi) {
       if (m.playing) {
@@ -509,12 +509,18 @@
     if (lk) {
       lk.classList.toggle("liked", !!m.liked);
     }
+    const shOn = !isRadio && !!m.shuffle;
     const shuf = $("btnMusicShuffle");
     if (shuf) {
-      const shOn = !!m.shuffle;
+      shuf.disabled = isRadio;
       shuf.classList.toggle("active", shOn);
       shuf.setAttribute("aria-pressed", shOn ? "true" : "false");
     }
+    document.querySelectorAll('[data-mini="shuffle"]').forEach((e) => {
+      e.disabled = isRadio;
+      e.classList.toggle("active", shOn);
+      e.setAttribute("aria-pressed", shOn ? "true" : "false");
+    });
     document.querySelectorAll('[data-mini="like"]').forEach((e) => {
       e.classList.toggle("liked", !!m.liked);
     });
@@ -525,15 +531,9 @@
     document.querySelectorAll('[data-mini="artist"]').forEach((e) => {
       e.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
     });
-    if (safeCov) {
-      document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
-        if (e.src !== safeCov) e.src = safeCov;
-      });
-    } else if (isRadio) {
-      document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
-        if (e.getAttribute("src") !== "/sprites/antenna.svg") e.src = "/sprites/antenna.svg";
-      });
-    }
+    document.querySelectorAll('[data-mini="cover"]').forEach((e) => {
+      if (e.getAttribute("src") !== safeCov) e.src = safeCov;
+    });
     const playPath = m.playing ? "M6 5h4v14H6zM14 5h4v14h-4z" : "M7 4l13 8-13 8z";
     document.querySelectorAll('[data-mini="play"] path').forEach((e) => e.setAttribute("d", playPath));
     const pct = isRadio ? (m.playing ? 100 : 0) : (m.durationMs > 0 ? Math.min(100, (100 * (m.positionMs || 0)) / m.durationMs) : 0);
@@ -804,6 +804,7 @@
 
   function micInputLabel(engine) {
     const backend = engine?.backend || "";
+    if (backend === "paused_muted") return "Микрофон выключен";
     if (backend === "paused_for_app") return "Захват приостановлен";
     if (backend === "alsa_unavailable" || backend === "unavailable") return "Микрофон недоступен";
     if (!(engine?.channels > 0)) return "Ожидание аудиовхода";
@@ -1283,6 +1284,8 @@
       if ($("wyoAlways")) $("wyoAlways").checked = !!cfg.wyoming?.alwaysStream;
 
       if ($("mqttEn")) $("mqttEn").checked = !!cfg.mqtt?.enabled;
+      if ($("mqttZbMirror")) $("mqttZbMirror").checked = !!cfg.mqtt?.zigbeeMirror;
+      if ($("mqttZbPairing")) $("mqttZbPairing").checked = !!cfg.mqtt?.zigbeePairing;
       if ($("mqttHost")) $("mqttHost").value = cfg.mqtt?.host || "";
       if ($("mqttPort")) $("mqttPort").value = cfg.mqtt?.port ?? 1883;
       if ($("mqttUser")) $("mqttUser").value = cfg.mqtt?.username || "";
@@ -3540,7 +3543,7 @@
       if (!confirm("Перезагрузить Яндекс Станцию Макс? Панель станет недоступна на ~30 секунд.")) return;
       try {
         await api("/api/system/reboot", "POST", {});
-        showToast("Станция перезагружается...");
+        showToast("Запрос на перезагрузку отправлен");
       } catch (e) { showToast("Ошибка: " + e.message, true); }
     });
   }
@@ -4228,17 +4231,40 @@
             .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
             .catch((e) => showToast("Zigbee: " + e.message, true));
         });
-        const tg = document.createElement("button");
-        tg.type = "button";
-        const isOff = st.hvacMode === "off" || st.on === false;
-        tg.className = "btn btn-sm " + (!isOff ? "btn-accent" : "");
-        tg.textContent = isOff ? "Включить" : "Выключить";
-        tg.addEventListener("click", () => {
-          api("/api/zigbee/device/control", "POST", { ieee: d.ieee, command: "hvac_mode", value: isOff ? 4 : 0 })
-            .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
-            .catch((e) => showToast("Zigbee: " + e.message, true));
+        const mode = document.createElement("select");
+        mode.className = "btn btn-sm";
+        mode.setAttribute("aria-label", "Режим термостата");
+        mode.title = "На YNDX-00518 нагрев открывает клапан. Для регулирования температуры выберите Авто.";
+        const current = st.on === false ? "off" : st.hvacMode;
+        const choices = [["off", "Выкл", 0], ["auto", "Авто", 1], ["heat", "Нагрев", 4]];
+        if (current === "cool") choices.push(["cool", "Охлаждение", 3]);
+        if (!choices.some(([key]) => key === current)) {
+          const unknown = new Option("Режим", "", true, true);
+          unknown.disabled = true;
+          mode.add(unknown);
+        }
+        for (const [key, title, code] of choices) {
+          mode.add(new Option(title, String(code), false, key === current));
+        }
+        const previous = mode.value;
+        mode.addEventListener("change", async () => {
+          mode.disabled = true;
+          try {
+            const r = await api("/api/zigbee/device/control", "POST", {
+              ieee: d.ieee, command: "hvac_mode", value: Number(mode.value)
+            });
+            lastZigbeeSig = "";
+            applyZigbeeState(r);
+            showToast("Команда отправлена. Режим обновится после ответа термостата.");
+          } catch (e) {
+            mode.value = previous;
+            showToast("Zigbee: " + e.message, true);
+          } finally {
+            mode.disabled = false;
+          }
         });
-        act.append(minus, plus, inp, setBtn, tg);
+        inp.setAttribute("aria-label", "Целевая температура, °C");
+        act.append(minus, inp, plus, setBtn, mode);
       } else if (typeof st.on === "boolean" || d.category === "light" || d.category === "switch" || d.category === "plug") {
         const tg = document.createElement("button");
         tg.type = "button";

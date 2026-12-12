@@ -156,6 +156,8 @@ struct MqttConfig {
     std::string password;
     std::string base_topic = "openstation/station_max";
     bool discovery = true;
+    bool zigbee_mirror = false;
+    bool zigbee_pairing = false;
 };
 
 struct OtaConfig {

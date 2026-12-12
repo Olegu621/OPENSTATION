@@ -108,7 +108,7 @@ private:
     bool open_fb_by_name(const char* preferred_name, const char* fallback_dev, FbDevice& out);
     void close_fb(FbDevice& dev);
     void flush_fb(FbDevice& dev);
-    void write_backlight(const std::string& bl_path, int value, int max_val);
+    bool write_backlight(const std::string& bl_path, int value, int max_val);
     void poll_sensors();
     void update_needs_spectrum_locked();
 

@@ -101,6 +101,7 @@ class YandexMusicActivity : Activity() {
     private lateinit var btnNext: IconBtnViews
     private lateinit var btnLike: IconBtnViews
     private lateinit var btnDislike: IconBtnViews
+    private lateinit var btnShuffle: IconBtnViews
     private lateinit var btnMyWaveHero: LinearLayout
     private lateinit var tvErrorLine: TextView
 
@@ -639,6 +640,9 @@ class YandexMusicActivity : Activity() {
         val ctrlRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
+            // The focused control scales to 108% beyond the measured row.
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(12)
             }
@@ -648,9 +652,10 @@ class YandexMusicActivity : Activity() {
         btnNext = makeCtrlIconBtn(R.drawable.ic_next, Color.WHITE) { doPlayerAction("NEXT") }
         btnLike = makeCtrlIconBtn(R.drawable.ic_heart_outline, null) { doPlayerAction("LIKE") }
         btnDislike = makeCtrlIconBtn(R.drawable.ic_dislike, Color.parseColor("#94A3B8")) { doPlayerAction("DISLIKE") }
-        listOf(btnPrev, btnPlayPause, btnNext, btnLike, btnDislike).forEachIndexed { idx, btn ->
-            btn.root.layoutParams = LinearLayout.LayoutParams(dp(46), dp(40)).apply {
-                if (idx < 4) marginEnd = dp(8)
+        btnShuffle = makeCtrlIconBtn(R.drawable.ic_shuffle, Color.parseColor("#94A3B8")) { doPlayerAction("SHUFFLE") }
+        listOf(btnPrev, btnPlayPause, btnNext, btnLike, btnDislike, btnShuffle).forEachIndexed { idx, btn ->
+            btn.root.layoutParams = LinearLayout.LayoutParams(dp(42), dp(40)).apply {
+                if (idx < 5) marginEnd = dp(6)
             }
             ctrlRow.addView(btn.root)
         }
@@ -1105,6 +1110,7 @@ class YandexMusicActivity : Activity() {
                 "PREV" -> p.prev()
                 "LIKE" -> p.toggleLikeCurrent()
                 "DISLIKE" -> p.dislikeCurrent()
+                "SHUFFLE" -> p.toggleShuffle()
                 "STOP" -> p.stop()
             }
         } else {
@@ -1395,6 +1401,12 @@ class YandexMusicActivity : Activity() {
         btnLike.icon.setImageDrawable(getDrawable(if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline))
         btnLike.root.isSelected = liked
 
+        btnShuffle.root.isSelected = s.shuffle
+        val shIcon = getDrawable(R.drawable.ic_shuffle)?.mutate()?.apply {
+            setTint(Color.parseColor(if (s.shuffle) "#E8C686" else "#94A3B8"))
+        }
+        btnShuffle.icon.setImageDrawable(shIcon)
+
         if (s.lastError.isNotBlank()) {
             tvErrorLine.text = s.lastError.removePrefix("AUTH_REQUIRED:").trim()
             tvErrorLine.visibility = View.VISIBLE
@@ -1406,7 +1418,7 @@ class YandexMusicActivity : Activity() {
             pill.isSelected = (s.sourceType == "my_wave" && s.waveMood == k)
         }
 
-        val qSig = "${tr?.id}|${s.queuePreview.joinToString(",") { it.id }}"
+        val qSig = "${s.currentIndex}|${tr?.id}|${s.queuePreview.joinToString(",") { it.id }}"
         if (qSig != lastQueueSignature) {
             lastQueueSignature = qSig
             tvWaveStatus.text = if (s.queuePreview.isEmpty()) {

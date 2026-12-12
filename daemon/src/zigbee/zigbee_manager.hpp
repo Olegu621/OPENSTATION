@@ -128,6 +128,7 @@ private:
         int64_t expires_steady_ms = 0;
         bool is_assoc_rsp = false;
         int64_t queued_steady_ms = 0;
+        zigbee::PendingWrite kind = zigbee::PendingWrite::Other;
     };
 
     struct QueuedTx {
@@ -172,7 +173,8 @@ private:
                                 int delay_before_ms = 0,
                                 bool include_src_ext = false,
                                 bool force_direct = false,
-                                bool prioritize = false);
+                                bool prioritize = false,
+                                zigbee::PendingWrite kind = zigbee::PendingWrite::Other);
     void send_zdo_request(uint64_t ieee, uint16_t cluster_id, const std::vector<uint8_t>& zdo_body);
     void send_zdo_response(uint64_t ieee, uint16_t rsp_cluster_id, uint8_t tsn, const std::vector<uint8_t>& zdo_body);
     void send_zcl_frame(ZigbeeDevice& dev,
@@ -180,7 +182,8 @@ private:
                         uint16_t cluster_id,
                         uint8_t fc,
                         uint8_t cmd_id,
-                        const std::vector<uint8_t>& cmd_payload);
+                        const std::vector<uint8_t>& cmd_payload,
+                        zigbee::PendingWrite kind = zigbee::PendingWrite::Other);
     void queue_interview_steps(uint64_t ieee);
     void queue_indirect(uint64_t dst_ieee,
                         uint16_t dst_short,

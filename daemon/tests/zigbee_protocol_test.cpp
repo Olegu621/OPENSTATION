@@ -1,4 +1,5 @@
 #include "zigbee/zigbee_protocol.hpp"
+#include "net/zigbee_mqtt.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -7,6 +8,101 @@
 
 int main() {
     using namespace openstation::zigbee;
+    {
+        struct Radio {
+            std::vector<std::string> events;
+            void control_device(const std::string& id, const std::string& command, int n = -1) {
+                assert(id == "abcd");
+                events.push_back(command + ":" + std::to_string(n));
+            }
+        } radio;
+        handle_mqtt_command("zigbee/abcd/set_mode", "cool", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "off", radio);
+        handle_mqtt_command("zigbee/abcd/set_temp", "22.5", radio);
+        handle_mqtt_command("zigbee/abcd/set", R"({"temperature":5,"hvac_mode":"auto"})", radio);
+        handle_mqtt_command("zigbee/abcd/set", R"({"state":"ON","brightness":254})", radio);
+        handle_mqtt_command("zigbee/abcd/set", "OFF", radio);
+        handle_mqtt_command("zigbee/abcd/set", R"({"temperature":100,"hvac_mode":"bad"})", radio);
+        handle_mqtt_command("zigbee/abcd/set_temp", "22C", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "unknown", radio);
+        handle_mqtt_command("zigbee/abcd/other/set", "ON", radio);
+        assert((radio.events == std::vector<std::string>{"hvac_mode:3", "hvac_mode:0", "target_temp:225",
+                "target_temp:50", "hvac_mode:1", "on:-1", "brightness:100", "off:-1"}));
+    }
+
+    {
+        struct Item { uint64_t dst_ieee; bool is_assoc_rsp; PendingWrite kind; };
+        using K = PendingWrite;
+        std::vector<Item> queue{{1,false,K::Mode}, {1,false,K::Setpoint}, {1,false,K::Setpoint},
+                                {2,false,K::Setpoint}, {1,true,K::Other}};
+        replace_pending_write(queue, 1, K::Setpoint);
+        assert(queue.size() == 3 && queue[0].kind == K::Mode && queue[1].dst_ieee == 2);
+        queue.push_back({1,false,K::Setpoint});
+        replace_pending_write(queue, 1, K::Mode);
+        assert(queue.size() == 3 && queue[1].is_assoc_rsp && queue.back().kind == K::Setpoint);
+        assert(!valid_hvac_mode(-1) && !valid_hvac_mode(2) && valid_hvac_mode(4));
+        assert(pairing_seconds("ON") == 60 && pairing_seconds("1") == 60);
+        assert(pairing_seconds("OFF") == 0 && pairing_seconds("120") == 120);
+        for (auto bad : {"", "5s", "-1", "255", "nan", "unknown"}) assert(pairing_seconds(bad) == -1);
+    }
+    {
+        openstation::ZigbeeDevice valve;
+        valve.ieee = 0xaa;
+        valve.name = "Valve";
+        valve.model = "yndx00518";
+        valve.category = "thermostat";
+        valve.has_battery = true;
+        const auto id = ieee_to_hex(valve.ieee);
+        openstation::MqttConfig cfg;
+        cfg.base_topic = "house/a";
+        auto topics = make_topics(cfg, {valve}, false);
+        assert(topics.size() == 3);
+        const auto discovery = "homeassistant/climate/openstation_zb_" + id + "/config";
+        openstation::json::Value data;
+        assert(openstation::json::Parser::parse(topics.at(discovery), data));
+        assert(data.get("max_temp")->as_int() == 30);
+        assert(data.get("mode_cmd_t")->as_str() == "house/a/zigbee/" + id + "/set_mode");
+        cfg.zigbee_mirror = cfg.zigbee_pairing = true;
+        topics = make_topics(cfg, {valve}, true);
+        assert(topics.at("house/a/zigbee/permit_join/state") == "ON");
+        assert(topics.count("zigbee2mqtt/Valve") == 1);
+        assert(mirror_command("zigbee2mqtt/Valve/set_temp", {valve}) == "zigbee/" + id + "/set_temp");
+        assert(mirror_command("zigbee2mqtt/Valve/set", {valve, valve}).empty());
+        assert(!make_topics(cfg, {valve, valve}, false).count("zigbee2mqtt/Valve"));
+
+        RetainedTopics cache;
+        Topics broker;
+        bool fail = true;
+        int writes = 0;
+        auto send = [&](const std::string& topic, const std::string& value) {
+            ++writes;
+            if (fail && topic == discovery) return false;
+            if (value.empty()) broker.erase(topic);
+            else broker[topic] = value;
+            return true;
+        };
+        cache.sync("host", 1883, topics, true, send);
+        assert(broker.size() == topics.size() - 1);
+        writes = 0;
+        fail = false;
+        cache.sync("host", 1883, topics, false, send);
+        assert(writes == 1 && broker == topics);
+        broker.clear();
+        cache.sync("host", 1883, topics, true, send);
+        assert(broker == topics);
+        valve.name = "New";
+        cfg.base_topic = "house/b";
+        cfg.discovery = false;
+        topics = make_topics(cfg, {valve}, false);
+        fail = true;
+        cache.sync("host", 1883, topics, true, send);
+        assert(broker.count(discovery) && !broker.count("zigbee2mqtt/Valve"));
+        fail = false;
+        cache.sync("host", 1883, topics, false, send);
+        assert(broker == topics && topics.size() == 3 && topics.count("zigbee2mqtt/New"));
+        cache.sync("host", 1883, {}, false, send);
+        assert(broker.empty());
+    }
 
     // 1. Verify Yandex 55..AA mux codec matches real captured station packets byte-for-byte
     {

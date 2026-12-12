@@ -41,7 +41,7 @@ inline constexpr QuickPhrase kQuickPhrases[] = {
     {"поставь музыку на паузу", QuickCommand::Pause},
     {"останови музыку", QuickCommand::Stop},
     {"остановим музыку", QuickCommand::Stop},
-    {"стоп", QuickCommand::AlarmStop},
+    {"стоп", QuickCommand::Stop},  // Stops a ringing alarm first, otherwise playback.
     {"хватит", QuickCommand::AlarmStop},
     {"выключи", QuickCommand::AlarmStop},
     {"отбой", QuickCommand::AlarmStop},
@@ -103,6 +103,8 @@ inline int quick_duration_number(std::string_view text) {
         if (text == tens[i]) return (i + 2) * 10;
         auto rest = text;
         if (!take_prefix(rest, tens[i]) || !take_prefix(rest, " ")) continue;
+        if (rest == "одну") return (i + 2) * 10 + 1;
+        if (rest == "две") return (i + 2) * 10 + 2;
         for (int unit = 1; unit < 10; ++unit) if (rest == units[unit]) return (i + 2) * 10 + unit;
     }
     return 0;

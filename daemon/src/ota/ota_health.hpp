@@ -79,6 +79,14 @@ inline std::string parse_last_ota_error(const std::string& raw, size_t max_bytes
     return s;
 }
 
+// PackageManager can report a package but temporarily fail to return a readable path.
+// Never treat that as a confirmed difference that warrants reinstalling an APK.
+inline bool needs_boot_apk_repair(bool package_known, bool installed,
+                                  const std::string& actual_sha, const std::string& expected_sha) {
+    return package_known && !expected_sha.empty() &&
+           (!installed || (!actual_sha.empty() && actual_sha != expected_sha));
+}
+
 inline bool should_flag_ota_apk_component(bool live_mismatch_or_missing,
                                           const std::string& tracked_sha,
                                           const std::string& remote_sha,

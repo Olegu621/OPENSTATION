@@ -166,6 +166,28 @@ int main() {
         assert(!mon.dead_raw_alsa());
     }
 
+    {
+        openstation::CaptureReadGuard reads;
+        assert(reads.inspect(0, EINTR, 320) == EINTR);
+        assert(reads.inspect(0, ENODEV, 320) == ENODEV);
+        assert(reads.inspect(-EPIPE, 0, 320) == EPIPE);
+        assert(reads.inspect(321, 0, 320) == EIO);
+        for (int i = 0; i < 49; ++i) assert(reads.inspect(0, 0, 320) == 0);
+        assert(reads.inspect(0, 0, 320) == EIO);
+        assert(reads.can_restart() && reads.can_restart() && reads.can_restart());
+        assert(!reads.can_restart());
+        assert(reads.inspect(320, 0, 320) == 0);
+        assert(reads.can_restart() && reads.empty_reads == 0);
+
+        openstation::CaptureSignalMonitor mon;
+        openstation::CaptureChunkStats live{32, -32, 32, 320, 0};
+        for (int i = 0; i < 4; ++i) { ++live.hash; assert(!mon.feed(live, false)); }
+        assert(!mon.feed({}, false));
+        ++live.hash;
+        assert(!mon.feed(live, false));
+        assert(mon.consecutive_live_chunks == 1);
+    }
+
     // Proc ALSA holder inspection helpers
     {
         using openstation::format_proc_holder_label;
