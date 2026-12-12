@@ -419,6 +419,7 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
         cfg_ = cfg;
     }
     mic_muted_.store(cfg.mic_muted);
+    if (reopen || cfg.mic_muted) room_.cancel();
     if (reopen) {
         reopen_capture_.store(true);
     }
@@ -426,6 +427,7 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
 
 void AudioEngine::set_mic_muted(bool muted) {
     const bool prev = mic_muted_.exchange(muted);
+    if (muted) room_.cancel();
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_.mic_muted = muted;
@@ -437,6 +439,7 @@ void AudioEngine::set_mic_muted(bool muted) {
 
 void AudioEngine::set_capture_enabled(bool enabled) {
     bool prev = capture_enabled_.exchange(enabled);
+    if (!enabled) room_.cancel();
     if (prev != enabled) reopen_capture_.store(true);
 }
 
@@ -475,6 +478,7 @@ void AudioEngine::push_external_spectrum(const std::array<float, 24>& bands) {
 
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
                                 bool vqe_input) {
+    if (frames > 0) last_capture_ms_.store(steady_now_ms());
     AudioConfig cfg_copy;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
@@ -534,6 +538,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         }
     }
 
+    const bool measuring = room_.active();
     // 2. Mix/select mono mic channel and aligned loopback reference in float32
     f48_buf_.resize(frames);
     float* f48 = f48_buf_.data();
@@ -570,7 +575,7 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
                 // prevents the adaptive FIR from converging. When quiet, favor nearest mic + omni.
                 float omni_s = (samp[0] + samp[1] + samp[2] + samp[3] +
                                 samp[4] + samp[5] + samp[6]) * (1.0f / 7.0f);
-                mic_f = use_aec ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
+                mic_f = (use_aec || measuring) ? omni_s : (0.70f * samp[best_c] + 0.30f * omni_s);
             }
             f48[f] = mic_f;
 
@@ -592,6 +597,12 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
         ref48_rem_.assign(f48_rem_.size(), 0.0f);
         ref_resamp_phase_ = resamp_phase_;
     }
+
+    // Reject a manually selected digital loopback channel for acoustic calibration.
+    if (tracked_ch >= 10 && cfg_copy.primary_mic_channel >= 7) room_.cancel();
+    // Use the pre-AGC/pre-AEC microphone signal, never the loopback reference.
+    if (measuring && !cfg_copy.mic_muted && !mic_muted_.load() && capture_enabled_.load() &&
+        room_.feed(f16_batch_buf_.data(), f16_batch_buf_.size(), steady_now_ms())) return;
 
     // 4. 2-stage 95 Hz High-Pass Filter on mic & ref -> 16 kHz Delay-Aligned NLMS AEC -> Far-Field AGC
     out_batch_buf_.resize(f16_batch_buf_.size());
@@ -1523,7 +1534,7 @@ void AudioEngine::set_first_sound_cb(FirstSoundCallback cb) {
     first_sound_cb_ = std::move(cb);
 }
 
-void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels) {
+void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked) {
     if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
 
     FirstSoundCallback first_sound;
@@ -1537,6 +1548,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     const double ratio = static_cast<double>(sample_rate) / 48000.0;
     const size_t out_frames = static_cast<size_t>(std::ceil(frame_count / ratio));
     PlayChunk chunk;
+    chunk.clocked = clocked;
     chunk.samples_48k_stereo.resize(out_frames * 2);
 
     for (size_t i = 0; i < out_frames; ++i) {
@@ -1560,6 +1572,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         chunk.epoch = playback_epoch_.load();
+        if (clocked && play_q_.size() >= 2) return; // bounded delay, never displace an alert
         while (play_q_.size() >= kMaxPlayQueueChunks) {
             play_q_.pop();
         }
@@ -1568,7 +1581,20 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     play_cv_.notify_one();
 }
 
+bool AudioEngine::start_room_measurement() {
+    const auto now = steady_now_ms();
+    if (mic_muted_.load() || !capture_enabled_.load() || now - last_capture_ms_.load() > 750 ||
+        is_playback_or_tail_active(800)) return false;
+    auto tone = RoomMeasurement::signal();
+    if (!room_.begin(now)) return false;
+    play_pcm(tone.data(), tone.size(), RoomMeasurement::rate, 1);
+    return true;
+}
+
+json::Value AudioEngine::room_status() { return room_.status(steady_now_ms()); }
+
 void AudioEngine::clear_playback_queue() {
+    room_.cancel();
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         playback_epoch_.fetch_add(1);
@@ -2025,7 +2051,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         {
             std::unique_lock<std::mutex> lk(play_mu_);
             if (play_q_.empty()) {
-                play_cv_.wait_for(lk, std::chrono::milliseconds(10),
+                play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
                                   [&] {
                                       return !running_.load() ||
                                              !play_q_.empty() ||
@@ -2040,6 +2066,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             }
         }
         if (!got_next) {
+            chunk.clocked = false;
             if (keepalive.on_empty_step(period_ms) == PlaybackGapAction::CloseStream) break;
             if (keepalive.consume_tail_done_edge()) {
                 playback_rms_.store(0.0f);
@@ -2237,7 +2264,7 @@ void AudioEngine::playback_loop() {
             {
                 std::unique_lock<std::mutex> lk(play_mu_);
                 if (play_q_.empty()) {
-                    play_cv_.wait_for(lk, std::chrono::milliseconds(10),
+                    play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
                                       [&] {
                                           return !running_.load() ||
                                                  !play_q_.empty() ||
@@ -2252,6 +2279,7 @@ void AudioEngine::playback_loop() {
                 }
             }
             if (!got_next) {
+                chunk.clocked = false;
                 if (keepalive.on_empty_step(20) == PlaybackGapAction::CloseStream) break;
                 if (keepalive.consume_tail_done_edge()) {
                     playback_rms_.store(0.0f);

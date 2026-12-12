@@ -47,10 +47,13 @@
   }
 
   const DSP_PRESETS = [
+    { id: "music", label: "Музыка" },
+    { id: "cinema", label: "Кино" },
+    { id: "speech", label: "Речь" },
     { id: "studio", label: "Studio Hi-Fi" },
     { id: "bass_punch", label: "Deep Bass" },
     { id: "club", label: "Club Bass" },
-    { id: "vocal_clarity", label: "Vocal / Кино" },
+    { id: "vocal_clarity", label: "Вокал" },
     { id: "night", label: "Ночной" },
     { id: "stock", label: "Без коррекции" },
     { id: "custom", label: "Свой профиль" }
@@ -228,6 +231,25 @@
     return s;
   }
 
+  function roomLabel(low, mid) {
+    return [low && "до 110 Гц " + fmtVal(low, "дБ"), mid && "до 320 Гц " + fmtVal(mid, "дБ")].filter(Boolean).join(" · ");
+  }
+
+  function roomProposal(result) {
+    const errors = {
+      weak: "Сигнал слишком слабый. Проверьте микрофон и громкость.",
+      clipping: "Перегрузка микрофона. Уменьшите громкость.",
+      noisy: "Замеры не совпали. Повторите в тихой комнате.",
+      timeout: "Не хватило аудиокадров. Проверьте микрофон.",
+      cancelled: "Замер прерван. Проверьте микрофон и источник звука."
+    };
+    if (result.state !== "ready") throw new Error(errors[result.state] || "Нет результата замера");
+    const { roomLowDb, roomMidDb } = result;
+    if (![roomLowDb, roomMidDb].every(v => Number.isFinite(v) && v >= -3 && v <= 0))
+      throw new Error("Некорректный результат замера");
+    return {roomLowDb, roomMidDb};
+  }
+
   function syncDspDomValues(card, pl) {
     const s = pl.settings || {};
     const rt = pl.runtime || {};
@@ -253,6 +275,20 @@
       if (out) out.textContent = fmtVal(el.value, el.dataset.dspUnit || "");
     });
 
+    const meter = card.querySelector(".js-mix-status");
+    meter.textContent = rt.stages === 0 || rt.stages === 1
+      ? "PostEQ недоступен. Автобас и коррекция комнаты не применяются."
+      : rt.stages !== 2 ? "Ожидаем данные от лаунчера 1.6.79."
+      : !pl.enabled || s.preset === "stock" ? "Звуковая обработка отключена."
+      : !s.normalizeMix ? "" : rt.attenuationDb >= 0
+      ? "Текущее ослабление · " + fmtVal(rt.attenuationDb, "дБ").replace("+", "")
+      : "Нет измерения уровня. Запустите музыку и проверьте поддержку RMS.";
+    const room = card.querySelector(".js-room-current");
+    const low = Number(s.roomLowDb || 0), mid = Number(s.roomMidDb || 0);
+    room.textContent = low || mid ? "Сохранено · " + roomLabel(low, mid) : "Коррекция выключена";
+    card.querySelector(".js-room-reset").hidden = !low && !mid;
+    card.querySelector(".js-dsp-hardware").hidden = !!rt.ti;
+    card.querySelector('[data-dsp-act="verify_hw"]').hidden = !!rt.ti;
     const swBadge = card.querySelector(".js-dsp-sw-tag");
     if (swBadge) {
       swBadge.textContent = "Android: " + (rt.androidBackend || "Ожидание");
@@ -260,7 +296,13 @@
     }
     const hwBadge = card.querySelector(".js-dsp-hw-tag");
     if (hwBadge) {
-      if (!rt.hwSupported) {
+      if (rt.ti) {
+        hwBadge.textContent = "TI TAS5825M · программный DSP";
+        hwBadge.className = "pl-tag";
+      } else if (rt.pendingHw) {
+        hwBadge.textContent = "Фильтры усилителя обновятся на паузе";
+        hwBadge.className = "pl-tag";
+      } else if (!rt.hwSupported) {
         hwBadge.textContent = "Амп SY6045S: не обнаружен (SW-режим)";
         hwBadge.className = "pl-tag";
       } else if (!pl.enabled || !s.hwDsp || s.preset === "stock") {
@@ -277,6 +319,7 @@
     const drcBadge = card.querySelector(".js-dsp-drc-tag");
     if (drcBadge) {
       const bothDrc = rt.wooferDrc !== false && rt.tweetersDrc !== false;
+      drcBadge.hidden = !!rt.ti;
       drcBadge.textContent = bothDrc ? "HW Лимитер DRC: Защита ВКЛ" : "HW Лимитер DRC: ВЫКЛ";
       drcBadge.className = "pl-tag " + (bothDrc ? "ok" : "err");
     }
@@ -362,9 +405,24 @@
           </div>
         </div>
 
+        <div class="dsp-subcard room-panel">
+          <h3>Акустика комнаты · бета</h3>
+          <div class="js-room-current"></div>
+          <p class="hint">Поставьте музыку на паузу и выберите громкость 10–35%. Станция дважды проиграет короткий сигнал и измерит затухание баса за 4 секунды. Аудио не сохраняется.</p>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm js-room-start">Измерить</button>
+            <button type="button" class="btn btn-sm js-room-reset" hidden>Снять коррекцию</button>
+          </div>
+          <p role="status" class="js-room-info"></p>
+          <button type="button" class="btn btn-sm btn-accent js-room-apply" hidden>Применить коррекцию</button>
+        </div>
         <div class="dsp-cols" style="margin-top:12px;">
           <div class="dsp-subcard">
-            <h3>Психоакустика и динамика (Android Global)</h3>
+            <h3>Звучание и динамика</h3>
+            ${toggle("autoBass", "Бас на малой громкости")}
+            ${toggle("normalizeMix", "Выровнять громкость приложений")}
+            <div class="js-mix-status hint" role="status"></div>
+            <p class="hint">Автобас работает ниже 45%, кроме режимов речи и ночного. Выравнивание приглушает громкие фрагменты до 6 дБ, если Android передаёт уровень звука.</p>
             ${slider("preGainDb", "Входной гейн (Pre-Gain)", -6, 6, 0.5, "дБ")}
             ${slider("subBassDb", "Глубина баса (60 Гц)", -6, 8, 0.5, "дБ")}
             ${slider("warmthDb", "Теплота мидбаса (110–320 Гц)", -6, 6, 0.5, "дБ")}
@@ -375,7 +433,7 @@
             ${slider("limiterCeilingDb", "Порог брикволл-лимитера", -6, 0, 0.5, "дБ")}
           </div>
 
-          <div class="dsp-subcard">
+          <div class="dsp-subcard js-dsp-hardware">
             <h3>Аппаратный DSP усилителей (SY6045S 48 кГц)</h3>
             ${toggle("hwDsp", "Аппаратные IIR-фильтры SY6045S")}
             ${slider("subsonicHz", "Срез инфранизких (Subsonic ФВЧ)", 25, 90, 1, "Гц", true)}
@@ -398,6 +456,50 @@
     `;
 
     syncDspDomValues(card, pl);
+
+    const measure = card.querySelector(".js-room-start");
+    const info = card.querySelector(".js-room-info");
+    const applyRoom = card.querySelector(".js-room-apply");
+    const resetRoom = card.querySelector(".js-room-reset");
+    let proposal = null;
+    const writeRoom = settings => {
+      if (!settings) return;
+      scheduleDspWrite(async isLatest => {
+        const res = await reqJson("/api/plugins/settings", "POST", {id: "dsp", settings});
+        if (!isLatest()) return;
+        if (!res.plugin) throw new Error("Станция не подтвердила настройку");
+        updateDspPluginInPlace(res.plugin);
+        syncDspDomValues(card, res.plugin);
+        proposal = null;
+        applyRoom.hidden = true;
+        info.textContent = !res.plugin.enabled || res.plugin.settings?.preset === "stock"
+          ? "Для коррекции включите DSP и выберите профиль со звуковой обработкой." : "";
+      });
+    };
+    applyRoom.onclick = () => writeRoom(proposal);
+    resetRoom.onclick = () => writeRoom({roomLowDb: 0, roomMidDb: 0});
+    measure.onclick = async () => {
+      if (!confirm("Проиграть два тестовых сигнала через динамики Макса и измерить отклик встроенным микрофоном?")) return;
+      measure.disabled = resetRoom.disabled = true;
+      applyRoom.hidden = true;
+      proposal = null;
+      info.textContent = "Начинаем замер…";
+      try {
+        let result = await reqJson("/api/audio/room", "POST", {playTest:true});
+        for (let i=0; result.state === "measuring" && i<18; ++i) {
+          info.textContent = "Измеряем затухание · " + (Number(result.progress) || 0) + "%";
+          await new Promise(resolve => setTimeout(resolve, 400));
+          result = await reqJson("/api/audio/room");
+        }
+        proposal = roomProposal(result);
+        const {roomLowDb, roomMidDb} = proposal;
+        info.textContent = roomLowDb || roomMidDb
+          ? "Предложение · " + roomLabel(roomLowDb, roomMidDb)
+          : "Длительного затухания нет. Дополнительная коррекция не нужна.";
+        applyRoom.hidden = !roomLowDb && !roomMidDb;
+      } catch (e) { info.textContent = e.message; }
+      finally { measure.disabled = resetRoom.disabled = false; }
+    };
 
     const pushDspSettings = (delay = 0) => {
       // Snapshot before another touch can temporarily move a different slider.
@@ -476,6 +578,17 @@
 
     card.querySelectorAll('input[type="checkbox"][data-dsp-key]').forEach((el) => {
       el.addEventListener("change", () => {
+        if (["autoBass", "normalizeMix"].includes(el.dataset.dspKey)) {
+          const settings = { [el.dataset.dspKey]: el.checked };
+          scheduleDspWrite(async isLatest => {
+            const res = await reqJson("/api/plugins/settings", "POST", {id: "dsp", settings});
+            if (isLatest() && res.plugin) {
+              updateDspPluginInPlace(res.plugin);
+              syncDspDomValues(card, res.plugin);
+            }
+          });
+          return;
+        }
         if (el.dataset.dspKey === "hwLimiter" && !el.checked) {
           if (!confirm("Отключение аппаратного DRC-лимитера снимает защиту динамиков от перегрузки на высокой громкости. Продолжить?")) {
             el.checked = true;

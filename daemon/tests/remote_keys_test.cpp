@@ -57,8 +57,14 @@ int main() {
     // Physical Mute latching switch: value=1 (latched IN) -> MuteOn, value=0 (popped OUT) -> MuteOff;
     // 5 rapid clicks (alternating 1/0 within 900ms, e.g. ~600ms hardware clicks) -> BluetoothToggle
     using openstation::MuteButtonTracker;
+    static_assert(MuteButtonTracker::initial_muted(true, false));
+    static_assert(MuteButtonTracker::initial_muted(true, true));
+    static_assert(MuteButtonTracker::initial_muted(false, true));
+    static_assert(!MuteButtonTracker::initial_muted(false, false));
     MuteButtonTracker mute;
+    assert(mute.on_switch_event(0, t).mute == MuteButtonTracker::Action::None);
     mute.seed_state(false);
+    assert(mute.on_switch_event(0, t).mute == MuteButtonTracker::Action::None);
     // Repeated same-state contact bounce within 40ms is ignored
     auto r1 = mute.on_switch_event(1, t);
     assert(r1.mute == MuteButtonTracker::Action::MuteOn && !r1.bluetooth_toggle);

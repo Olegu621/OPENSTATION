@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "1.6.77",
+  "version": "2.0.0",
   "autonomous": true,
-  "changelog": "OpenStation Max v1.6.77 — Zigbee и Home Assistant: режимы термостата, синхронизация устройств по MQTT, опциональное зеркало zigbee2mqtt и исправление запуска установщика HA. Улучшены плеер, управление с пульта, DSP, работа микрофона, автояркость и диагностика перезагрузки.",
-  "buildTimeUtc": "2026-12-12T12:36:15Z",
+  "changelog": "OpenStation Max v2.0.0 — OpenStation Connect, мультирум, интерком, трансляция с ПК, гостевая очередь, ночной режим, плавное пробуждение и редактор лиц. Включены локальные автоматизации, сценарии, графики датчиков и уведомления. Включены новая главная страница, редактор ТВ, каталог приложений с обновлениями, настройка лиц матрицы и их предпросмотр. Включён гибридный голосовой ассистент, автономные команды, библиотека Music, семейные профили и подключение модели на домашнем ПК. Улучшен звук для музыки, кино и речи, плавные переходы DSP, автобас, выравнивание громкости и пробная коррекция комнаты. Также добавлены диагностика станции, отчёт для поддержки, резервная копия настроек и восстановление из файла. Ограничены повторы запуска микрофона и службы ТВ. После перезагрузки сохраняется отключение микрофона. Исправлено восстановление ночного режима и кадров матрицы из резервной копии. Для следующих обновлений добавлена проверка работы демона после перезагрузки.",
+  "buildTimeUtc": "2026-12-12T15:07:16Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 5606144,
-      "sha256": "e1726cc5c34acee8ab722514a3c75a53c7e837d2bce596b1d9537cb780d82faa",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/openstationd"
+      "size": 6044816,
+      "sha256": "1605b330d2d538228522e870b68d777e0385f84d3a3ab0a4da09857a23258cd3",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 658240,
       "sha256": "a8dfc70e75bbaa80f4b1780245dff04f7300cc6829dc79b11540f63b9e6412b7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30366756,
-      "sha256": "b545fcd16290a36fab41d458149f2a63bf7489f97bd8cdc68c3248ff302d1ee1",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/OpenStationLauncher.apk"
+      "size": 31645212,
+      "sha256": "81360d5bce7a817f569b6c71d76ece9f88c725ee15a50b3ba8a93fb3d40e521d",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 818703,
       "sha256": "e52df66d84f776b0b7cfe453549bf3c7aab94caa4cd845c4a3d0087f3a9346c1",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6708019,
       "sha256": "3e9035ffae9cfa21aaab9cd413562bfa6980479e304dd0f511f7b8e248e07bdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.77/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.0/logo.img"
     }
   }
 }

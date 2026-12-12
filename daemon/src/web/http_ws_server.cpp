@@ -1,5 +1,6 @@
 #include "web/http_ws_server.hpp"
 #include "web/http_origin_policy.hpp"
+#include "web/connect_room.hpp"
 #include "utils/logger.hpp"
 #include "web_assets.hpp"
 
@@ -518,8 +519,11 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     };
 
     // WebSocket upgrade path
-    if (is_ws && req.path == "/ws" && !ws_key.empty()) {
-        if (!is_allowed_same_origin(req.origin, req.host)) {
+    // An explicitly opened audio receiver accepts a paired controller on another
+    // station or a local PC. Never register its socket for normal WS traffic.
+    const bool room = req.path == "/connect-stream" && connect_room && connect_room->enabled();
+    if (is_ws && (req.path == "/ws" || room) && !ws_key.empty()) {
+        if (!room && !is_allowed_same_origin(req.origin, req.host)) {
             write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
             return;
         }
@@ -542,7 +546,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
         ws_client = std::make_shared<WsClient>();
         ws_client->fd = cfd;
-        {
+        if (!room) {
             std::lock_guard<std::mutex> lk(ws_mu_);
             ws_clients_.push_back(ws_client);
             ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
@@ -550,18 +554,19 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
 
         // Read client WS frames with idle heartbeat so half-open sockets are reaped cleanly
         bool awaiting_pong = false;
+        bool paired = false;
         auto recv_exact_ws = [&](uint8_t* dst, size_t n, bool allow_idle_ping) -> bool {
             size_t got = 0;
             while (got < n && running_.load()) {
                 struct pollfd pfd {cfd, POLLIN, 0};
-                const int wait_ms = (allow_idle_ping && got == 0) ? (awaiting_pong ? 15000 : 45000) : 15000;
+                const int wait_ms = room ? (paired ? 12000 : 4000) : (allow_idle_ping && got == 0) ? (awaiting_pong ? 15000 : 45000) : 15000;
                 int pr = ::poll(&pfd, 1, wait_ms);
                 if (pr < 0) {
                     if (errno == EINTR) continue;
                     return false;
                 }
                 if (pr == 0) {
-                    if (allow_idle_ping && got == 0 && !awaiting_pong) {
+                    if (!room && allow_idle_ping && got == 0 && !awaiting_pong) {
                         std::lock_guard<std::mutex> slk(ws_client->send_mu);
                         if (ws_client->dead || !send_ws_frame(cfd, 0x09, nullptr, 0)) {
                             ws_client->dead = true;
@@ -600,6 +605,8 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 for (int i = 0; i < 8; ++i) plen = (plen << 8) | ext[i];
             }
             if (plen > 262144) break;
+            if (room && (!masked || !(b[0]&0x80) || (b[0]&0x70) || plen>15368 ||
+                         (!paired && (opcode!=1 || plen>128)))) break;
 
             uint8_t mask[4] = {0};
             if (masked && !recv_exact_ws(mask, 4, false)) break;
@@ -622,6 +629,11 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 }
             } else if (opcode == 0x0A) { // pong
                 awaiting_pong = false;
+            } else if (room) {
+                std::string answer;
+                if ((opcode!=1&&opcode!=2)||!connect_room->message(cfd,opcode==2,pl,answer,ConnectRoom::clock_ms()))break;
+                paired=true;
+                if(!answer.empty()&&!send_ws_frame(cfd,1,reinterpret_cast<const uint8_t*>(answer.data()),answer.size()))break;
             } else if (opcode == 0x01) {
                 if (pl.find("\"mic_audio\"") != std::string::npos) {
                     bool en = pl.find("true") != std::string::npos;
@@ -632,7 +644,8 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                 }
             }
         }
-        remove_ws_client(cfd);
+        if(room)connect_room->disconnect(cfd);
+        else remove_ws_client(cfd);
         return;
     }
 

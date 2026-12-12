@@ -2130,3 +2130,24 @@ body.os-alert-visible .sidebar { height: calc(100vh - 44px); }
   .pl-modal-body { padding: 16px 20px; }
 }
 
+
+#healthCard h2 { margin: 0; }
+#healthCard .hint { margin: 8px 0 0; }
+#healthCard .settings-copy { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+#healthCard h3 { font-size: 15px; margin: 0; }
+#healthCard summary { cursor: pointer; padding: 11px 0 4px; font-size: 14px; color: #a7f3d0; }
+#healthCard summary.warn { color: #fde68a; }
+#healthCard .health-line { display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+  padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+#healthCard .health-line span:last-child { color: #a7f3d0; max-width: 62%; text-align: right; overflow-wrap: anywhere; }
+#healthCard .health-line.warn span:last-child { color: #fde68a; }
+#healthCard .health-line.idle span:last-child { color: #a5b4cb; }
+#healthCard [hidden] { display: none; }
+#settingsUndoBtn { margin-top: 8px; }
+
+.dsp-studio-card [hidden] { display: none !important; }
+.dsp-studio-card .room-panel { margin-top: 12px; font-size: .85rem; }
+.room-panel .js-room-current { color: #a7f3d0; font-variant-numeric: tabular-nums; }
+.room-panel .js-room-info { margin: 10px 0; color: #d3e6fd; }
+.room-panel .js-room-info:empty { display: none; }
+.room-panel .hint { margin: 8px 0; }

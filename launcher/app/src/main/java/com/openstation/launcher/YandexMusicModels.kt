@@ -14,7 +14,8 @@ data class YmTrack(
     val durationMs: Long,
     val batchId: String = "",
     val available: Boolean = true,
-    val liked: Boolean = false
+    val liked: Boolean = false,
+    internal val localPath: String? = null // never serialized to the TV/web status
 ) {
     val stableId: String
         get() = realId.ifBlank { id }

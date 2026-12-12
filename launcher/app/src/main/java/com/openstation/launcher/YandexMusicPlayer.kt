@@ -543,6 +543,30 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    fun playLocalLibrary(query: String) {
+        val generation = playTokenGen.get()
+        submitWorker {
+            val root = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_MUSIC)
+            val tracks = try { LocalMusic.find(root, query) } catch (_: Exception) { emptyList() }
+            if (released || generation != playTokenGen.get()) return@submitWorker
+            if (tracks.isEmpty()) {
+                synchronized(lock) { lastError = "В папке Music нет подходящих файлов или нет доступа к ним" }
+                emitSnapshot(forceDaemon = true)
+                mainHandler.post { android.widget.Toast.makeText(context, "В папке Music ничего не найдено", android.widget.Toast.LENGTH_SHORT).show() }
+                return@submitWorker
+            }
+            activatePlayer()
+            val index = synchronized(lock) {
+                lastError = ""
+                rotorSessionId = ""
+                sourceType = "local"
+                sourceLabel = "Музыка на станции"
+                setFiniteQueueLocked(tracks, 0)
+            }
+            startTrackAtLocked(index)
+        }
+    }
+
     fun playTrackList(tracks: List<YmTrack>, startIndex: Int, srcType: String, srcLabel: String) {
         if (tracks.isEmpty()) return
         activatePlayer()
@@ -986,7 +1010,7 @@ class YandexMusicPlayer(private val context: Context) {
                 sid = rotorSessionId
                 uid = currentAccount.uid
             }
-            if (tr == null) return@submitWorker
+            if (tr == null || tr.localPath != null) return@submitWorker
             if (!api.hasToken()) {
                 handleAuthFailure("Войдите в аккаунт для оценки треков", openUiOnAuthNeeded = true)
                 return@submitWorker
@@ -1029,7 +1053,7 @@ class YandexMusicPlayer(private val context: Context) {
                 uid = currentAccount.uid
                 playedSec = ((SystemClock.elapsedRealtime() - currentTrackStartElapsed).coerceAtLeast(0L)) / 1000.0
             }
-            if (tr == null) return@submitWorker
+            if (tr == null || tr.localPath != null) return@submitWorker
             if (!api.hasToken()) {
                 handleAuthFailure("Войдите в аккаунт для настройки волны", openUiOnAuthNeeded = true)
                 return@submitWorker
@@ -1100,18 +1124,18 @@ class YandexMusicPlayer(private val context: Context) {
         submitNet {
             try {
                 if (playTokenGen.get() != tok || released) return@submitNet
-                val stream = api.resolveStream(track.id, forceNormalQuality = forceNormalQuality)
+                val stream = if (track.localPath == null) api.resolveStream(track.id, forceNormalQuality = forceNormalQuality) else null
                 if (playTokenGen.get() != tok || released) return@submitNet
 
-                val playUrl = if (stream.keyHex.length == 32) {
+                val playUrl = track.localPath ?: if (stream != null && stream.keyHex.length == 32) {
                     proxyServer.registerStream(stream.url, stream.keyHex, stream.codec)
                 } else {
-                    stream.url
+                    stream?.url ?: return@submitNet
                 }
 
                 synchronized(lock) {
                     if (playTokenGen.get() != tok || released || yieldedToExternal) return@submitNet
-                    currentCodecLabel = stream.label
+                    currentCodecLabel = stream?.label ?: track.localPath.orEmpty().substringAfterLast('.').uppercase()
                     requestFocusLocked()
 
                     val mp = MediaPlayer()

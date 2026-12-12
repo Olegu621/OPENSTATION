@@ -93,6 +93,21 @@ class MainActivity : Activity() {
             }
         }
 
+        fun refreshPanelFromService(theme: String) {
+            val act = activeInstance?.get() ?: return
+            act.runOnUiThread {
+                if (act.isDestroyed || act.isFinishing) return@runOnUiThread
+                if (act.homeCustomOpen) act.closeHomeCustomizationMenu(immediate = true)
+                act.reorderingPkg = null
+                if (theme != LiquidGlassKit.currentThemeId) act.applyWallpaperTheme(theme, persist = false)
+                act.applyWidgetsVisibility()
+                act.syncHomeWidgetsUi()
+                act.handler.removeCallbacks(act.widgetEqTickRunnable)
+                act.handler.post(act.widgetEqTickRunnable)
+                act.loadAndRenderApps()
+            }
+        }
+
         fun refreshAppsFromService() {
             val act = activeInstance?.get() ?: return
             act.runOnUiThread {

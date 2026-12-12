@@ -69,7 +69,10 @@ struct ZigbeeDevice {
     int battery_pct = 100;
     bool has_power = false;
     double power_w = 0.0;
+    bool has_voltage = false;
     double voltage_v = 0.0;
+    // Keys reported by this inbound frame only, never optimistic control state.
+    std::vector<std::string> reported;
     std::string last_action;
     int64_t last_action_epoch = 0;
 

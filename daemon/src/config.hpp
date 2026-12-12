@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <map>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -22,6 +23,14 @@ void apply_eq_preset_defaults(const std::string& preset,
                               std::array<float, 10>& out_bands,
                               int& out_bass_boost);
 
+struct NightSchedule {
+    bool enabled=false;
+    int start=1380,end=420,volume=20,light=12;
+    bool active(int minute) const {
+        return enabled && (start<end ? minute>=start&&minute<end :
+                           start>end && (minute>=start||minute<end));
+    }
+};
 struct LedRingConfig {
     std::string mode = "rainbow";  // off, solid, breathe, spinner, rainbow, music, voice
     std::string color = "#00d4ff";
@@ -37,6 +46,12 @@ struct LedRingConfig {
 };
 
 struct LedScreenConfig {
+    std::string face_style = "auto";
+    std::string pixel_frames; // idle, listen, think, speak, two 25x16 frames each
+    bool face_background = true;
+    bool face_glitches = true;
+    bool face_emotions = true;
+    bool face_effects = true;
     std::string mode = "clock";          // off, clock, face, text, spectrum, snake
     std::string clock_style = "classic"; // classic, minimal, bold, seconds, binary, neon, retro, matrix
     std::string visualizer_style = "pulse_bars"; // pulse_bars, beat_wave, bass_nova, mirror_meter, spark_burst, vu_plasma, track_title, stock_wave, stock_pads, stock_bricks, stock_fluid
@@ -110,6 +125,11 @@ struct AssistantConfig {
     std::string wake_phrase = "alisa"; // alisa or yandex (stock Yandex spotter only)
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
+    // Transport remains independent from the Wyoming/off selector.
+    std::string routing = "hybrid"; // hybrid, live, offline, pc
+    std::string pc_address;
+    std::string pc_model;
+    std::string listener = "Общий";
     bool quick_commands = true;
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
@@ -180,6 +200,7 @@ struct AlarmEntry {
     std::string label;
     bool enabled = true;
     std::string sound = "chime";       // wave, calm, chime
+    bool morning = false;
 };
 
 struct HomeAssistantConfig {
@@ -193,6 +214,11 @@ struct ZigbeeConfig {
     int tx_power_dbm = 8;  // Radio TX power dBm (-20..20)
 };
 
+struct ListenerPreferences {
+    std::string voice = "Aoede";
+    std::vector<std::string> notes;
+};
+
 struct DaemonConfig {
     std::string path = "/data/local/openstation/config.json";
     int web_port = 8080;
@@ -204,10 +230,14 @@ struct DaemonConfig {
     LocationConfig location;
     InputConfig input;
     AssistantConfig assistant;
+    // The active profile lives in assistant so existing tools always see its notes.
+    std::map<std::string, ListenerPreferences> saved_listeners;
+    bool change_listener(const std::string& action, const std::string& name);
     WyomingConfig wyoming;
     MqttConfig mqtt;
     OtaConfig ota;
     NetworkConfig network;
+    NightSchedule night;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
     ZigbeeConfig zigbee;

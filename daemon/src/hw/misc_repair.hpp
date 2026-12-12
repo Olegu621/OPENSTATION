@@ -676,6 +676,8 @@ namespace detail {
 
 struct I2cAudioScan {
     bool tas_bound = false;
+    int tas_total = 0;
+    int tas_online = 0;
     int sy_total = 0;
     int sy_bound = 0;
 };
@@ -693,7 +695,10 @@ inline I2cAudioScan scan_i2c_audio(const MiscPaths& paths) {
         if (!detail::read_small_text(base + "/name", name, 64)) continue;
         name = detail::trim_ascii(name);
         const bool bound = detail::path_exists_plain(base + "/driver");
-        if (name.rfind("tas5825", 0) == 0 && bound) r.tas_bound = true;
+        if (name.rfind("tas5825", 0) == 0) {
+            ++r.tas_total;
+            if (bound) { ++r.tas_online; r.tas_bound = true; }
+        }
         if (name.rfind("sy6045", 0) == 0) {
             ++r.sy_total;
             if (bound) ++r.sy_bound;

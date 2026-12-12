@@ -112,3 +112,63 @@ test("muted microphones are distinct from an unavailable capture device", () => 
   assert.equal(label({ backend: "alsa_unavailable", channels: 0 }), "Микрофон недоступен");
   assert.equal(label({ backend: "paused_for_app", channels: 0 }), "Захват приостановлен");
 });
+
+test("room recommendations require reliable data and can only trim bass", () => {
+  const proposal = vm.runInNewContext(fragment("plugins.js", "function roomProposal", "function syncDspDomValues") + "\nroomProposal");
+  for (const state of ["timeout", "noisy", "weak", "clipping", "cancelled", "measuring"]) {
+    assert.throws(() => proposal({state, roomLowDb:-2, roomMidDb:0}));
+  }
+  for (const value of [-4, 1, NaN, Infinity, "0", null]) {
+    assert.throws(() => proposal({state:"ready", roomLowDb:value, roomMidDb:0}));
+  }
+  const settings = proposal({state:"ready", roomLowDb:-2.5, roomMidDb:0, extra:true});
+  assert.deepEqual({...settings}, {roomLowDb:-2.5, roomMidDb:0});
+});
+
+test("dashboard clock uses four bounded glyphs and two separator dots", () => {
+  const script=fragment("panel.js","function drawTime(","function draw(canvas");
+  const points=[];
+  const draw=vm.runInNewContext(script+"\ndrawTime", {buf:{fillRect:(x,y)=>points.push([x,y])}});
+  for(const time of ["00:00","12:34","15:56","17:08","23:59"]){
+    points.length=0;
+    draw(time);
+    assert.ok(points.length>30);
+    assert.ok(points.every(([x,y])=>x>=0&&x<25&&y>=0&&y<16));
+    assert.equal(points.filter(([x])=>x===12).length,2);
+  }
+});
+
+test("dashboard handles old browser preferences and drops invalid entries", () => {
+  const script=fragment("panel.js","const defaults=()=>Object.entries(labels)","function arrange()");
+  const restore=old=>JSON.parse(vm.runInNewContext(script+"\nJSON.stringify(widgets)",{
+    labels:{music:"Music",volume:"Volume",screen:"Screen"},read:()=>old
+  }));
+  assert.deepEqual(restore(null).map(w=>w.id),["music","volume","screen"]);
+  const widgets=restore([{id:"screen",hidden:true},null,{id:"screen"},{id:"bad"}]);
+  assert.deepEqual(widgets.map(w=>w.id),["screen","music","volume"]);
+  assert.equal(widgets[0].hidden,true);
+});
+
+test("Home readings distinguish power, energy and contact states", () => {
+  const ui = vm.runInNewContext(fragment("house.js","const metrics=","let home=")+"\n({reading,title})");
+  assert.equal(ui.reading({key:"zb:meter/power",value:0}), "0 Вт");
+  assert.equal(ui.reading({key:"ha:sensor.m/energy",value:0.123}), "0,123 кВт·ч");
+  assert.equal(ui.reading({key:"zb:door/open",value:0}), "Закрыто");
+  assert.equal(ui.title({key:"zb:door/open",label:"Окно"}), "Zigbee · Окно · Контакт");
+});
+
+test("Home history respects time range, gaps, energy reset and empty data", () => {
+  const nodes=[], caption={};
+  const svg={style:{},replaceChildren:()=>{nodes.length=0;},append:n=>nodes.push(n)};
+  const plot=vm.runInNewContext(fragment("house.js","function plot(","async function sensorChanged")+"\nplot",{
+    $:id=>id==="houseChart"?svg:caption, fmt:String, stamp:String, metrics:{energy:["","кВт·ч"]},
+    document:{createElementNS:(_,tag)=>({tag,setAttribute(k,v){this[k]=v;}})}
+  });
+  const now=100000;
+  plot([[0,500],[90000,120],[90600,123],[99400,0],[now,2],[now+1,60]],24,"energy",now);
+  assert.match(caption.textContent,/4 точек · прирост 5 кВт·ч/);
+  assert.equal(nodes.find(n=>n.tag==="path").d.match(/M/g).length,2);
+  plot([],24,"energy",now);
+  assert.equal(svg.style.display,"none");
+  assert.equal(nodes.length,0);
+});

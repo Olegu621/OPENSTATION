@@ -1,4 +1,5 @@
 #include "assistant/listening_deadline.hpp"
+#include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
@@ -342,7 +343,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         quick_pcm_cv_.notify_one();
     });
 
-    if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    if (cfg.enabled && cfg.mode == "gemini" && (cfg.quick_commands || cfg.routing != "live" || cfg.gemini_api_key.empty())) start_quick_command_worker();
     announce_stop_.store(false);
     start_announcement_worker();
     LOGI("Assistant", "Manager started (mode=%s, model=%s, wake=%s, hasKey=%s)",
@@ -392,7 +393,7 @@ void AssistantManager::start_quick_command_worker() {
     if (!running_ || quick_worker_.joinable()) return;
     quick_worker_ = std::thread([this] {
         // Avoid loading the recognition and wake word models at the same time.
-        for (int i = 0; running_ && !wake_word_.is_ready() && i < 300; ++i) {
+        for (int i = 0; running_ && !wake_word_.is_ready() && i < 30; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
         if (!running_) return;
@@ -427,6 +428,8 @@ void AssistantManager::start_quick_command_worker() {
             {
                 std::lock_guard<std::mutex> lock(cfg_mu_);
                 if (!cfg_.enabled || !cfg_.quick_commands || cfg_.mode != "gemini") continue;
+                if ((cfg_.routing == "offline" || cfg_.routing == "pc") &&
+                    local_voice::uses_internet(command.command)) continue;
             }
             if (!running_ || mic_muted_ || is_active()) continue;
             cb_.quick_command(command);
@@ -446,7 +449,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         if (cfg.google_search != cfg_.google_search || cfg.gemini_api_key != cfg_.gemini_api_key || !cfg.google_search) {
             search_quota_unsupported_.store(false);
         }
-        if (!cfg.enabled || cfg.mode != "gemini") {
+        if (!cfg.enabled || cfg.mode != "gemini" || cfg.routing != cfg_.routing ||
+            cfg.gemini_api_key != cfg_.gemini_api_key ||
+            cfg.listener != cfg_.listener || cfg.pc_address != cfg_.pc_address || cfg.pc_model != cfg_.pc_model) {
             stop_cur = true;
         }
         const bool prev_stock = use_stock_wake_config(cfg_);
@@ -468,7 +473,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
     } else {
         wake_word_.update_settings(ww);
     }
-    if (cfg.enabled && cfg.mode == "gemini" && cfg.quick_commands) start_quick_command_worker();
+    if (cfg.enabled && cfg.mode == "gemini" && (cfg.quick_commands || cfg.routing != "live" || cfg.gemini_api_key.empty())) start_quick_command_worker();
     if (stop_cur) {
         stop_session("mode_changed");
     }
@@ -662,7 +667,9 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             std::lock_guard<std::mutex> lk(tx_mu_);
             tx_pcm_.clear();
         }
+        if (hybrid_reply_.load()) reroute_speech_.store(true);
         set_state(AssistantState::Listening);
+        tx_cv_.notify_all();
     }
 
     std::lock_guard<std::mutex> lk(tx_mu_);
@@ -815,11 +822,10 @@ bool AssistantManager::send_text_prompt(const std::string& text) {
         set_error("Ассистент отключён в настройках", false);
         return false;
     }
-    if (c.gemini_api_key.empty()) {
-        set_error("Gemini API ключ не задан", true);
-        return false;
+    if (is_active() && (c.routing != "live" || c.gemini_api_key.empty())) {
+        stop_session("new_text");
+        return start_session_internal(TriggerSource::Text, clean, "text");
     }
-
     if (is_active()) {
         if (cb_.clear_playback) cb_.clear_playback();
         {
@@ -910,7 +916,7 @@ json::Value AssistantManager::get_profile_override_json() const {
 bool AssistantManager::announce_text(const std::string& text, const std::string& mode) {
     const std::string clean = trim_str(text);
     if (clean.empty()) return false;
-    if (mode != "alert" && mode != "announcement") return false;
+    if (mode != "alert" && mode != "announcement" && mode != "home") return false;
     if (!running_.load()) return false;
 
     {
@@ -967,7 +973,7 @@ void AssistantManager::start_announcement_worker() {
 }
 
 void AssistantManager::announcement_worker_loop() {
-    // Failed starts (no API key, assistant disabled, a race with a new dialog) are retried
+    // Failed starts (assistant disabled, a race with a new dialog) are retried
     // for ~10 s, then the item is dropped instead of being retried forever.
     constexpr int kMaxStartAttempts = 20;
     int failed_starts = 0;
@@ -991,7 +997,8 @@ void AssistantManager::announcement_worker_loop() {
             last_announce_text_ = item.first;
             last_announce_ms_ = steady_now_ms();
         }
-        const SessionStyle style = (item.second == "alert") ? SessionStyle::Alert : SessionStyle::Announcement;
+        const SessionStyle style = item.second == "home" ? SessionStyle::Home :
+                                   item.second == "alert" ? SessionStyle::Alert : SessionStyle::Announcement;
         const char* wake_kw = (style == SessionStyle::Alert) ? "alert_announce" : "system_announce";
         if (start_session_internal(TriggerSource::Text, item.first, wake_kw, 0, style)) {
             failed_starts = 0;
@@ -1032,19 +1039,20 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         set_error("Ассистент отключён или выбран режим Wyoming", false);
         return false;
     }
+    if (style == SessionStyle::Preview && (c.gemini_api_key.empty() ||
+        c.routing == "offline" || c.routing == "pc")) return false;
     if (src != TriggerSource::Text && mic_muted_.load()) {
         set_error("Микрофон выключен (MUTE)", true);
         return false;
     }
-    if (c.gemini_api_key.empty()) {
-        set_error("Не задан Gemini API ключ (настройте в Web UI -> Алиса)", !announcement);
-        if (!announcement && cb_.show_screen_text) cb_.show_screen_text("НЕТ КЛЮЧА", 255, 80, 80, 2800);
-        return false;
-    }
-
     std::lock_guard<std::mutex> ctrl_lk(session_ctrl_mu_);
     // stop() may have joined the session thread while we waited for the lock; don't spawn an unjoined one.
     if (!running_.load()) return false;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        if (cfg_.routing != c.routing || cfg_.listener != c.listener || !cfg_.enabled || cfg_.mode != "gemini")
+            return false;
+    }
     if (announcement && is_active()) return false;
     if (interrupted_session != 0) {
         if (session_seq_.load() != interrupted_session || !is_active() ||
@@ -1093,6 +1101,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
     {
         std::lock_guard<std::mutex> lk(hist_mu_);
         last_error_.clear();
+        last_route_.clear();
         live_user_text_.clear();
         live_model_text_.clear();
         last_user_text_.clear();
@@ -1400,6 +1409,8 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
             }
         }
         switch (style) {
+            case SessionStyle::Home:
+                break; // Home notifications are local only.
             case SessionStyle::Alert:
                 sp += "\n\nЭКСТРЕННОЕ ОПОВЕЩЕНИЕ. Произнеси текст оповещения дословно. "
                       "Никаких шуток, комментариев, вопросов и инструментов. Одна короткая фраза.\n";
@@ -2076,18 +2087,221 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     return msg;
 }
 
+void AssistantManager::clear_dialog() {
+    std::lock_guard<std::mutex> lk(hist_mu_);
+    history_.clear();
+    last_user_text_.clear();
+    last_model_text_.clear();
+    live_user_text_.clear();
+    live_model_text_.clear();
+    last_error_.clear();
+    last_route_.clear();
+}
+
+std::string AssistantManager::capture_local(TriggerSource src) {
+    std::string err;
+    auto stream = local_asr_.open_stream(err);
+    if (!stream) return {};
+    set_state(AssistantState::Listening);
+    const auto start = steady_now_ms();
+    int64_t last_word = 0;
+    const bool remote = src == TriggerSource::Remote;
+    while (running_ && !session_abort_ && !mic_muted_) {
+        std::vector<int16_t> batch;
+        bool end = false;
+        {
+            std::unique_lock<std::mutex> lk(tx_mu_);
+            tx_cv_.wait_for(lk,std::chrono::milliseconds(60),[&] {
+                return !tx_pcm_.empty() || remote_end_pending_ || session_abort_ || !running_;
+            });
+            batch.swap(tx_pcm_);
+            end = remote_end_pending_.load();
+        }
+        if (!batch.empty()) stream->accept(batch.data(),batch.size());
+        const auto now = steady_now_ms();
+        if (remote) {
+            if (end) break;
+            if (now-start > 20000) return {};
+            continue;
+        }
+        const auto activity = last_speech_ms_.load();
+        if (activity >= start) last_word = std::max(last_word,activity);
+        if (last_word && now-last_word >= 550 && now-start >= 750) break;
+        if ((!last_word && now-start >= 4400) || now-start >= 12500) break;
+    }
+    if (!running_ || session_abort_ || mic_muted_) return {};
+    return trim_str(stream->finish());
+}
+
+std::string AssistantManager::pc_completion(const AssistantConfig& cfg, const std::string& text) {
+    if (!local_voice::valid_pc(cfg.pc_address) || cfg.pc_model.empty())
+        return "Укажите адрес ПК с портом и название модели.";
+    HttpClientRequest request;
+    request.url="http://"+cfg.pc_address+"/v1/chat/completions";
+    request.method="POST";
+    request.headers["Content-Type"]="application/json";
+    request.body=local_voice::pc_request(cfg,text).dump(-1);
+    request.abort_req=&session_abort_;
+    request.timeout_ms=30000;
+    request.max_redirects=0;
+    request.max_body_bytes=64*1024;
+    auto response=http_perform(request);
+    if (!response.ok || response.status_code!=200 || response.truncated)
+        return "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
+    json::Value value;
+    if (json::Parser::parse(response.body,value)) {
+        auto answer=trim_str(local_voice::pc_answer(value));
+        if (!answer.empty()) return answer;
+    }
+    return "Модель на ПК не вернула текст ответа.";
+}
+
+// Return false only for an explicitly selected Gemini route. A local or PC turn
+// never falls through to the cloud on timeout, unrecognized speech or cancellation.
+bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string& text,
+                                  AssistantConfig& cfg, bool announcement, SessionStyle style) {
+    using namespace local_voice;
+    auto route = [&](const std::string& label) {
+        std::lock_guard<std::mutex> lk(hist_mu_);
+        last_route_=label;
+    };
+    const bool service = announcement || style!=SessionStyle::Normal;
+    const bool cloud = !cfg.gemini_api_key.empty() && (cfg.routing=="hybrid" || cfg.routing=="live");
+    if (cloud && style!=SessionStyle::Home && (cfg.routing=="live" || service)) {
+        route("live");
+        return false;
+    }
+    for (unsigned turn=0; turn<6 && running_ && !session_abort_; ++turn) {
+        route("local");
+        std::string answer;
+        if (service) {
+            answer=text;
+            if (style==SessionStyle::Greet) {
+                const std::string prefix="Поприветствуй пользователя и скажи: ";
+                if (answer.find(prefix)==0) answer.erase(0,prefix.size());
+            }
+        } else {
+            if (src!=TriggerSource::Text) {
+                if (!local_asr_.is_ready()) {
+                    answer="Локальное распознавание ещё не готово. Проверьте модель речи.";
+                } else {
+                    text=capture_local(src);
+                    if (text.empty()) answer="Не расслышала команду.";
+                }
+                if (session_abort_ || !running_ || mic_muted_) return true;
+                if (!text.empty()) {
+                    append_history("user",text);
+                    emit_event("message","user",text);
+                }
+            }
+            if (answer.empty()) {
+                set_state(AssistantState::Thinking);
+                { std::lock_guard<std::mutex> lk(hist_mu_); last_user_text_=text; }
+                const auto lower=utf8_to_lower_ru(text);
+                const auto name=cfg.wake_phrase=="yandex" && is_alisa_name(cfg.name) ?
+                    std::string("яндекс") : utf8_to_lower_ru(cfg.name);
+                auto intent=parse(lower,name);
+                if (intent.kind==Kind::Remember) {
+                    const auto pos=lower.rfind(intent.text);
+                    if (pos!=std::string::npos) intent.text=text.substr(pos,intent.text.size());
+                }
+                if (session_abort_ || !running_) return true;
+                if (intent.kind==Kind::Media) {
+                    if (uses_internet(intent.media.command) && !cloud) answer="Эта команда требует интернета.";
+                    else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
+                } else if (intent.kind==Kind::Invalid) answer=intent.text;
+                else if (intent.kind!=Kind::Unknown && cb_.local_command) answer=cb_.local_command(intent);
+                if (session_abort_ || !running_) return true;
+                if (answer.empty() && cfg.routing=="pc") {
+                    route("pc");
+                    answer=pc_completion(cfg,text);
+                } else if (answer.empty() && cloud) {
+                    // Only the finalized text goes into this one-shot Gemini session.
+                    route("gemini_text");
+                    { std::lock_guard<std::mutex> lk(tx_mu_);
+                      tx_pcm_.clear(); tx_texts_.clear(); tx_texts_.push_back(text); }
+                    src=TriggerSource::Text;
+                    remote_recording_.store(false);
+                    remote_end_pending_.store(false);
+                    remote_turn_.store(false);
+                    cfg.follow_up_sec=0;
+                    return false;
+                } else if (answer.empty()) {
+                    answer="Локально доступны громкость, таймеры, музыка с колонки, заметки и устройства Zigbee.";
+                }
+            }
+        }
+        if (!running_ || session_abort_) return true;
+        if (!service) {
+            { std::lock_guard<std::mutex> lk(hist_mu_); last_model_text_=answer; }
+            append_history("model",answer);
+            emit_event("message","model",answer);
+        }
+        if (cb_.show_screen_text) {
+            auto line=answer;
+            utf8_truncate(line,100);
+            cb_.show_screen_text(line,0,220,235,3500);
+        }
+        if (answer=="Готово" || !cb_.speak_local) return true;
+        set_state(AssistantState::Speaking);
+        const uint64_t id=sid*8+turn+1;
+        if (cb_.speak_local(id,answer,cfg.routing=="pc")) {
+            std::unique_lock<std::mutex> lk(tx_mu_);
+            tx_cv_.wait_for(lk,std::chrono::seconds(40),[&] {
+                return !running_ || session_abort_ || speech_done_==id || state_==AssistantState::Listening;
+            });
+        }
+        if (speech_done_!=id && cb_.clear_playback) cb_.clear_playback();
+        if (service || session_abort_ || !running_ || state_!=AssistantState::Listening) return true;
+        src=TriggerSource::Manual;
+        text.clear();
+    }
+    return true;
+}
+
 void AssistantManager::session_worker(uint64_t sid,
                                       TriggerSource src,
                                       std::string initial_text,
                                       AssistantConfig cfg_snap,
                                       bool announcement,
                                       SessionStyle style) {
+    reroute_speech_.store(false);
+    for (;;) {
+        run_turn(sid, src, std::move(initial_text), cfg_snap, announcement, style);
+        hybrid_reply_.store(false);
+        if (!reroute_speech_.exchange(false)) break;
+        if (!running_ || session_abort_ || mic_muted_) {
+            set_state(AssistantState::Idle);
+            wake_word_.set_paused(mic_muted_.load());
+            break;
+        }
+        // Keep the buffered beginning of the interruption. The old socket is closed.
+        src = TriggerSource::Manual;
+        initial_text.clear();
+        set_state(AssistantState::Listening);
+    }
+}
+
+void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
+                                AssistantConfig cfg_snap, bool announcement, SessionStyle style) {
     LOGI("Assistant", "Session #%llu started (src=%s, model=%s, voice=%s)",
          static_cast<unsigned long long>(sid),
          src == TriggerSource::WakeWord ? "wake" : (src == TriggerSource::Text ? "text" : "manual"),
          cfg_snap.gemini_model.c_str(),
          cfg_snap.voice_name.c_str());
 
+    const bool routed_text = cfg_snap.routing != "live" && !announcement && style == SessionStyle::Normal;
+    if (route_turn(sid, src, initial_text, cfg_snap, announcement, style)) {
+        if (remote_recording_.exchange(false) && cb_.stop_remote_capture) cb_.stop_remote_capture();
+        remote_end_pending_.store(false);
+        remote_turn_.store(false);
+        { std::lock_guard<std::mutex> lk(tx_mu_); tx_pcm_.clear(); tx_texts_.clear(); }
+        wake_suppress_until_ms_.store(steady_now_ms()+450);
+        wake_word_.set_paused(mic_muted_.load());
+        set_state(AssistantState::Idle);
+        return;
+    }
+    hybrid_reply_.store(routed_text);
     TlsWsClient ws;
     std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
     std::string err;
@@ -2626,12 +2840,12 @@ void AssistantManager::session_worker(uint64_t sid,
             return true;
         };
 
-        while (running_.load() && !session_abort_.load() && ws.is_connected()) {
+        while (running_.load() && !session_abort_.load() && !reroute_speech_.load() && ws.is_connected()) {
             // 1. Poll / read incoming frames cleanly without stalling outgoing TX
             WsFrame frame;
             std::string rerr;
             WsRecvStatus rst = ws.recv_frame(frame, 20, rerr);
-            while (true) {
+            while (!reroute_speech_.load()) {
                 if (rst == WsRecvStatus::Frame) {
                     if (frame.opcode == 0x01 || frame.opcode == 0x02) {
                         if (!handle_server_json(frame.payload)) {
@@ -2711,7 +2925,7 @@ void AssistantManager::session_worker(uint64_t sid,
                 }
                 break; // Timeout
             }
-            if (fatal_error || retry_alternate || retry_without_search || retry_without_affective ||
+            if (reroute_speech_ || fatal_error || retry_alternate || retry_without_search || retry_without_affective ||
                 switch_voice_now || switch_persona_now || session_done || session_abort_.load() ||
                 !ws.is_connected()) break;
 
@@ -2767,7 +2981,7 @@ void AssistantManager::session_worker(uint64_t sid,
                 std::lock_guard<std::mutex> lk(tx_mu_);
                 tx_pcm_.clear();
             }
-            if (!announcement && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
+            if (!routed_text && !announcement && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
                 std::vector<int16_t> pcm_batch;
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
@@ -2850,7 +3064,7 @@ void AssistantManager::session_worker(uint64_t sid,
                     quiet_reply_active_.store(false);
                     quiet_speech = {};
                     reply_started = false;
-                    if (stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
+                    if (routed_text || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);
                         session_done = true;
@@ -2908,12 +3122,15 @@ void AssistantManager::session_worker(uint64_t sid,
             }
         }
 
+        if (reroute_speech_) break;
         if ((switch_voice_now || switch_persona_now) && running_.load() && !session_abort_.load()) {
             LOGI("Assistant", "Reconnecting WebSocket cleanly for live voice/persona change...");
             if (ws.is_connected()) ws.send_close(1000);
             ws.close();
             {
                 std::lock_guard<std::mutex> lk(cfg_mu_);
+                if (cfg_.routing != cfg_snap.routing || cfg_.listener != cfg_snap.listener ||
+                    cfg_.gemini_api_key.empty() || !cfg_.enabled || cfg_.mode != "gemini") break;
                 cfg_snap = cfg_;
             }
             {
@@ -2998,6 +3215,10 @@ void AssistantManager::session_worker(uint64_t sid,
     remote_turn_.store(false);
     quiet_reply_active_.store(false);
 
+    if (reroute_speech_) {
+        if (cb_.clear_playback) cb_.clear_playback();
+        return;
+    }
     if (!fatal_error) {
         set_state(AssistantState::Idle);
     }
@@ -3083,6 +3304,9 @@ json::Value AssistantManager::get_status_json() {
     obj["voiceName"] = Value::make_str(c.voice_name);
     obj["proxyHost"] = Value::make_str(c.gemini_proxy_host);
     obj["proxyActive"] = Value::make_bool(use_proxy_host_.load() && !c.gemini_proxy_host.empty());
+    obj["localReady"] = Value::make_bool(local_asr_.is_ready());
+    obj["routing"] = Value::make_str(c.routing);
+    obj["pcConfigured"] = Value::make_bool(local_voice::valid_pc(c.pc_address) && !c.pc_model.empty());
     obj["hasApiKey"] = Value::make_bool(!c.gemini_api_key.empty());
     obj["agentMode"] = Value::make_bool(c.agent_mode);
 
@@ -3090,6 +3314,7 @@ json::Value AssistantManager::get_status_json() {
     {
         std::lock_guard<std::mutex> lk(hist_mu_);
         obj["lastError"] = Value::make_str(last_error_);
+        obj["lastRoute"] = Value::make_str(last_route_);
         obj["lastTrigger"] = Value::make_str(last_trigger_reason_);
         obj["liveUserText"] = Value::make_str(live_user_text_);
         obj["liveModelText"] = Value::make_str(live_model_text_);

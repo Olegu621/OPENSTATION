@@ -38,6 +38,7 @@ public:
     void stop();
 
     void update_config(const LedRingConfig& ring_cfg, const LedScreenConfig& screen_cfg);
+    std::atomic<int> night_light_limit{100};
     void set_spectrum(const std::array<float, 24>& bands);
     void set_voice_state(VoiceVisualState st);
     void set_mic_muted(bool muted);
@@ -75,8 +76,14 @@ public:
     // Face drawn by the face rig in dialogs and the "face" screen mode (persona faces):
     // classic|humanoid|cyber_demon|symbiote|cat|robot|kawaii; "" = the stock face.
     bool set_face_style(const std::string& style);
+    std::string persona_face() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return face_style_.empty() ? "classic" : face_style_;
+    }
     json::Value led_state_json();
 
+    bool ring_present() const { return fb4_present_.load(); }
+    bool light_sensor_valid() const { return lux_valid_.load(); }
     double current_lux() const { return last_lux_.load(); }
     int effective_brightness() const { return eff_brightness_.load(); }
     bool screen_present() const { return fb5_present_.load(); }
@@ -235,6 +242,7 @@ private:
     int last_fb4_bl_ = -1;
     int last_fb5_bl_ = -1;
 
+    std::atomic<bool> lux_valid_{false};
     std::atomic<double> last_lux_{10.0};
     std::atomic<double> soc_temp_c_{0.0};
     std::atomic<int> eff_brightness_{160};

@@ -264,8 +264,8 @@ std::array<double, 6> compute_post_eq_gains(const DspSettings& s, bool enabled) 
                                      : 0.0;
 
     const double g40 = std::clamp(s.sub_bass_db * sw_bass_share + loud * 2.8 + subsonic_trim, -12.0, 12.0);
-    const double g110 = std::clamp(s.sub_bass_db * 0.25 + s.warmth_db * 0.85 + loud * 1.6, -12.0, 12.0);
-    const double g320 = std::clamp(s.warmth_db * 0.65 - loud * 0.6, -12.0, 12.0);
+    const double g110 = std::clamp(s.sub_bass_db * 0.25 + s.warmth_db * 0.85 + loud * 1.6 + s.room_low_db, -12.0, 12.0);
+    const double g320 = std::clamp(s.warmth_db * 0.65 - loud * 0.6 + s.room_mid_db, -12.0, 12.0);
     const double g1800 = std::clamp(s.presence_db * 0.95, -12.0, 12.0);
     const double g6500 = std::clamp(s.presence_db * 0.45 + s.treble_air_db * (sw_air_share * 0.55) + loud * 1.4, -12.0, 12.0);
     const double g13500 = std::clamp(s.treble_air_db * sw_air_share + loud * 2.4, -12.0, 12.0);
@@ -289,20 +289,42 @@ void DspSettings::clamp() {
     warmth_db = std::clamp(warmth_db, -6.0, 6.0);
     presence_db = std::clamp(presence_db, -6.0, 6.0);
     treble_air_db = std::clamp(treble_air_db, -6.0, 6.0);
+    room_low_db = std::isfinite(room_low_db) ? std::clamp(room_low_db, -3.0, 0.0) : 0.0;
+    room_mid_db = std::isfinite(room_mid_db) ? std::clamp(room_mid_db, -3.0, 0.0) : 0.0;
     loudness_pct = std::clamp(loudness_pct, 0, 100);
     comp_amount_pct = std::clamp(comp_amount_pct, 0, 100);
     limiter_ceiling_db = std::clamp(limiter_ceiling_db, -6.0, 0.0);
 }
 
 bool DspSettings::is_valid_preset(const std::string& p) {
-    return p == "studio" || p == "bass_punch" || p == "club" ||
+    return p == "music" || p == "cinema" || p == "speech" ||
+           p == "studio" || p == "bass_punch" || p == "club" ||
            p == "vocal_clarity" || p == "night" || p == "stock" || p == "custom";
 }
 
 void DspSettings::apply_preset_defaults(const std::string& preset_name, DspSettings& s) {
     const bool keep_eq_sw = s.hw_eq_switch;
     const bool keep_lim = s.hw_limiter;
-    if (preset_name == "bass_punch") {
+    if (preset_name == "custom") {
+        s.preset = preset_name;
+    } else if (preset_name == "music" || preset_name == "cinema" || preset_name == "speech") {
+        // Preserve room correction and user switches across listening modes.
+        const bool speech = preset_name == "speech";
+        const bool cinema = preset_name == "cinema";
+        s.preset = preset_name;
+        s.pre_gain_db = speech ? -1.0 : -2.0;
+        s.subsonic_hz = speech ? 65 : 45;
+        s.sub_bass_db = speech ? -3.0 : cinema ? 2.5 : 1.0;
+        s.warmth_db = speech ? -1.5 : cinema ? -0.5 : 0.5;
+        s.presence_db = speech ? 3.0 : cinema ? 2.0 : 0.5;
+        s.treble_air_db = speech ? 0.0 : cinema ? 1.0 : 1.5;
+        s.loudness_pct = speech ? 0 : 15;
+        s.comp_amount_pct = speech ? 60 : cinema ? 42 : 18;
+        s.limiter_ceiling_db = -1.0;
+        s.notch_120 = true;
+        s.phase_apf = true;
+        s.hw_dsp = true;
+    } else if (preset_name == "bass_punch") {
         s.preset = "bass_punch";
         s.pre_gain_db = -1.0;
         s.subsonic_hz = 40;
@@ -416,6 +438,10 @@ DspSettings DspSettings::from_map(const std::map<std::string, json::Value>& m) {
     get_num("warmthDb", s.warmth_db);
     get_num("presenceDb", s.presence_db);
     get_num("trebleAirDb", s.treble_air_db);
+    get_bool("autoBass", s.auto_bass);
+    get_bool("normalizeMix", s.normalize_mix);
+    get_num("roomLowDb", s.room_low_db);
+    get_num("roomMidDb", s.room_mid_db);
     get_int("loudnessPct", s.loudness_pct);
     get_int("compAmountPct", s.comp_amount_pct);
     get_num("limiterCeilingDb", s.limiter_ceiling_db);
@@ -438,6 +464,10 @@ std::map<std::string, json::Value> DspSettings::to_map() const {
         {"warmthDb", Value::make_num(warmth_db)},
         {"presenceDb", Value::make_num(presence_db)},
         {"trebleAirDb", Value::make_num(treble_air_db)},
+        {"autoBass", Value::make_bool(auto_bass)},
+        {"normalizeMix", Value::make_bool(normalize_mix)},
+        {"roomLowDb", Value::make_num(room_low_db)},
+        {"roomMidDb", Value::make_num(room_mid_db)},
         {"loudnessPct", Value::make_int(loudness_pct)},
         {"compAmountPct", Value::make_int(comp_amount_pct)},
         {"limiterCeilingDb", Value::make_num(limiter_ceiling_db)},
@@ -516,7 +546,7 @@ json::Value DspPlugin::manifest_json() const {
         f["type"] = Value::make_str("select");
         f["default"] = Value::make_str("studio");
         Value opts = Value::make_arr();
-        for (const char* p : {"studio", "bass_punch", "club", "vocal_clarity", "night", "stock", "custom"}) {
+        for (const char* p : {"music", "cinema", "speech", "studio", "bass_punch", "club", "vocal_clarity", "night", "stock", "custom"}) {
             opts.push(Value::make_str(p));
         }
         f["options"] = std::move(opts);
@@ -528,6 +558,10 @@ json::Value DspPlugin::manifest_json() const {
     add_field("warmthDb", "Теплота 110-320 Гц (дБ)", "number", Value::make_num(0.0));
     add_field("presenceDb", "Разборчивость 1.8 кГц (дБ)", "number", Value::make_num(0.5));
     add_field("trebleAirDb", "Воздух ВЧ 13.5 кГц (дБ)", "number", Value::make_num(2.5));
+    add_field("autoBass", "Бас на малой громкости", "bool", Value::make_bool(true));
+    add_field("normalizeMix", "Выравнивание громкости приложений", "bool", Value::make_bool(false));
+    add_field("roomLowDb", "Коррекция до 110 Гц", "number", Value::make_num(0));
+    add_field("roomMidDb", "Коррекция до 320 Гц", "number", Value::make_num(0));
     add_field("loudnessPct", "Тонкомпенсация (%)", "number", Value::make_int(20));
     add_field("compAmountPct", "Компрессор (%)", "number", Value::make_int(25));
     add_field("limiterCeilingDb", "Порог лимитера (дБ)", "number", Value::make_num(-0.5));
@@ -558,12 +592,12 @@ json::Value DspPlugin::manifest_json() const {
         Value t = Value::make_obj();
         t["name"] = Value::make_str("plugin_dsp");
         t["description"] = Value::make_str(
-            "Управление встроенным DSP-процессором звука (профили studio/bass_punch/club/vocal_clarity/night/stock, "
+            "Управление встроенным DSP-процессором звука (профили music/cinema/speech/studio/bass_punch/club/vocal_clarity/night/stock, "
             "бас, воздух ВЧ, компрессор, сабсоник и аппаратный SY6045S).");
         Value params = Value::make_obj();
         params["preset"] = Value::make_obj();
         params["preset"]["type"] = Value::make_str("STRING");
-        params["preset"]["description"] = Value::make_str("studio, bass_punch, club, vocal_clarity, night, stock или custom");
+        params["preset"]["description"] = Value::make_str("music, cinema, speech, studio, bass_punch, club, vocal_clarity, night, stock или custom");
         params["sub_bass_db"] = Value::make_obj();
         params["sub_bass_db"]["type"] = Value::make_str("NUMBER");
         params["sub_bass_db"]["description"] = Value::make_str("Бас в дБ (-6..+8)");
@@ -732,6 +766,8 @@ json::Value DspPlugin::build_android_dsp_payload(const DspSettings& s, bool enab
     cmd["cmd"] = Value::make_str("dsp");
     cmd["enabled"] = Value::make_bool(active);
     cmd["preset"] = Value::make_str(s.preset);
+    cmd["autoBass"] = Value::make_bool(active && s.auto_bass);
+    cmd["normalizeMix"] = Value::make_bool(active && s.normalize_mix);
     cmd["preGainDb"] = Value::make_num(active ? s.pre_gain_db : 0.0);
 
     const auto post = compute_post_eq_gains(s, active);
@@ -849,11 +885,22 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     out_error.clear();
     hw_error_.clear();
 
-    // 1. Software stage: Android global DynamicsProcessing (PostEq + 3-band MBC + Limiter + InputGain)
+    const bool ti = ti_locked();
+    hw_supported_ = !ti && bus_ && bus_->supported();
+    // Never reprogram the SY6045S while audio is playing: its write protocol mutes the amp.
+    // Replace any earlier pending curve with the most recent request.
+    pending_hw_ = hw_supported_ && host_.playback_active && host_.playback_active() &&
+        (!applied_known_ || build_sy6045s_registers(cfg_, enabled_) != build_sy6045s_registers(applied_hw_, true));
     if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(cfg_, enabled_));
+        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(effective_settings_locked(), enabled_));
     } else {
         launcher_synced_ = false;
+    }
+
+    if (ti) {
+        hw_active_ = hw_verified_ = applied_known_ = false;
+        out_hw_status = hw_status_ = "ti_software";
+        return true;
     }
 
     // 2. ALSA hardware switches on SY6045S: write only when the switch state actually differs
@@ -879,7 +926,11 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     read_mixer_state_locked();
 
     // 3. Hardware I2C biquads on SY6045S (2-002a Tweeters + 2-002b Woofer)
-    hw_supported_ = bus_ && bus_->supported();
+    if (pending_hw_) {
+        hw_verified_ = false;
+        out_hw_status = hw_status_ = "pending_idle";
+        return true;
+    }
     if (!hw_supported_) {
         hw_verified_ = false;
         hw_active_ = false;
@@ -890,6 +941,7 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
 
     std::map<std::pair<int, int>, std::string> before;
     if (!bus_->probe(before)) {
+        applied_known_ = false;
         hw_verified_ = false;
         hw_active_ = false;
         hw_status_ = "i2c_probe_failed";
@@ -936,6 +988,7 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
         }
         std::string werr;
         if (!bus_->write_updates(changed_writes, restore_ctrl, werr)) {
+            applied_known_ = false;
             hw_verified_ = false;
             hw_active_ = false;
             hw_status_ = "write_failed";
@@ -947,6 +1000,9 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
         }
     }
 
+    applied_hw_ = cfg_;
+    applied_hw_.hw_dsp = want_hw_biquads;
+    applied_known_ = true;
     hw_verified_ = true;
     hw_active_ = want_hw_biquads;
     hw_status_ = want_hw_biquads ? "active" : "bypass";
@@ -954,12 +1010,32 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     return true;
 }
 
+DspSettings DspPlugin::effective_settings_locked() const {
+    auto s = cfg_;
+    if (!hw_supported_ || pending_hw_) {
+        s.hw_dsp = false;
+        if (pending_hw_ && applied_known_ && applied_hw_.hw_dsp) {
+            // Approximate the difference against shelves still active in the amplifier.
+            s.sub_bass_db -= 0.75 * applied_hw_.sub_bass_db;
+            s.treble_air_db -= 0.80 * applied_hw_.treble_air_db;
+        }
+    }
+    return s;
+}
+
+void DspPlugin::flush_when_idle() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!pending_hw_ || (host_.playback_active && host_.playback_active())) return;
+    std::string status, err;
+    apply_all_locked(status, err);
+}
+
 void DspPlugin::sync_runtime() {
     std::lock_guard<std::mutex> lk(mu_);
     if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(cfg_, enabled_));
+        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(effective_settings_locked(), enabled_));
     }
-    read_mixer_state_locked();
+    if (!ti_locked()) read_mixer_state_locked();
 }
 
 json::Value DspPlugin::on_action(const std::string& action_id,
@@ -1004,10 +1080,15 @@ json::Value DspPlugin::on_action(const std::string& action_id,
     }
 
     if (action_id == "verify_hw") {
-        hw_supported_ = bus_ && bus_->supported();
+        if (pending_hw_) {
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Поставьте воспроизведение на паузу и дождитесь обновления фильтров");
+            return res;
+        }
+        hw_supported_ = !ti_locked() && bus_ && bus_->supported();
         if (!hw_supported_) {
             hw_verified_ = false;
-            hw_status_ = "sw_only";
+            hw_status_ = ti_locked() ? "ti_software" : "sw_only";
             res["ok"] = Value::make_bool(true);
             res["hwSupported"] = Value::make_bool(false);
             res["hwVerified"] = Value::make_bool(false);
@@ -1069,7 +1150,7 @@ json::Value DspPlugin::on_tool(const std::string& tool_name,
         if (!DspSettings::is_valid_preset(p)) {
             Value err = Value::make_obj();
             err["ok"] = Value::make_bool(false);
-            err["error"] = Value::make_str("Недопустимый профиль (studio/bass_punch/club/vocal_clarity/night/stock)");
+            err["error"] = Value::make_str("Недопустимый профиль (music/cinema/speech/studio/bass_punch/club/vocal_clarity/night/stock)");
             return err;
         }
         if (p != "custom") {
@@ -1124,6 +1205,9 @@ json::Value DspPlugin::build_runtime_json_locked() const {
     rt["enabled"] = Value::make_bool(enabled_);
     rt["preset"] = Value::make_str(cfg_.preset);
     rt["androidBackend"] = Value::make_str(launcher_synced_ ? "DynamicsProcessing (API 28)" : "Ожидание синхронизации");
+    if (host_.describe_mix) host_.describe_mix(rt);
+    rt["pendingHw"] = Value::make_bool(pending_hw_);
+    rt["ti"] = Value::make_bool(ti_locked());
     rt["hwSupported"] = Value::make_bool(hw_supported_);
     rt["hwVerified"] = Value::make_bool(hw_verified_);
     rt["hwActive"] = Value::make_bool(hw_active_);
@@ -1133,8 +1217,8 @@ json::Value DspPlugin::build_runtime_json_locked() const {
     rt["tweetersDrc"] = Value::make_bool(tweeters_drc_actual_);
     rt["wooferEq"] = Value::make_bool(woofer_eq_actual_);
     rt["tweetersEq"] = Value::make_bool(tweeters_eq_actual_);
-    rt["androidPayload"] = build_android_dsp_payload(cfg_, enabled_);
-    rt["curve"] = compute_response_curve(cfg_, enabled_).to_json();
+    rt["androidPayload"] = build_android_dsp_payload(effective_settings_locked(), enabled_);
+    rt["curve"] = compute_response_curve(effective_settings_locked(), enabled_).to_json();
     return rt;
 }
 

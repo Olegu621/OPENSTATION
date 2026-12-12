@@ -1,5 +1,6 @@
 #include "hw/alsa_mixer.hpp"
 #include "hw/alsa_card_discovery.hpp"
+#include "hw/misc_repair.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -115,7 +116,12 @@ bool AlsaMixer::init(int card) {
     }
     card_index_ = target_card;
     hw_card_present_ = true;
-    if (controls_.count("Woofer Master Playback Volume") || controls_.count("Tweeters Master Playback Volume")) {
+    // Bound chips are stronger evidence than aliases exposed by mixed vendor kernels.
+    const auto amps = hw::detail::scan_i2c_audio(hw::MiscPaths{});
+    if (amps.tas_bound && !amps.sy_bound &&
+        (controls_.count("Tweeters DSP Playback Volume") || controls_.count("Woofer DSP Playback Volume"))) {
+        codec_family_ = "ti_tas5825";
+    } else if (controls_.count("Woofer Master Playback Volume") || controls_.count("Tweeters Master Playback Volume")) {
         codec_family_ = "sy6045s";
     } else if (controls_.count("Tweeters DSP Playback Volume") || controls_.count("Woofer DSP Playback Volume") ||
                controls_.count("Headphone HPA Volume")) {

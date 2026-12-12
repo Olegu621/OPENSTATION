@@ -128,6 +128,10 @@ object LiquidGlassKit {
     fun currentTheme(): WallpaperTheme =
         THEMES.firstOrNull { it.id == currentThemeId } ?: THEMES.first()
 
+    fun saveThemeId(ctx: Context, id: String): Boolean =
+        THEMES.any { it.id == id } && ctx.getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+            .edit().putString(KEY_WALLPAPER_ID, id).commit()
+
     fun loadSavedThemeId(ctx: Context): String {
         val saved = ctx.getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
             .getString(KEY_WALLPAPER_ID, "obsidian_gold") ?: "obsidian_gold"

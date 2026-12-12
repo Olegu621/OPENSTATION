@@ -809,6 +809,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         const bool was_interviewed = it->second.interviewed;
         handle_aps_frame(it->second, nwk, aps);
         dev_copy = it->second;
+        it->second.reported.clear();
         const bool became_interviewed = (!was_interviewed && it->second.interviewed);
         notify = became_interviewed || (aps.frame_type == 0 && aps.profile_id == 0x0104);
     }
@@ -1206,6 +1207,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     }
 
     for (const auto& u : updates) {
+        if (u.is_num || u.is_bool) dev.reported.push_back(u.key);
         if (u.key == "manufacturer") {
             dev.manufacturer = sanitize_ascii_str(u.str_val);
             if (!dev.manufacturer.empty() && dev.name.rfind("Zigbee ", 0) == 0 && !dev.model.empty()) {
@@ -1261,7 +1263,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_power = true;
             dev.power_w = u.num_val;
         } else if (u.key == "voltage") {
-            dev.has_power = true;
+            dev.has_voltage = true;
             dev.voltage_v = u.num_val;
         } else if (u.key == "action") {
             dev.last_action = u.str_val;
@@ -1855,10 +1857,8 @@ json::Value ZigbeeManager::get_status_json() const {
         if (d.has_alarm) st["alarm"] = Value::make_bool(d.alarm);
         if (d.has_contact) st["contact"] = Value::make_bool(d.contact);
         if (d.has_battery) st["battery"] = Value::make_int(d.battery_pct);
-        if (d.has_power) {
-            st["power"] = Value::make_num(d.power_w);
-            st["voltage"] = Value::make_num(d.voltage_v);
-        }
+        if (d.has_power) st["power"] = Value::make_num(d.power_w);
+        if (d.has_voltage) st["voltage"] = Value::make_num(d.voltage_v);
         if (!d.last_action.empty()) st["action"] = Value::make_str(d.last_action);
         o["state"] = std::move(st);
 

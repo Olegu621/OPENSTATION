@@ -8,6 +8,8 @@
   <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/panel.css" />
+  <link rel="stylesheet" href="/house.css" />
 </head>
 <body>
   <!-- SVG LIQUID GLASS DISPLACEMENT FILTER (from Petr Knoll / FreeFrontend) -->
@@ -29,7 +31,8 @@
       </div>
 
       <nav class="side-nav" id="tabNav" aria-label="Разделы">
-        <button class="tab active" data-tab="music" data-title="Музыка">
+        <button class="tab active" data-tab="overview" data-title="Главная"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg><span>Главная</span></button>
+      <button class="tab" data-tab="music" data-title="Музыка">
           <svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>
           <span>Музыка</span>
         </button>
@@ -78,7 +81,8 @@
 
     <div class="main">
       <header class="appbar">
-        <h1 class="page-title" id="pageTitle">Музыка</h1>
+        <h1 class="page-title" id="pageTitle">Главная</h1>
+        <div class="seg-group" id="panelMode" aria-label="Режим настроек"><button class="seg" data-level="simple">Простой</button><button class="seg" data-level="full">Расширенный</button></div>
         <div class="badges">
           <span class="badge" id="badgeVol">Громкость: --%</span>
           <button class="btn btn-sm btn-danger" id="btnQuickMute">Микрофон: ВКЛ</button>
@@ -102,7 +106,81 @@
 
       <main class="content">
       <!-- TAB 1: MUSIC & TIMERS -->
-      <section class="panel active" id="tab-music">
+      <section class="panel active" id="tab-overview">
+        <div class="dash-top">
+          <span id="dashDevice">OpenStation Max</span>
+          <button class="btn btn-sm" id="dashEdit"><img class="sp-ico" src="/sprites/edit.svg" alt="">Виджеты</button>
+        </div>
+        <div id="dashGrid">
+          <article data-widget="music" class="dash-tile dash-music">
+            <button id="dashCover" data-goto="music" aria-label="Открыть музыку"><img id="dashArt" hidden alt=""></button>
+            <div class="dash-meta">
+              <small id="dashSource">Яндекс Музыка</small>
+              <strong data-mini="title">Моя волна</strong>
+              <span data-mini="artist">Яндекс Музыка</span>
+              <div class="dash-track"><div data-mini="progress"></div></div>
+              <div class="dash-controls">
+                <button data-fire="btnMusicPrev" aria-label="Предыдущий трек"><svg viewBox="0 0 24 24"><path d="M7 5h2v14H7zM20 5v14L10 12z"/></svg></button>
+                <button data-fire="btnMusicPlayPause" data-mini="play" aria-label="Играть или приостановить"><svg viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></svg></button>
+                <button data-fire="btnMusicNext" aria-label="Следующий трек"><svg viewBox="0 0 24 24"><path d="M15 5h2v14h-2zM4 5v14l10-7z"/></svg></button>
+              </div>
+            </div>
+          </article>
+          <article data-widget="volume" class="dash-tile dash-volume">
+            <div class="row-between"><label for="dashVol">Громкость</label><img src="/sprites/speaker.svg" alt=""></div>
+            <output id="dashPercent" for="dashVol">—</output>
+            <div class="dash-fader"><button data-step="-5" aria-label="Тише">−</button><input id="dashVol" type="range" min="0" max="100" value="0"><button data-step="5" aria-label="Громче">+</button></div>
+          </article>
+          <div data-widget="quick" class="dash-four">
+            <button data-fire="btnQuickMute"><img src="/sprites/mic.svg" alt="">Микрофон<small id="dashMic">—</small></button>
+            <button data-fire="btnQuickBt"><img src="/sprites/bluetooth.svg" alt="">Bluetooth<small id="dashBt">—</small></button>
+            <button data-fire="btnQuickAlice"><img src="/sprites/sparkle.svg" alt=""><span class="js-ast-name">Алиса</span><small id="dashTalk">Спросить</small></button>
+            <button data-goto="music" data-target="tmKind"><img src="/sprites/alarm.svg" alt="">Таймер<small>Создать</small></button>
+          </div>
+          <article data-widget="tv" class="dash-tile dash-tv">
+            <small>Телевизор</small>
+            <button data-open="tvLayout"><span>Главный экран ТВ</span> <b>›</b></button>
+            <button data-open="tvMarket"><span>Магазин приложений</span> <b>›</b></button>
+            <button data-goto="remote"><span>Открыть пульт</span> <b>›</b></button>
+          </article>
+          <button data-widget="screen" class="dash-tile dash-screen" data-goto="sound" data-target="faceStudio">
+            <span><small>Матрица</small><strong id="dashScreenMode">Экран</strong><span>Настроить ›</span></span>
+            <canvas width="300" height="192" id="dashMatrix" aria-label="Пример экрана"></canvas>
+          </button>
+        </div>
+      </section>
+      <dialog id="dashDialog" class="panel-sheet"><div class="row-between"><h2>Виджеты</h2><button class="btn" data-close>Готово</button></div>
+        <p class="hint">Порядок и видимость сохраняются в этом браузере.</p><div id="widgetList"></div>
+        <button class="btn" id="resetWidgets">Вернуть стандартные</button>
+      </dialog>
+      <dialog id="morePanel" class="panel-sheet"><div class="row-between"><h2>Ещё</h2><button class="btn" data-close>Закрыть</button></div><div id="moreButtons"></div></dialog>
+      <dialog id="tvLayout" class="panel-sheet">
+        <div class="row-between"><h2>Главный экран ТВ</h2><button class="btn" data-close>Закрыть</button></div>
+        <p id="layoutMsg" role="status"></p>
+        <div id="tvForm" hidden>
+          <div class="tv-scroll">
+          <label for="tvTheme">Обои</label><select id="tvTheme"></select>
+          <div id="tvMock"><div id="tvLeft"></div><strong>12:48</strong><div id="tvRight"></div></div>
+          <div id="tvWidgets"></div>
+          <h3>Приложения</h3><p class="hint">Маркет всегда первый. Выберите порядок остальных и отключите ненужные плитки.</p>
+          <div id="tvApps"></div>
+          </div>
+          <button class="btn btn-accent sheet-save" id="tvApply">Применить на ТВ</button>
+        </div>
+      </dialog>
+      <dialog id="tvMarket" class="panel-sheet">
+        <div class="row-between"><h2>Магазин</h2><button class="btn" data-close>Закрыть</button></div>
+        <div class="shop-head"><input type="search" id="marketSearch" placeholder="Поиск приложений" aria-label="Поиск приложений">
+          <button class="btn" id="marketRefresh">Проверить</button></div>
+        <div class="seg-group" id="marketFilter"><button class="seg active" data-filter="all">Все</button><button class="seg" data-filter="update">Обновления</button><button class="seg" data-filter="installed">Мои</button></div>
+        <p id="marketMsg" class="hint"></p><p id="marketProgress" role="status"></p><div id="marketList"></div>
+      </dialog>
+      <section class="panel" id="tab-music">
+        <div class="tv-tools">
+          <a class="btn btn-accent" href="/connect.html">OpenStation Connect</a>
+          <a class="btn" href="/connect.html#station">Приём и ночь</a>
+          <a class="btn" href="/connect.html?guest">Гостевая очередь</a>
+        </div>
         <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Музыкальный сервис">
           <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
           <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
@@ -301,6 +379,8 @@
                   <div class="days" id="alDays">
                     <button class="seg active" data-day="0" type="button">Пн</button><button class="seg active" data-day="1" type="button">Вт</button><button class="seg active" data-day="2" type="button">Ср</button><button class="seg active" data-day="3" type="button">Чт</button><button class="seg active" data-day="4" type="button">Пт</button><button class="seg" data-day="5" type="button">Сб</button><button class="seg" data-day="6" type="button">Вс</button>
                   </div>
+                  <label class="form-row">Плавное пробуждение<input type="checkbox" id="alMorning"></label>
+                  <p class="hint">Тёплый свет нарастает 45 секунд. На матрице появятся планы из названия и погода, если она обновлялась за последние два часа.</p>
                   <div class="form-row"><label for="alLabel">Название</label><input type="text" id="alLabel" placeholder="Подъём" /></div>
                 </div>
                 <button class="btn btn-accent" id="btnTmAdd" type="button">Добавить</button>
@@ -313,6 +393,7 @@
 
       <!-- TAB 2: TV REMOTE & APPS -->
       <section class="panel" id="tab-remote">
+        <div class="tv-tools"><button class="btn" data-open="tvLayout">Главный экран ТВ</button><button class="btn btn-accent" data-open="tvMarket">Магазин приложений</button></div>
         <div class="grid-2">
           <div class="stack">
             <div class="card">
@@ -505,6 +586,45 @@
             </div>
           </div>
 
+          <div class="card" id="assistantRoute">
+            <h2>Обработка запросов</h2>
+            <div class="form-row">
+              <label for="astRouting">Режим встроенного ассистента</label>
+              <select id="astRouting">
+                <option value="hybrid">Станция + Gemini</option>
+                <option value="offline">Только станция</option>
+                <option value="pc">Станция + домашний ПК</option>
+                <option value="live">Разговор с Gemini Live</option>
+              </select>
+            </div>
+            <p class="hint" id="astRouteHint"></p>
+            <div id="astPcFields" hidden>
+              <div class="form-row">
+                <label for="astPcAddress">Адрес ПК и порт</label>
+                <input type="text" id="astPcAddress" placeholder="192.168.1.20:1234" autocomplete="off" />
+              </div>
+              <div class="form-row">
+                <label for="astPcModel">Название модели на ПК</label>
+                <input type="text" id="astPcModel" placeholder="Имя из списка моделей сервера" autocomplete="off" />
+              </div>
+              <p class="hint">Нужен сервер с API OpenAI по HTTP в доверенной домашней сети. Станция добавит /v1/chat/completions. Текст передаётся без шифрования.</p>
+            </div>
+            <p class="hint" id="astRouteStatus" role="status"></p>
+            <details>
+              <summary>Что работает без интернета</summary>
+              <p class="hint">«Громкость 25 процентов», «таймер на пять минут», «сколько осталось», «включи музыку с колонки», «запомни, я люблю чай». Для Zigbee скажите «включи» и точное имя устройства.</p>
+              <p class="hint">Музыку положите в папку /sdcard/Music. Без русского синтеза речи станция произносит короткие подтверждения. Полные ответы остаются в диалоге.</p>
+            </details>
+            <h2>Семейные профили</h2>
+            <p class="hint">Выбирайте профиль вручную. У каждого свой голос Gemini и заметки. Профили доступны всем, у кого есть доступ к панели.</p>
+            <div class="form-row">
+              <label for="listenerPick">Активный профиль</label>
+              <select id="listenerPick"><option>Общий</option></select>
+            </div>
+            <button type="button" class="btn btn-sm" id="listenerAdd">Создать профиль</button>
+            <div id="listenerDelete"></div>
+          </div>
+
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
             <div class="form-row">
@@ -580,6 +700,9 @@
               <div class="input-send-row" style="margin-top:8px;">
                 <input type="text" id="newMemoryNote" placeholder="Добавить факт («Любимый чай: зелёный»)..." />
                 <button class="btn btn-sm btn-accent" id="btnAddMemoryNote" type="button">+ Запомнить</button>
+              </div>
+              <div>
+                <button class="btn btn-sm" id="clearMemoryNotes" type="button">Очистить память профиля</button>
               </div>
             </div>
 
@@ -662,7 +785,7 @@
                   <div class="form-row">
                     <label>Режим ассистента</label>
                     <select id="astMode">
-                      <option value="gemini">Алиса (Gemini Live)</option>
+                      <option value="gemini">Встроенный ассистент</option>
                       <option value="wyoming">Home Assistant (Wyoming)</option>
                       <option value="off">Выкл</option>
                     </select>
@@ -909,6 +1032,27 @@
                 </select>
               </div>
 
+              <div id="faceStudio" class="panel-box">
+                <div class="row-between"><strong>Предпросмотр матрицы</strong><button class="btn btn-sm" id="previewPause">Пауза</button></div>
+                <canvas width="300" height="192" id="faceMatrix" aria-label="Предпросмотр экрана 25 на 16"></canvas>
+                <div class="seg-group"><button class="seg active" id="previewScene">Экран</button><button class="seg" id="previewFace">Диалог</button></div>
+                <p class="hint" id="previewHint"></p>
+                <a class="btn" href="/connect.html#editor">Редактор персонажей</a>
+                <label for="scrFace">Лицо на экране и в диалогах</label>
+                <select id="scrFace">
+                  <option value="auto">Из профиля персонажа</option><option value="pixels">Мой рисунок</option><option value="classic">Классика</option>
+                  <option value="humanoid">Гуманоид</option><option value="cyber_demon">Кибердемон</option>
+                  <option value="symbiote">Симбиот</option><option value="cat">Кот</option>
+                  <option value="robot">Робот</option><option value="kawaii">Каваи</option>
+                </select>
+                <div class="face-checks">
+                  <label><input id="scrBackground" type="checkbox" checked>Фон симбиота</label>
+                  <label><input id="scrGlitches" type="checkbox" checked>Помехи кибердемона</label>
+                  <label><input id="scrEmotions" type="checkbox" checked>Эмоции</label>
+                  <label><input id="scrEffects" type="checkbox" checked>Эффекты</label>
+                </div>
+                <p class="hint">Настройки лиц сохраняются сразу. Для постоянного показа выберите «Лицо» в поле выше.</p>
+              </div>
               <div class="grid-2-tight">
                 <div class="form-row">
                   <label>Стиль часов</label>
@@ -999,6 +1143,64 @@
 
       <!-- TAB 5: SMART HOME (HOME ASSISTANT) -->
       <section class="panel" id="tab-home">
+        <div id="homeStudio">
+          <div class="card house-block">
+            <div class="row-between"><h2>Сценарии дома</h2><button class="btn btn-sm" id="houseRefresh">Обновить</button></div>
+            <div class="house-presets" id="housePresets"></div>
+            <div class="hint" id="houseHint">Настройте действия для каждого сценария. После сохранения его можно запустить кнопкой или голосом.</div>
+            <div id="houseError" role="alert"></div>
+          </div>
+          <div class="house-columns">
+            <div class="card house-block">
+              <div class="row-between"><h2>Автоматизации</h2><button id="ruleNew" class="btn btn-accent">+ Создать</button></div>
+              <p class="hint">Правила выполняются на станции, даже когда браузер закрыт.</p>
+              <div id="rulesList"></div>
+              <details id="ruleLog"><summary>Последние запуски</summary><div id="houseLog"></div></details>
+            </div>
+            <div class="card house-block">
+              <div class="row-between"><h2>Датчики</h2><select id="houseRange" aria-label="Период"><option value="24">Сутки</option><option value="168">Неделя</option></select></div>
+              <p class="hint" id="houseEmpty">Показания появятся после первого отчёта Zigbee или синхронизации с Home Assistant.</p>
+              <div id="sensorBox" hidden>
+                <select id="houseSensor" aria-label="Датчик"></select>
+                <div class="row-between"><strong id="sensorValue"></strong><span id="sensorAge" class="hint"></span></div>
+                <div id="chartArea"><svg id="houseChart" viewBox="0 0 360 156" role="img" aria-label="История показаний"></svg>
+                  <div class="hint" id="chartCaption"></div></div>
+                <div class="house-buttons"><button id="sensorDisplay" class="btn">На матрицу</button><button id="sensorRule" class="btn">+ Правило</button></div>
+              </div>
+            </div>
+          </div>
+          <div class="card house-block">
+            <div class="row-between"><h2>Xiaomi и Aqara</h2><span class="badge" id="miCount">—</span></div>
+            <p class="hint">Совместимые Zigbee-устройства можно связать с радиомодулем станции ниже. Для остальных подключите локальный Home Assistant с интеграцией Xiaomi или Aqara.</p>
+            <label class="house-toggle"><input type="checkbox" id="houseHA">Использовать устройства Home Assistant в правилах и графиках</label>
+            <div id="houseHAStatus" class="hint"></div><div id="miList"></div>
+          </div>
+          <dialog id="ruleDialog" class="panel-sheet">
+            <div class="row-between"><h2 id="editorTitle">Новое правило</h2><button id="ruleClose" class="btn">Отмена</button></div>
+            <form id="ruleForm">
+              <div class="rule-body">
+                <label>Название<input id="ruleName" type="text" maxlength="40" placeholder="Например, свет в прихожей" required></label>
+                <label>Когда запускать<select id="ruleTrigger">
+                  <option value="manual">Кнопкой или голосом</option><option value="time">По времени</option>
+                  <option value="sensor">По показанию датчика</option>
+                </select></label>
+                <div id="ruleSchedule" hidden><label>По часам станции<input id="ruleTime" type="time" value="21:00"></label><div id="weekdays"></div></div>
+                <div id="ruleCondition" hidden>
+                  <label>Источник<select id="ruleSource"></select></label>
+                  <div class="house-buttons"><select aria-label="Условие" id="ruleTest"></select><input id="ruleThreshold" aria-label="Порог" type="number" step="any" value="25"></div>
+                  <p class="hint" id="ruleSensorHint"></p>
+                </div>
+                <p id="triggerHint" class="hint"></p>
+                <h3>Действия</h3><div id="ruleSteps"></div>
+                <button type="button" class="btn btn-sm" id="stepAdd">+ Действие</button>
+                <label class="house-toggle"><input id="ruleEnabled" type="checkbox" checked>Правило включено</label>
+              </div>
+              <p id="ruleError" role="alert"></p>
+              <button type="submit" class="btn btn-accent" id="ruleSave">Сохранить</button>
+            </form>
+            <datalist id="presetSpeech"><option value="Добро пожаловать домой"></option><option value="Спокойной ночи"></option><option value="Режим кино включён"></option><option value="Дверь открыта"></option><option value="Обнаружено движение"></option><option value="В комнате жарко"></option><option value="В комнате прохладно"></option><option value="Высокая влажность"></option><option value="Высокая потребляемая мощность"></option></datalist>
+          </dialog>
+        </div>
         <div class="card" id="zigbeeCard" style="margin-bottom:14px;">
           <div class="row-between" style="margin-bottom:8px;">
             <h2>Встроенный Zigbee 3.0 хаб</h2>
@@ -1070,10 +1272,39 @@
       <section class="panel" id="tab-system">
         <div class="grid-2">
           <div class="stack">
+            <div class="card" id="healthCard">
+              <div class="row-between">
+                <h2>Состояние станции</h2>
+                <button type="button" class="btn btn-sm" id="healthRefresh">Проверить</button>
+              </div>
+              <p class="hint" id="healthBoard">Определяем ревизию платы…</p>
+              <details id="healthDetails">
+                <summary id="healthSummary" aria-live="polite">Проверяем компоненты…</summary>
+                <div id="healthRows"></div>
+                <p class="hint" id="healthRetries"></p>
+              </details>
+              <div class="btn-row">
+                <button type="button" class="btn btn-sm" id="healthDownload">Скачать отчёт</button>
+              </div>
+              <p class="hint">Для поддержки. Без адресов, имён устройств, настроек и записей звука.</p>
+              <div class="settings-copy">
+                <h3>Копия настроек</h3>
+                <p class="hint">Звук, подсветка, экран, кнопки, параметры голоса и будильники. Аккаунты, ключи, сеть и состояние микрофона не переносятся.</p>
+                <div class="btn-row">
+                  <button type="button" class="btn btn-sm btn-accent" id="settingsDownload">Сохранить в файл</button>
+                  <button type="button" class="btn btn-sm" id="settingsChoose">Восстановить</button>
+                  <input id="settingsFile" type="file" accept=".json,application/json" hidden />
+                </div>
+                <div id="settingsUndo" hidden>
+                  <p class="hint">До закрытия страницы можно вернуть прежние настройки.</p>
+                  <button type="button" class="btn btn-sm" id="settingsUndoBtn">Отменить восстановление</button>
+                </div>
+              </div>
+            </div>
             <div class="card" id="otaCard">
               <div class="row-between">
                 <h2>Обновления прошивки</h2>
-                <span class="badge ok" id="otaVersionBadge">v1.6.45</span>
+                <span class="badge ok" id="otaVersionBadge">—</span>
               </div>
               <div class="status-banner" id="otaStatusBanner">Проверка версии прошивки...</div>
               <div class="ota-progress-wrap" id="otaProgressWrap" style="display:none;">
@@ -1364,7 +1595,9 @@
     </div>
 
     <nav class="bottom-nav" aria-label="Разделы">
-      <button class="tab active" data-tab="music" data-title="Музыка"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></span><span>Музыка</span></button>
+      <button id="dashMore" class="more-tab" type="button" aria-label="Ещё"><span class="pill"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="4" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="20" cy="12" r="2"/></svg></span>Ещё</button>
+      <button class="tab active" data-tab="overview" data-title="Главная"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="2"/><rect x="14" y="3" width="7" height="7" rx="2"/><rect x="3" y="14" width="7" height="7" rx="2"/><rect x="14" y="14" width="7" height="7" rx="2"/></svg></span><span>Главная</span></button>
+      <button class="tab" data-tab="music" data-title="Музыка"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></span><span>Музыка</span></button>
       <button class="tab" data-tab="remote" data-title="Пульт"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="2" width="12" height="20" rx="4"/><circle cx="12" cy="8.5" r="2.5"/><path d="M10 15h4M10 18h4"/></svg></span><span>Пульт</span></button>
       <button class="tab" data-tab="alice" data-title="Алиса" id="mobTabAlice"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg></span><span class="js-ast-name">Алиса</span></button>
       <button class="tab" data-tab="sound" data-title="Звук и подсветка"><span class="pill"><svg class="ico" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v16M12 4v16M19 4v16M3 14h4M10 8h4M17 16h4"/></svg></span><span>Звук</span></button>
@@ -1393,7 +1626,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v1.6.77</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.0</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>
@@ -1499,7 +1732,7 @@
                 <div class="wiz-sprite-sub">ИИ Gemini Live с быстрым пробуждением по голосу и доступом к командам ТВ.</div>
               </div>
             </div>
-            <div class="status-banner" id="wizGeminiBanner">Укажите API-ключ Google Gemini Live (бесплатно на aistudio.google.com/apikey).</div>
+            <div class="status-banner" id="wizGeminiBanner">Для местных команд ключ не нужен. Для ответов Gemini добавьте ключ из Google AI Studio.</div>
             <div class="form-row">
               <label for="wizName">Имя и слово активации</label>
               <input type="text" id="wizName" maxlength="32" placeholder="Алиса" value="Алиса" />
@@ -1876,6 +2109,8 @@
   </div>
 
   <div class="toast" id="toast"></div>
+  <script src="/panel.js"></script>
+  <script src="/house.js"></script>
   <script src="/app.js"></script>
   <script src="/plugins.js"></script>
 </body>

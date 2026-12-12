@@ -1,6 +1,7 @@
 #include "ota/ota_manager.hpp"
 #include "ota/apk_path.hpp"
 #include "ota/ota_health.hpp"
+#include "ota/ota_trial.hpp"
 #include "net/http_client.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
@@ -1139,6 +1140,7 @@ json::Value OtaManager::get_status_json() const {
     Value o = Value::make_obj();
     o["state"] = Value::make_str(state_);
     o["busy"] = Value::make_bool(op_active_.load());
+    o["awaitingBoot"] = Value::make_bool(access(kTrialPath, F_OK) == 0);
     o["autoCheck"] = Value::make_bool(cfg_.auto_check);
     o["repo"] = Value::make_str(cfg_.repo);
     o["branch"] = Value::make_str(cfg_.branch);
@@ -1635,6 +1637,9 @@ void OtaManager::repair_mismatched_apks_on_boot() {
 }
 
 OtaInstallStartResult OtaManager::start_install(bool force) {
+    if (access(kTrialPath, F_OK) == 0) {
+        return {false, "Сначала перезагрузите станцию и дождитесь подтверждения предыдущего обновления"};
+    }
     if (op_active_.exchange(true)) {
         return {false, "Обновление или проверка уже выполняются"};
     }
@@ -1966,6 +1971,7 @@ void OtaManager::run_install_sync(bool force) {
     script += "exec >/data/local/openstation/ota.log 2>&1\n";
     script += "TARGET_VER=" + sh_target + "\n";
     script += "echo " + escape_sh_single("=== OpenStation OTA Apply v" + norm_target_ver + " ===") + "\n";
+    script += kTrialPrepare;
     script += "sleep 1\n";
     script += "killall openstationd 2>/dev/null || true\n";
     script += "i=0\n";
@@ -1976,17 +1982,18 @@ void OtaManager::run_install_sync(bool force) {
     script += "done\n";
     script += "killall -9 openstationd 2>/dev/null || true\n";
     script += "sleep 1\n";
-    script += "chmod 755 /data/local/openstation/ota_tmp/openstationd || exit 1\n";
     script += "rm -f /data/local/openstation/openstationd.ready /data/local/openstation/ota_last_error.txt\n";
-    script += "HAS_PREV=0\n";
-    script += "if [ -x /data/local/openstation/openstationd ] && [ -s /data/local/openstation/openstationd ]; then\n";
-    script += "  if cp -f /data/local/openstation/openstationd /data/local/openstation/openstationd.prev.tmp && "
-              "chmod 755 /data/local/openstation/openstationd.prev.tmp && "
-              "mv -f /data/local/openstation/openstationd.prev.tmp /data/local/openstation/openstationd.prev; then "
-              "HAS_PREV=1; fi\n";
-    script += "fi\n";
-    script += "mv -f /data/local/openstation/ota_tmp/openstationd /data/local/openstation/openstationd || exit 1\n";
-    script += "chmod 755 /data/local/openstation/openstationd\n";
+    script += R"SH(
+if ! mv -f "$D/ota_trial.tmp" "$D/ota_trial" || ! sync ||
+   ! mv -f "$D/ota_tmp/openstationd" "$D/openstationd"; then
+  echo 'Не удалось активировать новый демон' > "$D/ota_last_error.txt"
+  mv -f "$D/openstationd.prev" "$D/openstationd" || exit 1
+  rm -f "$D/ota_trial" "$D/ota_trial.tmp"
+  mv -f "$D/ota_apply.sh" "$D/ota_apply.failed.sh"
+  LD_LIBRARY_PATH=$D/lib:/vendor/lib64:/system/lib64 "$D/openstationd" --daemon
+  exit 1
+fi
+)SH";
     script += "sync\n";
     script += "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64\n";
     // Kept in ota.log so a user's report shows why the new daemon was not usable (crash, kill...).
@@ -2016,7 +2023,15 @@ void OtaManager::run_install_sync(bool force) {
     script += "  sleep 1\n";
     script += "  rm -f /data/local/openstation/openstationd.ready\n";
     script += "  if [ \"$HAS_PREV\" = 1 ] && [ -x /data/local/openstation/openstationd.prev ] && [ -s /data/local/openstation/openstationd.prev ]; then\n";
-    script += "    mv -f /data/local/openstation/openstationd.prev /data/local/openstation/openstationd\n";
+    script += R"SH(
+    mv -f "$D/openstationd.prev" "$D/openstationd" || exit 1
+    if [ -s "$D/firmware_manifest.json.prev" ]; then
+      mv -f "$D/firmware_manifest.json.prev" "$D/firmware_manifest.json"
+    else
+      rm -f "$D/firmware_manifest.json"
+    fi
+    rm -f "$D/ota_committed" "$D/ota_trial" "$D/ota_pulse" "$D/post_ota_wizard.ver"
+)SH";
     script += "    chmod 755 /data/local/openstation/openstationd\n";
     script += "    sync\n";
     script += "    /data/local/openstation/openstationd --daemon </dev/null >/data/local/openstation/boot.log 2>&1\n";
@@ -2029,7 +2044,9 @@ void OtaManager::run_install_sync(bool force) {
     script += "  READY_TXT=$(cat /data/local/openstation/openstationd.ready 2>/dev/null || true)\n";
     script += "  [ -n \"$READY_TXT\" ] || return 1\n";
     script += "  set -- $READY_TXT\n";
-    script += "  [ \"${2:-}\" = \"$TARGET_VER\" ]\n";
+    script += R"SH(
+  [ "$2" = "$TARGET_VER" ] && [ -n "$1" ] && [ "$(readlink "/proc/$1/exe")" = "$D/openstationd" ]
+)SH";
     script += "}\n";
     script += "LAUNCH_OK=1\n";
     script += "NEW_VER_OUT=$(/data/local/openstation/openstationd --version 2>&1 || true)\n";
@@ -2157,9 +2174,11 @@ void OtaManager::run_install_sync(bool force) {
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  mv -f /data/local/openstation/ota_tmp/manifest.json /data/local/openstation/firmware_manifest.json || LAUNCH_OK=0\n";
     script += "  chmod 644 /data/local/openstation/firmware_manifest.json || LAUNCH_OK=0\n";
+    script += "  if [ \"$LAUNCH_OK\" = 1 ]; then sync && cp -f \"$D/ota_trial\" \"$D/ota_committed\" && sync || LAUNCH_OK=0; fi\n";
+    script += "  if [ \"$LAUNCH_OK\" != 1 ]; then rollback_daemon 'Не удалось сохранить манифест OTA'; fi\n";
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
-    script += "  printf '%s\\n' \"$TARGET_VER\" > " + std::string(kPostOtaWizardPath) + " || LAUNCH_OK=0\n";
+    script += "  printf '%s\\n' \"$TARGET_VER\" > " + std::string(kPostOtaWizardPath) + " || true\n";
     script += "  chmod 644 " + std::string(kPostOtaWizardPath) + " 2>/dev/null || true\n";
     if (need_ime) {
         script += "  settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true\n";
@@ -2172,7 +2191,7 @@ void OtaManager::run_install_sync(bool force) {
     script += "fi\n";
     script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "  rm -rf /data/local/openstation/ota_tmp\n";
-    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/openstationd.prev /data/local/openstation/ota_last_error.txt\n";
+    script += "  rm -f /data/local/openstation/ota_apply.sh /data/local/openstation/ota_apply.failed.sh /data/local/openstation/ota_last_error.txt\n";
     if (reboot_after_apply) {
         script += "  sync && sleep 2 && /system/bin/reboot || {\n";
         script += "    if [ -z \"$(getprop sys.powerctl)\" ]; then\n";

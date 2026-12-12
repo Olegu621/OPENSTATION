@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -142,6 +143,29 @@ std::string sanitize_git_branch(const std::string& raw) {
 
 } // namespace
 
+bool DaemonConfig::change_listener(const std::string& action, const std::string& name) {
+    if (name.empty() || name.size() > 64 || name.front() == ' ' || name.back() == ' ' ||
+        std::any_of(name.begin(),name.end(),[](unsigned char c){ return c < 32; })) return false;
+    auto it = saved_listeners.find(name);
+    if (action == "delete") {
+        if (it == saved_listeners.end() || name == "Общий") return false;
+        saved_listeners.erase(it);
+        return true;
+    }
+    if (name == assistant.listener) return false;
+    if (action == "create") {
+        if (it != saved_listeners.end() || saved_listeners.size() >= 5) return false;
+    } else if (action != "select" || it == saved_listeners.end()) return false;
+    const auto incoming = it == saved_listeners.end() ? ListenerPreferences{} : it->second;
+    saved_listeners[assistant.listener] = {assistant.voice_name,assistant.memory_notes};
+    saved_listeners.erase(name);
+    assistant.listener = name;
+    assistant.voice_name = incoming.voice;
+    assistant.memory_notes = incoming.notes;
+    sanitize_and_validate();
+    return true;
+}
+
 void DaemonConfig::sanitize_and_validate() {
     web_port = (web_port >= 1 && web_port <= 65535) ? web_port : 8080;
     device_hostname = sanitize_hostname(device_hostname);
@@ -169,6 +193,15 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
+    night.start=std::clamp(night.start,0,1439);
+    night.end=std::clamp(night.end,0,1439);
+    night.volume=std::clamp(night.volume,1,100);
+    night.light=std::clamp(night.light,1,100);
+    if(led_screen.pixel_frames.size()!=3200||led_screen.pixel_frames.find_first_not_of("0123")!=std::string::npos)
+        led_screen.pixel_frames.clear();
+    if(led_screen.face_style=="pixels"&&led_screen.pixel_frames.empty())led_screen.face_style="auto";
+    if (led_screen.face_style != "auto" && led_screen.face_style!="pixels" && !is_known_face_style(led_screen.face_style))
+        led_screen.face_style = "auto";
     if (!is_one_of(led_screen.visualizer_style, {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"})) {
         led_screen.visualizer_style = "pulse_bars";
     }
@@ -240,6 +273,9 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
+    if (!is_one_of(assistant.routing, {"live","hybrid","offline","pc"})) assistant.routing = "offline";
+    utf8_truncate(assistant.pc_address, 40);
+    utf8_truncate(assistant.pc_model, 128);
     if (!is_one_of(assistant.mode, {"gemini", "wyoming", "off"})) {
         assistant.mode = "gemini";
     }
@@ -394,6 +430,12 @@ json::Value DaemonConfig::to_json() const {
     ls["mode"] = Value::make_str(led_screen.mode);
     ls["clockStyle"] = Value::make_str(led_screen.clock_style);
     ls["visualizerStyle"] = Value::make_str(led_screen.visualizer_style);
+    if(!led_screen.pixel_frames.empty())ls["pixelFrames"]=Value::make_str(led_screen.pixel_frames);
+    ls["faceStyle"] = Value::make_str(led_screen.face_style);
+    ls["faceBackground"] = Value::make_bool(led_screen.face_background);
+    ls["faceGlitches"] = Value::make_bool(led_screen.face_glitches);
+    ls["faceEmotions"] = Value::make_bool(led_screen.face_emotions);
+    ls["faceEffects"] = Value::make_bool(led_screen.face_effects);
     ls["autoMusicVisualizer"] = Value::make_bool(led_screen.auto_music_visualizer);
     ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
     ls["timerCountdown"] = Value::make_bool(led_screen.timer_countdown);
@@ -464,6 +506,14 @@ json::Value DaemonConfig::to_json() const {
     Value ast = Value::make_obj();
     ast["enabled"] = Value::make_bool(assistant.enabled);
     ast["mode"] = Value::make_str(assistant.mode);
+    ast["routing"] = Value::make_str(assistant.routing);
+    ast["pcAddress"] = Value::make_str(assistant.pc_address);
+    ast["pcModel"] = Value::make_str(assistant.pc_model);
+    ast["listener"] = Value::make_str(assistant.listener);
+    auto names=Value::make_arr();
+    names.push(Value::make_str(assistant.listener));
+    for (const auto& entry : saved_listeners) names.push(Value::make_str(entry.first));
+    ast["listeners"] = std::move(names);
     ast["name"] = Value::make_str(assistant.name);
     ast["wakePhrase"] = Value::make_str(assistant.wake_phrase);
     ast["geminiApiKey"] = Value::make_str(assistant.gemini_api_key);
@@ -540,9 +590,17 @@ json::Value DaemonConfig::to_json() const {
         o["label"] = Value::make_str(a.label);
         o["enabled"] = Value::make_bool(a.enabled);
         o["sound"] = Value::make_str(a.sound);
+        o["morning"]=Value::make_bool(a.morning);
         al.push(std::move(o));
     }
     root["alarms"] = std::move(al);
+    Value n=Value::make_obj();
+    n["enabled"]=Value::make_bool(night.enabled);
+    n["start"]=Value::make_int(night.start);
+    n["end"]=Value::make_int(night.end);
+    n["volume"]=Value::make_int(night.volume);
+    n["light"]=Value::make_int(night.light);
+    root["night"]=std::move(n);
 
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
@@ -582,6 +640,12 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("mode"); x && x->is_str()) led_screen.mode = x->as_str();
         if (auto* x = ls->get("clockStyle"); x && x->is_str()) led_screen.clock_style = x->as_str();
         if (auto* x = ls->get("visualizerStyle"); x && x->is_str()) led_screen.visualizer_style = x->as_str();
+        if(auto* x=ls->get("pixelFrames");x&&x->is_str())led_screen.pixel_frames=x->as_str();
+        if (auto* x = ls->get("faceStyle"); x && x->is_str()) led_screen.face_style = x->as_str();
+        if (auto* x = ls->get("faceBackground"); x && x->is_bool()) led_screen.face_background = x->as_bool();
+        if (auto* x = ls->get("faceGlitches"); x && x->is_bool()) led_screen.face_glitches = x->as_bool();
+        if (auto* x = ls->get("faceEmotions"); x && x->is_bool()) led_screen.face_emotions = x->as_bool();
+        if (auto* x = ls->get("faceEffects"); x && x->is_bool()) led_screen.face_effects = x->as_bool();
         if (auto* x = ls->get("autoMusicVisualizer"); x && x->is_bool()) led_screen.auto_music_visualizer = x->as_bool();
         if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
         if (auto* x = ls->get("timerCountdown"); x && x->is_bool()) led_screen.timer_countdown = x->as_bool();
@@ -678,6 +742,9 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* ast = v.get("assistant"); ast && ast->is_obj()) {
         if (auto* x = ast->get("enabled"); x && x->is_bool()) assistant.enabled = x->as_bool();
+        if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
+        if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
+        if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
@@ -749,6 +816,13 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = nw->get("wifiPowerSaveOff"); x && x->is_bool()) network.wifi_power_save_off = x->as_bool();
     }
 
+    if(auto* n=v.get("night");n&&n->is_obj()){
+        if(auto* x=n->get("enabled");x&&x->is_bool())night.enabled=x->as_bool();
+        if(auto* x=n->get("start");x&&x->is_num())night.start=x->as_int();
+        if(auto* x=n->get("end");x&&x->is_num())night.end=x->as_int();
+        if(auto* x=n->get("volume");x&&x->is_num())night.volume=x->as_int();
+        if(auto* x=n->get("light");x&&x->is_num())night.light=x->as_int();
+    }
     if (auto* al = v.get("alarms"); al && al->is_arr()) {
         alarms.clear();
         for (const auto& item : al->arr_val) {
@@ -762,6 +836,7 @@ void DaemonConfig::from_json(const json::Value& v) {
                 }
                 if (auto* x = item.get("label"); x && x->is_str()) a.label = x->as_str();
                 if (auto* x = item.get("enabled"); x && x->is_bool()) a.enabled = x->as_bool();
+                if(auto* x=item.get("morning");x&&x->is_bool())a.morning=x->as_bool();
                 if (auto* x = item.get("sound"); x && x->is_str()) a.sound = x->as_str();
             }
             alarms.push_back(std::move(a));
@@ -804,6 +879,27 @@ bool DaemonConfig::load() {
         return false;
     }
     from_json(v);
+    saved_listeners.clear();
+    assistant.listener = "Общий";
+    if (auto* a = v.get("assistant"); a && a->get("listener")) {
+        const auto name = a->get("listener")->as_str();
+        if (!name.empty() && name.size() <= 64) assistant.listener = name;
+    }
+    if (auto* profiles = v.get("savedListeners"); profiles && profiles->is_obj()) {
+        for (const auto& [name, data] : profiles->obj_val) {
+            if (name.empty() || name.size()>64 || name==assistant.listener || !data.is_obj()) continue;
+            ListenerPreferences prefs;
+            if (auto* voice=data.get("voice")) prefs.voice=voice->as_str("Aoede");
+            if (auto* notes=data.get("notes"); notes && notes->is_arr()) {
+                for (const auto& n : notes->arr_val) {
+                    if (n.is_str() && n.as_str().size() <= 240) prefs.notes.push_back(n.as_str());
+                    if (prefs.notes.size()>=25) break;
+                }
+            }
+            saved_listeners[name]=std::move(prefs);
+            if (saved_listeners.size()>=5) break;
+        }
+    }
     LOGI("Config", "Loaded config from %s", path.c_str());
     return true;
 }
@@ -820,12 +916,20 @@ bool DaemonConfig::save() const {
         LOGE("Config", "Failed to open %s for writing: %s", tmp.c_str(), strerror(errno));
         return false;
     }
-    std::string body = to_json().dump(2) + "\n";
+    auto persisted = to_json();
+    for (const auto& [name,prefs] : saved_listeners) {
+        auto& p = persisted["savedListeners"][name];
+        p["voice"] = json::Value::make_str(prefs.voice);
+        auto notes=json::Value::make_arr();
+        for (const auto& note : prefs.notes) notes.push(json::Value::make_str(note));
+        p["notes"] = std::move(notes);
+    }
+    std::string body = persisted.dump(2) + "\n";
     size_t written = fwrite(body.data(), 1, body.size(), fp);
     // Buffered write errors (e.g. ENOSPC) only surface at fflush/fclose; never rename a truncated file over the good config.
     bool ok = (written == body.size());
     if (fflush(fp) != 0) ok = false;
-    fsync(fileno(fp));
+    if (fsync(fileno(fp)) != 0) ok = false;
     if (fclose(fp) != 0) ok = false;
     if (!ok) {
         LOGE("Config", "Failed to write %s: %s", tmp.c_str(), strerror(errno));

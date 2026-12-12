@@ -143,6 +143,11 @@ public:
         bool bluetooth_toggle = false;
     };
 
+    // A released switch at startup is not an explicit request to enable capture.
+    static constexpr bool initial_muted(bool saved_muted, bool latched_down) {
+        return saved_muted || latched_down;
+    }
+
     void seed_state(bool latched_down) {
         has_state_ = true;
         last_down_ = latched_down;
@@ -157,6 +162,8 @@ public:
         Result res;
         if (value != 0 && value != 1) return res;
         const bool down = (value == 1);
+        // Only a transition out of a known latched state may unmute.
+        if (!down && (!has_state_ || !last_down_)) return res;
         if (has_state_ && down == last_down_ && has_edge_ &&
             (now - last_edge_tp_) < std::chrono::milliseconds(debounce_ms)) {
             return res;

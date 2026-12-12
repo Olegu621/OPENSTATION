@@ -53,6 +53,13 @@ inline bool is_known_face_style(const std::string& name) {
            name == "cat" || name == "robot" || name == "kawaii";
 }
 
+struct FaceOptions {
+    bool background = true;
+    bool glitches = true;
+    bool emotions = true;
+    bool effects = true;
+};
+
 namespace face_detail {
 
 constexpr int kMaxPixels = 1024;
@@ -281,7 +288,7 @@ inline void draw_humanoid(const FaceFrame& f, double t, Canvas& c) {
 }
 
 // ------------------------------------------------------------------------------------------------
-inline void draw_cyber_demon(const FaceFrame& f, double t, Canvas& c) {
+inline void draw_cyber_demon(const FaceFrame& f, double t, Canvas& c, FaceOptions options) {
     const float open = openness(f);
     const float g = mood_gain(f);
     const Col rim = scale(Col{10, 150, 95}, g);
@@ -289,7 +296,7 @@ inline void draw_cyber_demon(const FaceFrame& f, double t, Canvas& c) {
     const Col slit = scale(Col{255, 35, 60}, g);
     // Glitch: a short horizontal tear every few seconds.
     const int slot = static_cast<int>(t * 2.7);
-    const bool glitch = hash01(slot, 7) > 0.78f && std::fmod(t * 2.7, 1.0) < 0.16;
+    const bool glitch = options.glitches && hash01(slot, 7) > 0.78f && std::fmod(t * 2.7, 1.0) < 0.16;
     const int tear_row = 3 + static_cast<int>(hash01(slot, 11) * 8.0f);
     const float ex[2] = {f.left_cx, f.right_cx};
     const float ey[2] = {f.left_cy, f.right_cy};
@@ -369,12 +376,12 @@ inline void draw_cyber_demon(const FaceFrame& f, double t, Canvas& c) {
 // ------------------------------------------------------------------------------------------------
 // Symbiote: glossy black living face (dim shimmer), huge white angular eyes, a wide toothy grin
 // and a long tongue that licks out now and then.
-inline void draw_symbiote(const FaceFrame& f, double t, Canvas& c) {
+inline void draw_symbiote(const FaceFrame& f, double t, Canvas& c, FaceOptions options) {
     const float open = openness(f);
     const float g = mood_gain(f);
     const float tf = static_cast<float>(t);
     // Living goo: a slow, very dim violet sheen sliding over the black skin.
-    for (int y = 0; y < c.h; ++y) {
+    if (options.background) for (int y = 0; y < c.h; ++y) {
         for (int x = 0; x < c.w; ++x) {
             const float n = 0.5f + 0.5f * std::sin(x * 0.55f + tf * 0.9f + std::sin(y * 0.7f - tf * 0.6f) * 1.6f);
             const float streak = std::max(0.0f, 1.0f - std::fabs((x - y * 0.8f) - std::fmod(tf * 6.0f, 40.0f) + 8.0f) * 0.35f);
@@ -451,7 +458,7 @@ inline void draw_symbiote(const FaceFrame& f, double t, Canvas& c) {
         const float u = static_cast<float>(cycle / 2.0);
         reach = smoothstep01(u / 0.25f) * (1.0f - smoothstep01((u - 0.75f) / 0.25f));
     }
-    if (reach > 0.02f) {
+    if (options.effects && reach > 0.02f) {
         const Col tongue = scale(Col{235, 40, 96}, g);
         const float bx = 12.6f, by = (top(12.6f) + bot(12.6f)) * 0.5f + 0.3f;
         float px = bx, py = by;
@@ -659,23 +666,29 @@ inline void draw_kawaii(const FaceFrame& f, double t, Canvas& c) {
 }  // namespace face_detail
 
 // Renders `style` for the rig frame `f` into width*height pixels (25x16 layout).
-inline void render_face_styled(const FaceFrame& f, FaceStyle style, double t_sec, int width, int height,
-                               MatrixRgb* out_pixels) {
+inline void render_face_styled(FaceFrame f, FaceStyle style, double t_sec, int width, int height,
+                               MatrixRgb* out_pixels, FaceOptions options = {}) {
+    if (!options.emotions) {
+        const float blink = std::min(f.lid_open,1.0f);
+        f = FaceFrame{};
+        f.lid_open = blink;
+    }
+    const double motion = options.effects ? t_sec : 0.0;
     if (!out_pixels || width <= 0 || height <= 0) return;
     if (style == FaceStyle::Visor || static_cast<size_t>(width) * height > face_detail::kMaxPixels) {
-        render_face_matrix(f, t_sec, width, height, out_pixels);
+        render_face_matrix(f, motion, width, height, out_pixels);
         return;
     }
     face_detail::Canvas c;
     c.w = width;
     c.h = height;
     switch (style) {
-        case FaceStyle::Humanoid: face_detail::draw_humanoid(f, t_sec, c); break;
-        case FaceStyle::CyberDemon: face_detail::draw_cyber_demon(f, t_sec, c); break;
-        case FaceStyle::Symbiote: face_detail::draw_symbiote(f, t_sec, c); break;
-        case FaceStyle::Cat: face_detail::draw_cat(f, t_sec, c); break;
-        case FaceStyle::Robot: face_detail::draw_robot(f, t_sec, c); break;
-        case FaceStyle::Kawaii: face_detail::draw_kawaii(f, t_sec, c); break;
+        case FaceStyle::Humanoid: face_detail::draw_humanoid(f, motion, c); break;
+        case FaceStyle::CyberDemon: face_detail::draw_cyber_demon(f, t_sec, c, options); break;
+        case FaceStyle::Symbiote: face_detail::draw_symbiote(f, motion, c, options); break;
+        case FaceStyle::Cat: face_detail::draw_cat(f, motion, c); break;
+        case FaceStyle::Robot: face_detail::draw_robot(f, motion, c); break;
+        case FaceStyle::Kawaii: face_detail::draw_kawaii(f, motion, c); break;
         case FaceStyle::Visor:
         default: break;
     }

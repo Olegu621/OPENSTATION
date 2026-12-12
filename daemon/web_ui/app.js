@@ -55,6 +55,63 @@
   };
   let currentEqBands = [1.0, 1.5, 1.0, 0.5, 0.0, 0.0, 0.5, 1.0, 1.5, 1.5];
   let currentMemoryNotes = [];
+  let switchingListener = false;
+  function showRouting() {
+    const mode = $("astRouting").value;
+    $("astPcFields").hidden = mode !== "pc";
+    $("astRouteHint").textContent = ({
+      hybrid: "Команды выполняет станция. Для остальных вопросов Gemini получает текст и контекст ассистента, включая заметки. Без ключа доступны только местные команды.",
+      offline: "Распознавание и команды работают на станции. Запросы в Gemini и на ПК отключены.",
+      pc: "Команды выполняет станция. Остальные вопросы уходят текстом на ПК без аудио и заметок. Gemini отключён.",
+      live: "Прямой диалог с Gemini. Аудио передаётся в облако. Нужен ключ Gemini."
+    })[mode];
+  }
+  function syncProfiles(cfg) {
+    const pick = $("listenerPick");
+    const current = cfg.listener || "Общий";
+    const names = cfg.listeners || [current];
+    const signature = JSON.stringify([current,names]);
+    if (pick.dataset.signature !== signature) {
+      if (pick.value !== current || !pick.dataset.signature) {
+        $("newMemoryNote").value = "";
+        $("aliceTextPrompt").value = "";
+        $("astVoice").value = cfg.voiceName || "Aoede";
+      }
+      pick.dataset.signature = signature;
+      pick.replaceChildren(...names.map(name => new Option(name,name)));
+      pick.value = current;
+      $("listenerAdd").disabled = names.length >= 6;
+      $("listenerDelete").replaceChildren();
+      for (const name of names.filter(n => n !== current && n !== "Общий")) {
+        const button = document.createElement("button");
+        button.className = "btn btn-sm";
+        button.type = "button";
+        button.textContent = "Удалить профиль «" + name + "»";
+        button.onclick = () => {
+          if (confirm("Удалить профиль «" + name + "» и его заметки?")) changeListener("delete",name);
+        };
+        $("listenerDelete").appendChild(button);
+      }
+    }
+    const notes = cfg.memoryNotes || [];
+    if (JSON.stringify(notes) !== JSON.stringify(currentMemoryNotes)) {
+      currentMemoryNotes = notes.slice();
+      renderMemoryNotes();
+    }
+  }
+  async function changeListener(action,name) {
+    const current = state?.config?.assistant?.listener || "Общий";
+    $("listenerPick").value = current;
+    if (!name || switchingListener) return;
+    if (dirtySections.size || saveTimer || configPushInFlight) return showToast("Дождитесь сохранения настроек",true);
+    switchingListener = true;
+    $("assistantRoute").inert = true;
+    try {
+      const next = await api("/api/assistant/listener","POST",{action,name,current});
+      applyTelemetry(next,true);
+    } catch (e) { showToast(e.message,true); }
+    finally { switchingListener = false; $("assistantRoute").inert = false; }
+  }
   let eqPushTimer = null;
 
   const INPUT_ACTION_OPTIONS = [
@@ -164,7 +221,11 @@
     [...document.body.classList].filter((c) => c.startsWith("tab-")).forEach((c) => document.body.classList.remove(c));
     document.body.classList.add("tab-" + tabName);
     try { localStorage.setItem("os_tab", tabName); } catch {}
+    panel.tab(tabName);
+    window.scrollTo(0,0);
+    house.tab(tabName);
     if (tabName === "home") loadHome();
+    if (tabName === "system") refreshHealth();
     if (tabName === "plugins" && window.osPlugins) window.osPlugins.refresh(false);
     if (tabName === "music") {
       refreshMediaReceivers();
@@ -199,6 +260,132 @@
     return data || {};
   }
 
+  function saveJson(prefix, data) {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: "application/json"}));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "OpenStation-Max-" + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  function renderHealth(report) {
+    const names = {amplifiers: "Усилители", microphone: "Микрофон", zigbee: "Zigbee",
+      bluetooth: "Bluetooth", light: "Датчик света", screen: "Матрица", ring: "Кольцо",
+      launcher: "Служба ТВ", ota: "Обновление"};
+    const labels = {ok: "В норме", conflict: "Профиль не совпадает с платой", no_card: "Нет аппаратной звуковой карты",
+      ti_controls: "Нет части регуляторов TI", partial: "Не все усилители доступны", unknown: "Нет подтверждения", muted: "Выключен", idle: "Захват не нужен",
+      no_frames: "Нет аудиокадров", off: "Отключено", waiting: "Нет ответа", starting: "Запуск",
+      missing: "Не обнаружено", trial: "Ждём проверки загрузки", ota_error: "Ошибка последнего обновления"};
+    const board = report.revision > 0 ? "Ревизия " + report.revision : "Станция Макс";
+    $("healthBoard").textContent = [board, report.family === "unknown" ? "Усилитель не определён" :
+      report.family === "conflict" ? "Проверьте ревизию" : report.family, "v" + report.firmware].join(" · ");
+    const rows = $("healthRows");
+    rows.textContent = "";
+    let warnings = 0, healthy = 0;
+    for (const [key, name] of Object.entries(names)) {
+      const code = report.checks[key] || "unknown";
+      const neutral = ["muted", "off", "idle", "starting", "trial"].includes(code);
+      const line = document.createElement("div");
+      line.className = "health-line";
+      if (code === "ok") ++healthy;
+      else if (neutral) line.classList.add("idle");
+      else { ++warnings; line.classList.add("warn"); }
+      for (const text of [name, labels[code] || labels.unknown]) {
+        const part = document.createElement("span");
+        part.textContent = text;
+        line.appendChild(part);
+      }
+      rows.appendChild(line);
+    }
+    const ti = report.ti;
+    if (ti) {
+      const details = document.createElement("div");
+      details.className = "hint";
+      const names = ["НЧ аналог", "ВЧ аналог", "НЧ цифра", "ВЧ цифра", "НЧ DSP", "ВЧ DSP", "наушники"];
+      const missing = names.filter((_, i) => !(ti.alsaMask & (1 << i)));
+      const chips = ti.detected ? "Драйверы TAS5825M " + ti.bound + " из " + ti.detected : "TAS5825M не обнаружены на I²C";
+      details.textContent = [chips, ti.card ? "ALSA доступна" : "Нет звуковой карты AML",
+        ti.profile ? "Выбран профиль TI" : "Профиль TI не подтверждён",
+        ti.card && missing.length ? "Нет доступа к регуляторам — " + missing.join(", ") : "",
+        !ti.card ? "Проверьте ревизию платы и совместимость образа с ранним Максом." : ""].filter(Boolean).join(" · ");
+      rows.appendChild(details);
+    }
+    const summary = $("healthSummary");
+    summary.classList.toggle("warn", warnings > 0);
+    summary.textContent = warnings ? "Требуют внимания · " + warnings : "Без замечаний · в норме " + healthy;
+    if (warnings) $("healthDetails").open = true;
+    const r = report.retries;
+    $("healthRetries").textContent = "Восстановления за сеанс · микрофон " + r.microphone +
+      " · служба ТВ " + r.launcher + " · матрица " + r.screen;
+  }
+
+  async function refreshHealth(download = false) {
+    if (!$("healthCard")) return;
+    $("healthRefresh").disabled = $("healthDownload").disabled = true;
+    try {
+      const report = await api("/api/system/health");
+      if (report.format !== "openstation-max-health-v1") throw new Error("Нет данных диагностики");
+      renderHealth(report);
+      if (download) saveJson("report", report);
+    } catch (e) {
+      $("healthSummary").textContent = "Проверка не удалась. Повторите позже.";
+      $("healthSummary").classList.add("warn");
+      $("healthBoard").textContent = e.message;
+      $("healthRows").textContent = $("healthRetries").textContent = "";
+    } finally {
+      $("healthRefresh").disabled = $("healthDownload").disabled = false;
+    }
+  }
+
+  let undoSettings = null;
+  async function settingsAction(action, file) {
+    const buttons = ["settingsDownload", "settingsChoose", "settingsUndoBtn"].map($);
+    if (configPushInFlight || saveTimer || dirtySections.size) {
+      showToast("Дождитесь сохранения текущих изменений", true);
+      return;
+    }
+    buttons.forEach(b => b.disabled = true);
+    try {
+      if (action === "download") {
+        const current = await api("/api/settings/backup");
+        if (current.format !== "openstation-max-settings-v1") throw new Error("Копия недоступна");
+        saveJson("settings", current);
+        return;
+      }
+      let data = undoSettings;
+      if (action === "restore") {
+        if (!file || file.size > 131072) throw new Error("Выберите копию настроек до 128 КБ");
+        try { data = JSON.parse(await file.text()); } catch { throw new Error("Не удалось прочитать файл"); }
+      }
+      if (data?.format !== "openstation-max-settings-v1" || data.device !== "yandexstation_2" || !data.settings) {
+        throw new Error("Нужна копия настроек Станции Макс");
+      }
+      if (!confirm(action === "restore"
+          ? "Заменить настройки звука, экрана, подсветки, кнопок, голоса и будильники из файла?"
+          : "Вернуть настройки, которые были до восстановления?")) return;
+      const previous = action === "restore" ? await api("/api/settings/backup") : null;
+      const result = await api("/api/settings/restore", "POST", data);
+      undoSettings = previous;
+      $("settingsUndo").hidden = !undoSettings;
+      applyTelemetry(result, true);
+      showToast(previous ? "Настройки восстановлены" : "Прежние настройки возвращены");
+    } catch (e) { showToast(e.message, true); }
+    finally { buttons.forEach(b => b.disabled = false); }
+  }
+  $("healthRefresh")?.addEventListener("click", () => refreshHealth());
+  $("healthDownload")?.addEventListener("click", () => refreshHealth(true));
+  $("settingsDownload")?.addEventListener("click", () => settingsAction("download"));
+  $("settingsChoose")?.addEventListener("click", () => $("settingsFile").click());
+  $("settingsFile")?.addEventListener("change", e => {
+    const file = e.target.files[0];
+    e.target.value = "";
+    if (file) settingsAction("restore", file);
+  });
+  $("settingsUndoBtn")?.addEventListener("click", () => settingsAction("undo"));
+
   function scheduleConfigPush(section = null) {
     if (section) dirtySections.add(section);
     clearTimeout(saveTimer);
@@ -232,6 +419,11 @@
     if (want("ledScreen") && $("scrMode")) {
       const ls = {
         mode: $("scrMode").value,
+        faceStyle: $("scrFace").value,
+        faceBackground: $("scrBackground").checked,
+        faceGlitches: $("scrGlitches").checked,
+        faceEmotions: $("scrEmotions").checked,
+        faceEffects: $("scrEffects").checked,
         text: $("scrText")?.value || "",
         color: $("scrColor")?.value || "#ffffff",
         brightness: parseInt($("scrBri")?.value ?? "100", 10),
@@ -292,6 +484,10 @@
       const newGeminiKey = $("astApiKey")?.value.trim() || "";
       if (newGeminiKey) ast.geminiApiKey = newGeminiKey;
       if ($("astMode")) ast.mode = $("astMode").value;
+      ast.routing = $("astRouting").value;
+      ast.pcAddress = $("astPcAddress").value.trim();
+      ast.pcModel = $("astPcModel").value.trim();
+      ast.listener = $("listenerPick").value || "Общий";
       if ($("astQuickCommands")) ast.quickCommands = $("astQuickCommands").checked;
       ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || "gemini-3.8-live";
       if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
@@ -667,7 +863,7 @@
 
   function applyOtaState(ota, fwVer) {
     ota = ota || {};
-    const instVer = ota.installedVersion || fwVer || "1.6.45";
+    const instVer = ota.installedVersion || fwVer || "—";
     if ($("otaVersionBadge")) {
       $("otaVersionBadge").textContent = `v${instVer}`;
     }
@@ -696,6 +892,9 @@
       } else if (st === "error") {
         setSpriteText(ban, "cross", ota.error || ota.lastError || ota.progressText || "Ошибка обновления");
         ban.className = "status-banner err";
+      } else if (ota.awaitingBoot) {
+        ban.textContent = "Предыдущая версия сохранена до проверки после перезагрузки.";
+        ban.className = "status-banner live";
       } else if (st === "available" || ota.updateAvailable) {
         setSpriteText(ban, "sparkle", `Доступно обновление v${ota.latestVersion || "?"}${changedList}`);
         ban.className = "status-banner warn";
@@ -727,12 +926,12 @@
     }
     if ($("btnOtaCheck")) $("btnOtaCheck").disabled = !!ota.busy;
     if ($("btnOtaInstall")) {
-      $("btnOtaInstall").disabled = !!ota.busy;
+      $("btnOtaInstall").disabled = !!ota.busy || !!ota.awaitingBoot;
       $("btnOtaInstall").style.display = (ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
       if (ota.latestVersion) setSpriteText($("btnOtaInstall"), "download", `Установить v${ota.latestVersion}`);
     }
     if ($("btnOtaReinstall")) {
-      $("btnOtaReinstall").disabled = !!ota.busy;
+      $("btnOtaReinstall").disabled = !!ota.busy || !!ota.awaitingBoot;
       $("btnOtaReinstall").style.display = (!ota.updateAvailable && !ota.busy) ? "inline-flex" : "none";
     }
   }
@@ -775,7 +974,7 @@
     if ($("astSettingsTitle")) $("astSettingsTitle").textContent = `Настройки ассистента «${clean}»`;
     if ($("btnAliceTrigger")) $("btnAliceTrigger").textContent = `Разбудить (${clean})`;
     if ($("btnWizTestSay")) setSpriteText($("btnWizTestSay"), "mic", `Разбудить (${clean})`);
-    if ($("aliceTextPrompt")) $("aliceTextPrompt").placeholder = `Написать «${clean}» текстом (ответит голосом)...`;
+    if ($("aliceTextPrompt")) $("aliceTextPrompt").placeholder = `Написать «${clean}» текстом...`;
     if ($("aliceEmptyHint")) $("aliceEmptyHint").textContent = `Скажите «${phraseName}...» или нажмите «Разбудить (${clean})».`;
     if ($("wizWakeLabel")) {
       $("wizWakeLabel").textContent = stockActive
@@ -874,7 +1073,7 @@
       if (ast?.lastError) {
         ban.textContent = `Ошибка: ${ast.lastError}`;
         ban.className = "status-banner err";
-      } else if (cfgAst && !cfgAst.geminiApiKeySet && !cfgAst.geminiApiKey && cfgAst.mode === "gemini") {
+      } else if (cfgAst && !cfgAst.geminiApiKeySet && !cfgAst.geminiApiKey && cfgAst.mode === "gemini" && cfgAst.routing === "live") {
         ban.textContent = "Укажите Gemini API Key справа и нажмите «Применить и сохранить»";
         ban.className = "status-banner warn";
       } else if (ast?.active) {
@@ -1109,6 +1308,28 @@
     }
 
     applyAliceBanner(ast.state || "idle", ast, cfg.assistant);
+    if (cfg.assistant) {
+      const c = cfg.assistant;
+      if (populateInputs || (!saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener)) {
+        syncProfiles(c);
+        if (populateInputs || !["astPcAddress", "astPcModel"].includes(document.activeElement?.id)) {
+          $("astRouting").value = c.routing || "hybrid";
+          $("astPcAddress").value = c.pcAddress || "";
+          $("astPcModel").value = c.pcModel || "";
+          showRouting();
+        }
+      }
+      const last = ({local:"станция",pc:"домашний ПК",gemini_text:"текст в Gemini",live:"Gemini Live"})[ast.lastRoute];
+      const info = [];
+      if (c.mode && c.mode !== "gemini") info.push("Встроенный ассистент отключён");
+      else if (c.routing !== "live") {
+        info.push(ast.localReady ? "Распознавание готово" : "Распознавание пока недоступно");
+        if (c.routing === "pc" && !ast.pcConfigured) info.push("Укажите частный IPv4, порт и модель");
+        if (c.routing === "hybrid" && !c.geminiApiKeySet) info.push("Без ключа Gemini");
+      }
+      if (last) info.push("Последний запрос — " + last);
+      $("astRouteStatus").textContent = info.join(" · ");
+    }
     applyMusicState(d.music || {});
     if (typeof handleRadioRevision === "function") handleRadioRevision(d.radioRevision);
     renderTimers(d);
@@ -1122,7 +1343,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "1.6.45") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.0") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1328,6 +1549,7 @@
         if ($("lblHpVol")) $("lblHpVol").textContent = formatTrimLabel(hTrim);
       }
     }
+    panel.sync(d,populateInputs,!!volTimer);
     if (d && d.zigbee) applyZigbeeState(d.zigbee);
   }
 
@@ -1605,7 +1827,7 @@
       btnDel.addEventListener("click", () => {
         currentMemoryNotes.splice(idx, 1);
         renderMemoryNotes();
-        scheduleConfigPush();
+        scheduleConfigPush("assistant");
       });
       item.appendChild(text);
       item.appendChild(btnDel);
@@ -1620,11 +1842,14 @@
         if (!inp) return;
         const val = inp.value.trim();
         if (!val) return;
+        if (currentMemoryNotes.length >= 25) return showToast("В профиле уже 25 заметок",true);
+        if (new TextEncoder().encode(val).length > 240) return showToast("Сократите заметку до 240 байт",true);
+        if (currentMemoryNotes.includes(val)) return showToast("Эта заметка уже есть");
         currentMemoryNotes.push(val);
         inp.value = "";
         renderMemoryNotes();
-        scheduleConfigPush();
-        showToast("Факт добавлен в память Алисы!");
+        scheduleConfigPush("assistant");
+        showToast("Заметка добавлена");
       });
     }
 
@@ -1679,11 +1904,12 @@
 
   [
     "ringColor", "ringSecColor", "ringAutoBrightness",
+    "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrSleepClock", "scrTimerCountdown", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "eqPreset", "captureMode", "startupVolume", "startupMaxVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
-    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astVoice", "astModel",
+    "wyoEn", "wyoAlways", "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astVoice", "astModel",
     "astPrompt", "astWakeEn", "astChime", "astQuickCommands", "astSearch", "astEchoGuard", "astFreeBargeIn", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
@@ -1692,6 +1918,15 @@
 
   init10BandEq();
   initAliceMemoryAndLocation();
+  $("astRouting").addEventListener("change",showRouting);
+  $("listenerPick").onchange = e => changeListener("select",e.target.value);
+  $("listenerAdd").onclick = () => changeListener("create",prompt("Имя нового профиля")?.trim());
+  $("clearMemoryNotes").onclick = () => {
+    if (!currentMemoryNotes.length || !confirm("Удалить все заметки текущего профиля?")) return;
+    currentMemoryNotes = [];
+    renderMemoryNotes();
+    scheduleConfigPush("assistant");
+  };
 
   if ($("btnSaveAll")) $("btnSaveAll").addEventListener("click", () => pushConfig(true));
   if ($("btnSaveAlice")) $("btnSaveAlice").addEventListener("click", () => pushConfig(true));
@@ -1741,6 +1976,8 @@
     }
   }
   async function sendAliceText() {
+    if (switchingListener || configPushInFlight || saveTimer || dirtySections.has("assistant"))
+      return showToast("Дождитесь сохранения настроек",true);
     const inp = $("aliceTextPrompt");
     if (!inp) return;
     const val = inp.value.trim();
@@ -2534,7 +2771,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "1.6.45"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.0"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3015,7 +3252,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "1.6.45";
+    const fw = d.firmwareVersion || "2.0.0";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3158,7 +3395,8 @@
       const hasKey = !!(cfg.assistant?.geminiApiKeySet || cfg.assistant?.geminiApiKey);
       const checks = [
         { ok: true, txt: "Станция в сети и готова" },
-        { ok: hasKey, txt: hasKey ? `Ключ (${cleanAstName} / Gemini) задан` : `Ключ ассистента не задан (Шаг 2)` },
+        cfg.assistant?.routing !== "live" && !hasKey ?
+          {ok: true, txt:"Ключ Gemini необязателен для местных команд"} : { ok: hasKey, txt: hasKey ? `Ключ (${cleanAstName} / Gemini) задан` : `Ключ ассистента не задан (Шаг 2)` },
         { ok: !!ww.ready, txt: ww.ready ? `Отклик на фразу «${cleanAstName}» активен` : "Отклик на фразу выключен" },
         { ok: agentOn, txt: agentOn ? "Агент ADB активен по стоку" : "Агент ADB выключен (опц.)" },
         { ok: !!m.hasAuth, txt: m.hasAuth ? `Яндекс Музыка: @${m.userLogin || "OK"}` : "Яндекс Музыка: без входа (опц.)" }
@@ -3569,7 +3807,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "1.6.45";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.0";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
@@ -3789,7 +4027,7 @@
       del.replaceChildren(createSpriteImg("close", "sp-ico sp-ico-btn"));
       del.addEventListener("click", () => saveAlarms(alarmsCache.filter((_, i) => i !== idx), "Будильник удалён"));
       row(a.enabled ? "" : "off", a.time || "--:--",
-        `Будильник · ${daysLabel(a.days)} · ${SOUND_RU[a.sound] || "Моя волна"}${a.label ? " · " + a.label : ""}`, [sw, del]);
+        `Будильник · ${daysLabel(a.days)} · ${SOUND_RU[a.sound] || "Моя волна"}${a.morning ? " · Плавный свет" : ""}${a.label ? " · " + a.label : ""}`, [sw, del]);
     });
   }
 
@@ -3816,7 +4054,7 @@
         const time = $("alTime").value;
         if (!/^\d{2}:\d{2}$/.test(time)) { showToast("Укажите время будильника", true); return; }
         const days = [...document.querySelectorAll("#alDays .seg")].map((b) => b.classList.contains("active"));
-        saveAlarms(alarmsCache.concat([{ time, days, label: $("alLabel").value.trim(), enabled: true, sound: $("alSound").value }]),
+        saveAlarms(alarmsCache.concat([{ time, days, label: $("alLabel").value.trim(), enabled: true, sound: $("alSound").value, morning: $("alMorning").checked }]),
           `Будильник на ${time} · ${daysLabel(days)}`);
       }
     });
@@ -4099,6 +4337,7 @@
   let lastZigbeeSig = "";
 
   function applyZigbeeState(zb) {
+    house.zigbee(zb);
     const card = $("zigbeeCard");
     if (!card) return;
     if (!zb || !zb.hardwarePresent) {
@@ -4175,6 +4414,7 @@
       if (typeof st.targetTemperature === "number") parts.push(`🎯 ${st.targetTemperature.toFixed(1)}°C`);
       if (st.hvacMode) parts.push(st.hvacMode === "heat" ? "Нагрев" : (st.hvacMode === "off" ? "Выкл" : st.hvacMode));
       if (typeof st.humidity === "number") parts.push(`${Math.round(st.humidity)}%`);
+      if (typeof st.voltage === "number") parts.push(Math.round(st.voltage)+" В");
       if (typeof st.power === "number") parts.push(`${Math.round(st.power)} Вт`);
       if (typeof st.battery === "number") parts.push(`🔋${st.battery}%`);
       if (typeof st.contact === "boolean") parts.push(st.contact ? "Закрыто" : "Открыто");
@@ -5032,10 +5272,12 @@
     if (Number.isFinite(height)) frame.style.height = Math.max(280, Math.min(height, 14000)) + "px";
   });
 
+  const house = window.createHouse({api,showToast,haCall,loadHome});
+  const panel = window.createStationPanel({api,switchTab,showToast,pushSystemVolume,loadApps,safeMediaUrl});
   async function init() {
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
-    switchTab((openSpotifyFromLink || openRadioFromLink) ? "music" : (savedTab || "music"));
+    switchTab((openSpotifyFromLink || openRadioFromLink) ? "music" : (savedTab || "overview"));
     try {
       const s = await api("/api/status");
       setConn(true);

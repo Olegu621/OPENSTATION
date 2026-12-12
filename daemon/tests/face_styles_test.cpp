@@ -106,6 +106,26 @@ int main() {
         assert(pink_out > pink_in + 2.0f);
     }
 
+    {
+        auto f = settled(0,0);
+        std::vector<MatrixRgb> a(W*H), b(W*H);
+        auto draw = [&](FaceStyle style, double time, FaceOptions o = {}) {
+            render_face_styled(f,style,time,W,H,a.data());
+            render_face_styled(f,style,time,W,H,b.data(),o);
+            for (int i=0;i<W*H;i++)
+                if (a[i].r!=b[i].r || a[i].g!=b[i].g || a[i].b!=b[i].b) return true;
+            return false;
+        };
+        assert(!draw(FaceStyle::Cat,1));
+        assert(draw(FaceStyle::Symbiote,1,{false,true,true,true}));
+        assert(draw(FaceStyle::Symbiote,1,{true,true,true,false}));
+        bool tear=false;
+        for (int i=0;i<80;i++)
+            tear |= draw(FaceStyle::CyberDemon,(i+0.05)/2.7,{true,false,true,true});
+        assert(tear);
+        f = settled(3,0.9f);
+        assert(draw(FaceStyle::Robot,1,{true,true,false,true}));
+    }
     std::printf("ALL_FACE_STYLE_TESTS_PASSED\n");
     return 0;
 }

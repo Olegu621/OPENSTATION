@@ -828,13 +828,18 @@ void FramebufferHw::poll_sensors() {
         return true;
     };
     const std::string base = "/sys/bus/iio/devices/iio:device";
-    if (!read_lux(base + "0")) {
+    bool measured = read_lux(base + "0");
+    if (!measured) {
         for (int i = 1; i < 8; ++i) {
             const auto dir = base + std::to_string(i);
             std::string name;
-            if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) break;
+            if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) {
+                measured = true;
+                break;
+            }
         }
     }
+    lux_valid_.store(measured);
     std::string temp_s;
     if (read_trimmed_file("/sys/class/thermal/thermal_zone0/temp", temp_s)) {
         double mc = strtod(temp_s.c_str(), nullptr);
@@ -912,7 +917,8 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         startup_active || cal_active || osd_active || bt_active || flash_active || led_ind_active ||
         (vstate != VoiceVisualState::Idle);
     const std::string eff_ring_mode = asleep ? std::string("off") : cfg.mode;
-    const int hw_bl = effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl);
+    const int hw_bl = std::min(night_light_limit.load()*255/100,
+                               effective_ring_backlight(eff_ring_mode, ring_override, muted, peak_spec, bl));
     eff_brightness_.store(hw_bl);
     if (should_write_ring_backlight(last_fb4_bl_, hw_bl) && fb4_.fd >= 0 &&
         write_backlight(fb4_.bl_path, hw_bl, fb4_max_bl_)) {
@@ -1248,7 +1254,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     std::string face_style_name;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        face_style_name = face_style_;
+        face_style_name = cfg.face_style == "auto" ? face_style_ : cfg.face_style;
         vstate = voice_state_;
         spec = spectrum_;
         osd_active = now < osd_until_;
@@ -1322,6 +1328,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
         bl = std::max(1, max_bl / 3);
     }
+    bl=std::min(bl,std::max(1,night_light_limit.load()*max_bl/100));
     // Ease the backlight instead of jumping: notifications raising the floor, auto-brightness steps
     // (lux is polled every 2 s) and sleep fades all glide. A freshly (re)opened screen snaps.
     if (last_fb5_bl_ < 0) scr_bl_smooth_ = -1.0f;
@@ -2066,6 +2073,18 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     };
 
     auto render_face_scene = [&](int face_mode_id, const std::string& style_override = std::string()) {
+        if(style_override.empty()&&face_style_name=="pixels"&&cfg.pixel_frames.size()==3200){
+            int frame=std::clamp(face_mode_id,0,3)*2+(static_cast<int64_t>(t_sec*3)&1);
+            const Rgb palette[]={{0,0,0},{66,226,255},{255,132,165},{255,244,197}};
+            for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x){
+                int ink=cfg.pixel_frames[frame*400+(y*16/H)*25+x*25/W]-'0';
+                if(ink>=1&&ink<=3){
+                    const auto& c=palette[ink];
+                    padd(x,y,c.r,c.g,c.b);
+                }
+            }
+            return;
+        }
         const FaceStyle style = face_style_from_name(style_override.empty() ? face_style_name : style_override);
         if (last_face_style_drawn_ != static_cast<int>(style)) {
             if (last_face_style_drawn_ >= 0) {
@@ -2089,7 +2108,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             spk_energy, static_cast<float>(cur_lux));
 
         std::vector<MatrixRgb> rendered(static_cast<size_t>(W * H));
-        render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data());
+        render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data(),
+                           {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects});
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 const MatrixRgb& p = rendered[static_cast<size_t>(y * W + x)];

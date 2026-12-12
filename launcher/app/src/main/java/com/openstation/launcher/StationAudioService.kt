@@ -102,6 +102,8 @@ class StationAudioService : Service() {
     @Volatile
     private var initialMusicPushed = false
     private lateinit var audioManager: AudioManager
+    private val panel by lazy { PanelBridge(this) }
+    private val localSpeech by lazy { LocalSpeech(this) }
     lateinit var musicPlayer: YandexMusicPlayer
         private set
     lateinit var radioPlayer: RadioPlayer
@@ -506,6 +508,10 @@ class StationAudioService : Service() {
 
     override fun onDestroy() {
         running = false
+        panel.close()
+        localSpeech.close()
+        dspHandler.removeCallbacksAndMessages(null)
+        dspThread.quitSafely()
         bleRemoteManager?.stopReconnect()
         if (instance === this) instance = null
         try { overlayManager?.stop() } catch (_: Throwable) {}
@@ -530,7 +536,7 @@ class StationAudioService : Service() {
         specUdpSocket = null
         try { musicPlayer.release() } catch (_: Throwable) {}
         try { radioPlayer.release() } catch (_: Throwable) {}
-        releaseEffects()
+        synchronized(dspGuard) { releaseEffects() }
         synchronized(visualizerLock) {
             try { visualizer?.release() } catch (_: Throwable) {}
             visualizer = null
@@ -700,12 +706,12 @@ class StationAudioService : Service() {
                         bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 8086))
                     }
                     udpSocket = sock
-                    val buf = ByteArray(4096)
+                    val buf = ByteArray(32768)
                     while (running) {
                         val pkt = DatagramPacket(buf, buf.size)
                         sock.receive(pkt)
                         val msg = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
-                        handleUdpJson(msg)
+                        handleUdpJson(msg,sock,pkt)
                     }
                 } catch (t: Throwable) {
                     if (running) {
@@ -720,10 +726,16 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun handleUdpJson(raw: String) {
+    private fun handleUdpJson(raw: String, socket: DatagramSocket, packet: DatagramPacket) {
         try {
             val obj = JSONObject(raw)
             when (obj.optString("cmd")) {
+                "panel" -> panel.request(obj,socket,packet.address,packet.port)
+                "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
+                "local_say" -> handler.post {
+                    if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
+                }
+                "local_silence" -> handler.post { if (running) localSpeech.stop() }
                 "remote_voice_start" -> remoteVoiceCapture?.start()
                 "remote_voice_stop" -> remoteVoiceCapture?.stop()
                 "eq" -> {
@@ -1450,23 +1462,89 @@ class StationAudioService : Service() {
         } catch (_: Throwable) {}
     }
 
-    @TargetApi(Build.VERSION_CODES.P)
-    private fun applyDspCommandApi28(dp: DynamicsProcessing, cmd: DspCommand) {
-        DspEffectMapper.applyToDynamicsProcessing(dp, cmd, dynHasFullDsp)
-        Log.i(
-            TAG,
-            "Applied DSP plugin: enabled=${cmd.enabled}, preset=${cmd.preset}, " +
-                "mbc=${cmd.mbcEnabled}, full=$dynHasFullDsp, limiter=${cmd.limiter.thresholdDb}dB"
-        )
+    private val dspThread = HandlerThread("StationDSP").apply { start() }
+    private val dspHandler = Handler(dspThread.looper)
+    private val dspGuard = Any()
+    private val adaptive = AdaptiveDsp()
+    private var dspBase: DspCommand? = null
+    private var dspSent: DspCommand? = null
+    @Volatile private var meterReductionQuarterDb = -1
+    private var autoBass = false
+    private var normalizeMix = false
+    private var rampStart: DspCommand? = null
+    private var rampTarget: DspCommand? = null
+    private var rampStep = 0
+
+    private fun mediaRms(): Int? = try {
+        synchronized(visualizerLock) {
+            val v = visualizer
+            if (v == null || !v.enabled || v.measurementMode != Visualizer.MEASUREMENT_MODE_PEAK_RMS) null
+            else {
+                val m = Visualizer.MeasurementPeakRms()
+                if (v.getMeasurementPeakRms(m) == Visualizer.SUCCESS && m.mPeak >= m.mRms &&
+                    m.mRms < 0 && m.mPeak <= 0) m.mRms else null
+            }
+        }
+    } catch (_: Throwable) { null }
+
+    private val rampFrame = object : Runnable {
+        @TargetApi(Build.VERSION_CODES.P)
+        override fun run() {
+            if (!running || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+            val start = rampStart ?: return
+            val target = rampTarget ?: return
+            val next = adaptive.blend(start, target, ++rampStep / 10f)
+            try {
+                synchronized(dspGuard) {
+                    if (!running) return
+                    val dp = dynProc as? DynamicsProcessing ?: return
+                    DspEffectMapper.applyToDynamicsProcessing(dp, next, dynHasFullDsp)
+                    dspSent = next
+                }
+                if (rampStep < 10) dspHandler.postDelayed(this, 24)
+            } catch (e: Throwable) {
+                rampTarget = null
+                Log.w(TAG, "DSP transition: " + e.message)
+            }
+        }
+    }
+
+    private val refreshDsp = object : Runnable {
+        override fun run() {
+            if (!running) return
+            val base = dspBase ?: return
+            val normalize = base.enabled && normalizeMix
+            val rms = if (normalize) mediaRms() else null
+            val level = adaptive.meter(SystemClock.elapsedRealtime(), rms, normalize)
+            meterReductionQuarterDb = if (rms != null) (level * 4f).toInt() else -1
+            val volume = try {
+                100 * audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) /
+                    max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+            } catch (_: Throwable) { 100 }
+            val target = adaptive.target(base, volume, autoBass && dynHasFullDsp, level)
+            if (target != rampTarget) {
+                dspHandler.removeCallbacks(rampFrame)
+                rampStart = dspSent ?: target
+                rampTarget = target
+                rampStep = if (rampStart == target) 9 else 0
+                dspHandler.post(rampFrame)
+            }
+            if (base.enabled && (autoBass || normalizeMix)) dspHandler.postDelayed(this, 350)
+        }
     }
 
     private fun applyDspCommand(obj: JSONObject) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !running) return
         val cmd = DspEffectMapper.parseDspCommand(obj)
-        try {
-            (dynProc as? DynamicsProcessing)?.let { dp -> applyDspCommandApi28(dp, cmd) }
-        } catch (t: Throwable) {
-            Log.w(TAG, "DSP apply error: ${t.message}")
+        val bass = obj.optBoolean("autoBass", false)
+        val normalize = obj.optBoolean("normalizeMix", false)
+        dspHandler.post {
+            if (cmd == dspBase && autoBass == bass && normalizeMix == normalize && rampTarget != null) return@post
+            dspBase = cmd
+            autoBass = bass
+            normalizeMix = normalize
+            dspHandler.removeCallbacks(refreshDsp)
+            refreshDsp.run()
         }
     }
 
@@ -1573,6 +1651,7 @@ class StationAudioService : Service() {
             var visEnabled = false
             var fftBuf: ByteArray? = null
 
+            var lastMixReport = -1000L
             var lastReportedPlaying: Boolean? = null
             fun sendUdpMusicState(playing: Boolean) {
                 if (lastReportedPlaying == playing) return
@@ -1599,6 +1678,19 @@ class StationAudioService : Service() {
 
             try {
                 while (running) {
+                    // Report every app, including HDMI players and radio, even if FFT capture fails.
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (nowMs - lastMixReport >= 500) {
+                        lastMixReport = nowMs
+                        try {
+                            val msg = JSONObject().put("cmd", "mix_active").put("say", true)
+                                .put("playing", audioManager.isMusicActive)
+                                .put("dp", if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
+                                .put("cut", meterReductionQuarterDb).toString().toByteArray(Charsets.UTF_8)
+                            val sock = specUdpSocket?.takeUnless { it.isClosed } ?: DatagramSocket().also { specUdpSocket = it }
+                            sock.send(DatagramPacket(msg, msg.size, specAddr, 8087))
+                        } catch (_: Throwable) {}
+                    }
                     var curVis: Visualizer? = synchronized(visualizerLock) { visualizer }
                     if (curVis == null && running) {
                         var createdVis: Visualizer? = null
@@ -1608,6 +1700,8 @@ class StationAudioService : Service() {
                             val cap = min(1024, Visualizer.getCaptureSizeRange()[1])
                             v.captureSize = cap
                             v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
+                            // Optional on vendor ROMs. A missing meter must not disable the LED spectrum.
+                            try { v.measurementMode = Visualizer.MEASUREMENT_MODE_PEAK_RMS } catch (_: Throwable) {}
                             val startActive = musicPlayer.getSnapshot().playing ||
                                 audioManager.isMusicActive ||
                                 LiveOrbState.assistantState != "idle"

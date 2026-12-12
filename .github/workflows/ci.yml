@@ -33,6 +33,7 @@ jobs:
         run: |
           python3 -m unittest discover -s installer -p "test_*.py" -v
           python3 -m unittest discover -s service_flash/tests -p "test_*.py" -v
+          python3 daemon/tests/ota_trial_test.py -v
           python3 -m unittest discover -s plugins/tests -p "test_*.py" -v
 
       - name: Check Web UI JavaScript syntax

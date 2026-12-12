@@ -25,6 +25,9 @@ public:
 };
 
 struct DspHostCallbacks {
+    std::function<bool()> playback_active;
+    std::function<bool()> use_ti;
+    std::function<void(json::Value&)> describe_mix;
     std::function<bool(const json::Value& payload)> send_launcher_dsp;
     std::function<bool(const char* ctrl_name, bool& out_val)> mixer_get_bool;
     std::function<bool(const char* ctrl_name, bool val)> mixer_set_bool;
@@ -32,13 +35,17 @@ struct DspHostCallbacks {
 };
 
 struct DspSettings {
-    std::string preset = "studio"; // studio, bass_punch, club, vocal_clarity, night, stock, custom
+    std::string preset = "studio"; // music, cinema, speech, studio, bass_punch, club, vocal_clarity, night, stock, custom
     double pre_gain_db = 0.0;      // -6.0 .. +6.0
     int subsonic_hz = 45;          // 25 .. 90
     double sub_bass_db = 0.0;      // -6.0 .. +8.0
     double warmth_db = 0.0;        // -6.0 .. +6.0
     double presence_db = 0.5;      // -6.0 .. +6.0
     double treble_air_db = 2.5;    // -6.0 .. +6.0
+    bool auto_bass = true;
+    bool normalize_mix = false;
+    double room_low_db = 0.0;
+    double room_mid_db = 0.0;
     int loudness_pct = 20;         // 0 .. 100
     int comp_amount_pct = 25;      // 0 .. 100
     double limiter_ceiling_db = -0.5; // -6.0 .. 0.0
@@ -88,6 +95,7 @@ public:
                         std::map<std::string, json::Value>& io_settings) override;
     json::Value get_runtime_json() const override;
     void sync_runtime() override;
+    void flush_when_idle();
 
     // Pure math helpers exposed for deterministic testing.
     static std::string encode_biquad_q4_26(double b0, double b1, double b2,
@@ -103,6 +111,8 @@ public:
 private:
     bool apply_all_locked(std::string& out_hw_status, std::string& out_error);
     void read_mixer_state_locked();
+    DspSettings effective_settings_locked() const;
+    bool ti_locked() const { return host_.use_ti && host_.use_ti(); }
     json::Value build_runtime_json_locked() const;
 
     mutable std::mutex mu_;
@@ -110,6 +120,9 @@ private:
     std::shared_ptr<ISy6045sBus> bus_;
     bool enabled_ = true;
     DspSettings cfg_;
+    DspSettings applied_hw_;
+    bool applied_known_ = false;
+    bool pending_hw_ = false;
 
     bool hw_supported_ = false;
     bool hw_verified_ = false;

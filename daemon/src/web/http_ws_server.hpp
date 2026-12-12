@@ -46,6 +46,7 @@ struct HttpResponse {
     }
 };
 
+class ConnectRoom;
 class HttpWsServer {
 public:
     using ApiHandler = std::function<HttpResponse(const HttpRequest&)>;
@@ -54,6 +55,7 @@ public:
     HttpWsServer() = default;
     ~HttpWsServer();
 
+    ConnectRoom* connect_room = nullptr; // assigned before start
     bool start(int port, ApiHandler api_cb, WsCmdHandler ws_cb);
     void stop();
 

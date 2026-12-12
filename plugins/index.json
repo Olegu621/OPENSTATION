@@ -41,7 +41,7 @@
       "apiVersion": 2,
       "permissions": [],
       "description": "Многоступенчатый аудиопроцессор: глобальный DynamicsProcessing (3-полосный компрессор, тонкомпенсация, пост-EQ, брикволл-лимитер) + аппаратный IIR-тракт SY6045S (сабсоник, 120 Гц режекция, фаза, воздух ВЧ).",
-      "manifestSha256": "8bbadd5485499d399a637fe8873572722df92540d94d20f6e0784eb2b0f567db",
+      "manifestSha256": "fb8e2180bbf5998574b307dffbb1fb5bd446898ab17c91b521c0165d9e9b9cd5",
       "tools": [
         "plugin_dsp"
       ],

@@ -42,6 +42,7 @@ if(ANDROID)
         src/main.cpp
         src/config.cpp
         src/system/station_helpers.cpp
+        src/system/smart_home.cpp
         src/hw/alsa_mixer.cpp
         src/hw/framebuffer_hw.cpp
         src/hw/hardvol_policy.cpp
@@ -199,6 +200,16 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(${t} tests/${t}.cpp)
     endforeach()
 
+    openstation_add_test(room_measurement_test tests/room_measurement_test.cpp)
+    openstation_add_test(stability_test
+        tests/stability_test.cpp
+        src/config.cpp
+    )
+    target_link_libraries(stability_test PRIVATE mbedcrypto m)
+
+    openstation_add_test(connect_test tests/connect_test.cpp src/config.cpp)
+    openstation_add_test(smart_home_test tests/smart_home_test.cpp src/system/smart_home.cpp)
+    openstation_add_test(local_commands_test tests/local_commands_test.cpp src/config.cpp)
     openstation_add_test(assistant_personality_config_test
         tests/assistant_personality_config_test.cpp
         src/config.cpp

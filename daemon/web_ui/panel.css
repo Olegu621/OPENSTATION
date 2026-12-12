@@ -1,0 +1,150 @@
+/* Overview, settings levels and TV controls */
+.sidebar {overflow-y:auto}
+.sidebar .side-nav .tab {flex-shrink:0}
+.simple-panel .panel details.adv-details {display:none!important}
+#panelMode {flex:none}
+#panelMode .seg {min-height:34px;padding:7px 12px}
+#panelMode .active,#faceStudio .seg.active,#marketFilter .seg.active {background:#204957;color:#a6f6fe}
+.tab-overview .appbar .badges,.tab-overview .mini-bottom,.tab-overview .mini-side {display:none!important}
+.tab-overview .main {padding-bottom:calc(80px + env(safe-area-inset-bottom))}
+.tab-overview .appbar {padding-bottom:0}
+.tab-overview .content {padding-top:6px}
+#tab-overview [hidden],.panel-sheet [hidden] {display:none!important}
+.dash-top,.dash-fader,.dash-controls,.tv-tools,.shop-head {display:flex;align-items:center;gap:10px}
+.dash-top {justify-content:space-between;color:#a9bccf;font-size:.88rem;margin:0 0 18px}
+#dashDevice {white-space:pre-wrap}
+#dashGrid {display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:16px}
+#dashGrid.empty:before {grid-column:span 12;content:"Нажмите «Виджеты», чтобы добавить управление на главную.";color:var(--muted)}
+#dashGrid button {font:inherit;color:inherit;cursor:pointer;text-align:left;touch-action:manipulation}
+#dashGrid .dash-tile,.dash-four button,.panel-box,.market-card {border-radius:24px;padding:24px;background:#121d30;border:1px solid #ffffff1a;min-width:0}
+#dashGrid .dash-music {display:flex;align-items:center;gap:6%;grid-column:span 8;background:radial-gradient(ellipse at 12% 100%,#46326c77,transparent 70%),linear-gradient(120deg,#223058,#162338)}
+#dashCover {flex:none;width:40%;max-width:245px;aspect-ratio:1;border:0;border-radius:17px;overflow:hidden;padding:0;box-shadow:0 15px 40px #02041550;background:center / cover url("/sprites/sunset.svg")}
+#dashArt {display:block;width:100%;height:100%;object-fit:cover}
+.dash-meta {flex:1;min-width:0}
+#dashGrid small {font-size:.77rem;letter-spacing:.04em;color:#94e4ea;font-weight:600}
+.dash-meta strong,.dash-screen strong {display:block;font-size:clamp(1.3rem,2.1vw,2rem);line-height:1.16;letter-spacing:-.03em;margin:10px 0 6px}
+.dash-meta span,.dash-meta strong,.dash-four span {display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dash-meta span,.dash-screen span span {color:#b4c6de;font-size:.92rem}
+.dash-track {margin:20px 0 16px;background:#ffffff20;height:4px;border-radius:6px;overflow:hidden}
+.dash-track div {height:100%;background:#76eaf1;width:0}
+#dashGrid .dash-controls button,.dash-fader button {border:none;background:none;width:46px;height:46px;border-radius:50%;display:grid;place-items:center;padding:0}
+.dash-controls svg {width:24px;fill:currentColor}
+#dashGrid .dash-controls button:nth-child(2) {color:#071525;background:#f4faff}
+#dashGrid .dash-volume {grid-column:span 4;display:flex;flex-direction:column;justify-content:space-between;gap:10px;background:linear-gradient(145deg,#173048,#101c30)}
+.dash-volume img,.dash-four img {width:24px;height:24px;object-fit:contain}
+#dashPercent {font-weight:550;letter-spacing:-.07em;font-size:clamp(2rem,4.5vw,4rem)}
+#dashGrid .dash-fader button {background:#ffffff0d;font-size:22px;flex-shrink:0}
+#dashVol {flex:1;width:0;min-width:0;accent-color:#74edf3;touch-action:pan-y}
+.dash-four {grid-column:span 12;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+#dashGrid .dash-four button {display:flex;flex-direction:column;gap:5px;font-weight:600;padding:20px}
+.dash-four img {margin-bottom:10px}
+#dashGrid .dash-four small {color:#a7bcd1;font-weight:400;letter-spacing:0}
+#dashGrid .dash-tv,#dashGrid .dash-screen {grid-column:span 6}
+#dashGrid .dash-tv button {width:100%;display:flex;align-items:center;justify-content:space-between;background:none;border:0;border-bottom:1px solid #ffffff14;padding:0;min-height:45px}
+#dashGrid .dash-tv button:last-child {border-bottom:0}
+.dash-tv b {color:#96afc7;font-size:1.4rem}
+#dashGrid .dash-screen {display:flex;align-items:center;justify-content:space-between;gap:10px;background:linear-gradient(125deg,#18253d,#0f192a)}
+.dash-screen strong {margin-bottom:16px}
+#dashMatrix,#faceMatrix {background:#050a14;padding:8px;border-radius:14px;max-width:100%;display:block}
+#dashMatrix {width:55%;max-width:260px}
+#faceMatrix {margin:16px auto;width:260px}
+@media(min-width:1101px){#dashGrid>.dash-tile {grid-column:span var(--span,12)}}
+#dashGrid button:hover,.order-line:hover,.market-card:hover {filter:brightness(1.15)}
+#dashGrid button:active {transform:scale(.97)}
+.tv-tools,.shop-head {flex-wrap:wrap;margin-bottom:14px}
+.shop-head input {flex:1;min-width:120px;background:#070e1c;border:1px solid var(--border);border-radius:14px;color:var(--text);font:inherit;padding:12px}
+.shop-head input::placeholder {color:#b4c6de}
+.panel-sheet input[type=checkbox],.face-checks input {width:20px;height:20px;accent-color:#63ddec}
+#marketFilter .seg {min-height:40px}
+#dashGrid .dash-controls button:focus-visible,.panel-sheet button:focus-visible {outline:2px solid #82eff3;outline-offset:2px}
+.panel-box,.market-card {background:#060d1e80;padding:16px;border-radius:16px;margin:12px 0}
+#faceStudio {scroll-margin:130px}
+#faceStudio select,#tvTheme {width:100%;margin:8px 0}
+.face-checks,#tvWidgets,#moreButtons {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr));gap:4px 10px}
+.face-checks label,#tvWidgets label,.order-line label {display:flex;align-items:center;gap:8px;cursor:pointer;min-height:48px;line-height:1.25;font-size:.9rem}
+.face-checks input,#tvWidgets input,.order-line input {flex:none}
+.panel-sheet {color:var(--text);background:#101b2c;width:min(560px,100%);border:1px solid var(--border);padding:0 22px 22px;border-radius:24px;max-height:86vh;max-height:86dvh;overscroll-behavior:contain}
+.panel-sheet::backdrop {background:#02060fbd;backdrop-filter:blur(6px)}
+.panel-sheet>.row-between {position:sticky;top:0;background:#101b2c;z-index:2;padding:16px 0;flex-wrap:wrap;gap:8px}
+.panel-sheet h2 {margin:0;font-size:1.25rem}
+.panel-sheet .btn,.tv-tools .btn {min-height:44px}
+.panel-sheet .sheet-save {width:100%;margin-top:12px}
+#tvLayout[open] {display:flex;flex-direction:column}
+#tvLayout #layoutMsg {margin:0 0 10px;font-size:.86rem;color:var(--muted)}
+#tvForm {min-height:0;display:flex;flex-direction:column}
+#tvForm>.sheet-save {flex:none}
+.tv-scroll {overflow:auto;min-height:0;overscroll-behavior:contain}
+@media(max-height:460px){
+  #tvLayout[open],#tvForm {display:block}
+  .tv-scroll {overflow:visible}
+}
+.order-line {display:flex;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+.order-line label {flex:1}
+.order-line .btn {font-size:19px;min-width:44px}
+.order-line .btn:disabled {opacity:.32}
+#resetWidgets {margin-top:20px}
+#tvMock {aspect-ratio:16/7;display:flex;justify-content:space-between;align-items:center;margin:10px 0;border-radius:14px;padding:4%;gap:2px}
+#tvMock strong {font-size:clamp(1.3rem,5vw,2.3rem)}
+#tvMock div {width:30%;font-size:clamp(.65rem,2.5vw,.88rem);text-align:center}
+#tvMock span {display:block;margin:6px 0;padding:12px 0;background:#06112577;border-radius:10px}
+.market-card {overflow-wrap:anywhere}
+.market-card .row-between {gap:8px;flex-wrap:wrap}
+.market-card summary {cursor:pointer;color:#aec4de;font-size:.88rem;padding:10px 0 4px}
+#marketProgress:not(:empty) {position:sticky;top:75px;background:#133647;padding:14px;border-radius:14px;z-index:1}
+#marketFilter .seg {padding:9px 10px}
+body:has(.panel-sheet[open]) {overflow:hidden}
+@media(max-width:1100px){
+  #dashGrid .dash-music,#dashGrid .dash-volume {grid-column:span 12}
+  #dashGrid .dash-volume {display:grid;grid-template-columns:1fr auto;align-items:center}
+  .dash-volume img {display:none}
+  .dash-fader {grid-column:span 2}
+  .dash-four {gap:10px}
+  #dashGrid .dash-four button {padding:15px 12px;font-size:.88rem}
+  #dashGrid .dash-screen,#dashGrid .dash-tv {padding:16px}
+}
+@media(max-width:930px){
+  #dashGrid .dash-screen,#dashGrid .dash-tv {grid-column:span 12}
+  .dash-four {grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:760px){
+  .appbar {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px}
+  .appbar .badges {grid-column:span 2}
+  .page-title {font-size:1.12rem;overflow-wrap:anywhere}
+  #panelMode .seg {font-size:.73rem;padding:7px 9px}
+  .bottom-nav {grid-template-columns:repeat(5,minmax(0,1fr))}
+  .bottom-nav .tab.active {box-shadow:none;background:none}
+  .bottom-nav .tab span:last-child,.bottom-nav .more-tab {line-height:1.35}
+  .bottom-nav .tab span:last-child {padding-bottom:2px}
+  .bottom-nav .tab:is([data-tab="sound"],[data-tab="home"],[data-tab="system"],[data-tab="plugins"]) {display:none}
+  .bottom-nav .more-tab {display:flex;flex-direction:column;align-items:center;gap:3px;order:9;background:none;color:var(--muted);border:0;font:500 .68rem var(--font);padding:0}
+  .more-tab.active .pill {background:#134559;color:var(--accent)}
+  .bottom-nav .tab span:last-child {overflow:hidden;white-space:nowrap;text-overflow:ellipsis;max-width:96%}
+  #dashGrid {gap:12px}
+  #dashGrid .dash-tile,.dash-four button {padding:16px;border-radius:19px}
+  #dashGrid .dash-four button {display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:3px 10px}
+  .dash-four img {grid-row:span 2;margin:0}
+  .dash-four small {grid-column:2}
+  .dash-meta strong {margin:6px 0 3px}
+  .dash-controls {justify-content:space-between;gap:0}
+  .dash-track {margin:12px 0}
+  .dash-top {font-size:.79rem;margin:8px 0 12px}
+  .dash-meta span {font-size:.78rem}
+  #dashGrid .dash-controls button {width:43px;height:43px}
+  .panel-sheet {width:100%;max-width:100%;margin:auto 0 0;padding:0 16px calc(18px + env(safe-area-inset-bottom));border-radius:22px 22px 0 0}
+  .panel-sheet .sheet-save {bottom:env(safe-area-inset-bottom)}
+  #tvWidgets {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #tvLayout h2 {font-size:1.04rem}
+  .tv-tools .btn {flex:1;font-size:.82rem;padding:8px 12px}
+  #dashMatrix {max-width:195px}
+}
+@media(max-width:380px){
+  #panelMode .seg {padding:7px}
+  #dashGrid .dash-four button {font-size:.8rem;padding:12px 8px;gap:3px 5px}
+  .dash-four img {width:20px}
+  #dashDevice {max-width:53%}
+  #dashGrid .dash-music {padding:12px;gap:4%}
+  .dash-meta strong {font-size:1rem}
+  .dash-screen strong {font-size:1.08rem}
+  #marketFilter .seg {padding:9px 6px;font-size:.75rem}
+}
+@media(prefers-reduced-motion:reduce){body {animation:none}}

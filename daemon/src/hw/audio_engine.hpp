@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "hw/aec_filter.hpp"
+#include "hw/room_measurement.hpp"
 #include "hw/audio_recovery_policy.hpp"
 #include "utils/json_min.hpp"
 
@@ -40,6 +41,9 @@ public:
     void update_config(const AudioConfig& cfg);
     void set_mic_muted(bool muted);
     void set_capture_enabled(bool enabled);
+    bool start_room_measurement();
+    json::Value room_status();
+    int64_t last_capture_ms() const { return last_capture_ms_.load(); }
     bool capture_enabled() const { return capture_enabled_.load(); }
     void request_capture_reopen(bool reset_recovery_backoff = false);
 
@@ -51,7 +55,7 @@ public:
     void set_spectrum_needed_cb(SpectrumNeededCallback cb);
     void push_external_spectrum(const std::array<float, 24>& bands);
 
-    void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
+    void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked = false);
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
     void play_wake_chime();
@@ -73,6 +77,7 @@ public:
 
 private:
     struct PlayChunk {
+        bool clocked = false;
         uint64_t epoch = 0;
         std::vector<int16_t> samples_48k_stereo;
     };
@@ -114,6 +119,7 @@ private:
     std::atomic<bool> reopen_capture_{false};
     std::atomic<bool> playing_active_{false};
     std::atomic<uint64_t> playback_epoch_{0};
+    std::atomic<int64_t> last_capture_ms_{0};
     std::atomic<int64_t> last_playback_end_ms_{0};
     std::atomic<float> playback_rms_{0.0f};
     std::atomic<bool> aaudio_loaded_{false};
@@ -184,6 +190,7 @@ private:
     size_t out16k_head_ = 0;
 
     static constexpr size_t kMaxPlayQueueChunks = 1024;
+    RoomMeasurement room_;
     std::mutex play_mu_;
     std::condition_variable play_cv_;
     std::queue<PlayChunk> play_q_;

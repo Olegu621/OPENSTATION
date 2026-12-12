@@ -152,7 +152,10 @@ int main() {
         };
 
         int mixer_set_calls = 0;
+        bool playing = false, ti = false;
         DspHostCallbacks host;
+        host.playback_active = [&]() { return playing; };
+        host.use_ti = [&]() { return ti; };
         host.send_launcher_dsp = [&](const json::Value& cmd) -> bool {
             launcher_cmds.push_back(cmd);
             return true;
@@ -257,6 +260,40 @@ int main() {
         assert(pm.update_settings("dsp", air_upd, err));
         assert(mixer_set_calls == mixer_before_sw);
         assert(mock_bus->write_calls == i2c_before_sw + 1);
+
+        const int before_music = mock_bus->write_calls;
+        playing = true;
+        for (auto profile : {"music", "cinema", "speech"}) {
+            act_args["preset"] = json::Value::make_str(profile);
+            assert(pm.run_action("dsp", "set_preset", act_args)["ok"].as_bool());
+            assert(launcher_cmds.back()["preset"].as_str() == profile);
+            assert(pm.get_plugin_json("dsp")["runtime"]["pendingHw"].as_bool());
+            dsp->flush_when_idle();
+            assert(mock_bus->write_calls == before_music);
+        }
+        playing = false;
+        dsp->flush_when_idle();
+        dsp->flush_when_idle();
+        assert(mock_bus->write_calls == before_music + 1);
+        assert(!pm.get_plugin_json("dsp")["runtime"]["pendingHw"].as_bool());
+        json::Value room = json::Value::make_obj();
+        room["roomLowDb"] = json::Value::make_num(-20);
+        room["roomMidDb"] = json::Value::make_num(12);
+        room["normalizeMix"] = json::Value::make_bool(true);
+        assert(pm.update_settings("dsp", room, err));
+        assert(launcher_cmds.back()["normalizeMix"].as_bool());
+        auto restored = pm.get_plugin_json("dsp")["settings"];
+        assert(restored["roomLowDb"].as_double() == -3.);
+        assert(restored["roomMidDb"].as_double() == 0.);
+        assert(restored["preset"].as_str() == "speech");
+        ti = true;
+        const int mixer_before_ti = mixer_set_calls;
+        act_args["preset"] = json::Value::make_str("music");
+        assert(pm.run_action("dsp", "set_preset", act_args)["ok"].as_bool());
+        assert(pm.get_plugin_json("dsp")["runtime"]["ti"].as_bool());
+        assert(launcher_cmds.back()["enabled"].as_bool());
+        assert(mock_bus->write_calls == before_music + 1 && mixer_set_calls == mixer_before_ti);
+        assert(pm.get_plugin_json("dsp")["settings"]["roomLowDb"].as_double() == -3.);
     }
 
     std::printf("ALL_DSP_PLUGIN_TESTS_PASSED\n");

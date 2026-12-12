@@ -2,6 +2,7 @@
 
 #include "assistant/wake_word.hpp"
 #include "assistant/offline_asr.hpp"
+#include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "assistant/speaker_classifier.hpp"
@@ -36,6 +37,8 @@ struct AssistantCallbacks {
     std::function<void(const int16_t* samples, size_t frames, int rate, int channels)> play_pcm;
     std::function<void()> clear_playback;
     std::function<void(const QuickAction&)> quick_command;
+    std::function<std::string(const local_voice::Intent&)> local_command;
+    std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_playback_or_tail_active;
     std::function<bool()> is_alarm_ringing;
@@ -85,6 +88,8 @@ public:
     bool cancel_empty_remote_turn();
     void stop_session(const std::string& reason = "stop");
     bool send_text_prompt(const std::string& text);
+    void local_speech_done(uint64_t id) { speech_done_.store(id); tx_cv_.notify_all(); }
+    void clear_dialog();
     bool announce_update(const std::string& text);
 
     // --- Host API v3: runtime profile override (never persisted to config.json) ---
@@ -112,7 +117,7 @@ public:
 
 private:
     enum class TriggerSource { WakeWord, Manual, Remote, Text };
-    enum class SessionStyle { Normal = 0, Alert = 1, Announcement = 2, Preview = 3, Greet = 4 };
+    enum class SessionStyle { Normal = 0, Alert = 1, Announcement = 2, Preview = 3, Greet = 4, Home = 5 };
 
     bool start_session_internal(TriggerSource src,
                                 const std::string& initial_text,
@@ -125,6 +130,15 @@ private:
                         AssistantConfig cfg_snap,
                         bool announcement,
                         SessionStyle style = SessionStyle::Normal);
+    void run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
+                  AssistantConfig cfg_snap, bool announcement, SessionStyle style);
+    // A hybrid reply can be interrupted without streaming the next utterance to Gemini.
+    std::atomic<bool> hybrid_reply_{false};
+    std::atomic<bool> reroute_speech_{false};
+    bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
+                    AssistantConfig& cfg, bool announcement, SessionStyle style);
+    std::string capture_local(TriggerSource src);
+    std::string pc_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
     void start_quick_command_worker();
     void start_announcement_worker();
@@ -185,6 +199,8 @@ private:
     std::thread session_thread_;
     std::atomic<uint64_t> session_seq_{0};
     std::atomic<bool> session_abort_{false};
+    std::atomic<uint64_t> speech_done_{0};
+    std::string last_route_;
 
     // Transcript & telemetry state
     std::mutex hist_mu_;
