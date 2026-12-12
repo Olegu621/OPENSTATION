@@ -66,6 +66,7 @@ int main() {
 
     DaemonConfig source, target;
     source.assistant.gemini_api_key = "private-example";
+    source.assistant.cloud_api_key = "private-example";
     source.assistant.memory_notes = {"private-example"};
     source.home_assistant.token = "private-example";
     source.mqtt.password = "private-example";

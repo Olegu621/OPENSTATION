@@ -31,13 +31,53 @@ int main() {
     c.assistant.memory_notes = {"note_only"};
     c.assistant.gemini_api_key = "private_key";
     c.assistant.pc_model = "test_model";
-    const auto body = pc_request(c.assistant,"привет").dump(-1);
+    const auto body = chat_body(c.assistant,"привет").dump(-1);
     assert(body.find("test_model") != body.npos && body.find("привет") != body.npos);
     assert(body.find("note_only") == body.npos && body.find("private_key") == body.npos);
+    {
+        DaemonConfig test;
+        auto& a = test.assistant;
+        a.routing="cloud";
+        a.cloud_model="test-model";
+        a.cloud_api_key="test-key";
+        a.gemini_api_key="other-key";
+        a.memory_notes={"private-note"};
+        HttpClientRequest req;
+        assert(make_chat_request(a,"привет",req));
+        assert(req.url=="https://api.deepseek.com/chat/completions" && req.verify_tls && req.max_redirects==0);
+        assert(req.headers.at("Authorization")=="Bearer test-key" && req.method=="POST");
+        for (auto v:{"private-note","other-key","test-key"}) assert(req.body.find(v)==body.npos);
+        assert(req.body.find("test-model")!=body.npos);
+        json::Value update;
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"glm"}})",update));
+        test.from_json(update);
+        assert(a.cloud_api_key.empty() && !make_chat_request(a,"hi",req));
+        a.cloud_api_key="test-key";
+        assert(make_chat_request(a,"hi",req) && req.url=="https://api.z.ai/api/paas/v4/chat/completions");
+        a.cloud_provider="qwen";
+        for (auto v:{"","foo","a.b.cn-beijing","foo@bar.cn-beijing","/test.cn-beijing","x.example"}) {
+            a.cloud_workspace=v;
+            assert(!make_chat_request(a,"hi",req));
+        }
+        a.cloud_workspace="ws-test.ap-southeast-1";
+        assert(make_chat_request(a,"hi",req) && req.url=="https://ws-test.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/chat/completions");
+        a.cloud_provider="openai";
+        assert(make_chat_request(a,"hi",req) && req.body.find("max_completion_tokens")!=body.npos);
+        a.cloud_api_key="bad\r\nvalue";
+        assert(!make_chat_request(a,"hi",req));
+        a.cloud_api_key="test-key";
+        a.routing="pc"; a.pc_model="local"; a.pc_address="192.168.1.12:8000";
+        assert(make_chat_request(a,"hi",req) && !req.headers.count("Authorization"));
+        a.routing="offline";
+        assert(!make_chat_request(a,"hi",req));
+        assert(json::Parser::parse(R"({"assistant":{"clearCloudKey":true}})",update));
+        test.from_json(update);
+        assert(a.cloud_api_key.empty());
+    }
     json::Value reply;
-    assert(pc_answer(reply).empty());
+    assert(chat_answer(reply).empty());
     assert(json::Parser::parse(R"({"choices":[{"message":{"content":"Привет!"}}]})",reply));
-    assert(pc_answer(reply) == "Привет!");
+    assert(chat_answer(reply) == "Привет!");
     assert(c.change_listener("create","Маша"));
     assert(c.assistant.memory_notes.empty() && c.to_json().dump(-1).find("note_only")==body.npos);
     assert(!c.change_listener("delete","Общий"));

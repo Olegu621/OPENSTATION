@@ -83,7 +83,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.0";
+constexpr const char* kFirmwareVersion = "2.0.1";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
 constexpr const char* kVolumeTargetPath = "/data/local/openstation/volume_target";
@@ -5210,6 +5210,8 @@ fi
             }
         }
         Value public_config = c.to_json();
+        public_config["assistant"].obj_val.erase("cloudApiKey");
+        public_config["assistant"]["cloudKeySet"] = Value::make_bool(!c.assistant.cloud_api_key.empty());
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
         public_config["mqtt"]["password"] = Value::make_str("");

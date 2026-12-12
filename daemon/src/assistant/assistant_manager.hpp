@@ -138,7 +138,7 @@ private:
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                     AssistantConfig& cfg, bool announcement, SessionStyle style);
     std::string capture_local(TriggerSource src);
-    std::string pc_completion(const AssistantConfig&, const std::string&);
+    std::string chat_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
     void start_quick_command_worker();
     void start_announcement_worker();

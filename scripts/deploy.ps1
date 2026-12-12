@@ -449,7 +449,7 @@ bc=$(getprop sys.boot_completed | tr -d '\r')
     throw "Таймаут ожидания готовности Android (sys.boot_completed=1, system_server, settings, pm) ($TimeoutSec сек)"
 }
 
-Write-Host "=== OpenStation Max v2.0.0 Deploy ===" -ForegroundColor Cyan
+Write-Host "=== OpenStation Max v2.0.1 Deploy ===" -ForegroundColor Cyan
 $pureDirectSsh = ($Transport -eq "ssh") -and (-not [string]::IsNullOrWhiteSpace($SshHost)) -and ($SshHost -notin @("127.0.0.1", "localhost")) -and (-not $DeviceSerial)
 try {
     $AdbPath = Resolve-AdbExecutable -Requested $AdbPath
@@ -1924,7 +1924,7 @@ if (-not $manifestPushed) {
     $genMf = [ordered]@{
         name         = "OpenStation Max"
         device       = "yandexstation_2"
-        version      = "2.0.0"
+        version      = "2.0.1"
         autonomous   = $true
         buildTimeUtc = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
         files        = $genFiles
@@ -2027,7 +2027,7 @@ if ($checkText -match 'inet\s+(\d+\.\d+\.\d+\.\d+)/') {
 
 Write-Host ""
 Write-Host "========================================================================" -ForegroundColor Green
-Write-Host "  OpenStation Max v2.0.0 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
+Write-Host "  OpenStation Max v2.0.1 УСПЕШНО ПРОШИТА!" -ForegroundColor Green
 Write-Host "  Веб-пульт и Мастер: http://${stationIp}:8080/#wizard" -ForegroundColor Cyan
 Write-Host "  mDNS в локальной сети: http://station-max.local:8080" -ForegroundColor Cyan
 Write-Host "  Wi-Fi ADB: adb connect ${stationIp}:5555" -ForegroundColor Cyan

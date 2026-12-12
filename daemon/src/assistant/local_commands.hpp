@@ -1,6 +1,8 @@
 #pragma once
 #include "assistant/quick_commands.hpp"
 #include "config.hpp"
+#include "assistant/cloud_chat.hpp"
+#include "net/http_client.hpp"
 #include <algorithm>
 #include <charconv>
 #include <string>
@@ -136,12 +138,14 @@ inline bool valid_pc(const std::string& value) {
     return parts[4] > 0 && (parts[0]==10 || (parts[0]==192 && parts[1]==168) ||
         (parts[0]==172 && parts[1]>=16 && parts[1]<=31));
 }
-inline json::Value pc_request(const AssistantConfig& cfg, const std::string& text) {
+inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text) {
     using json::Value;
     auto body=Value::make_obj();
-    body["model"]=Value::make_str(cfg.pc_model);
+    const bool hosted = cfg.routing == "cloud";
+    body["model"]=Value::make_str(hosted ? cfg.cloud_model : cfg.pc_model);
     body["stream"]=Value::make_bool(false);
-    body["max_tokens"]=Value::make_int(320);
+    const bool openai = hosted && cfg.cloud_provider == "openai";
+    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 1024 : 320);
     auto messages=Value::make_arr();
     auto add=[&](const std::string& role,const std::string& content){
         auto m=Value::make_obj();
@@ -154,7 +158,25 @@ inline json::Value pc_request(const AssistantConfig& cfg, const std::string& tex
     body["messages"]=std::move(messages);
     return body;
 }
-inline std::string pc_answer(const json::Value& reply) {
+inline bool make_chat_request(const AssistantConfig& cfg, const std::string& text, HttpClientRequest& req) {
+    req = HttpClientRequest{};
+    if (cfg.routing == "cloud") {
+        req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace);
+        if (req.url.empty() || cfg.cloud_model.empty() || !cloud_chat::valid_key(cfg.cloud_api_key))
+            return false;
+        req.headers["Authorization"] = "Bearer " + cfg.cloud_api_key;
+    } else if (cfg.routing == "pc" && valid_pc(cfg.pc_address) && !cfg.pc_model.empty()) {
+        req.url = "http://" + cfg.pc_address + "/v1/chat/completions";
+    } else return false;
+    req.method = "POST";
+    req.headers["Content-Type"] = "application/json";
+    req.body = chat_body(cfg, text).dump(-1);
+    req.timeout_ms = 30000;
+    req.max_redirects = 0;
+    req.max_body_bytes = 64*1024;
+    return true;
+}
+inline std::string chat_answer(const json::Value& reply) {
     auto choices=reply.get("choices");
     if (!choices || !choices->is_arr() || choices->arr_val.empty()) return {};
     auto message=choices->arr_val.front().get("message");

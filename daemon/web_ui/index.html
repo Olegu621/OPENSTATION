@@ -594,6 +594,7 @@
                 <option value="hybrid">Станция + Gemini</option>
                 <option value="offline">Только станция</option>
                 <option value="pc">Станция + домашний ПК</option>
+                <option value="cloud">Станция + облачная модель</option>
                 <option value="live">Разговор с Gemini Live</option>
               </select>
             </div>
@@ -608,6 +609,35 @@
                 <input type="text" id="astPcModel" placeholder="Имя из списка моделей сервера" autocomplete="off" />
               </div>
               <p class="hint">Нужен сервер с API OpenAI по HTTP в доверенной домашней сети. Станция добавит /v1/chat/completions. Текст передаётся без шифрования.</p>
+            </div>
+            <div id="astCloudFields" hidden>
+              <div class="form-row">
+                <label for="astCloudProvider">Провайдер</label>
+                <select id="astCloudProvider">
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="glm">GLM (Z.ai)</option>
+                  <option value="qwen">Qwen (Alibaba Cloud)</option>
+                  <option value="openai">OpenAI</option>
+                </select>
+              </div>
+              <div id="astWorkspaceRow" hidden>
+                <div class="form-row">
+                  <label for="astCloudWorkspace">ID пространства и регион</label>
+                  <input id="astCloudWorkspace" maxlength="96" placeholder="ws-abc.ap-southeast-1" autocomplete="off" />
+                </div>
+                <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio.</p>
+              </div>
+              <div class="form-row">
+                <label for="astCloudModel">ID модели</label>
+                <input id="astCloudModel" maxlength="128" placeholder="Из кабинета провайдера" autocomplete="off" />
+              </div>
+              <div class="form-row">
+                <label for="astCloudKey">Ключ API</label>
+                <input id="astCloudKey" type="password" maxlength="512" autocomplete="new-password" />
+              </div>
+              <p class="hint">Используйте доверенную сеть. Панель передаёт ключ на колонку по HTTP. Запросы к провайдеру идут по HTTPS и могут быть платными. При смене провайдера или пространства укажите новый ключ.</p>
+              <button type="button" class="btn primary" id="astCloudSave">Сохранить модель и ключ</button>
+              <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
             </div>
             <p class="hint" id="astRouteStatus" role="status"></p>
             <details>
@@ -1626,7 +1656,7 @@
             </div>
           </div>
           <div class="wizard-header-actions">
-            <span class="badge ok" id="wizFwBadge">v2.0.0</span>
+            <span class="badge ok" id="wizFwBadge">v2.0.1</span>
             <button class="btn btn-sm" id="btnWizClose" type="button" title="Свернуть мастер" aria-label="Свернуть мастер"><img class="sp-ico sp-ico-btn" src="/sprites/close.svg" alt="" aria-hidden="true" /></button>
           </div>
         </div>

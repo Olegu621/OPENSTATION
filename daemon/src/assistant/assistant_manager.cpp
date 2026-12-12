@@ -451,6 +451,8 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         }
         if (!cfg.enabled || cfg.mode != "gemini" || cfg.routing != cfg_.routing ||
             cfg.gemini_api_key != cfg_.gemini_api_key ||
+            cfg.cloud_provider != cfg_.cloud_provider || cfg.cloud_workspace != cfg_.cloud_workspace ||
+            cfg.cloud_model != cfg_.cloud_model || cfg.cloud_api_key != cfg_.cloud_api_key ||
             cfg.listener != cfg_.listener || cfg.pc_address != cfg_.pc_address || cfg.pc_model != cfg_.pc_model) {
             stop_cur = true;
         }
@@ -1040,7 +1042,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         return false;
     }
     if (style == SessionStyle::Preview && (c.gemini_api_key.empty() ||
-        c.routing == "offline" || c.routing == "pc")) return false;
+        c.routing == "offline" || c.routing == "pc" || c.routing == "cloud")) return false;
     if (src != TriggerSource::Text && mic_muted_.load()) {
         set_error("Микрофон выключен (MUTE)", true);
         return false;
@@ -2133,27 +2135,29 @@ std::string AssistantManager::capture_local(TriggerSource src) {
     return trim_str(stream->finish());
 }
 
-std::string AssistantManager::pc_completion(const AssistantConfig& cfg, const std::string& text) {
-    if (!local_voice::valid_pc(cfg.pc_address) || cfg.pc_model.empty())
-        return "Укажите адрес ПК с портом и название модели.";
+std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
+    const bool hosted = cfg.routing == "cloud";
     HttpClientRequest request;
-    request.url="http://"+cfg.pc_address+"/v1/chat/completions";
-    request.method="POST";
-    request.headers["Content-Type"]="application/json";
-    request.body=local_voice::pc_request(cfg,text).dump(-1);
-    request.abort_req=&session_abort_;
-    request.timeout_ms=30000;
-    request.max_redirects=0;
-    request.max_body_bytes=64*1024;
-    auto response=http_perform(request);
-    if (!response.ok || response.status_code!=200 || response.truncated)
-        return "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
+    if (!local_voice::make_chat_request(cfg, text, request))
+        return hosted ? "Проверьте провайдера, модель и ключ API." : "Укажите адрес ПК с портом и название модели.";
+    request.abort_req = &session_abort_;
+    auto response = http_perform(request);
+    if (hosted) {
+        if (response.status_code == 401 || response.status_code == 403)
+            return "Провайдер отклонил запрос. Проверьте ключ и доступ к модели.";
+        if (response.status_code == 429 || response.status_code == 402)
+            return "Проверьте лимиты и баланс у провайдера.";
+        if (response.status_code == 400 || response.status_code == 404)
+            return "Проверьте название модели и поддержку Chat Completions.";
+    }
+    if (!response.ok || response.status_code != 200 || response.truncated)
+        return hosted ? "Облачная модель недоступна." : "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
     json::Value value;
-    if (json::Parser::parse(response.body,value)) {
-        auto answer=trim_str(local_voice::pc_answer(value));
+    if (json::Parser::parse(response.body, value)) {
+        auto answer = trim_str(local_voice::chat_answer(value));
         if (!answer.empty()) return answer;
     }
-    return "Модель на ПК не вернула текст ответа.";
+    return "Модель не вернула текст ответа.";
 }
 
 // Return false only for an explicitly selected Gemini route. A local or PC turn
@@ -2166,8 +2170,8 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         last_route_=label;
     };
     const bool service = announcement || style!=SessionStyle::Normal;
-    const bool cloud = !cfg.gemini_api_key.empty() && (cfg.routing=="hybrid" || cfg.routing=="live");
-    if (cloud && style!=SessionStyle::Home && (cfg.routing=="live" || service)) {
+    const bool gemini = !cfg.gemini_api_key.empty() && (cfg.routing=="hybrid" || cfg.routing=="live");
+    if (gemini && style!=SessionStyle::Home && (cfg.routing=="live" || service)) {
         route("live");
         return false;
     }
@@ -2207,15 +2211,15 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 }
                 if (session_abort_ || !running_) return true;
                 if (intent.kind==Kind::Media) {
-                    if (uses_internet(intent.media.command) && !cloud) answer="Эта команда требует интернета.";
+                    if (uses_internet(intent.media.command) && !gemini && cfg.routing!="cloud") answer="Эта команда требует интернета.";
                     else if (cb_.quick_command) { cb_.quick_command(intent.media); answer="Готово"; }
                 } else if (intent.kind==Kind::Invalid) answer=intent.text;
                 else if (intent.kind!=Kind::Unknown && cb_.local_command) answer=cb_.local_command(intent);
                 if (session_abort_ || !running_) return true;
-                if (answer.empty() && cfg.routing=="pc") {
-                    route("pc");
-                    answer=pc_completion(cfg,text);
-                } else if (answer.empty() && cloud) {
+                if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
+                    route(cfg.routing);
+                    answer=chat_completion(cfg,text);
+                } else if (answer.empty() && gemini) {
                     // Only the finalized text goes into this one-shot Gemini session.
                     route("gemini_text");
                     { std::lock_guard<std::mutex> lk(tx_mu_);
@@ -2245,7 +2249,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         if (answer=="Готово" || !cb_.speak_local) return true;
         set_state(AssistantState::Speaking);
         const uint64_t id=sid*8+turn+1;
-        if (cb_.speak_local(id,answer,cfg.routing=="pc")) {
+        if (cb_.speak_local(id,answer,cfg.routing=="pc" || cfg.routing=="cloud")) {
             std::unique_lock<std::mutex> lk(tx_mu_);
             tx_cv_.wait_for(lk,std::chrono::seconds(40),[&] {
                 return !running_ || session_abort_ || speech_done_==id || state_==AssistantState::Listening;

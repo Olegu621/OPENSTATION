@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "assistant/cloud_chat.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
@@ -273,9 +274,16 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.routing, {"live","hybrid","offline","pc"})) assistant.routing = "offline";
+    if (!is_one_of(assistant.routing, {"live","hybrid","offline","pc","cloud"})) assistant.routing = "offline";
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
+    utf8_truncate(assistant.cloud_model, 128);
+    if (!is_one_of(assistant.cloud_provider, {"deepseek","glm","qwen","openai"}))
+        assistant.cloud_provider.clear();
+    if (assistant.cloud_provider != "qwen" || assistant.cloud_workspace.size() > 96)
+        assistant.cloud_workspace.clear();
+    if (cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace).empty() ||
+        !cloud_chat::valid_key(assistant.cloud_api_key)) assistant.cloud_api_key.clear();
     if (!is_one_of(assistant.mode, {"gemini", "wyoming", "off"})) {
         assistant.mode = "gemini";
     }
@@ -509,6 +517,10 @@ json::Value DaemonConfig::to_json() const {
     ast["routing"] = Value::make_str(assistant.routing);
     ast["pcAddress"] = Value::make_str(assistant.pc_address);
     ast["pcModel"] = Value::make_str(assistant.pc_model);
+    ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
+    ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
+    ast["cloudModel"] = Value::make_str(assistant.cloud_model);
+    ast["cloudApiKey"] = Value::make_str(assistant.cloud_api_key);
     ast["listener"] = Value::make_str(assistant.listener);
     auto names=Value::make_arr();
     names.push(Value::make_str(assistant.listener));
@@ -745,6 +757,15 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
         if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
         if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
+        const auto old_endpoint = cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace);
+        if (auto* x = ast->get("cloudProvider"); x && x->is_str()) assistant.cloud_provider = x->as_str();
+        if (auto* x = ast->get("cloudWorkspace"); x && x->is_str()) assistant.cloud_workspace = x->as_str();
+        if (auto* x = ast->get("cloudModel"); x && x->is_str()) assistant.cloud_model = x->as_str();
+        if (old_endpoint != cloud_chat::endpoint(assistant.cloud_provider, assistant.cloud_workspace))
+            assistant.cloud_api_key.clear();
+        if (auto* x = ast->get("cloudApiKey"); x && x->is_str() && !x->as_str().empty())
+            assistant.cloud_api_key = x->as_str();
+        if (auto* x = ast->get("clearCloudKey"); x && x->as_bool()) assistant.cloud_api_key.clear();
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();

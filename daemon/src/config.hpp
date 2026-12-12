@@ -126,9 +126,13 @@ struct AssistantConfig {
     std::string gemini_api_key;
     std::string gemini_model = "gemini-3.8-live";
     // Transport remains independent from the Wyoming/off selector.
-    std::string routing = "hybrid"; // hybrid, live, offline, pc
+    std::string routing = "hybrid"; // hybrid, live, offline, pc, cloud
     std::string pc_address;
     std::string pc_model;
+    std::string cloud_provider = "deepseek";
+    std::string cloud_workspace;
+    std::string cloud_model;
+    std::string cloud_api_key;
     std::string listener = "Общий";
     bool quick_commands = true;
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)

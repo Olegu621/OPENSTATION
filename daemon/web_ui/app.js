@@ -59,12 +59,64 @@
   function showRouting() {
     const mode = $("astRouting").value;
     $("astPcFields").hidden = mode !== "pc";
+    $("astCloudFields").hidden = mode !== "cloud";
     $("astRouteHint").textContent = ({
       hybrid: "Команды выполняет станция. Для остальных вопросов Gemini получает текст и контекст ассистента, включая заметки. Без ключа доступны только местные команды.",
       offline: "Распознавание и команды работают на станции. Запросы в Gemini и на ПК отключены.",
       pc: "Команды выполняет станция. Остальные вопросы уходят текстом на ПК без аудио и заметок. Gemini отключён.",
+      cloud: "Станция сама распознаёт речь и выполняет местные команды. Остальные вопросы уходят текстом выбранному провайдеру без аудио и заметок. Ответ озвучивает локальный синтезатор, если он доступен.",
       live: "Прямой диалог с Gemini. Аудио передаётся в облако. Нужен ключ Gemini."
     })[mode];
+  }
+  let cloudEditing = false;
+  function showCloudProvider() {
+    const current = state?.config?.assistant || {};
+    const provider = $("astCloudProvider").value;
+    const qwen = provider === "qwen";
+    $("astWorkspaceRow").hidden = !qwen;
+    const same = current.cloudProvider === provider &&
+      (!qwen || $("astCloudWorkspace").value.trim() === current.cloudWorkspace);
+    $("astCloudKey").placeholder = same && current.cloudKeySet ? "Ключ сохранён" : "Введите ключ API";
+    $("astCloudClear").disabled = !current.cloudKeySet;
+  }
+  function syncCloud(c) {
+    if (cloudEditing) return;
+    $("astCloudProvider").value = c.cloudProvider || "deepseek";
+    $("astCloudWorkspace").value = c.cloudWorkspace || "";
+    $("astCloudModel").value = c.cloudModel || "";
+    showCloudProvider();
+  }
+  async function saveCloud(clear) {
+    if (configPushInFlight || saveTimer || dirtySections.size) return showToast("Дождитесь сохранения настроек",true);
+    const current = state?.config?.assistant || {};
+    const provider = $("astCloudProvider").value;
+    const model = $("astCloudModel").value.trim();
+    const workspace = provider === "qwen" ? $("astCloudWorkspace").value.trim() : "";
+    const key = $("astCloudKey").value.trim();
+    const patch = {};
+    if (clear) {
+      if (!confirm("Удалить сохранённый ключ облачной модели?")) return;
+      patch.clearCloudKey = true;
+    } else {
+      if (!model) return showToast("Введите ID модели",true);
+      if (provider === "qwen" && !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.(?:ap-southeast-1|cn-beijing|cn-hongkong|us-east-1|ap-northeast-1)$/.test(workspace))
+        return showToast("Проверьте ID пространства и регион Qwen",true);
+      if (!key && (!current.cloudKeySet || current.cloudProvider !== provider || (current.cloudWorkspace||"") !== workspace))
+        return showToast("Введите ключ выбранного провайдера",true);
+      if (key && !/^[!-~]+$/.test(key)) return showToast("Проверьте ключ API",true);
+      Object.assign(patch,{cloudProvider:provider,cloudWorkspace:workspace,cloudModel:model});
+      if (key) patch.cloudApiKey = key;
+    }
+    $("astCloudSave").disabled = $("astCloudClear").disabled = true;
+    try {
+      const next = await api("/api/config","POST",{assistant:patch});
+      if (!!next.config.assistant.cloudKeySet === clear) throw Error("Проверьте реквизиты модели");
+      $("astCloudKey").value = "";
+      cloudEditing = false;
+      applyTelemetry(next,false);
+      showToast(clear ? "Ключ удалён" : "Настройки облачной модели сохранены");
+    } catch (e) { showToast(e.message,true); }
+    finally { $("astCloudSave").disabled = false; showCloudProvider(); }
   }
   function syncProfiles(cfg) {
     const pick = $("listenerPick");
@@ -1312,6 +1364,7 @@
       const c = cfg.assistant;
       if (populateInputs || (!saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener)) {
         syncProfiles(c);
+        syncCloud(c);
         if (populateInputs || !["astPcAddress", "astPcModel"].includes(document.activeElement?.id)) {
           $("astRouting").value = c.routing || "hybrid";
           $("astPcAddress").value = c.pcAddress || "";
@@ -1319,11 +1372,12 @@
           showRouting();
         }
       }
-      const last = ({local:"станция",pc:"домашний ПК",gemini_text:"текст в Gemini",live:"Gemini Live"})[ast.lastRoute];
+      const last = ({local:"станция",pc:"домашний ПК",cloud:"облачная модель",gemini_text:"текст в Gemini",live:"Gemini Live"})[ast.lastRoute];
       const info = [];
       if (c.mode && c.mode !== "gemini") info.push("Встроенный ассистент отключён");
       else if (c.routing !== "live") {
         info.push(ast.localReady ? "Распознавание готово" : "Распознавание пока недоступно");
+        if (c.routing === "cloud") info.push(c.cloudKeySet && c.cloudModel ? "Сохранена модель " + c.cloudModel : "Укажите модель и ключ API");
         if (c.routing === "pc" && !ast.pcConfigured) info.push("Укажите частный IPv4, порт и модель");
         if (c.routing === "hybrid" && !c.geminiApiKeySet) info.push("Без ключа Gemini");
       }
@@ -1343,7 +1397,7 @@
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.0") + " активна!");
+        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.1") + " активна!");
         if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
@@ -1919,6 +1973,15 @@
   init10BandEq();
   initAliceMemoryAndLocation();
   $("astRouting").addEventListener("change",showRouting);
+  for (const id of ["astCloudProvider","astCloudWorkspace","astCloudModel","astCloudKey"]) {
+    $(id).addEventListener("input", () => {
+      cloudEditing = true;
+      if (id === "astCloudProvider" || id === "astCloudWorkspace") $("astCloudKey").value = "";
+      showCloudProvider();
+    });
+  }
+  $("astCloudSave").onclick = () => saveCloud(false);
+  $("astCloudClear").onclick = () => saveCloud(true);
   $("listenerPick").onchange = e => changeListener("select",e.target.value);
   $("listenerAdd").onclick = () => changeListener("create",prompt("Имя нового профиля")?.trim());
   $("clearMemoryNotes").onclick = () => {
@@ -2771,7 +2834,7 @@
             applyOtaState(msg.data, state?.firmwareVersion);
             if (msg.data?.state === "up_to_date" && msg.data?.progressPct === 100 && !msg.data?.updateAvailable && otaPendingRestart) {
               otaPendingRestart = false;
-              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.0"));
+              showToast("Прошивка обновлена до v" + (msg.data.installedVersion || "2.0.1"));
               if (isPostOtaValid(state) && $("wizardModal")?.style.display !== "flex") {
                 openWizard(1);
               }
@@ -3252,7 +3315,7 @@
     const ast = d.assistant || {};
     const ww = ast.wakeWord || {};
     const m = d.music || {};
-    const fw = d.firmwareVersion || "2.0.0";
+    const fw = d.firmwareVersion || "2.0.1";
 
     if ($("wizFwBadge")) {
       $("wizFwBadge").textContent = `v${fw}`;
@@ -3807,7 +3870,7 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.0";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.1";
     const msg = force
       ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
       : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
