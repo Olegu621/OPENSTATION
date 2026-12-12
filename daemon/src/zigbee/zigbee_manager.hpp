@@ -51,6 +51,8 @@ struct ZigbeeDevice {
     double temperature_c = 0.0;
     bool has_target_temp = false;
     double target_temp_c = 22.0;
+    bool received_setpoint = false;
+    bool ignore_trv_auto = false;
     bool has_hvac_mode = false;
     std::string hvac_mode = "heat";
     bool has_humidity = false;
@@ -75,6 +77,26 @@ struct ZigbeeDevice {
     std::vector<std::string> reported;
     std::string last_action;
     int64_t last_action_epoch = 0;
+
+    void set_target(double temp, bool report) {
+        has_target_temp = true;
+        target_temp_c = temp;
+        if (report) received_setpoint = true;
+    }
+
+    void update_hvac(const std::string& mode, bool commanded) {
+        // YNDX-00518 echoes Auto after a manual heat/off command. Its first
+        // report is not a command, and other thermostats can really change mode.
+        if (commanded) {
+            ignore_trv_auto = (mode == "heat" || mode == "off") &&
+                zigbee::is_yndx_00518_device(model, manufacturer, name);
+        } else if (ignore_trv_auto && mode == "auto") {
+            return;
+        }
+        has_hvac_mode = has_on = true;
+        hvac_mode = mode;
+        on_state = mode != "off";
+    }
 
     bool has_cluster(uint16_t c) const;
 };

@@ -1,4 +1,5 @@
 #include "zigbee/zigbee_protocol.hpp"
+#include "zigbee/zigbee_manager.hpp"
 #include "net/zigbee_mqtt.hpp"
 
 #include <cassert>
@@ -9,6 +10,29 @@
 int main() {
     using namespace openstation::zigbee;
     {
+        openstation::ZigbeeDevice trv;
+        trv.model = "YNDX-00518";
+        trv.in_clusters = {0x0006, 0x0201};
+        trv.update_hvac("heat", false);
+        trv.update_hvac("auto", false);
+        assert(trv.hvac_mode == "auto");
+        for (auto mode : {"heat", "auto", "off", "auto"}) {
+            trv.update_hvac(mode, true);
+            trv.update_hvac("auto", false);
+            assert(trv.has_hvac_mode && trv.hvac_mode == mode);
+            assert(trv.has_on && trv.on_state == (trv.hvac_mode != "off"));
+        }
+        trv.set_target(22.5, false);
+        assert(trv.has_target_temp && trv.target_temp_c == 22.5 && !trv.received_setpoint);
+        trv.set_target(21.0, true);
+        assert(trv.target_temp_c == 21.0 && trv.received_setpoint);
+        openstation::ZigbeeDevice other;
+        other.in_clusters = trv.in_clusters;
+        other.update_hvac("off", true);
+        other.update_hvac("auto", false);
+        assert(other.hvac_mode == "auto" && other.on_state);
+    }
+    {
         struct Radio {
             std::vector<std::string> events;
             void control_device(const std::string& id, const std::string& command, int n = -1) {
@@ -18,6 +42,8 @@ int main() {
         } radio;
         handle_mqtt_command("zigbee/abcd/set_mode", "cool", radio);
         handle_mqtt_command("zigbee/abcd/set_mode", "off", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "OFF", radio);
+        handle_mqtt_command("zigbee/abcd/set_mode", "heat", radio);
         handle_mqtt_command("zigbee/abcd/set_temp", "22.5", radio);
         handle_mqtt_command("zigbee/abcd/set", R"({"temperature":5,"hvac_mode":"auto"})", radio);
         handle_mqtt_command("zigbee/abcd/set", R"({"state":"ON","brightness":254})", radio);
@@ -26,8 +52,9 @@ int main() {
         handle_mqtt_command("zigbee/abcd/set_temp", "22C", radio);
         handle_mqtt_command("zigbee/abcd/set_mode", "unknown", radio);
         handle_mqtt_command("zigbee/abcd/other/set", "ON", radio);
-        assert((radio.events == std::vector<std::string>{"hvac_mode:3", "hvac_mode:0", "target_temp:225",
-                "target_temp:50", "hvac_mode:1", "on:-1", "brightness:100", "off:-1"}));
+        assert((radio.events == std::vector<std::string>{"hvac_mode:3", "hvac_mode:0", "hvac_mode:0",
+                "hvac_mode:4", "target_temp:225", "target_temp:50", "hvac_mode:1", "on:-1",
+                "brightness:100", "off:-1"}));
     }
 
     {

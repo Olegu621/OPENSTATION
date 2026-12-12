@@ -1231,13 +1231,9 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_temp = true;
             dev.temperature_c = u.num_val;
         } else if (u.key == "target_temp" || (u.key == "cool_setpoint" && !dev.has_target_temp)) {
-            dev.has_target_temp = true;
-            dev.target_temp_c = u.num_val;
+            dev.set_target(u.num_val, true);
         } else if (u.key == "hvac_mode") {
-            dev.has_hvac_mode = true;
-            dev.hvac_mode = u.str_val;
-            if (!dev.has_on) dev.has_on = true;
-            dev.on_state = (u.str_val != "off");
+            dev.update_hvac(u.str_val, false);
         } else if (u.key == "humidity") {
             dev.has_humidity = true;
             dev.humidity_pct = u.num_val;
@@ -1672,7 +1668,8 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             } else if (d->has_cluster(0xEF00)) {
                 // Tuya DP 2 / DP 16 (32-bit BE x10 or degrees)
                 const int32_t v10 = static_cast<int32_t>(temp_c * 10.0 + 0.5);
-                const uint8_t dp_id = d->has_target_temp ? 16 : 2;
+                // An optimistic setpoint is not evidence that the valve reported DP16.
+                const uint8_t dp_id = d->received_setpoint ? 16 : 2;
                 std::vector<uint8_t> pl{0x00, zcl_tsn_, dp_id, 0x02, 0x00, 0x04,
                     static_cast<uint8_t>((v10 >> 24) & 0xFF),
                     static_cast<uint8_t>((v10 >> 16) & 0xFF),
@@ -1683,6 +1680,7 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
+            d->set_target(temp_c, false);
         } else if (cmd == "hvac_mode") {
             if (!zigbee::valid_hvac_mode(value)) {
                 if (error_out) *error_out = "invalid_hvac_mode";
@@ -1709,6 +1707,8 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
+            d->update_hvac(mode_val == 0 ? "off" : mode_val == 1 ? "auto" :
+                           mode_val == 3 ? "cool" : "heat", true);
         } else if (cmd == "refresh") {
             if (d->has_cluster(0x0006)) send_zcl_frame(*d, ep, 0x0006, 0x00, 0x00, {0x00, 0x00});
             if (d->has_cluster(0x0008)) send_zcl_frame(*d, ep, 0x0008, 0x00, 0x00, {0x00, 0x00});
