@@ -1,4 +1,5 @@
 #include "hw/alsa_mixer.hpp"
+#include "config.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/misc_repair.hpp"
 #include "utils/logger.hpp"
@@ -315,7 +316,7 @@ bool AlsaMixer::set_enum(const std::string& name, const std::string& choice) {
 
 bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bool muted) {
     if (!is_open()) return false;
-    const bool hdmi_on = (route == "hdmi");
+    const bool hdmi_on = route == "hdmi" || (AudioConfig::hdmi_max && route == "both");
     bool spk_on = true;
     bool hp_on = false;
     if (route == "speakers") {
@@ -326,7 +327,7 @@ bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bo
         hp_on = true;
     } else if (route == "both") {
         spk_on = true;
-        hp_on = true;
+        hp_on = !hdmi_on;
     } else if (hdmi_on) {
         spk_on = false;
         hp_on = false;
@@ -356,7 +357,7 @@ bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bo
     if (get_bool("Audio hdmi-out mute", hdmi_mute_cur)) {
         ok &= set_bool("Audio hdmi-out mute", !hdmi_on || muted);
     }
-    const char* lb_src = loopback_source_for_revision(hdmi_on, hw_revision());
+    const char* lb_src = loopback_source_for_revision(route == "hdmi", hw_revision());
     if (!set_enum("Loopback tmdin lb source", lb_src)) {
         LOGW("AlsaMixer", "Unable to select %s loopback reference", lb_src);
         ok = false;

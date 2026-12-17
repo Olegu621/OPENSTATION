@@ -485,6 +485,15 @@ int main(int argc, char** argv) {
                    std::chrono::steady_clock::now().time_since_epoch())
             .count();
     };
+    openstation::AudioConfig::hdmi_max =
+        file_exists_plain("/data/local/openstation/nsz-hdmi-boost/enabled");
+    auto tv_is_on = [&]() {
+        if (!openstation::AudioConfig::hdmi_max) return false;
+        char value[PROP_VALUE_MAX]{};
+        __system_property_get("sys.nsz.tv_until", value);
+        return strtoll(value, nullptr, 10) > steady_ms_now();
+    };
+    openstation::AudioConfig::tv_on.store(tv_is_on());
     auto start_tp = std::chrono::steady_clock::now();
 
     std::mutex dns_mu;
@@ -704,7 +713,7 @@ int main(int argc, char** argv) {
     {
         int init_pct = 10;
         int init_max = 100;
-        probe_android_stream_music(cfg.audio.output_route, hp_init, init_pct, init_max);
+        probe_android_stream_music(cfg.audio.effective_route(), hp_init, init_pct, init_max);
         volume_osd_pct.store(init_pct);
         android_vol_max.store(init_max);
         // The target is the last user volume: what the daemon persisted, or what
@@ -735,6 +744,9 @@ int main(int argc, char** argv) {
     bool has_last_mute_state = false;
     bool last_applied_muted = false;
     std::atomic<bool> first_vol_state_seen{false};
+    auto uses_hdmi = [](const std::string& r) {
+        return r == "hdmi" || (openstation::AudioConfig::hdmi_max && r == "both");
+    };
     std::atomic<int> hdmi_policy_state{-1};
     std::atomic<int> hdmi_requested_state{-1};
     std::atomic<bool> hdmi_policy_failed{false};
@@ -821,8 +833,8 @@ int main(int argc, char** argv) {
             std::string route_now;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                if ((cfg.audio.output_route == "hdmi") != enabled) return;
-                route_now = cfg.audio.output_route;
+                if (uses_hdmi(cfg.audio.effective_route()) != enabled) return;
+                route_now = cfg.audio.effective_route();
             }
             // On the first pass only announce the route: pushing the just-probed
             // volume back to the launcher overwrites the value Android may still
@@ -840,7 +852,7 @@ int main(int argc, char** argv) {
     };
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
-        request_hdmi_route(cfg.audio.output_route == "hdmi");
+        request_hdmi_route(uses_hdmi(cfg.audio.effective_route()));
     }
 
     // Must hold vol_apply_mu; preserves lock order vol_apply_mu -> cfg_mu -> mixer::mu_.
@@ -861,9 +873,9 @@ int main(int argc, char** argv) {
             cfg.audio.woofer_volume = woo;
             cfg.audio.tweeters_volume = twe;
             cfg.audio.headphone_volume = hp;
-            route_snap = cfg.audio.output_route;
+            route_snap = cfg.audio.effective_route();
         }
-        request_hdmi_route(route_snap == "hdmi");
+        request_hdmi_route(uses_hdmi(route_snap));
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
         auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
@@ -930,7 +942,7 @@ int main(int argc, char** argv) {
                     mixer.set_bool("Headphone HPA Mute Switch", true);
                 }
                 bool hdmi_mute_cur = false;
-                if (route_snap == "hdmi" && mixer.get_bool("Audio hdmi-out mute", hdmi_mute_cur)) {
+                if (uses_hdmi(route_snap) && mixer.get_bool("Audio hdmi-out mute", hdmi_mute_cur)) {
                     mixer.set_bool("Audio hdmi-out mute", true);
                 }
                 last_applied_muted = true;
@@ -967,7 +979,7 @@ int main(int argc, char** argv) {
             std::string route_now;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                route_now = cfg.audio.output_route;
+                route_now = cfg.audio.effective_route();
             }
             if (route_now != "hdmi") {
                 push_hdmi_route_to_launcher(route_now, cur_pct, false);
@@ -989,9 +1001,9 @@ int main(int argc, char** argv) {
             cfg.audio.woofer_volume = exp_woo;
             cfg.audio.tweeters_volume = exp_twe;
             cfg.audio.headphone_volume = exp_hp;
-            route_snap = cfg.audio.output_route;
+            route_snap = cfg.audio.effective_route();
         }
-        const bool want_hdmi = (route_snap == "hdmi");
+        const bool want_hdmi = uses_hdmi(route_snap);
         request_hdmi_route(want_hdmi);
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (cur_pct <= 0);
@@ -999,7 +1011,7 @@ int main(int argc, char** argv) {
                         (route_snap == "speakers" || route_snap == "both" ||
                          (route_snap == "auto" && !hp_plugged));
         bool want_hp = !want_muted &&
-                       (route_snap == "headphones" || route_snap == "both" ||
+                       (route_snap == "headphones" || (route_snap == "both" && !want_hdmi) ||
                         (route_snap == "auto" && hp_plugged));
         const char* kWooVolCtrl = ti_codec ? "Woofer DSP Playback Volume" : "Woofer Master Playback Volume";
         const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
@@ -1029,7 +1041,7 @@ int main(int argc, char** argv) {
         const bool has_hdmi_mute = mixer.get_bool("Audio hdmi-out mute", hdmi_mute);
         std::string loopback_source;
         const bool has_loopback = mixer.get_enum("Loopback tmdin lb source", loopback_source);
-        const char* want_lb = openstation::loopback_source_for_revision(want_hdmi, mixer.hw_revision());
+        const char* want_lb = openstation::loopback_source_for_revision(route_snap == "hdmi", mixer.hw_revision());
         const bool route_drift = (has_hdmi_mute && hdmi_mute != (!want_hdmi || want_muted)) ||
                                  (has_loopback && loopback_source != want_lb);
         bool ch_drift = false;
@@ -1443,7 +1455,7 @@ int main(int argc, char** argv) {
         std::string route;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
-            route = cfg.audio.output_route;
+            route = cfg.audio.effective_route();
         }
         bool hp = false;
         mixer.get_bool("Headphones Jack", hp);
@@ -2301,7 +2313,7 @@ int main(int argc, char** argv) {
             std::string route_snap;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                route_snap = cfg.audio.output_route;
+                route_snap = cfg.audio.effective_route();
             }
             int probe_pct = volume_osd_pct.load();
             int probe_max = android_vol_max.load();
@@ -5133,10 +5145,11 @@ fi
         }
         au["volumePercent"] = Value::make_int(volume_osd_pct.load());
         au["volumeMaxSteps"] = Value::make_int(android_vol_max.load());
-        const int wanted_hdmi = (c.audio.output_route == "hdmi") ? 1 : 0;
+        const int wanted_hdmi = uses_hdmi(c.audio.effective_route()) ? 1 : 0;
         const char* hdmi_state = (hdmi_policy_state.load() == wanted_hdmi)
                                      ? "ready"
                                      : (hdmi_policy_failed.load() ? "error" : "pending");
+        au["effectiveRoute"] = Value::make_str(c.audio.effective_route());
         au["hdmiRouteState"] = Value::make_str(hdmi_state);
         root["audio"] = std::move(au);
 
@@ -7706,7 +7719,7 @@ fi
             push_style_sync_to_launcher(c_init);
             plugins.sync_runtime_all();
             const bool first_push = !first_route_push_seen.exchange(true);
-            push_hdmi_route_to_launcher(c_init.audio.output_route, volume_osd_pct.load(), !first_push && (c_init.audio.output_route == "hdmi"));
+            push_hdmi_route_to_launcher(c_init.audio.effective_route(), volume_osd_pct.load(), !first_push && (c_init.audio.effective_route() == "hdmi"));
             if (startup_ramp_pending.load()) {
                 json::Value vcmd = json::Value::make_obj();
                 vcmd["cmd"] = json::Value::make_str("volume_set");
@@ -7784,6 +7797,17 @@ fi
         }
 
         auto now = std::chrono::steady_clock::now();
+        static auto next_cec_poll = now;
+        if (now >= next_cec_poll) {
+            next_cec_poll = now + std::chrono::milliseconds(300);
+            const bool on = tv_is_on();
+            if (openstation::AudioConfig::tv_on.exchange(on) != on) {
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                bool automatic;
+                { std::lock_guard<std::mutex> lk(cfg_mu); automatic = cfg.audio.output_route == "auto"; }
+                if (automatic) reapply_current_volume_and_route(true, true);
+            }
+        }
         static auto last_fast_reconcile_tp = now;
         const bool in_boot_audio_window =
             std::chrono::duration_cast<std::chrono::seconds>(now - start_tp).count() < 20;

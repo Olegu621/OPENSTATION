@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <cstdint>
 #include <mutex>
@@ -66,6 +67,12 @@ struct LedScreenConfig {
 };
 
 struct AudioConfig {
+    // The preference remains serializable; CEC state is shared by runtime copies only.
+    inline static bool hdmi_max = false;  // set once before worker threads start
+    inline static std::atomic<bool> tv_on{false};
+    std::string effective_route() const {
+        return hdmi_max && output_route == "auto" ? (tv_on.load() ? "hdmi" : "speakers") : output_route;
+    }
     std::string output_route = "auto"; // auto, speakers, headphones, both, hdmi
     int woofer_volume = 169;           // live mirror of current SY6045S 2-002b register (0..255)
     int tweeters_volume = 169;         // live mirror of current SY6045S 2-002a register (0..255)

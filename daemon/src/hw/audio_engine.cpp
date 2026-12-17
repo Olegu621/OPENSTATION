@@ -1883,7 +1883,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     bool prefer_hdmi = false;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        prefer_hdmi = (cfg_.output_route == "hdmi");
+        prefer_hdmi = (cfg_.effective_route() == "hdmi");
     }
     const int hw_card = asound_probe.hw_card_index();
     const auto candidates = hw::select_playback_pcm_candidates(asound_probe.pcm_entries, hw_card, prefer_hdmi);
