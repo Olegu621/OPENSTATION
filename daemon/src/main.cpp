@@ -8235,6 +8235,15 @@ int main(int argc, char** argv) {
                     leds.set_voice_state(VoiceVisualState::Idle);
                     set_music_duck(false);
                 } else {
+                    // Wyoming/Pulsar sessions bypass AssistantManager's wake-chime hook.
+                    if (st == "streaming") {
+                        bool chime_enabled = false;
+                        {
+                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            chime_enabled = cfg.assistant.chime_enabled;
+                        }
+                        if (chime_enabled) audio.play_wake_chime();
+                    }
                     if (st == "streaming") leds.set_voice_state(VoiceVisualState::Listening);
                     else if (st == "thinking") leds.set_voice_state(VoiceVisualState::Thinking);
                     else if (st == "tts") leds.set_voice_state(VoiceVisualState::Speaking);
