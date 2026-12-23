@@ -205,24 +205,19 @@
           <a class="btn" href="/connect.html#station">Приём и ночь</a>
           <a class="btn" href="/connect.html?guest">Гостевая очередь</a>
         </div>
-        <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Музыкальный сервис">
-          <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
-          <button class="seg" type="button" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
-          <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
-          <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
-        </div>
-        <div class="music-voice-row" id="musicVoiceDefaultRow">
-          <label class="music-voice-label" for="musicVoiceDefault">Предпочтительный сервис (голос и экран ТВ)</label>
-          <div class="music-voice-controls">
-            <select id="musicVoiceDefault" aria-label="Предпочтительный сервис для голоса и экрана ТВ">
-              <option value="yandex">Яндекс Музыка</option>
-            </select>
-            <label class="music-voice-lock">
-              <input type="checkbox" id="musicVoiceLock" />
-              <span>Закрепить</span>
-            </label>
+        <div class="card music-unified-bar" id="musicUnifiedBar">
+          <div class="music-unified-head">
+            <strong>Единый плеер станции</strong>
+            <span class="hint" id="musicVoiceHint">Одновременно активен только один плеер (веб-панель, голос и экран ТВ синхронизированы).</span>
           </div>
-          <p class="hint" id="musicVoiceHint">По команде «включи трек» и на экране «Музыка» ТВ откроется выбранный сервис. Переключение вкладок выше его не меняет.</p>
+          <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Единый плеер станции">
+            <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
+            <button class="seg" type="button" data-provider="soundcloud" aria-pressed="false">SoundCloud</button>
+            <button class="seg" type="button" data-provider="spotify" aria-pressed="false">Spotify</button>
+            <button class="seg" type="button" data-provider="qobuz" aria-pressed="false">Qobuz</button>
+            <button class="seg" type="button" data-provider="tidal" aria-pressed="false">Tidal</button>
+            <button class="seg" type="button" data-provider="radio" aria-pressed="false">Радио</button>
+          </div>
         </div>
         <div id="musicYandexLogin">
         <details id="fkPanel" class="card">
@@ -271,6 +266,8 @@
         <div class="card" id="musicPlugin" hidden></div>
         <iframe id="musicSpotify" title="Плеер и каталог Spotify" hidden></iframe>
         <iframe id="musicSoundCloud" title="Плеер и каталог SoundCloud" hidden></iframe>
+        <iframe id="musicQobuz" title="Плеер и каталог Qobuz" hidden></iframe>
+        <iframe id="musicTidal" title="Плеер и каталог Tidal" hidden></iframe>
         <div id="musicRadio" hidden>
           <div class="card radio-card">
             <div class="radio-hero-head">
@@ -1729,6 +1726,31 @@
             <button class="btn btn-sm" id="btnHaReconfig" type="button">Изменить подключение</button>
           </div>
         </div>
+        <div class="card" id="yandexIotCard" style="margin-top:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <h2>Яндекс Умный дом (API-токен)</h2>
+            <span class="badge" id="yiotBadge">Не настроен</span>
+          </div>
+          <p class="hint" style="margin-bottom:10px;">OAuth-токен из личного кабинета Яндекса (api.iot.yandex.net). Хранится только на станции и доступен ассистенту и лаунчеру.</p>
+          <div class="grid-2-tight">
+            <div class="form-row">
+              <label for="yiotToken">OAuth-токен</label>
+              <input type="password" id="yiotToken" placeholder="y0_…" autocomplete="off" />
+            </div>
+            <div class="form-row toggle-row" style="align-self:end;">
+              <label for="yiotEnabled">Включить интеграцию</label>
+              <input type="checkbox" id="yiotEnabled" />
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-accent" id="btnYiotSave" type="button">Сохранить токен</button>
+            <button class="btn btn-sm" id="btnYiotRefresh" type="button">Обновить устройства</button>
+            <button class="btn btn-sm btn-danger" id="btnYiotClear" type="button" hidden>Удалить токен</button>
+          </div>
+          <p class="hint" id="yiotStatusMsg" style="margin-top:8px;"></p>
+          <div class="chips" id="yiotScenarios" style="margin-top:8px;"></div>
+          <div class="device-grid" id="yiotDevicesGrid" style="margin-top:12px;"></div>
+        </div>
       </section>
 
       <!-- TAB 6: SYSTEM, BOOTANIMATION, OTA & SMART HOME -->
@@ -1846,6 +1868,26 @@
                     <label>Синхронизировать заставку при OTA</label>
                     <input type="checkbox" id="otaSyncBootanim" checked />
                   </div>
+                </div>
+              </details>
+
+              <details class="adv-details" id="customBgCard">
+                <summary>Свой фон / обои (заставка и ТВ) <span class="badge" id="customBgBadge">По умолчанию</span></summary>
+                <div class="adv-details-body">
+                  <p class="hint" style="margin-bottom:10px;">Загрузите JPEG, PNG или WebP (до 8 МБ) для заставки «Своё фото» и (по желанию) фона главного экрана лаунчера.</p>
+                  <div id="customBgPreviewWrap" hidden style="margin-bottom:10px;">
+                    <img id="customBgPreview" alt="Предпросмотр обоев" style="max-width:100%;max-height:180px;border-radius:10px;border:1px solid var(--border);object-fit:cover;display:block;" />
+                  </div>
+                  <input type="file" id="customBgFileInput" accept="image/jpeg,image/png,image/webp" style="display:none;" />
+                  <div class="form-row toggle-row" style="margin-bottom:10px;">
+                    <label for="customBgUseHome">Использовать также на главном экране лаунчера</label>
+                    <input type="checkbox" id="customBgUseHome" />
+                  </div>
+                  <div class="btn-row">
+                    <button class="btn btn-sm btn-accent" id="btnCustomBgUpload" type="button">Загрузить фото</button>
+                    <button class="btn btn-sm btn-danger" id="btnCustomBgReset" type="button" hidden>Сбросить фон</button>
+                  </div>
+                  <p class="hint" id="customBgStatus" style="margin-top:8px;"></p>
                 </div>
               </details>
 

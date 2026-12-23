@@ -33,6 +33,7 @@
 #include "hw/uinput_keys.hpp"
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
+#include "net/yandex_iot.hpp"
 #include "net/http_client.hpp"
 #include "net/internet_radio.hpp"
 #include "net/mdns_responder.hpp"
@@ -44,6 +45,8 @@
 #include "net/spotify_music.hpp"
 #include "net/external_media_session.hpp"
 #include "net/soundcloud_music.hpp"
+#include "net/qobuz_music.hpp"
+#include "net/tidal_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
 #include "net/wifi_scan_parser.hpp"
@@ -99,7 +102,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <set>
@@ -326,7 +333,9 @@ int main(int argc, char** argv) {
 
     // Enable jemalloc 10s dirty-page decay on Android Bionic so periodic ONNX Runtime inference
     // reuses heap pages instead of churning madvise/minor page faults on every audio chunk.
+#if defined(__ANDROID__) && defined(M_DECAY_TIME)
     mallopt(M_DECAY_TIME, 1);
+#endif
 
     // A launcher may leave SIGCHLD ignored (dispositions are inherited across fork/exec);
     // under SIG_IGN waitpid() fails with ECHILD and every child status check below would
@@ -3714,6 +3723,8 @@ int main(int argc, char** argv) {
 
     SpotifyMusic spotify_music(g_stop);
     SoundCloudMusic soundcloud_music(g_stop);
+    QobuzMusic qobuz_music(g_stop);
+    TidalMusic tidal_music(g_stop);
     InternetRadio internet_radio(g_stop);
     {
         std::lock_guard<std::mutex> lk(power_mu);
@@ -4377,6 +4388,80 @@ int main(int argc, char** argv) {
             return result;
         };
         all.push_back(sp);
+        music::Service qob;
+        qob.id = "qobuz"; qob.name = "Qobuz";
+        qob.aliases = {"қобуз", "кобуз", "Кобуз", "qobuz", "кубуз", "Кубуз"};
+        qob.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek"};
+        qob.status = [&](const std::atomic<bool>* abort) { return station_music_status("qobuz", abort); };
+        qob.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
+            if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+            if (action == "open") {
+                bool udp_ok = ensure_launcher_service_udp(8086);
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("launch_music");
+                payload["provider"] = Value::make_str("qobuz");
+                const bool opened = udp_ok
+                    ? (!(abort && abort->load()) && send_udp_json(8086, payload.dump(-1)))
+                    : spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "provider", "qobuz"});
+                Value res = Value::make_obj();
+                res["ok"] = Value::make_bool(opened);
+                res["confirmed"] = Value::make_bool(opened);
+                res["opened"] = Value::make_bool(opened);
+                res["action"] = Value::make_str("open");
+                return finalize_music_reply(std::move(res));
+            }
+            MusicPlaybackState before;
+            { std::lock_guard<std::mutex> lk(music_mu); before = music_state; }
+            Value exec_args = args;
+            if ((action == "like" || action == "dislike") && before.source == "qobuz" && !before.track_id.empty()) {
+                exec_args["trackId"] = Value::make_str(before.track_id);
+            }
+            auto result = qobuz_music.music_command(action, exec_args, abort);
+            if (music::success(result) &&
+                (music::field(result, "started").as_bool() || action == "play" ||
+                 action == "play_my_wave" || action == "play_query" || action == "play_liked")) {
+                spotify_music.pause_if_playing();
+            }
+            return result;
+        };
+        all.push_back(qob);
+        music::Service tid;
+        tid.id = "tidal"; tid.name = "Tidal";
+        tid.aliases = {"тайдал", "Тайдал", "тидал", "Тидал", "tidal"};
+        tid.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek"};
+        tid.status = [&](const std::atomic<bool>* abort) { return station_music_status("tidal", abort); };
+        tid.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
+            if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+            if (action == "open") {
+                bool udp_ok = ensure_launcher_service_udp(8086);
+                Value payload = Value::make_obj();
+                payload["cmd"] = Value::make_str("launch_music");
+                payload["provider"] = Value::make_str("tidal");
+                const bool opened = udp_ok
+                    ? (!(abort && abort->load()) && send_udp_json(8086, payload.dump(-1)))
+                    : spawn_detached({"/system/bin/am", "start", "-n", "com.openstation.launcher/.YandexMusicActivity", "--es", "provider", "tidal"});
+                Value res = Value::make_obj();
+                res["ok"] = Value::make_bool(opened);
+                res["confirmed"] = Value::make_bool(opened);
+                res["opened"] = Value::make_bool(opened);
+                res["action"] = Value::make_str("open");
+                return finalize_music_reply(std::move(res));
+            }
+            MusicPlaybackState before;
+            { std::lock_guard<std::mutex> lk(music_mu); before = music_state; }
+            Value exec_args = args;
+            if ((action == "like" || action == "dislike") && before.source == "tidal" && !before.track_id.empty()) {
+                exec_args["trackId"] = Value::make_str(before.track_id);
+            }
+            auto result = tidal_music.music_command(action, exec_args, abort);
+            if (music::success(result) &&
+                (music::field(result, "started").as_bool() || action == "play" ||
+                 action == "play_my_wave" || action == "play_query" || action == "play_liked")) {
+                spotify_music.pause_if_playing();
+            }
+            return result;
+        };
+        all.push_back(tid);
         music::Service radio;
         radio.id = "radio"; radio.name = "Интернет-радио"; radio.aliases = {"радио", "Радио", "интернет-радио"};
         radio.actions = {"play_my_wave", "play_query", "play", "play_pause", "pause", "stop", "next", "prev", "open"};
@@ -4531,6 +4616,8 @@ int main(int argc, char** argv) {
         j["preferredProvider"] = json::Value::make_str(pref);
         j["preferredProviderLocked"] = json::Value::make_bool(music_router.is_locked());
         j["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
+        j["qobuzLinked"] = json::Value::make_bool(qobuz_music.is_logged_in());
+        j["tidalLinked"] = json::Value::make_bool(tidal_music.is_logged_in());
         const bool local_playing = (j.get("playing") && j.get("playing")->as_bool(false) &&
                                     !(j.get("paused") && j.get("paused")->as_bool(false))) ||
                                    (j.get("buffering") && j.get("buffering")->as_bool(false));
@@ -7334,6 +7421,59 @@ int main(int argc, char** argv) {
             return r.body;
         }
 
+        if (name == "yandex_iot_devices") {
+            YandexIotConfig yiot;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                yiot = cfg.yandex_iot;
+            }
+            return openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop).body;
+        }
+
+        if (name == "yandex_iot_control") {
+            YandexIotConfig yiot;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                yiot = cfg.yandex_iot;
+            }
+            const std::string scenario_id = args.get("scenario_id") ? args.get("scenario_id")->as_str() : "";
+            if (!scenario_id.empty()) {
+                auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, &g_stop);
+                if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                    leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+                    r.body["stopSession"] = Value::make_bool(true);
+                }
+                return r.body;
+            }
+            const std::string device_id = args.get("device_id") ? args.get("device_id")->as_str() : "";
+            const std::string command = args.get("command") ? args.get("command")->as_str() : "";
+            std::string cap_type, instance;
+            Value val;
+            if (command == "on" || command == "off") {
+                cap_type = "devices.capabilities.on_off";
+                instance = "on";
+                val = Value::make_bool(command == "on");
+            } else if (command == "brightness") {
+                cap_type = "devices.capabilities.range";
+                instance = "brightness";
+                val = Value::make_int(std::clamp(args.get("value") ? args.get("value")->as_int(100) : 100, 1, 100));
+            } else if (command == "temperature") {
+                cap_type = "devices.capabilities.range";
+                instance = "temperature";
+                val = Value::make_num(std::clamp(args.get("value") ? args.get("value")->as_double(22.0) : 22.0, 5.0, 40.0));
+            } else {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Specify scenario_id or command (on/off/brightness/temperature)");
+                return res;
+            }
+            auto r = openstation::yandex_iot_control_with(
+                yiot, openstation::http_perform, device_id, cap_type, instance, val, &g_stop);
+            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+            }
+            return r.body;
+        }
+
         if (name == "smart_home_scene") {
             std::string action = args.get("action") ? args.get("action")->as_str() : "";
             std::string scene_name;
@@ -7554,16 +7694,33 @@ int main(int argc, char** argv) {
     auto stereo_pair_plugin = std::make_shared<openstation::StereoPairPlugin>(
         openstation::StereoPairHost{
             [&](const int16_t* s, size_t n, int rate, int ch) {
-                audio.play_pcm(s, n, rate, ch, true);
+                audio.play_pcm(s, n, rate, ch, /*hold=*/false, /*hold_id=*/0, /*clocked=*/true);
             },
             [&](int freq, int dur) {
                 audio.play_test_tone(freq, dur, false);
             },
-            [&]() { return volume_osd_pct.load(); }
+            [&]() { return volume_osd_pct.load(); },
+            [&](int pct) { set_android_volume_pct(std::clamp(pct, 0, 100), true); },
+            [&]() {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                return cfg.device_hostname.empty() ? std::string("OpenStation Max") : cfg.device_hostname;
+            },
+            {},
+            []() { return std::string(kFirmwareVersion); },
+            []() { return openstation::MdnsResponder::detect_local_ipv4(); },
+            [&](const std::string& ch) { return mixer.apply_stereo_pair_channel(ch); },
+            false,
+            "",
+            0,
+            {}
         });
-    audio.set_stereo_tap_cb([stereo_pair_plugin](const int16_t* stereo_48k, size_t frames) {
+    audio.set_stereo_tap_cb([stereo_pair_plugin](int16_t* stereo_48k, size_t frames) {
         stereo_pair_plugin->on_master_pcm_48k_stereo(stereo_48k, frames);
     });
+    audio.set_stereo_loopback_tap_cb(
+        [stereo_pair_plugin](const float* clean, size_t frames, int tracked_ch, int lb_ch, int sample_rate) {
+            stereo_pair_plugin->on_master_loopback_pcm(clean, frames, tracked_ch, lb_ch, sample_rate);
+        });
     plugins.register_native_plugin(stereo_pair_plugin);
 
     PluginCallbacks pcb;
@@ -7682,9 +7839,15 @@ int main(int argc, char** argv) {
     };
     const bool ti_bound = hw::scan_i2c_audio().tas_bound;
     dsp_host.use_ti = [&mixer, ti_bound]() { return ti_bound || mixer.codec_family() == "ti_tas5825"; };
+    std::atomic<bool> dsp_launcher_synced{false};
     dsp_host.send_launcher_dsp = [&](const json::Value& payload) -> bool {
-        if (!is_udp_port_bound(8086)) return false;
-        return send_udp_json(8086, payload.dump(-1));
+        if (!is_udp_port_bound(8086)) {
+            dsp_launcher_synced.store(false);
+            return false;
+        }
+        const bool ok = send_udp_json(8086, payload.dump(-1));
+        dsp_launcher_synced.store(ok);
+        return ok;
     };
     dsp_host.mixer_get_bool = [&](const char* ctrl, bool& out_val) -> bool {
         std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
@@ -7724,9 +7887,11 @@ int main(int argc, char** argv) {
         sc.pro_l2_ceiling_dbtp = std::clamp(eff.limiter_ceiling_db, -6.0, -0.05);
         sc.pro_l2_oversampling = (eff.pro_l2_oversampling >= 8) ? 8 : 4;
         sc.pro_l2_true_peak = eff.pro_l2_true_peak;
-        // Android session-0 DynamicsProcessing already applies preGainDb to all shared AAudio output
-        // including daemon streams; keep daemon-side pre_gain_db at 0.0 to prevent double +/-12 dB gain.
+        // Android session-0 DynamicsProcessing already applies preGainDb (and 16-band EQ when synced)
+        // to all shared AAudio output including daemon streams; keep daemon-side duplicates bypassed.
         sc.pre_gain_db = 0.0;
+        sc.eq16_enabled = active && eff.eq16_enabled && !dsp_launcher_synced.load();
+        sc.eq16_bands = eff.eq16_bands;
         audio.update_studio_dsp(sc);
     };
     dsp_host.get_studio_dsp_telemetry = [&]() {
@@ -7738,6 +7903,8 @@ int main(int argc, char** argv) {
         o["clarityGainDb"] = json::Value::make_num(r2(t.clarity_gain_db));
         o["claritySnrDb"] = json::Value::make_num(r2(t.clarity_snr_db));
         o["clarityPitchHz"] = json::Value::make_num(std::round(t.clarity_pitch_hz));
+        o["eq16Active"] = json::Value::make_bool(t.eq16_active);
+        o["eq16Backend"] = json::Value::make_str(dsp_launcher_synced.load() ? "DynamicsProcessing 16-band" : "AudioEngine f64");
         o["proC2Active"] = json::Value::make_bool(t.pro_c2_active);
         o["proC2GrDb"] = json::Value::make_num(r2(t.pro_c2_gr_db));
         o["proL2Active"] = json::Value::make_bool(t.pro_l2_active);
@@ -8528,6 +8695,10 @@ fi
             ha->obj_val.erase("token");
             (*ha)["tokenSet"] = Value::make_bool(!c.home_assistant.token.empty());
         }
+        if (Value* yiot = &public_config["yandexIot"]; yiot->is_obj()) {
+            yiot->obj_val.erase("token");
+            (*yiot)["tokenSet"] = Value::make_bool(!c.yandex_iot.token.empty());
+        }
         root["alarms"] = public_config["alarms"];
         root["ringingAlarm"] = ringing_alarm_json();
         root["config"] = std::move(public_config);
@@ -9009,6 +9180,46 @@ fi
                 }
                 return response;
             }
+            if (req.path.rfind("/api/music/qobuz/", 0) == 0) {
+                auto response = qobuz_music.handle(req);
+                if (response.status == 200 && req.path == "/api/music/qobuz/command") {
+                    json::Value input;
+                    if (json::Parser::parse(req.body, input)) {
+                        const auto* act_v = input.get("action");
+                        const std::string a = act_v ? act_v->as_str() : "";
+                        if (a == "play" || a == "resume" || a == "play_pause" || a == "play_wave" ||
+                            a == "play_my_wave" || a == "play_query" || a == "play_liked") {
+                            if (!music_router.is_locked()) {
+                                spotify_music.set_provider("qobuz");
+                                music_router.select("qobuz");
+                                push_music_provider_to_launcher();
+                            }
+                            spotify_music.pause_if_playing();
+                        }
+                    }
+                }
+                return response;
+            }
+            if (req.path.rfind("/api/music/tidal/", 0) == 0) {
+                auto response = tidal_music.handle(req);
+                if (response.status == 200 && req.path == "/api/music/tidal/command") {
+                    json::Value input;
+                    if (json::Parser::parse(req.body, input)) {
+                        const auto* act_v = input.get("action");
+                        const std::string a = act_v ? act_v->as_str() : "";
+                        if (a == "play" || a == "resume" || a == "play_pause" || a == "play_wave" ||
+                            a == "play_my_wave" || a == "play_query" || a == "play_liked") {
+                            if (!music_router.is_locked()) {
+                                spotify_music.set_provider("tidal");
+                                music_router.select("tidal");
+                                push_music_provider_to_launcher();
+                            }
+                            spotify_music.pause_if_playing();
+                        }
+                    }
+                }
+                return response;
+            }
             if (req.path == "/api/music/provider" || req.path == "/api/music/services" || req.path == "/api/music/control") {
                 if(req.method=="GET" && req.path!="/api/music/control")
                     return HttpResponse::json(music_router.catalog(req.path=="/api/music/services").dump());
@@ -9019,6 +9230,7 @@ fi
                 json::Value input;if(!json::Parser::parse(req.body,input)||!input.is_obj())return HttpResponse::json("{\"error\":\"invalid json\"}",400);
                 json::Value result;
                 bool has_provider_id = false;
+                const std::string prev_prov = music_router.selected();
                 if (req.path == "/api/music/provider") {
                     const auto* prov_v = input.get("provider");
                     const auto* lock_v = input.get("locked");
@@ -9031,11 +9243,14 @@ fi
                         if (!has_provider_id && !has_locked) {
                             result = music::error("invalid_request", "Не указан сервис или режим закрепления");
                         } else {
+                            // Unified single-player binding: selecting a provider binds it across
+                            // Web UI, voice assistant, and TV Launcher unless caller explicitly passes locked=false.
+                            const bool effective_lock = has_locked ? lock_v->as_bool() : true;
                             result = music_router.select_config(
                                 has_provider_id ? prov_v->as_str() : "",
                                 has_provider_id,
-                                has_locked,
-                                has_locked ? lock_v->as_bool() : false);
+                                true,
+                                effective_lock);
                         }
                     }
                 } else {
@@ -9067,11 +9282,15 @@ fi
                     if (has_provider_id) {
                         const std::string new_prov = music::str(result, "provider");
                         spotify_music.set_provider(new_prov);
-                        if (new_prov != "spotify") {
-                            spotify_music.pause_if_playing_async();
-                            sync_spotify_led_and_launcher(true);
-                        } else {
-                            send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                        // Stop every other active player only when actually switching providers.
+                        if (new_prov != prev_prov) {
+                            if (new_prov != "spotify") {
+                                spotify_music.pause_if_playing_async();
+                                sync_spotify_led_and_launcher(true);
+                            }
+                            if (is_udp_port_bound(8086)) {
+                                send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                            }
                         }
                     }
                     assistant.invalidate_warm_gemini(true);
@@ -9463,8 +9682,10 @@ fi
                         c.wyoming = WyomingConfig{};
                         MqttConfig def_mqtt;
                         HomeAssistantConfig def_ha;
+                        YandexIotConfig def_yiot;
                         if (keep_secrets) {
                             def_ha = c.home_assistant;
+                            def_yiot = c.yandex_iot;
                             def_mqtt.host = c.mqtt.host;
                             def_mqtt.port = c.mqtt.port;
                             def_mqtt.username = c.mqtt.username;
@@ -9472,6 +9693,7 @@ fi
                         }
                         c.mqtt = std::move(def_mqtt);
                         c.home_assistant = std::move(def_ha);
+                        c.yandex_iot = std::move(def_yiot);
                     }
                     if (wanted.count("network")) {
                         c.network = NetworkConfig{};
@@ -11128,6 +11350,7 @@ fi
                 }
                 if (show_osd) {
                     leds.trigger_volume_osd(applied_pct);
+                    if (stereo_pair_plugin) stereo_pair_plugin->notify_master_volume(applied_pct);
                 } else {
                     leds.update_volume_osd_if_active(applied_pct);
                 }
@@ -11929,6 +12152,192 @@ fi
                     ha, openstation::http_perform, "", "",
                     /*for_assistant=*/false, /*max_items=*/0, &g_stop);
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "GET" && req.path == "/api/yandex-iot/status") {
+                YandexIotConfig yiot;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    yiot = cfg.yandex_iot;
+                }
+                if (!yiot.enabled || yiot.token.empty()) {
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(true);
+                    out["configured"] = json::Value::make_bool(!yiot.token.empty());
+                    out["enabled"] = json::Value::make_bool(yiot.enabled);
+                    out["tokenSet"] = json::Value::make_bool(!yiot.token.empty());
+                    out["rooms"] = json::Value::make_arr();
+                    out["devices"] = json::Value::make_arr();
+                    out["scenarios"] = json::Value::make_arr();
+                    return HttpResponse::json(out.dump(-1));
+                }
+                auto r = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
+                r.body["enabled"] = json::Value::make_bool(yiot.enabled);
+                r.body["tokenSet"] = json::Value::make_bool(!yiot.token.empty());
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/yandex-iot/config") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                YandexIotConfig saved;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    DaemonConfig next = cfg;
+                    if (const auto* en = v.get("enabled"); en && en->is_bool()) next.yandex_iot.enabled = en->as_bool();
+                    if (const auto* clr = v.get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
+                        next.yandex_iot.token.clear();
+                        next.yandex_iot.enabled = false;
+                    } else if (const auto* tok = v.get("token"); tok && tok->is_str() && !tok->as_str().empty()) {
+                        next.yandex_iot.token = tok->as_str();
+                        if (!v.get("enabled")) next.yandex_iot.enabled = true;
+                    }
+                    next.sanitize_and_validate();
+                    if (!cfg.commit(next)) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить токен\"}", 500);
+                    }
+                    saved = cfg.yandex_iot;
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["enabled"] = json::Value::make_bool(saved.enabled);
+                out["tokenSet"] = json::Value::make_bool(!saved.token.empty());
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/yandex-iot/action") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                YandexIotConfig yiot;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    yiot = cfg.yandex_iot;
+                }
+                auto str_of = [&](const char* k) {
+                    const auto* x = v.get(k);
+                    return (x && x->is_str()) ? x->as_str() : std::string();
+                };
+                const std::string scenario_id = str_of("scenarioId");
+                if (!scenario_id.empty()) {
+                    auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, &g_stop);
+                    return HttpResponse::json(r.body.dump(-1), r.http_status);
+                }
+                const auto* val = v.get("value");
+                if (!val) return HttpResponse::json("{\"ok\":false,\"error\":\"missing value\"}", 400);
+                auto r = openstation::yandex_iot_control_with(
+                    yiot, openstation::http_perform,
+                    str_of("deviceId"), str_of("type"), str_of("instance"), *val, &g_stop);
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.path == "/api/screensaver/background/status" && req.method == "GET") {
+                static const char* kBgImg = "/data/local/openstation/screensaver_bg.img";
+                static const char* kBgMeta = "/data/local/openstation/screensaver_bg.json";
+                struct stat st{};
+                const bool exists = (::stat(kBgImg, &st) == 0 && st.st_size > 0);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["exists"] = json::Value::make_bool(exists);
+                out["size"] = json::Value::make_int(exists ? static_cast<int64_t>(st.st_size) : 0);
+                out["contentType"] = json::Value::make_str("image/jpeg");
+                out["updatedAt"] = json::Value::make_int(exists ? static_cast<int64_t>(st.st_mtime) : 0);
+                out["useOnHome"] = json::Value::make_bool(false);
+                if (exists) {
+                    if (FILE* mf = ::fopen(kBgMeta, "rb")) {
+                        char mbuf[512];
+                        size_t mn = ::fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                        ::fclose(mf);
+                        mbuf[mn] = '\0';
+                        json::Value meta;
+                        if (json::Parser::parse(mbuf, meta) && meta.is_obj()) {
+                            if (const auto* ct = meta.get("contentType"); ct && ct->is_str()) out["contentType"] = *ct;
+                            if (const auto* ua = meta.get("updatedAt"); ua && ua->is_num()) out["updatedAt"] = *ua;
+                            if (const auto* uh = meta.get("useOnHome"); uh && uh->is_bool()) out["useOnHome"] = *uh;
+                        }
+                    }
+                    out["url"] = json::Value::make_str("/api/screensaver/background?v=" + std::to_string(out["updatedAt"].as_int(0)));
+                }
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.path == "/api/screensaver/background" && req.method == "GET") {
+                static const char* kBgImg = "/data/local/openstation/screensaver_bg.img";
+                static const char* kBgMeta = "/data/local/openstation/screensaver_bg.json";
+                FILE* f = ::fopen(kBgImg, "rb");
+                if (!f) return HttpResponse::json("{\"ok\":false,\"error\":\"no background\"}", 404);
+                std::string bytes;
+                char buf[16384];
+                size_t n = 0;
+                while ((n = ::fread(buf, 1, sizeof(buf), f)) > 0) {
+                    bytes.append(buf, n);
+                    if (bytes.size() > 8ULL * 1024ULL * 1024ULL) break;
+                }
+                ::fclose(f);
+                std::string ctype = "image/jpeg";
+                if (FILE* mf = ::fopen(kBgMeta, "rb")) {
+                    char mbuf[512];
+                    size_t mn = ::fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                    ::fclose(mf);
+                    mbuf[mn] = '\0';
+                    json::Value meta;
+                    if (json::Parser::parse(mbuf, meta) && meta.is_obj()) {
+                        if (const auto* ct = meta.get("contentType"); ct && ct->is_str()) ctype = ct->as_str();
+                    }
+                }
+                return HttpResponse::bytes(std::vector<uint8_t>(bytes.begin(), bytes.end()), ctype, 200);
+            }
+            if (req.path == "/api/screensaver/background" && req.method == "POST") {
+                static const char* kBgImg = "/data/local/openstation/screensaver_bg.img";
+                static const char* kBgTmp = "/data/local/openstation/screensaver_bg.img.tmp";
+                static const char* kBgMeta = "/data/local/openstation/screensaver_bg.json";
+                const std::string& b = req.body;
+                if (b.size() < 16 || b.size() > 8ULL * 1024ULL * 1024ULL) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Файл должен быть от 16 Б до 8 МБ\"}", 400);
+                }
+                std::string ctype;
+                const auto* u = reinterpret_cast<const unsigned char*>(b.data());
+                if (b.size() >= 3 && u[0] == 0xFF && u[1] == 0xD8 && u[2] == 0xFF) {
+                    ctype = "image/jpeg";
+                } else if (b.size() >= 8 && u[0] == 0x89 && u[1] == 'P' && u[2] == 'N' && u[3] == 'G' &&
+                           u[4] == 0x0D && u[5] == 0x0A && u[6] == 0x1A && u[7] == 0x0A) {
+                    ctype = "image/png";
+                } else if (b.size() >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+                           b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+                    ctype = "image/webp";
+                } else {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Поддерживаются только JPEG, PNG и WebP\"}", 400);
+                }
+                FILE* f = ::fopen(kBgTmp, "wb");
+                if (!f) return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось записать файл\"}", 500);
+                const size_t wr = ::fwrite(b.data(), 1, b.size(), f);
+                ::fflush(f);
+                ::fsync(::fileno(f));
+                ::fclose(f);
+                if (wr != b.size() || ::rename(kBgTmp, kBgImg) != 0) {
+                    ::unlink(kBgTmp);
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Ошибка сохранения обоев\"}", 500);
+                }
+                bool use_on_home = false;
+                if (const auto q = req.query.find("home=1"); q != std::string::npos) use_on_home = true;
+                const int64_t now_ts = static_cast<int64_t>(::time(nullptr));
+                json::Value meta = json::Value::make_obj();
+                meta["contentType"] = json::Value::make_str(ctype);
+                meta["size"] = json::Value::make_int(static_cast<int64_t>(b.size()));
+                meta["updatedAt"] = json::Value::make_int(now_ts);
+                meta["useOnHome"] = json::Value::make_bool(use_on_home);
+                if (FILE* mf = ::fopen(kBgMeta, "wb")) {
+                    const std::string mj = meta.dump(-1);
+                    ::fwrite(mj.data(), 1, mj.size(), mf);
+                    ::fclose(mf);
+                }
+                meta["ok"] = json::Value::make_bool(true);
+                meta["exists"] = json::Value::make_bool(true);
+                meta["url"] = json::Value::make_str("/api/screensaver/background?v=" + std::to_string(now_ts));
+                return HttpResponse::json(meta.dump(-1));
+            }
+            if (req.path == "/api/screensaver/background" && req.method == "DELETE") {
+                ::unlink("/data/local/openstation/screensaver_bg.img");
+                ::unlink("/data/local/openstation/screensaver_bg.json");
+                return HttpResponse::json("{\"ok\":true,\"exists\":false}");
             }
             if (req.path=="/api/home" && (req.method=="GET" || req.method=="POST")) {
                 using json::Value;

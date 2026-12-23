@@ -568,14 +568,20 @@ void WakeWordEngine::worker_loop() {
                 add_music_kw("предыдущее", ":1.05 #0.18 @music_prev");
                 add_music_kw("предыдущий", ":1.05 #0.18 @music_prev");
                 add_music_kw("пауза", ":1.10 #0.19 @music_pause");
-                add_music_kw("громче", ":0.95 #0.20 @music_louder");
-                add_music_kw("погромче", ":0.95 #0.18 @music_louder");
+                add_music_kw("громче", ":1.15 #0.16 @music_louder");
+                add_music_kw("погромче", ":1.15 #0.15 @music_louder");
+                add_music_kw("сделай громче", ":1.20 #0.14 @music_louder");
+                add_music_kw("сделай погромче", ":1.20 #0.14 @music_louder");
+                add_music_kw("прибавь звук", ":1.20 #0.14 @music_louder");
+                add_music_kw("прибавь громкость", ":1.20 #0.14 @music_louder");
                 // "тише" has weak voiceless onset/fricative tokens (▁т + и + ше); boost & lower threshold
                 // and add split-fricative variant (▁т + и + ш + е) when present in tokens.txt.
                 add_music_kw("тише", ":1.45 #0.11 @music_quieter");
                 add_music_kw("потише", ":1.35 #0.11 @music_quieter");
                 add_music_kw("сделай тише", ":1.25 #0.12 @music_quieter");
                 add_music_kw("сделай потише", ":1.25 #0.12 @music_quieter");
+                add_music_kw("убавь звук", ":1.25 #0.13 @music_quieter");
+                add_music_kw("убавь громкость", ":1.25 #0.13 @music_quieter");
                 if (tokenizer.has_token("\xE2\x96\x81\xD1\x82") && tokenizer.has_token("\xD0\xB8") &&
                     tokenizer.has_token("\xD1\x88") && tokenizer.has_token("\xD0\xB5")) {
                     music_keywords += "\xE2\x96\x81\xD1\x82 \xD0\xB8 \xD1\x88 \xD0\xB5 :1.45 #0.11 @music_quieter\n";

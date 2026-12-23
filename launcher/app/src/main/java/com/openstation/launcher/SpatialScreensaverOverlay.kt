@@ -962,7 +962,59 @@ class SpatialScreensaverOverlay(
         }
 
         // Non-video scene: release hardware video decoder so GPU memory stays clean
+        if (scene.id == ScreensaverScenes.SCENE_CUSTOM) {
+            val existing = LiquidGlassKit.customScreensaverBitmap
+            if (existing != null && !existing.isRecycled) {
+                showStaticScenicBitmap(existing, immediate)
+            } else {
+                showStaticScenicPhoto(resId, immediate)
+            }
+            Thread {
+                val changed = LiquidGlassKit.syncCustomBackgroundFromDaemon(context)
+                val fresh = LiquidGlassKit.customScreensaverBitmap
+                if (fresh != null && !fresh.isRecycled && (changed || existing == null)) {
+                    handler.post {
+                        if (isOpen && currentScene.id == ScreensaverScenes.SCENE_CUSTOM) {
+                            showStaticScenicBitmap(fresh, immediate = false)
+                        }
+                    }
+                }
+            }.start()
+            return
+        }
         showStaticScenicPhoto(resId, immediate)
+    }
+
+    private fun showStaticScenicBitmap(bmp: Bitmap, immediate: Boolean) {
+        cancelCurtainFallback()
+        solidBackdrop.animate().cancel()
+        ivPhotoA.animate().cancel()
+        ivPhotoB.animate().cancel()
+        fadeCurtain.animate().cancel()
+        videoBackground.setRunning(false)
+        fadeCurtain.visibility = View.GONE
+        fadeCurtain.alpha = 1f
+        rootOverlay.setBackgroundColor(Color.parseColor("#02040A"))
+        solidBackdrop.visibility = View.VISIBLE
+        solidBackdrop.alpha = 1f
+
+        val showView = if (activePhotoSlotA) ivPhotoA else ivPhotoB
+        val hideView = if (activePhotoSlotA) ivPhotoB else ivPhotoA
+        activePhotoSlotA = !activePhotoSlotA
+
+        showView.setImageBitmap(bmp)
+        showView.visibility = View.VISIBLE
+        if (immediate) {
+            showView.alpha = 1f
+            hideView.alpha = 0f
+            hideView.visibility = View.GONE
+        } else {
+            showView.alpha = 0f
+            showView.animate().alpha(1f).setDuration(850L).setInterpolator(MotionPrefs.easeInOutCurve).start()
+            hideView.animate().alpha(0f).setDuration(850L).withEndAction {
+                if (hideView.alpha <= 0.02f) hideView.visibility = View.GONE
+            }.start()
+        }
     }
 
     private fun obtainScenicBitmap(resId: Int): Bitmap? {

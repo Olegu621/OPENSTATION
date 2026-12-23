@@ -937,5 +937,107 @@ private:
     double lufs_m_sq_ = 0.0, lufs_s_sq_ = 0.0;
 };
 
+// ============================================================================
+// Eq16F64Bank — 16-band stereo DF2T peaking EQ in pure IEEE-754 double (48 kHz).
+// ISO 2/3-octave centers (25 Hz .. 18 kHz), Q = 2.1, per-band zero-cost bypass
+// when |gain_db| < 0.02 dB. Denormal-safe for continuous idle/low-level streams.
+// ============================================================================
+class Eq16F64Bank {
+public:
+    static constexpr size_t kBands = 16;
+    static constexpr double kSampleRate = 48000.0;
+    static constexpr double kDefaultQ = 2.1;
+    static constexpr std::array<double, kBands> kFreqsHz = {
+        25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0,
+        1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 14000.0, 18000.0
+    };
+
+    void reset() noexcept {
+        z1_l_.fill(0.0);
+        z2_l_.fill(0.0);
+        z1_r_.fill(0.0);
+        z2_r_.fill(0.0);
+    }
+
+    void configure(const std::array<double, kBands>& gains_db, double q = kDefaultQ, double fs = kSampleRate) noexcept {
+        const double sr = std::max(8000.0, fs);
+        const double q_clamped = std::clamp(std::isfinite(q) ? q : kDefaultQ, 0.4, 8.0);
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
+        bool changed = false;
+        active_any_ = false;
+        for (size_t i = 0; i < kBands; ++i) {
+            const double raw = gains_db[i];
+            const double g = std::clamp(std::isfinite(raw) ? raw : 0.0, -12.0, 12.0);
+            if (std::abs(g - last_gains_[i]) > 1e-4 || std::abs(sr - last_fs_) > 0.5 || std::abs(q_clamped - last_q_) > 1e-4) {
+                changed = true;
+            }
+            if (std::abs(g) < 0.02) {
+                active_[i] = false;
+                b0_[i] = 1.0; b1_[i] = 0.0; b2_[i] = 0.0; a1_[i] = 0.0; a2_[i] = 0.0;
+                continue;
+            }
+            active_[i] = true;
+            active_any_ = true;
+            const double fc = std::min(kFreqsHz[i], 0.45 * sr);
+            const double w = kTwoPi * fc / sr;
+            const double a = std::pow(10.0, g / 40.0);
+            const double alpha = std::sin(w) / (2.0 * q_clamped);
+            const double c = std::cos(w);
+            const double a0_inv = 1.0 / (1.0 + alpha / a);
+            b0_[i] = (1.0 + alpha * a) * a0_inv;
+            b1_[i] = (-2.0 * c) * a0_inv;
+            b2_[i] = (1.0 - alpha * a) * a0_inv;
+            a1_[i] = (-2.0 * c) * a0_inv;
+            a2_[i] = (1.0 - alpha / a) * a0_inv;
+        }
+        if (changed) {
+            last_gains_ = gains_db;
+            last_fs_ = sr;
+            last_q_ = q_clamped;
+        }
+    }
+
+    bool has_active_bands() const noexcept { return active_any_; }
+
+    void process_stereo(double* left, double* right, size_t frames) noexcept {
+        if (!active_any_ || !left || !right || frames == 0) return;
+        for (size_t b = 0; b < kBands; ++b) {
+            if (!active_[b]) continue;
+            const double b0 = b0_[b], b1 = b1_[b], b2 = b2_[b];
+            const double a1 = a1_[b], a2 = a2_[b];
+            double z1l = z1_l_[b], z2l = z2_l_[b];
+            double z1r = z1_r_[b], z2r = z2_r_[b];
+            for (size_t i = 0; i < frames; ++i) {
+                const double xl = left[i];
+                const double yl = b0 * xl + z1l;
+                z1l = b1 * xl - a1 * yl + z2l;
+                z2l = b2 * xl - a2 * yl;
+                left[i] = yl;
+
+                const double xr = right[i];
+                const double yr = b0 * xr + z1r;
+                z1r = b1 * xr - a1 * yr + z2r;
+                z2r = b2 * xr - a2 * yr;
+                right[i] = yr;
+            }
+            if (std::abs(z1l) < 1e-24) z1l = 0.0;
+            if (std::abs(z2l) < 1e-24) z2l = 0.0;
+            if (std::abs(z1r) < 1e-24) z1r = 0.0;
+            if (std::abs(z2r) < 1e-24) z2r = 0.0;
+            z1_l_[b] = z1l; z2_l_[b] = z2l;
+            z1_r_[b] = z1r; z2_r_[b] = z2r;
+        }
+    }
+
+private:
+    bool active_any_ = false;
+    double last_fs_ = 0.0;
+    double last_q_ = 0.0;
+    std::array<double, kBands> last_gains_{};
+    std::array<bool, kBands> active_{};
+    std::array<double, kBands> b0_{}, b1_{}, b2_{}, a1_{}, a2_{};
+    std::array<double, kBands> z1_l_{}, z2_l_{}, z1_r_{}, z2_r_{};
+};
+
 } // namespace dsp_f64
 } // namespace openstation

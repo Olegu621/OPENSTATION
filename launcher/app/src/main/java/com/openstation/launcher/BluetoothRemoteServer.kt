@@ -71,6 +71,9 @@ internal class BluetoothRemoteServer(private val context: Context) {
     @Volatile private var gattServer: BluetoothGattServer? = null
     @Volatile private var advertiser: BluetoothLeAdvertiser? = null
     @Volatile private var advertising = false
+    @Volatile private var bleAdvertiseRetryAfterMs = 0L
+    @Volatile private var noWifiSinceMs = 0L
+    @Volatile private var lastAutoEnableAttemptMs = 0L
     @Volatile private var rfcommServerSocket: BluetoothServerSocket? = null
     @Volatile private var rfcommThread: Thread? = null
 
@@ -113,6 +116,8 @@ internal class BluetoothRemoteServer(private val context: Context) {
         return activeClients.contains(address)
     }
 
+    fun isBleAdvertising(): Boolean = advertising
+
     fun setExplicitAdapterDisabled(disabled: Boolean) {
         try {
             appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -133,7 +138,10 @@ internal class BluetoothRemoteServer(private val context: Context) {
     fun onBluetoothStateChanged(state: Int) {
         if (!running) return
         when (state) {
-            BluetoothAdapter.STATE_ON -> ensureStarted()
+            BluetoothAdapter.STATE_ON -> {
+                bleAdvertiseRetryAfterMs = 0L
+                ensureStarted()
+            }
             BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> stopTransports()
         }
     }
@@ -143,15 +151,29 @@ internal class BluetoothRemoteServer(private val context: Context) {
         val bm = appCtx.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
         val adapter = bm?.adapter ?: BluetoothAdapter.getDefaultAdapter() ?: return
 
+        val nowMs = SystemClock.elapsedRealtime()
         val hasWifiIp = SetupAddress.isUsableIpv4(LocalNetworkAddress.find(appCtx))
+        if (hasWifiIp) {
+            noWifiSinceMs = 0L
+        } else if (noWifiSinceMs == 0L) {
+            noWifiSinceMs = nowMs
+        }
+        val sustainedNoWifi = !hasWifiIp && (nowMs - noWifiSinceMs) >= 90_000L
+
         if (!adapter.isEnabled) {
-            // Always auto-enable Bluetooth on boot unless explicitly disabled — and even then,
-            // ALWAYS enable if the station has no Wi-Fi IP so the user is never locked out!
-            if (!isExplicitAdapterDisabled() || !hasWifiIp) {
-                setExplicitAdapterDisabled(false)
+            val st = adapter.state
+            if (st == BluetoothAdapter.STATE_TURNING_ON || st == BluetoothAdapter.STATE_TURNING_OFF) return
+            // Respect explicit off; only override after 90s continuous lack of Wi-Fi IP so
+            // transient DHCP/roaming glitches never flip Bluetooth back on spontaneously.
+            if (!isExplicitAdapterDisabled() || sustainedNoWifi) {
+                if (lastAutoEnableAttemptMs > 0L && (nowMs - lastAutoEnableAttemptMs) < 60_000L) return
+                lastAutoEnableAttemptMs = nowMs
+                if (sustainedNoWifi && isExplicitAdapterDisabled()) {
+                    setExplicitAdapterDisabled(false)
+                }
                 try {
                     val ok = adapter.enable()
-                    Log.i(TAG, "Auto-enabling Bluetooth adapter for OpenStation Mobile (ok=$ok, hasWifi=$hasWifiIp)")
+                    Log.i(TAG, "Auto-enabling Bluetooth adapter for OpenStation Mobile (ok=$ok, hasWifi=$hasWifiIp, sustainedNoWifi=$sustainedNoWifi)")
                 } catch (t: Throwable) {
                     Log.w(TAG, "adapter.enable() failed: ${t.message}")
                 }
@@ -159,11 +181,12 @@ internal class BluetoothRemoteServer(private val context: Context) {
             return
         }
 
+        lastAutoEnableAttemptMs = 0L
         ensureFriendlyAdapterName(adapter)
         if (bm != null && gattServer == null) {
             startGattServer(bm)
         }
-        if (!advertising) {
+        if (!advertising && nowMs >= bleAdvertiseRetryAfterMs) {
             startBleAdvertising(adapter, minimal = false)
         }
         if (rfcommServerSocket == null) {
@@ -261,13 +284,17 @@ internal class BluetoothRemoteServer(private val context: Context) {
         override fun onStartFailure(errorCode: Int) {
             if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
                 advertising = true
+                bleAdvertiseRetryAfterMs = 0L
                 return
             }
             advertising = false
-            Log.w(TAG, "BLE Advertising start failed (code=$errorCode)")
+            val backoffMs = if (errorCode == ADVERTISE_FAILED_FEATURE_UNSUPPORTED) 600_000L else 60_000L
+            bleAdvertiseRetryAfterMs = SystemClock.elapsedRealtime() + backoffMs
+            Log.w(TAG, "BLE Advertising start failed (code=$errorCode, retry in ${backoffMs / 1000}s)")
             if (errorCode == ADVERTISE_FAILED_DATA_TOO_LARGE) {
                 val adapter = BluetoothAdapter.getDefaultAdapter()
                 if (adapter != null && adapter.isEnabled) {
+                    bleAdvertiseRetryAfterMs = 0L
                     startBleAdvertising(adapter, minimal = true)
                 }
             }
@@ -278,6 +305,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
         try {
             val adv = adapter.bluetoothLeAdvertiser
             if (adv == null) {
+                bleAdvertiseRetryAfterMs = SystemClock.elapsedRealtime() + 600_000L
                 Log.w(TAG, "BluetoothLeAdvertiser not supported on this controller; RFCOMM remains active")
                 return
             }

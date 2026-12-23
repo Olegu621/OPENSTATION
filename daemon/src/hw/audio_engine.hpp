@@ -90,6 +90,8 @@ struct StudioDspConfig {
     int pro_l2_oversampling = 4;
     bool pro_l2_true_peak = true;
     double pre_gain_db = 0.0;
+    bool eq16_enabled = false;
+    std::array<double, 16> eq16_bands{};
 };
 
 struct StudioDspTelemetry {
@@ -98,6 +100,7 @@ struct StudioDspTelemetry {
     double clarity_gain_db = 0.0;
     double clarity_snr_db = 0.0;
     double clarity_pitch_hz = 0.0;
+    bool eq16_active = false;
     bool pro_c2_active = false;
     double pro_c2_gr_db = 0.0;
     bool pro_l2_active = false;
@@ -119,11 +122,17 @@ public:
     using WsAudioCallback = std::function<void(const int16_t* samples, size_t count)>;
     using SpectrumCallback = std::function<void(const std::array<float, 24>& bands)>;
     using SpectrumNeededCallback = std::function<bool()>;
-    using StereoTapCallback = std::function<void(const int16_t* stereo_48k, size_t frames)>;
+    using StereoTapCallback = std::function<void(int16_t* stereo_48k, size_t frames)>;
+    using StereoLoopbackTapCallback = std::function<void(const float* clean_interleaved, size_t frames,
+                                                         int tracked_ch, int lb_ch, int sample_rate)>;
     void set_tts_gain(double gain) { tts_gain_.store(std::clamp(gain, 0.10, 4.0)); }
     void set_stereo_tap_cb(StereoTapCallback cb) {
         std::lock_guard<std::mutex> lk(stereo_tap_mu_);
         stereo_tap_cb_ = std::move(cb);
+    }
+    void set_stereo_loopback_tap_cb(StereoLoopbackTapCallback cb) {
+        std::lock_guard<std::mutex> lk(stereo_tap_mu_);
+        stereo_lb_tap_cb_ = std::move(cb);
     }
     using InputRetryAllowedCallback = std::function<bool()>;
     using HalRecoverCallback = std::function<void()>;
@@ -317,12 +326,14 @@ private:
     std::mutex dsp_play_mu_;
     dsp_f64::PolyphaseSincResamplerF64 play_resampler_;
     dsp_f64::PolyphaseSincResamplerF64 play_resampler_oneshot_;
+    dsp_f64::Eq16F64Bank eq16_;
     dsp_f64::ProC2CompressorF64 pro_c2_;
     dsp_f64::ProL2LimiterF64 pro_l2_;
     dsp_f64::TpdfDitherF64 tpdf_dither_;
     std::vector<double> play_dsp_l_;
     std::vector<double> play_dsp_r_;
     uint64_t play_dsp_epoch_ = UINT64_MAX;
+    bool play_dsp_eq16_was_on_ = false;
     bool play_dsp_c2_was_on_ = false;
     bool play_dsp_l2_was_on_ = false;
 
@@ -399,6 +410,7 @@ private:
     std::atomic<double> tts_gain_{1.0};
     std::mutex stereo_tap_mu_;
     StereoTapCallback stereo_tap_cb_;
+    StereoLoopbackTapCallback stereo_lb_tap_cb_;
 };
 
 } // namespace openstation

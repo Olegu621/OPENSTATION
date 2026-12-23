@@ -49,6 +49,9 @@ public:
 
     // High-level Yandex Station Max audio routing & hardware controls
     bool apply_output_route(const std::string& route, bool hp_plugged, bool muted = false);
+    // Isolates SY6045S stereo output channels on master ("left" | "right" | "stereo").
+    // Returns true if the board exposes independent Ch1/Ch2 switches.
+    bool apply_stereo_pair_channel(const std::string& channel);
     bool reload_amp_defaults();
     json::Value get_status_json();
 

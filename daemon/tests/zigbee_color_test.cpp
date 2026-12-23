@@ -8,6 +8,85 @@
 namespace openstation {
 
 struct ZigbeeColorTest {
+    static void ts0013() {
+        using namespace zigbee;
+        TestDirectory files("ts0013");
+        ZigbeeManager mgr;
+        mgr.db_path_ = files.path() + "/network.json";
+        mgr.ready_ = true;
+        mgr.coord_ieee_ = 0x00124B0000000001ULL;
+        auto& d = mgr.devices_[0x1234];
+        d.ieee = 0x1234;
+        d.short_addr = 0x2010;
+        d.model = "TS0013";
+        d.manufacturer = "_TZ3000_other";
+        d.name = "Relay 1";
+        d.endpoints = {1, 2, 3};
+        d.in_clusters = {6};
+        d.on_ep = 1;
+        assert(mgr.list_devices().size() == 1);
+        d.manufacturer = "_TZ3000_teuxbx4c";
+        assert(mgr.list_devices().size() == 3);
+        const auto id2 = ieee_to_hex(d.logical_id(2));
+        const auto id3 = ieee_to_hex(d.logical_id(3));
+        std::string room = "Kitchen";
+        assert(mgr.rename_device(id2, "Relay 2", &room));
+        assert(mgr.rename_device(id3, "Relay 3", nullptr));
+        assert(mgr.find_device_ieee("Relay").empty());
+        assert(mgr.find_device_ieee("Kitchen") == id2);
+        assert(mgr.find_device_ieee("Relay 3") == id3);
+        assert(mgr.get_status_json()["devices"].arr_val.size() == 3);
+
+        auto frame = [&](size_t index) {
+            MacFrame mac;
+            NwkFrame nwk;
+            ApsFrame aps;
+            assert(parse_mac_frame(mgr.indirect_queue_.at(index).mac_psdu, mac));
+            assert(parse_nwk_frame(mac.payload, mgr.nwk_key_, mgr.coord_ieee_, nwk));
+            assert(nwk.dst_short == d.short_addr);
+            assert(parse_aps_frame(nwk.payload, d.link_key, mgr.coord_ieee_, aps));
+            return aps;
+        };
+        mgr.restore_reporting_locked(d);
+        auto init = frame(0);
+        assert(init.cluster_id == 0 && init.dst_ep == 1 && init.payload.at(0) == 0x10);
+        assert((std::vector<uint8_t>(init.payload.begin() + 2, init.payload.end()) ==
+                std::vector<uint8_t>{0, 4, 0, 0, 0, 1, 0, 5, 0, 7, 0, 0xfe, 0xff}));
+        for (unsigned ep = 1; ep <= 3; ++ep) {
+            assert(frame(ep).dst_ep == ep && frame(ep).cluster_id == 6);
+        }
+        for (unsigned ep = 1; ep <= 3; ++ep) {
+            mgr.indirect_queue_.clear();
+            assert(mgr.control_device(ieee_to_hex(d.logical_id(ep)), "on"));
+            assert(frame(0).dst_ep == ep && frame(0).cluster_id == 6 && frame(0).payload.at(2) == 1);
+            assert(frame(1).dst_ep == ep && frame(1).payload.at(2) == 0);
+            assert(!d.view(ep).has_on);
+        }
+
+        for (unsigned mask = 0; mask < 8; ++mask) {
+            for (unsigned ep = 3; ep > 0; --ep)
+                mgr.handle_zcl_message(d, 6, ep, {0x18, 1, 0x0a, 0, 0, 0x10, uint8_t((mask >> (ep - 1)) & 1)});
+            for (unsigned ep = 1; ep <= 3; ++ep) {
+                const auto v = d.view(ep);
+                assert(v.has_on && v.on_state == bool(mask & (1u << (ep - 1))));
+                assert(v.on_ep == ep && v.endpoints.size() == 1 && v.endpoints.front() == ep);
+            }
+        }
+        ZigbeeManager restored;
+        restored.db_path_ = mgr.db_path_;
+        assert(restored.load_network_db());
+        assert(restored.devices_.size() == 1 && restored.list_devices().size() == 3);
+        assert(restored.find_device_ieee("Kitchen") == id2);
+        assert(restored.find_device_ieee("Relay 3") == id3);
+
+        auto other = d;
+        other.ieee ^= 1;
+        mgr.devices_[other.ieee] = other;
+        assert(mgr.list_devices().size() == 2);
+        assert(!mgr.control_device(id2, "on"));
+        assert(!mgr.control_device(id3, "off"));
+    }
+
     static void channel_confirmation() {
         TestDirectory files("channel");
         ZigbeeManager mgr;
@@ -268,6 +347,7 @@ struct ZigbeeColorTest {
 } // namespace openstation
 
 int main() {
+    openstation::ZigbeeColorTest::ts0013();
     openstation::ZigbeeColorTest::channel_confirmation();
     openstation::ZigbeeColorTest::tuya_restart();
     openstation::ZigbeeColorTest::run();

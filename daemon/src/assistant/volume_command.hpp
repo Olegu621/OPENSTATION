@@ -146,23 +146,68 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     if(w.empty())return {};
     // "Сделай, пожалуйста, потише" is commonly split at both commas.
     if (w.size() >= 3 && w[1] == "пожалуйста") w.erase(w.begin()+1);
-    int direction=0;bool verb=false,set=false,noun=false;
+    auto is_vol_noun = [](const std::string& t) {
+        return t=="громкость"||t=="звук"||t=="громкости"||t=="звука";
+    };
+    auto is_vol_dir = [](const std::string& t) -> int {
+        if (t=="громче"||t=="погромче"||t=="повыше") return 1;
+        if (t=="тише"||t=="потише"||t=="пониже") return -1;
+        return 0;
+    };
+    auto is_degree_mod = [](const std::string& t) {
+        return t=="чуть"||t=="чуточку"||t=="немного"||t=="немножко"||t=="слегка"||t=="маленько";
+    };
+    // Strip optional mild qualifiers ("чуть погромче", "сделай звук немного тише")
+    // without letting them change the relative step contract or mask trailing clauses.
+    w.erase(std::remove_if(w.begin(), w.end(), is_degree_mod), w.end());
+    if(w.empty())return {};
+    int direction=0;bool verb=false,set=false,noun=false,music=false;
     if(w.front()=="сделай"||w.front()=="сделать"||w.front()=="поставь"||w.front()=="установи"||w.front()=="выстави") {verb=true;set=true;pop();}
     else if(w.front()=="увеличь"||w.front()=="прибавь"||w.front()=="добавь"||w.front()=="подними") {verb=true;direction=1;pop();}
     else if(w.front()=="уменьши"||w.front()=="убавь"||w.front()=="сбавь"||w.front()=="снизь"||w.front()=="понизь") {verb=true;direction=-1;pop();}
-    if(!w.empty()&&(w.front()=="громкость"||w.front()=="звук")){noun=true;pop();}
-    bool music=false;
+    if(!w.empty()&&is_vol_noun(w.front())){noun=true;pop();}
     if(!w.empty()&&(set||direction)&&(w.front()=="музыку"||w.front()=="колонку")){music=true;pop();}
-    if(!w.empty()&&(w.front()=="громче"||w.front()=="погромче"||w.front()=="тише"||w.front()=="потише")) {
-        int d=(w.front()=="громче"||w.front()=="погромче")?1:-1;
-        if(direction&&direction!=d)return {VolumeOperation::Clarify};
-        direction=d;pop();
-    } else if(music && !direction)return {};
-    if(!noun&&!w.empty()&&(w.front()=="громкость"||w.front()=="звук")){noun=true;pop();}
-    if (!noun && direction && !w.empty() && w.front()=="музыку") { music=true; pop(); }
+    if(!w.empty()){
+        int d = is_vol_dir(w.front());
+        if (!d && (noun || music) && (w.front()=="побольше"||w.front()=="выше")) d = 1;
+        else if (!d && (noun || music) && (w.front()=="поменьше"||w.front()=="ниже")) d = -1;
+        if (d) {
+            if(direction&&direction!=d)return {VolumeOperation::Clarify};
+            direction=d;pop();
+        } else if(music && !direction) return {};
+    }
+    // Accept natural inverted Russian orders such as "погромче сделай звук",
+    // "тише сделай", "погромче сделай громкость", "звук сделай потише".
+    if(!verb && (direction || noun || music) && !w.empty() && (w.front()=="сделай"||w.front()=="сделать"||w.front()=="поставь")) {
+        verb=true;set=true;pop();
+    }
+    if(!noun&&!w.empty()&&is_vol_noun(w.front())){noun=true;pop();}
+    if(!direction&&!w.empty()){
+        int d = is_vol_dir(w.front());
+        if (!d && (noun || music) && (w.front()=="побольше"||w.front()=="выше")) d = 1;
+        else if (!d && (noun || music) && (w.front()=="поменьше"||w.front()=="ниже")) d = -1;
+        if (d) {
+            direction=d;pop();
+        }
+    }
+    if(!verb && direction && !w.empty() && (w.front()=="сделай"||w.front()=="сделать"||w.front()=="поставь")) {
+        verb=true;set=true;pop();
+    }
+    if(!noun&&!w.empty()&&is_vol_noun(w.front())){noun=true;pop();}
+    if (!noun && direction && !w.empty() && (w.front()=="музыку"||w.front()=="колонку")) { music=true; pop(); }
+    // Handle "побольше звука" / "поменьше громкости"
+    if(!direction && !noun && w.size()>=2 && (w[0]=="побольше"||w[0]=="поменьше") && is_vol_noun(w[1])) {
+        direction = (w[0]=="побольше") ? 1 : -1;
+        noun = true;
+        w.erase(w.begin(), w.begin()+2);
+    }
+    // Reject bare "повыше"/"пониже" when no volume noun or verb gives audio context.
+    if(!noun && !music && !verb && direction &&
+       (text.find("громче")==std::string::npos && text.find("тише")==std::string::npos)) return {};
     if(!noun&&!direction)return {};
     // A bare "добавь/убавь" without volume context is not a volume command.
-    if(verb&&!noun&&!music&&text.find("громче")==std::string::npos&&text.find("тише")==std::string::npos)return {};
+    if(verb&&!noun&&!music&&text.find("громче")==std::string::npos&&text.find("тише")==std::string::npos&&
+       text.find("повыше")==std::string::npos&&text.find("пониже")==std::string::npos)return {};
     const int clamped_step = std::clamp(default_step, 1, 30);
     if(w.empty())return direction?VolumeCommand{VolumeOperation::Relative,direction*clamped_step}:VolumeCommand{VolumeOperation::Clarify};
     // Multipliers and other non-percentage controls retain the general tool path.

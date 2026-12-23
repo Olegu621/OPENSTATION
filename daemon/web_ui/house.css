@@ -109,7 +109,7 @@
 #zbDevicesGrid .d-name {min-width:0}
 .zb-manage {display:flex;flex-wrap:wrap;gap:6px;border-top:1px solid var(--border);padding-top:10px;margin-top:3px}
 .zb-manage .btn {padding:8px 11px;font-size:.81rem}
-.zb-manage .btn:last-child {color:#ffb4b1}
+.zb-manage .btn:last-child:not(:only-child) {color:#ffb4b1}
 .zb-light {
   display:grid;gap:8px;min-width:0;margin:3px 0 0;padding:10px 0 0;
   border:0;border-top:1px solid var(--border);font-size:.87rem;font-weight:600;

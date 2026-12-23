@@ -760,9 +760,11 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                                 ? (160ULL * 1024ULL * 1024ULL)
                                 : ((req.method == "POST" && req.path == "/api/bootanim/upload")
                                        ? (24ULL * 1024ULL * 1024ULL)
-                                       : ((req.method == "POST" && req.path == "/api/apps/upload/chunk")
-                                              ? (4ULL * 1024ULL * 1024ULL)
-                                              : 2097152ULL));
+                                       : ((req.method == "POST" && req.path == "/api/screensaver/background")
+                                              ? (8ULL * 1024ULL * 1024ULL)
+                                              : ((req.method == "POST" && req.path == "/api/apps/upload/chunk")
+                                                     ? (4ULL * 1024ULL * 1024ULL)
+                                                     : 2097152ULL)));
     if (!is_chunked && content_length > max_body) {
         char ebuf[96];
         snprintf(ebuf, sizeof(ebuf), "{\"error\":\"file too large (max %llu MB)\"}", max_body / (1024ULL * 1024ULL));
@@ -778,6 +780,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     const bool is_large_upload = is_chunked || content_length > 262144 ||
                                  (req.method == "POST" && (req.path == "/api/apps/install" ||
                                                            req.path == "/api/bootanim/upload" ||
+                                                           req.path == "/api/screensaver/background" ||
                                                            req.path == "/api/apps/upload/chunk"));
     const auto body_deadline = std::chrono::steady_clock::now() +
                                std::chrono::seconds(is_large_upload ? 180 : 15);

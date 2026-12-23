@@ -3852,6 +3852,9 @@
         } else if (m.sourceType === "soundcloud") {
           api("/api/music/soundcloud/command", "POST", { action: "play_pause" })
             .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+        } else if (m.sourceType === "qobuz" || m.sourceType === "tidal") {
+          api(`/api/music/${m.sourceType}/command`, "POST", { action: "play_pause" })
+            .catch((e) => showToast("Ошибка плеера: " + e.message, true));
         } else if (m.sourceType === "spotify" || (typeof m.sourceType === "string" && m.sourceType.startsWith("plugin:"))) {
           api("/api/music/control", "POST", { action: "play_pause", service: m.sourceType, fromUi: true })
             .catch((e) => showToast("Ошибка музыки: " + e.message, true));
@@ -3866,6 +3869,10 @@
         api("/api/music/soundcloud/command", "POST", { action: "play_wave" })
           .then(() => showToast("Включаем SoundCloud..."))
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+      } else if (pref === "qobuz" || pref === "tidal") {
+        api(`/api/music/${pref}/command`, "POST", { action: "play_wave" })
+          .then(() => showToast(`Включаем ${pref === "qobuz" ? "Qobuz" : "Tidal"}...`))
+          .catch((e) => showToast("Ошибка плеера: " + e.message, true));
       } else if (pref === "spotify" || (pref && pref.startsWith("plugin:"))) {
         const startAct = pref.startsWith("plugin:") ? "play_my_wave" : "play";
         api("/api/music/control", "POST", { action: startAct, service: pref, fromUi: true })
@@ -3918,6 +3925,22 @@
         if (action === "LIKE" && m.trackId) body.trackId = m.trackId;
         api("/api/music/soundcloud/command", "POST", body)
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
+      }
+      return;
+    }
+    if ((active && (src === "qobuz" || src === "tidal")) || (!active && (pref === "qobuz" || pref === "tidal"))) {
+      const stProv = active ? src : pref;
+      const stAct = {
+        PLAY_PAUSE: active ? "play_pause" : "play_wave",
+        NEXT: "next",
+        PREV: "prev",
+        LIKE: m.liked ? "unlike" : "like"
+      }[action];
+      if (stAct) {
+        const body = { action: stAct };
+        if (action === "LIKE" && m.trackId) body.trackId = m.trackId;
+        api(`/api/music/${stProv}/command`, "POST", body)
+          .catch((e) => showToast("Ошибка плеера: " + e.message, true));
       }
       return;
     }
@@ -7456,6 +7479,8 @@
         parts.push(labels[st.action] || st.action);
       }
       if (typeof st.on === "boolean" && !st.hvacMode && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
+      const gang = d.model === "TS0013" && d.manufacturer === "_TZ3000_teuxbx4c" && d.endpoints?.length === 1 ? d.endpoints[0] : 0;
+      if (gang) parts.push("Канал " + gang + " из 3");
       sub.textContent = parts.join(" · ");
 
       const act = document.createElement("div");
@@ -7626,9 +7651,9 @@
       const del = document.createElement("button");
       del.type = "button";
       del.className = "btn btn-sm";
-      del.textContent = "Удалить";
+      del.textContent = gang ? "Удалить весь выключатель" : "Удалить";
       del.addEventListener("click", () => {
-        if (!confirm("Удалить «" + (d.name || d.ieee) + "» из Zigbee? Для повторного подключения потребуется сопряжение.")) return;
+        if (!confirm(gang ? "Удалить все три канала TS0013 из Zigbee? Потребуется повторное сопряжение." : "Удалить «" + (d.name || d.ieee) + "» из Zigbee? Для повторного подключения потребуется сопряжение.")) return;
         api("/api/zigbee/device/remove", "POST", { ieee: d.ieee })
           .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
           .catch((e) => showToast("Zigbee: " + e.message, true));
@@ -7659,7 +7684,8 @@
       if (light) box.append(light);
       const manage = document.createElement("div");
       manage.className = "zb-manage";
-      manage.append(ren, del);
+      manage.append(ren);
+      if (gang <= 1) manage.append(del);
       box.append(manage, editRow);
       grid.appendChild(box);
     });
@@ -8195,20 +8221,29 @@
     currentMusicProvider = provider || "yandex";
     const spotify = currentMusicProvider === "spotify";
     const soundcloud = currentMusicProvider === "soundcloud";
+    const qobuz = currentMusicProvider === "qobuz";
+    const tidal = currentMusicProvider === "tidal";
     const radio = currentMusicProvider === "radio";
-    $("tab-music").classList.toggle("spotify-selected", spotify || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
+    $("tab-music").classList.toggle("spotify-selected", spotify || qobuz || tidal || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
     $("tab-music").classList.toggle("soundcloud-selected", soundcloud);
     $("tab-music").classList.toggle("radio-selected", radio);
     $("musicYandexLogin").hidden = currentMusicProvider !== "yandex";
     renderPluginMusic();
-    const frame = $("musicSpotify");
-    frame.hidden = !spotify;
-    if (spotify && !frame.hasAttribute("src")) frame.src = "/spotify.html";
-    const scFrame = $("musicSoundCloud");
-    if (scFrame) {
-      scFrame.hidden = !soundcloud;
-      if (soundcloud && !scFrame.hasAttribute("src")) scFrame.src = "/soundcloud.html";
-    }
+    // Unified single-player binding: unload inactive iframes so only one player lives in memory.
+    const mountFrame = (id, active, src) => {
+      const el = $(id);
+      if (!el) return;
+      el.hidden = !active;
+      if (active) {
+        if (!el.hasAttribute("src")) el.src = src;
+      } else if (el.hasAttribute("src")) {
+        el.removeAttribute("src");
+      }
+    };
+    mountFrame("musicSpotify", spotify, "/spotify.html");
+    mountFrame("musicSoundCloud", soundcloud, "/soundcloud.html");
+    mountFrame("musicQobuz", qobuz, "/qobuz.html");
+    mountFrame("musicTidal", tidal, "/tidal.html");
     if ($("musicRadio")) $("musicRadio").hidden = !radio;
     if (radio && !radioLoaded) loadRadioState();
     $("musicProvider").querySelectorAll("[data-provider]").forEach((btn) => {
@@ -8222,30 +8257,11 @@
   function renderVoiceMusicConfig(provider, locked) {
     voiceMusicProvider = provider || "yandex";
     voiceMusicLocked = Boolean(locked);
-    const sel = $("musicVoiceDefault");
-    if (sel) {
-      if (musicServices.length) {
-        sel.replaceChildren();
-        for (const service of musicServices) {
-          const opt = document.createElement("option");
-          opt.value = service.id;
-          opt.textContent = service.name;
-          sel.append(opt);
-        }
-      }
-      if (Array.from(sel.options).some((opt) => opt.value === voiceMusicProvider)) {
-        sel.value = voiceMusicProvider;
-      }
-    }
-    const lockEl = $("musicVoiceLock");
-    if (lockEl) lockEl.checked = voiceMusicLocked;
     const hintEl = $("musicVoiceHint");
     if (hintEl) {
       const svc = musicServices.find((s) => s.id === voiceMusicProvider);
       const name = svc ? svc.name : voiceMusicProvider;
-      hintEl.textContent = voiceMusicLocked
-        ? `Закреплено: «${name}» на экране «Музыка» ТВ и для всех голосовых команд. Вкладки выше не меняют этот выбор.`
-        : `По команде «включи трек» и на экране «Музыка» ТВ — «${name}». Вкладки выше не меняют этот выбор.`;
+      hintEl.textContent = `Активен и привязан: «${name}» (веб-панель, голос и экран ТВ). Одновременно работает только один плеер.`;
     }
     if (state && state.music) {
       state.music.preferredProvider = voiceMusicProvider;
@@ -8315,25 +8331,16 @@
   $("musicProvider").addEventListener("click", (event) => {
     const button = event.target.closest("[data-provider]");
     if (!button) return;
+    const id = button.dataset.provider;
+    if (!id) return;
     musicTabInitialized = true;
-    renderMusicProvider(button.dataset.provider);
+    renderMusicProvider(id);
+    const svc = musicServices.find((s) => s.id === id);
+    saveVoiceMusicConfig({ provider: id, locked: true }, `Плеер станции: ${svc ? svc.name : id}`);
   });
-  if ($("musicVoiceDefault")) {
-    $("musicVoiceDefault").addEventListener("change", (event) => {
-      const id = event.target.value;
-      const svc = musicServices.find((s) => s.id === id);
-      saveVoiceMusicConfig({ provider: id }, `Предпочтительный сервис: ${svc ? svc.name : id}`);
-    });
-  }
-  if ($("musicVoiceLock")) {
-    $("musicVoiceLock").addEventListener("change", (event) => {
-      const locked = event.target.checked;
-      saveVoiceMusicConfig({ locked }, locked ? "Сервис для голоса закреплён" : "Закрепление снято");
-    });
-  }
   function renderPluginMusic() {
     const panel = $("musicPlugin"); if (!panel) return;
-    panel.hidden = ["yandex", "spotify", "soundcloud", "radio"].includes(currentMusicProvider);
+    panel.hidden = ["yandex", "spotify", "soundcloud", "qobuz", "tidal", "radio"].includes(currentMusicProvider);
     if (panel.hidden) return;
     panel.replaceChildren();
     const service = musicServices.find(s => s.id === currentMusicProvider);
@@ -8480,9 +8487,235 @@
     });
   }
 
+  async function loadYandexIot() {
+    const badge = $("yiotBadge");
+    const msg = $("yiotStatusMsg");
+    const grid = $("yiotDevicesGrid");
+    const scWrap = $("yiotScenarios");
+    const enEl = $("yiotEnabled");
+    const clearBtn = $("btnYiotClear");
+    if (!badge || !grid || !scWrap) return;
+    try {
+      const r = await api("/api/yandex-iot/status");
+      const hasTok = !!r.tokenSet;
+      if (enEl) enEl.checked = !!r.enabled;
+      if (clearBtn) clearBtn.hidden = !hasTok;
+      if (!hasTok) {
+        badge.textContent = "Не настроен";
+        badge.className = "badge";
+        if (msg) msg.textContent = "Введите OAuth-токен Яндекса и сохраните.";
+        grid.replaceChildren();
+        scWrap.replaceChildren();
+        return;
+      }
+      if (!r.enabled) {
+        badge.textContent = "Отключён";
+        badge.className = "badge";
+        if (msg) msg.textContent = "Токен сохранён. Включите интеграцию.";
+        grid.replaceChildren();
+        scWrap.replaceChildren();
+        return;
+      }
+      if (r.ok === false) {
+        badge.textContent = "Ошибка";
+        badge.className = "badge err";
+        if (msg) msg.textContent = r.error || "Не удалось загрузить устройства.";
+        return;
+      }
+      const devs = Array.isArray(r.devices) ? r.devices : [];
+      const scens = Array.isArray(r.scenarios) ? r.scenarios : [];
+      badge.textContent = devs.length + " устр.";
+      badge.className = "badge ok";
+      if (msg) msg.textContent = devs.length ? "" : "Устройств не найдено в аккаунте Яндекса.";
+      scWrap.replaceChildren();
+      scens.forEach((sc) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "chip";
+        chip.textContent = sc.name || sc.id;
+        chip.addEventListener("click", async () => {
+          try {
+            await api("/api/yandex-iot/action", "POST", { scenarioId: sc.id });
+            showToast("Сценарий «" + (sc.name || sc.id) + "» запущен");
+          } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+        });
+        scWrap.appendChild(chip);
+      });
+      grid.replaceChildren();
+      devs.forEach((d) => {
+        const box = document.createElement("div");
+        box.className = "device-card" + (d.on ? " on" : "");
+        const top = document.createElement("div");
+        top.className = "row-between";
+        const nm = document.createElement("div");
+        nm.className = "d-name";
+        nm.textContent = d.name || d.id;
+        top.appendChild(nm);
+        if (d.supportsOnOff) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm" + (d.on ? " btn-accent" : "");
+          btn.textContent = d.on ? "Выкл" : "Вкл";
+          btn.addEventListener("click", async () => {
+            try {
+              await api("/api/yandex-iot/action", "POST", {
+                deviceId: d.id,
+                type: "devices.capabilities.on_off",
+                instance: "on",
+                value: !d.on
+              });
+              loadYandexIot();
+            } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+          });
+          top.appendChild(btn);
+        }
+        box.appendChild(top);
+        const sub = document.createElement("div");
+        sub.className = "hint";
+        sub.style.marginTop = "4px";
+        const parts = [];
+        if (d.room) parts.push(d.room);
+        if (d.supportsOnOff) parts.push(d.on ? "Вкл" : "Выкл");
+        if (d.supportsBrightness) parts.push("Яркость " + d.brightness + "%");
+        if (d.supportsTemp) parts.push(d.targetTemp + "°C");
+        sub.textContent = parts.join(" · ");
+        box.appendChild(sub);
+        if (d.supportsBrightness) {
+          const rng = document.createElement("input");
+          rng.type = "range";
+          rng.min = "1";
+          rng.max = "100";
+          rng.value = String(d.brightness || 50);
+          rng.style.width = "100%";
+          rng.style.marginTop = "8px";
+          rng.addEventListener("change", async () => {
+            try {
+              await api("/api/yandex-iot/action", "POST", {
+                deviceId: d.id,
+                type: "devices.capabilities.range",
+                instance: "brightness",
+                value: Number(rng.value)
+              });
+              loadYandexIot();
+            } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+          });
+          box.appendChild(rng);
+        }
+        grid.appendChild(box);
+      });
+    } catch (e) {
+      badge.textContent = "Ошибка";
+      badge.className = "badge err";
+      if (msg) msg.textContent = e.message || "Ошибка запроса";
+    }
+  }
+
+  function initYandexIot() {
+    if (!$("yandexIotCard")) return;
+    $("btnYiotSave")?.addEventListener("click", async () => {
+      try {
+        const tok = ($("yiotToken")?.value || "").trim();
+        const en = !!$("yiotEnabled")?.checked;
+        const body = { enabled: tok ? true : en };
+        if (tok) body.token = tok;
+        await api("/api/yandex-iot/config", "POST", body);
+        if ($("yiotToken")) $("yiotToken").value = "";
+        showToast("Настройки Яндекс Умного дома сохранены");
+        loadYandexIot();
+      } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+    });
+    $("btnYiotRefresh")?.addEventListener("click", loadYandexIot);
+    $("yiotEnabled")?.addEventListener("change", async () => {
+      try {
+        await api("/api/yandex-iot/config", "POST", { enabled: !!$("yiotEnabled").checked });
+        loadYandexIot();
+      } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+    });
+    $("btnYiotClear")?.addEventListener("click", async () => {
+      if (!confirm("Удалить API-токен Яндекс Умного дома?")) return;
+      try {
+        await api("/api/yandex-iot/config", "POST", { clearToken: true });
+        showToast("Токен удалён");
+        loadYandexIot();
+      } catch (e) { showToast("Яндекс IoT: " + e.message, true); }
+    });
+  }
+
+  async function loadCustomBgStatus() {
+    const badge = $("customBgBadge");
+    const wrap = $("customBgPreviewWrap");
+    const img = $("customBgPreview");
+    const rst = $("btnCustomBgReset");
+    const chk = $("customBgUseHome");
+    const st = $("customBgStatus");
+    if (!badge) return;
+    try {
+      const r = await api("/api/screensaver/background/status");
+      if (chk) chk.checked = !!r.useOnHome;
+      if (r.exists) {
+        badge.textContent = Math.max(1, Math.round((r.size || 0) / 1024)) + " КБ";
+        badge.className = "badge ok";
+        if (wrap) wrap.hidden = false;
+        if (img && r.url) img.src = r.url;
+        if (rst) rst.hidden = false;
+        if (st) st.textContent = "Готово! Выберите сцену «Своё фото» на заставке ТВ.";
+      } else {
+        badge.textContent = "По умолчанию";
+        badge.className = "badge";
+        if (wrap) wrap.hidden = true;
+        if (rst) rst.hidden = true;
+        if (st) st.textContent = "";
+      }
+    } catch {}
+  }
+
+  function initCustomBg() {
+    const inp = $("customBgFileInput");
+    const btn = $("btnCustomBgUpload");
+    const rst = $("btnCustomBgReset");
+    if (!btn || !inp) return;
+    btn.addEventListener("click", () => inp.click());
+    inp.addEventListener("change", async () => {
+      const file = inp.files?.[0];
+      inp.value = "";
+      if (!file) return;
+      if (file.size > 8 * 1024 * 1024) {
+        showToast("Файл больше 8 МБ", true);
+        return;
+      }
+      const st = $("customBgStatus");
+      if (st) st.textContent = "Загрузка…";
+      try {
+        const useHome = $("customBgUseHome")?.checked ? "1" : "0";
+        const resp = await fetch("/api/screensaver/background?home=" + useHome, {
+          method: "POST",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file
+        });
+        const j = await resp.json().catch(() => ({}));
+        if (!resp.ok || j.ok === false) throw new Error(j.error || ("HTTP " + resp.status));
+        showToast("Обои загружены");
+        loadCustomBgStatus();
+      } catch (e) {
+        if (st) st.textContent = "";
+        showToast("Обои: " + e.message, true);
+      }
+    });
+    rst?.addEventListener("click", async () => {
+      if (!confirm("Сбросить загруженные обои?")) return;
+      try {
+        await api("/api/screensaver/background", "DELETE");
+        showToast("Обои сброшены");
+        loadCustomBgStatus();
+      } catch (e) { showToast("Обои: " + e.message, true); }
+    });
+  }
+
   const house = window.createHouse({api,showToast,haCall,loadHome});
   const panel = window.createStationPanel({api,switchTab,showToast,pushSystemVolume,loadApps,safeMediaUrl});
   async function init() {
+    initYandexIot();
+    initCustomBg();
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
     switchTab((openSpotifyFromLink || openSoundCloudFromLink || openRadioFromLink) ? "music" : (savedTab || "overview"));
@@ -8496,6 +8729,8 @@
       }
       loadApps();
       syncMusicProvider();
+      loadYandexIot();
+      loadCustomBgStatus();
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);

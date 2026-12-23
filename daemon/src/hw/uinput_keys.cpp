@@ -9,7 +9,11 @@
 #include <linux/input.h>
 #include <linux/uinput.h>
 #include <sys/ioctl.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <unistd.h>
 
 namespace openstation {

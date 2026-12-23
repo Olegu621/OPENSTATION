@@ -353,6 +353,10 @@ void DspSettings::clamp() {
     pro_l2_oversampling = (pro_l2_oversampling >= 8) ? 8 : 4;
     clarity_vx_strength = std::clamp(clarity_vx_strength, 0, 100);
     clarity_vx_dereverb = std::clamp(clarity_vx_dereverb, 0, 100);
+    for (double& g : eq16_bands) {
+        if (!std::isfinite(g)) g = 0.0;
+        g = std::round(std::clamp(g, -12.0, 12.0) * 2.0) / 2.0;
+    }
     sanitize_precision_room_bands(room_bands);
 }
 
@@ -523,6 +527,12 @@ DspSettings DspSettings::from_map(const std::map<std::string, json::Value>& m) {
     get_bool("clarityVxEnabled", s.clarity_vx_enabled);
     get_int("clarityVxStrength", s.clarity_vx_strength);
     get_int("clarityVxDereverb", s.clarity_vx_dereverb);
+    get_bool("eq16Enabled", s.eq16_enabled);
+    if (auto it = m.find("eq16Bands"); it != m.end() && it->second.is_arr()) {
+        for (size_t i = 0; i < DspSettings::kEq16BandCount && i < it->second.arr_val.size(); ++i) {
+            if (it->second.arr_val[i].is_num()) s.eq16_bands[i] = it->second.arr_val[i].as_double(0.0);
+        }
+    }
     if (auto it = m.find("roomBands"); it != m.end() && it->second.is_arr()) {
         s.room_bands.clear();
         for (const auto& item : it->second.arr_val) {
@@ -553,6 +563,8 @@ std::map<std::string, json::Value> DspSettings::to_map() const {
         bo["q426Hex"] = Value::make_str(b.q4_26_hex);
         rb.push(std::move(bo));
     }
+    Value eq16 = Value::make_arr();
+    for (double g : eq16_bands) eq16.push(Value::make_num(g));
     return {
         {"preset", Value::make_str(preset)},
         {"preGainDb", Value::make_num(pre_gain_db)},
@@ -582,6 +594,8 @@ std::map<std::string, json::Value> DspSettings::to_map() const {
         {"clarityVxEnabled", Value::make_bool(clarity_vx_enabled)},
         {"clarityVxStrength", Value::make_int(clarity_vx_strength)},
         {"clarityVxDereverb", Value::make_int(clarity_vx_dereverb)},
+        {"eq16Enabled", Value::make_bool(eq16_enabled)},
+        {"eq16Bands", std::move(eq16)},
         {"roomBands", std::move(rb)},
     };
 }
@@ -623,14 +637,14 @@ json::Value DspPlugin::manifest_json() const {
     m["schemaVersion"] = Value::make_int(2);
     m["id"] = Value::make_str("dsp");
     m["name"] = Value::make_str("DSP Audio Studio");
-    m["version"] = Value::make_str("2.1.0");
+    m["version"] = Value::make_str("2.2.0");
     m["author"] = Value::make_str("OpenStation");
     m["category"] = Value::make_str("Аудио");
     m["icon"] = Value::make_str("/sprites/dsp.svg");
     m["uiMode"] = Value::make_str("dsp");
     m["builtin"] = Value::make_bool(true);
     m["description"] = Value::make_str(
-        "Многоступенчатый аудиопроцессор: pure f64 Studio Engine (Clarity Vx Pro f64, Pro-C 2 f64, Pro-L 2 True-Peak f64), "
+        "Многоступенчатый аудиопроцессор: pure f64 Studio Engine (16-полосный EQ f64, Clarity Vx Pro f64, Pro-C 2 f64, Pro-L 2 True-Peak f64), "
         "глобальный DynamicsProcessing + аппаратный 64-битный IIR-тракт SY6045S с прецизионной 6-полосной калибровкой комнаты.");
     m["assistantHint"] = Value::make_str(
         "Когда пользователь просит настроить DSP, компрессор, ночной/клубный/студийный профиль, "
@@ -706,6 +720,12 @@ json::Value DspPlugin::manifest_json() const {
     add_field("clarityVxEnabled", "Clarity Vx Pro f64 (микрофон)", "bool", Value::make_bool(true));
     add_field("clarityVxStrength", "Clarity Vx изоляция голоса (%)", "number", Value::make_int(55));
     add_field("clarityVxDereverb", "Clarity Vx дереверберация (%)", "number", Value::make_int(30));
+    add_field("eq16Enabled", "16-полосный эквалайзер f64", "bool", Value::make_bool(false));
+    {
+        Value freqs = Value::make_arr();
+        for (double hz : DspSettings::kEq16FreqsHz) freqs.push(Value::make_num(hz));
+        m["eq16FreqsHz"] = std::move(freqs);
+    }
     m["settingsSchema"] = std::move(ss);
 
     Value actions = Value::make_arr();
@@ -908,6 +928,11 @@ DspResponseCurve DspPlugin::compute_response_curve(const DspSettings& s, bool en
         for (size_t b = 0; b < 6; ++b) {
             sw += peaking_response_db(kPostFreqs[b], kPostQs[b], post_gains[b], hz);
         }
+        if (enabled && s.preset != "stock" && s.eq16_enabled) {
+            for (size_t b = 0; b < DspSettings::kEq16BandCount; ++b) {
+                sw += peaking_response_db(DspSettings::kEq16FreqsHz[b], DspSettings::kEq16Q, s.eq16_bands[b], hz);
+            }
+        }
         const double blend = std::clamp(std::log10(hz / 300.0), 0.0, 1.0);
         const double hw_sys = hw_w * (1.0 - blend) + hw_t * blend;
         curve.freqs_hz.push_back(hz);
@@ -942,6 +967,17 @@ json::Value DspPlugin::build_android_dsp_payload(const DspSettings& s, bool enab
         peq.push(std::move(b));
     }
     cmd["postEqBands"] = std::move(peq);
+    const bool eq16_active = active && s.eq16_enabled;
+    cmd["eq16Enabled"] = Value::make_bool(eq16_active);
+    Value eq16 = Value::make_arr();
+    for (size_t i = 0; i < DspSettings::kEq16BandCount; ++i) {
+        Value b = Value::make_obj();
+        b["freqHz"] = Value::make_num(DspSettings::kEq16FreqsHz[i]);
+        b["cutoffHz"] = Value::make_num(DspSettings::kEq16CutoffsHz[i]);
+        b["gainDb"] = Value::make_num(eq16_active ? s.eq16_bands[i] : 0.0);
+        eq16.push(std::move(b));
+    }
+    cmd["eq16Bands"] = std::move(eq16);
 
     const double comp = active ? (std::clamp(s.comp_amount_pct, 0, 100) / 100.0) : 0.0;
     const bool mbc_en = active && (comp > 0.01);

@@ -38,6 +38,7 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
         cfg_ = cfg;
         tts_cb_ = std::move(tts_cb);
         state_cb_ = std::move(state_cb);
+        started_ = true;
     }
 
     if (!cfg.enabled) {
@@ -81,12 +82,17 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
     }
     running_.store(true);
     tx_thread_ = std::thread(&WyomingServer::tx_loop, this);
+    if (cfg.pulsar_nearest) deadline_thread_ = std::thread(&WyomingServer::pulsar_deadline_loop, this);
     accept_thread_ = std::thread(&WyomingServer::accept_loop, this);
     LOGI("Wyoming", "Listening for Home Assistant on port %d", cfg.port);
     return true;
 }
 
 void WyomingServer::stop() {
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        started_ = false;
+    }
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
         running_.store(false);
@@ -99,11 +105,11 @@ void WyomingServer::stop() {
         std::lock_guard<std::mutex> lk(client_mu_);
         finish_audio_locked(false);
         remote_run_pipeline_.store(false);
-        tts_playing_ = false;
         conn = client_conn_;
     }
     shutdown_conn(conn);
     tx_cv_.notify_all();
+    if (deadline_thread_.joinable()) deadline_thread_.join();
     if (accept_thread_.joinable()) accept_thread_.join();
     {
         // Re-check client_conn_ after accept_thread_ exits so any peer accepted concurrently
@@ -144,8 +150,9 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
     StateCallback st;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        restart_needed = cfg.enabled != cfg_.enabled ||
-            (cfg.enabled && (cfg.port != cfg_.port || cfg.pulsar_nearest != cfg_.pulsar_nearest));
+        // Boot applies hardware settings before start() installs the callbacks.
+        restart_needed = started_ && (cfg.enabled != cfg_.enabled ||
+            (cfg.enabled && (cfg.port != cfg_.port || cfg.pulsar_nearest != cfg_.pulsar_nearest)));
         if (restart_needed) {
             tts = tts_cb_;
             st = state_cb_;
@@ -248,7 +255,7 @@ void WyomingServer::invalidate_election_locked() {
 
 uint64_t WyomingServer::election_token_locked() const {
     if (!cfg_.enabled || !cfg_.pulsar_nearest || !connected_locked() ||
-        audio_start_sent_ || streaming_active_.load() || tts_playing_) return 0;
+        pulsar_muted_ || audio_start_sent_ || reply_until_ != Clock::time_point{}) return 0;
     return election_epoch_;
 }
 
@@ -277,6 +284,7 @@ void WyomingServer::start_audio_locked(bool continuous) {
     enqueue_event(client_conn_, "audio-start", mic_format());
     audio_start_sent_ = true;
     streaming_active_.store(true);
+    if (cfg_.pulsar_nearest) deadline_cv_.notify_one();
 }
 
 void WyomingServer::enqueue_audio_locked(const int16_t* samples, size_t count) {
@@ -294,6 +302,50 @@ void WyomingServer::finish_audio_locked(bool send_stop) {
     stream_until_ = {};
     stream_started_tp_ = {};
     last_voice_tp_ = {};
+    reply_until_ = {};
+    deadline_cv_.notify_one();
+}
+
+void WyomingServer::await_reply_locked() {
+    finish_audio_locked(true);
+    reply_until_ = Clock::now() + kReplyTimeout;
+}
+
+void WyomingServer::pulsar_deadline_loop() {
+    std::unique_lock<std::mutex> lk(client_mu_);
+    while (running_.load()) {
+        // Re-read the current turn after every wakeup, including timeouts.
+        // A pause, reconnect or earlier reply may have replaced the deadline.
+        const auto deadline = audio_start_sent_ ? stream_until_ : reply_until_;
+        if (deadline == Clock::time_point{}) {
+            deadline_cv_.wait(lk);
+        } else if (Clock::now() < deadline) {
+            deadline_cv_.wait_until(lk, deadline);
+        } else if (audio_start_sent_) {
+            await_reply_locked();
+            lk.unlock();
+            report_state("thinking");
+            lk.lock();
+        } else {
+            // A late reply cannot be distinguished from the next turn on this
+            // socket. Require a new HA handshake after an unanswered turn.
+            reply_until_ = {};
+            shutdown_conn(client_conn_);
+        }
+    }
+}
+
+void WyomingServer::set_pulsar_muted(bool muted) {
+    {
+        std::scoped_lock lk(client_mu_, cfg_mu_);
+        if (pulsar_muted_ == muted) return;
+        pulsar_muted_ = muted;
+        if (!cfg_.pulsar_nearest || !muted) return;
+        invalidate_election_locked();
+        if (!audio_start_sent_) return;
+        await_reply_locked();
+    }
+    report_state("idle");
 }
 
 bool WyomingServer::start_pulsar_session(uint64_t token, const int16_t* buffer, size_t count) {
@@ -337,7 +389,11 @@ void WyomingServer::trigger_button_session(int duration_ms) {
         std::scoped_lock lk(client_mu_, cfg_mu_);
         invalidate_election_locked();
         if (!cfg_.enabled || !connected_locked() || duration_ms <= 0) return;
-        if (cfg_.pulsar_nearest) duration_ms = std::min(duration_ms, 6000);
+        if (cfg_.pulsar_nearest) {
+            // Buttons bypass LAN voting, but share the same microphone and HA turn.
+            if (!election_token_locked()) return;
+            duration_ms = std::min(duration_ms, 6000);
+        }
         stream_started_tp_ = last_voice_tp_ = std::chrono::steady_clock::now();
         stream_until_ = stream_started_tp_ + std::chrono::milliseconds(duration_ms);
         if (audio_start_sent_) return;
@@ -348,8 +404,10 @@ void WyomingServer::trigger_button_session(int duration_ms) {
 
 void WyomingServer::stop_session() {
     {
-        std::lock_guard<std::mutex> lk(client_mu_);
-        finish_audio_locked(true);
+        std::scoped_lock lk(client_mu_, cfg_mu_);
+        if (cfg_.pulsar_nearest && audio_start_sent_) await_reply_locked();
+        else if (!cfg_.pulsar_nearest) finish_audio_locked(true);
+        else invalidate_election_locked();
     }
     report_state("idle");
 }
@@ -393,7 +451,8 @@ void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float r
             }
             enqueue_audio_locked(samples, count);
         } else if (audio_start_sent_) {
-            finish_audio_locked(true);
+            if (cfg_.pulsar_nearest) await_reply_locked();
+            else finish_audio_locked(true);
             notify_state = "thinking";
         }
     }
@@ -482,7 +541,6 @@ void WyomingServer::accept_loop() {
             client_conn_ = conn;
             peer_addr_ = ip_str;
             finish_audio_locked(false);
-            tts_playing_ = false;
             client_connected_.store(false);
             remote_run_pipeline_.store(false);
         }
@@ -512,7 +570,6 @@ void WyomingServer::accept_loop() {
                     client_conn_.reset();
                     peer_addr_.clear();
                     finish_audio_locked(false);
-                    tts_playing_ = false;
                     client_connected_.store(false);
                     remote_run_pipeline_.store(false);
                     was_current = true;
@@ -621,7 +678,6 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
                 if (client_conn_ != conn) break;
                 remote_run_pipeline_.store(false);
                 finish_audio_locked(true);
-                tts_playing_ = false;
             }
             report_state("idle");
         } else if (type == "detection") {
@@ -646,12 +702,14 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
                 }
                 if (cfg_.pulsar_nearest) {
                     if (type == "error") {
-                        tts_playing_ = false;
+                        finish_audio_locked(true);
                         notify_state = "idle";
                     } else if (audio_start_sent_) {
+                        await_reply_locked();
                         notify_state = "thinking";
+                    } else if (reply_until_ != Clock::time_point{}) {
+                        reply_until_ = Clock::now() + kReplyTimeout;
                     }
-                    finish_audio_locked(true);
                 }
             }
             if (notify_state) report_state(notify_state);
@@ -659,8 +717,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             {
                 std::scoped_lock lk(client_mu_, cfg_mu_);
                 if (client_conn_ != conn) break;
-                tts_playing_ = true;
-                if (cfg_.pulsar_nearest) finish_audio_locked(true);
+                if (cfg_.pulsar_nearest) await_reply_locked();
             }
             tts_rate_ = data_obj.get("rate") ? data_obj.get("rate")->as_int(22050) : 22050;
             tts_channels_ = data_obj.get("channels") ? data_obj.get("channels")->as_int(1) : 1;
@@ -677,7 +734,10 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             if (!payload.empty()) {
                 TtsAudioCallback tcb;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu_);
+                    std::scoped_lock lk(client_mu_, cfg_mu_);
+                    if (client_conn_ != conn) break;
+                    // Bound silence between events, not the length of a spoken reply.
+                    if (reply_until_ != Clock::time_point{}) reply_until_ = Clock::now() + kReplyTimeout;
                     tcb = tts_cb_;
                 }
                 size_t frames = payload.size() / (2 * static_cast<size_t>(ch));
@@ -690,7 +750,8 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             {
                 std::lock_guard<std::mutex> lk(client_mu_);
                 if (client_conn_ != conn) break;
-                tts_playing_ = false;
+                reply_until_ = {};
+                deadline_cv_.notify_one();
             }
             report_state("idle");
         } else if (type == "ping") {

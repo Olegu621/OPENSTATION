@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -18,6 +19,7 @@ import android.util.Base64
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
+import android.view.WindowInsetsController
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
@@ -368,6 +370,45 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         fun openStationPicker() {
             runOnUiThread { changeStation() }
         }
+
+        @JavascriptInterface
+        fun setTheme(theme: String) {
+            val light = theme.equals("light", ignoreCase = true)
+            runOnUiThread { applySystemBarTheme(light) }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarTheme(light: Boolean) {
+        if (isFinishing || isDestroyed) return
+        val bg = if (light) Color.parseColor("#F4F6FB") else Color.parseColor("#070B14")
+        try {
+            window.statusBarColor = bg
+            window.navigationBarColor = bg
+            if (this::webView.isInitialized) {
+                webView.setBackgroundColor(bg)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (light) mask else 0, mask)
+            } else {
+                var flags = window.decorView.systemUiVisibility
+                flags = if (light) {
+                    flags or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                } else {
+                    flags and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    flags = if (light) {
+                        flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                    } else {
+                        flags and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+                    }
+                }
+                window.decorView.systemUiVisibility = flags
+            }
+        } catch (_: Throwable) {}
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -591,167 +632,13 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     private fun injectEnhancements(view: WebView?) {
-        val js = """
-            (function () {
-              try {
-                window.__OPENSTATION_MOBILE__ = {
-                  version: '${BuildConfig.VERSION_NAME}',
-                  platform: 'android',
-                  bluetoothBridge: true
-                };
-                if (!document.getElementById('osm-mobile-style')) {
-                  var style = document.createElement('style');
-                  style.id = 'osm-mobile-style';
-                  style.textContent = `
-                    html,body{overscroll-behavior-y:contain}
-                    #musicLoginCard[hidden],#tmTimerFields[hidden]{display:none!important}
-                    #playerTrackTitle,#playerTrackArtist,.mini-title,.mini-artist,.player__legend__title,.player__legend__sub-title{display:block!important;width:auto!important;max-width:100%!important;min-width:0!important;white-space:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;text-overflow:clip!important;overflow-wrap:normal!important;word-break:normal!important;scrollbar-width:none;-ms-overflow-style:none}
-                    .appbar{flex-wrap:nowrap!important;min-width:0}
-                    .badges{flex:0 1 auto;min-width:0;max-width:100%;flex-wrap:nowrap!important;overflow-x:auto!important;overflow-y:hidden!important;overscroll-behavior-x:contain;touch-action:pan-x;-webkit-overflow-scrolling:touch;scrollbar-width:none;-ms-overflow-style:none;scroll-snap-type:x proximity;padding-bottom:2px}
-                    .badges::-webkit-scrollbar{display:none}
-                    .badges>*{flex:0 0 auto!important}
-                    .glass-content--inline{min-width:0!important;width:100%!important}
-                    .player{min-width:0!important;max-width:100%!important;overflow:hidden!important}
-                    .player__thumb,.player__legend{min-width:0!important;max-width:100%!important}
-                    .player__thumb{flex:1 1 16rem!important;justify-content:flex-start!important;overflow:hidden!important}
-                    .player__legend{flex:1 1 0!important;overflow:hidden!important}
-                    .player__img{flex:0 0 auto}
-                    .player__controls{flex:1 1 auto!important}
-                    #playerTrackTitle::-webkit-scrollbar,#playerTrackArtist::-webkit-scrollbar,.mini-title::-webkit-scrollbar,.mini-artist::-webkit-scrollbar,.player__legend__title::-webkit-scrollbar,.player__legend__sub-title::-webkit-scrollbar{display:none}
-                    @media (max-width:760px){
-                      input,select,textarea{font-size:16px!important}
-                      .bottom-nav{display:grid!important;grid-template-columns:repeat(5,minmax(0,1fr))!important;align-items:center!important;width:100%!important;max-width:100vw!important;padding:4px 2px max(6px,env(safe-area-inset-bottom))!important;box-sizing:border-box!important;overflow:visible!important;overscroll-behavior:none}
-                      .bottom-nav button{display:flex!important;flex-direction:column!important;align-items:center!important;justify-content:center!important;min-width:0!important;width:100%!important;height:auto!important;min-height:48px!important;padding:2px 1px!important;gap:2px!important;box-sizing:border-box!important;overflow:visible!important;font-size:0.64rem!important;line-height:1.1!important}
-                      .bottom-nav button>span:not(.pill){display:block!important;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-                      .bottom-nav #mobTabAlice{overflow:visible!important}
-                      .bottom-nav #mobTabAlice .pill{margin-top:-8px!important;width:38px!important;height:38px!important;border-radius:50%!important;flex:none!important}
-                      .mini-bottom{max-width:calc(100vw - 20px);box-sizing:border-box;overflow:hidden}
-                      .mini-bottom .mini-meta{min-width:0!important;flex:1 1 0!important;overflow:hidden!important}
-                      .mini-bottom .mini-ctrls{flex:0 0 auto!important}
-                      .player__legend{min-width:0!important;flex:1 1 0!important}
-                      .player__legend__title,.player__legend__sub-title{overflow-wrap:anywhere;word-break:break-word}
-                    }
-                    @media (max-width:420px){
-                      .player{gap:10px}
-                      .player__img{width:4.2rem;height:4.2rem}
-                      .player__legend__title{font-size:1rem}
-                      .player__legend__sub-title{font-size:.82rem}
-                      .player__controls{gap:8px}
-                      .player__controls__play{width:46px;height:46px}
-                      .player__btn{padding:8px}
-                      .mini-bottom{left:6px;right:6px;max-width:calc(100vw - 12px);padding:0 6px 0 8px;gap:8px}
-                      .mini-bottom .mini-cover{width:36px;height:36px}
-                      .mini-bottom .mini-ctrls .icon-btn{width:30px;height:30px}
-                      .mini-bottom .mini-play{width:36px;height:36px}
-                      .mini-bottom .mini-title{font-size:.8rem}
-                      .mini-bottom .mini-artist{font-size:.68rem}
-                    }
-                    @media (max-width:360px){
-                      .player{gap:8px}
-                      .player__thumb{gap:.6rem}
-                      .player__img{width:3.6rem;height:3.6rem}
-                      .player__legend__title{font-size:.95rem}
-                      .player__legend__sub-title{font-size:.78rem}
-                      .player__controls{gap:4px}
-                      .mini-bottom{left:4px;right:4px;max-width:calc(100vw - 8px);padding:0 5px 0 7px;gap:6px}
-                      .mini-bottom .mini-cover{width:32px;height:32px}
-                      .mini-bottom .mini-ctrls .icon-btn{width:28px;height:28px}
-                      .mini-bottom .mini-play{width:34px;height:34px}
-                      .mini-bottom .mini-title{font-size:.76rem}
-                      .mini-bottom .mini-artist{font-size:.64rem}
-                    }
-                    @media (max-width:640px){
-                      .player__thumb{flex:0 0 auto!important;width:100%!important;height:auto!important}
-                      .player__controls{flex:0 0 auto!important;width:100%!important}
-                      .player__legend{flex:1 1 0!important;min-width:0!important}
-                    }
-                  `;
-                  document.head.appendChild(style);
-                }
-                if (!window.__osmNavScrollBound) {
-                  window.__osmNavScrollBound = true;
-                  var nav = document.querySelector('.bottom-nav');
-                  if (nav) {
-                    var lastActive = null;
-                    var ensureActive = function () {
-                      if (nav.scrollWidth <= nav.clientWidth + 4) return;
-                      var active = nav.querySelector('.tab.active');
-                      if (active && active !== lastActive) {
-                        lastActive = active;
-                        try {
-                          active.scrollIntoView({inline: 'center', block: 'nearest', behavior: 'smooth'});
-                        } catch (e) {
-                          try { active.scrollIntoView(); } catch (e2) {}
-                        }
-                      }
-                    };
-                    try {
-                      new MutationObserver(ensureActive).observe(nav, {
-                        subtree: true,
-                        attributes: true,
-                        attributeFilter: ['class']
-                      });
-                    } catch (e) {}
-                    nav.addEventListener('click', function (event) {
-                      var tab = event.target && event.target.closest
-                        ? event.target.closest('.tab')
-                        : null;
-                      if (tab) setTimeout(ensureActive, 0);
-                    }, true);
-                    ensureActive();
-                  }
-                }
-                try {
-                  if (!window.__osmSwipeBound) {
-                    window.__osmSwipeBound = true;
-                    var swipeSkip = 'input,select,textarea,button,a,label,summary,[contenteditable],.eq-sliders-row,.badges,.appbar,.tabs,.bottom-nav,.mini-bottom,.mini-player,.player__legend__title,.player__legend__sub-title,.mini-title,.mini-artist,#playerTrackTitle,#playerTrackArtist';
-                    var switchTab = function (dir) {
-                      var nodes = document.querySelectorAll('.bottom-nav .tab');
-                      var tabs = [];
-                      for (var i = 0; i < nodes.length; i++) tabs.push(nodes[i]);
-                      if (!tabs.length) return;
-                      var idx = -1;
-                      for (var j = 0; j < tabs.length; j++) {
-                        if (tabs[j].classList.contains('active')) { idx = j; break; }
-                      }
-                      if (idx < 0) idx = 0;
-                      var next = (idx + dir + tabs.length) % tabs.length;
-                      tabs[next].click();
-                      var scroller = document.querySelector('.content');
-                      if (scroller) scroller.scrollTop = 0;
-                      try { window.scrollTo({top: 0, behavior: 'smooth'}); } catch (e) {}
-                    };
-                    var bindSwipe = function () {
-                      var surface = document.querySelector('.content') || document.querySelector('.main');
-                      if (!surface || surface.__osmSwipeBound) return;
-                      surface.__osmSwipeBound = true;
-                      var sx = 0, sy = 0, st = 0, active = false;
-                      surface.addEventListener('touchstart', function (event) {
-                        active = false;
-                        if (!event.touches || event.touches.length !== 1) return;
-                        var target = event.target;
-                        if (target && target.closest && target.closest(swipeSkip)) return;
-                        var touch = event.touches[0];
-                        sx = touch.clientX; sy = touch.clientY; st = Date.now(); active = true;
-                      }, {passive: true});
-                      surface.addEventListener('touchend', function (event) {
-                        if (!active) return;
-                        active = false;
-                        if (!event.changedTouches || !event.changedTouches.length) return;
-                        if (Date.now() - st > 900) return;
-                        var touch = event.changedTouches[0];
-                        var dx = touch.clientX - sx, dy = touch.clientY - sy;
-                        if (Math.abs(dx) < 64 || Math.abs(dx) < Math.abs(dy) * 1.4) return;
-                        switchTab(dx < 0 ? 1 : -1);
-                      }, {passive: true});
-                    };
-                    bindSwipe();
-                    setInterval(bindSwipe, 2500);
-                  }
-                } catch (e) {}
-              } catch (e) {}
-            })();
-        """.trimIndent()
+        val raw = try {
+            assets.open("mobile-enhancements.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (e: Throwable) {
+            Log.w("OpenStationMobile", "mobile-enhancements.js missing", e)
+            return
+        }
+        val js = raw.replace("__OPENSTATION_MOBILE_VERSION__", BuildConfig.VERSION_NAME)
         view?.evaluateJavascript(js, null)
     }
 

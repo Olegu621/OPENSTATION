@@ -48,6 +48,17 @@ struct DspHostCallbacks {
 };
 
 struct DspSettings {
+    static constexpr size_t kEq16BandCount = 16;
+    static constexpr double kEq16Q = 2.1;
+    static constexpr std::array<double, kEq16BandCount> kEq16FreqsHz = {
+        25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0,
+        1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 14000.0, 18000.0
+    };
+    static constexpr std::array<double, kEq16BandCount> kEq16CutoffsHz = {
+        31.6, 50.2, 79.4, 126.5, 200.0, 316.2, 502.0, 793.7,
+        1264.9, 2000.0, 3162.3, 5020.0, 7937.3, 11832.2, 15874.5, 20000.0
+    };
+
     std::string preset = "studio"; // music, cinema, speech, studio, bass_punch, club, vocal_clarity, night, stock, custom
     double pre_gain_db = 0.0;      // -6.0 .. +6.0
     int subsonic_hz = 45;          // 25 .. 90
@@ -77,6 +88,8 @@ struct DspSettings {
     bool clarity_vx_enabled = true;
     int clarity_vx_strength = 55;             // 0 .. 100
     int clarity_vx_dereverb = 30;             // 0 .. 100
+    bool eq16_enabled = false;
+    std::array<double, kEq16BandCount> eq16_bands{}; // -12.0 .. +12.0 dB
     std::vector<PrecisionRoomBand> room_bands;
 
     void clamp();

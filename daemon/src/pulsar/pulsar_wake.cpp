@@ -14,6 +14,7 @@ constexpr size_t kPad = 1600;      // 100 ms before the keyword endpoint
 
 void PulsarWake::configure(const DaemonConfig& c) {
     std::lock_guard<std::mutex> life(lifecycle_);
+    set_muted(c.audio.mic_muted);
     const auto& w = c.wyoming;
     const bool routed = w.pulsar_nearest && w.enabled && c.assistant.mode == "wyoming";
     const bool enabled = routed && c.assistant.wake_word_enabled && c.assistant.wake_phrase == "alisa";
@@ -24,9 +25,8 @@ void PulsarWake::configure(const DaemonConfig& c) {
         requested_ = w.pulsar_nearest;
         routed_ = routed;
         if (running && (!enabled || name_ != w.pulsar_name || offset_ != w.pulsar_offset_db ||
-                        muted_ != c.audio.mic_muted || !lan_.ready())) reset_locked();
+                        !lan_.ready())) reset_locked();
         if (!enabled) active_ = false;
-        muted_ = c.audio.mic_muted;
         name_ = w.pulsar_name;
         offset_ = std::clamp(w.pulsar_offset_db, -24, 24);
     }
@@ -99,6 +99,9 @@ void PulsarWake::set_muted(bool muted) {
     if (muted_ == muted) return;
     muted_ = muted;
     if (active_) reset_locked();
+    // Wyoming receives live PCM before feed(), including for button sessions
+    // when the local wake detector is disabled.
+    server_.set_pulsar_muted(muted);
 }
 
 void PulsarWake::set_native_ready(bool ready) {

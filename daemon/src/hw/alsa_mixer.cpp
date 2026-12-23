@@ -369,6 +369,26 @@ bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bo
     return ok;
 }
 
+bool AlsaMixer::apply_stereo_pair_channel(const std::string& channel) {
+    bool cur = false;
+    const bool has_w1 = get_bool("Woofer Ch1 Playback Switch", cur);
+    const bool has_w2 = get_bool("Woofer Ch2 Playback Switch", cur);
+    const bool has_t1 = get_bool("Tweeters Ch1 Playback Switch", cur);
+    const bool has_t2 = get_bool("Tweeters Ch2 Playback Switch", cur);
+    if (!has_w1 && !has_w2 && !has_t1 && !has_t2) return false;
+
+    const bool ch1_on = (channel != "right");
+    const bool ch2_on = (channel != "left");
+    bool ok = true;
+    if (has_w1) ok &= set_bool("Woofer Ch1 Playback Switch", ch1_on);
+    if (has_w2) ok &= set_bool("Woofer Ch2 Playback Switch", ch2_on);
+    if (has_t1) ok &= set_bool("Tweeters Ch1 Playback Switch", ch1_on);
+    if (has_t2) ok &= set_bool("Tweeters Ch2 Playback Switch", ch2_on);
+    LOGI("AlsaMixer", "Stereo pair HW channel='%s' (Ch1=%d Ch2=%d ok=%d)",
+         channel.c_str(), ch1_on ? 1 : 0, ch2_on ? 1 : 0, ok ? 1 : 0);
+    return ok;
+}
+
 bool AlsaMixer::reload_amp_defaults() {
     bool a = write_sysfs("/tmp/amp_woofer_default_settings", "1\n");
     bool b = write_sysfs("/tmp/amp_mihi_default_settings", "1\n");

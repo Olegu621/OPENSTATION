@@ -86,6 +86,7 @@
     <string name="action_next">Next track</string>
     <string name="action_like">Like</string>
     <string name="action_unlike">Remove like</string>
+    <string name="action_dislike">Dislike</string>
     <string name="action_alice">Ask Alice</string>
     <string name="action_stop_alice">Stop Alice</string>
 

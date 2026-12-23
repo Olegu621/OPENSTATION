@@ -43,6 +43,7 @@ public:
     // capture only for the same, still-idle HA connection and session.
     uint64_t election_token() const;
     bool start_pulsar_session(uint64_t token, const int16_t* buffer, size_t count);
+    void set_pulsar_muted(bool muted);
 
     bool satellite_running() const { return remote_run_pipeline_.load() && client_connected(); }
     bool client_connected() const { return client_connected_.load(); }
@@ -58,6 +59,9 @@ public:
     json::Value get_status_json() const;
 
 private:
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto kReplyTimeout = std::chrono::seconds(30);
+
     struct ClientConn {
         int fd = -1;
         std::mutex send_mu;
@@ -76,6 +80,7 @@ private:
                        const json::Value& data, const uint8_t* payload = nullptr,
                        size_t payload_len = 0);
     void tx_loop();
+    void pulsar_deadline_loop();
     void report_state(const char* state);
     // The following helpers require client_mu_. Those reading cfg_ also
     // require cfg_mu_. Never invoke a user callback with either lock held.
@@ -85,9 +90,11 @@ private:
     void start_audio_locked(bool continuous);
     void enqueue_audio_locked(const int16_t* samples, size_t count);
     void finish_audio_locked(bool send_stop);
+    void await_reply_locked();
 
     WyomingConfig cfg_;
     mutable std::mutex cfg_mu_;
+    bool started_ = false; // start() registered the callbacks, even when disabled
 
     TtsAudioCallback tts_cb_;
     StateCallback state_cb_;
@@ -103,12 +110,17 @@ private:
     std::string peer_addr_;
     std::string last_stt_text_;
 
-    std::chrono::steady_clock::time_point stream_started_tp_{};
-    std::chrono::steady_clock::time_point stream_until_{};
-    std::chrono::steady_clock::time_point last_voice_tp_{};
+    Clock::time_point stream_started_tp_{};
+    Clock::time_point stream_until_{};
+    Clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
     uint64_t election_epoch_ = 1; // 0 is reserved for "not eligible"
-    bool tts_playing_ = false;
+    bool pulsar_muted_ = false;
+    // Wyoming responses have no turn ID. Keep the connection reserved between
+    // microphone stop and the end of HA's reply. Guarded by client_mu_.
+    Clock::time_point reply_until_{};
+    std::condition_variable deadline_cv_;
+    std::thread deadline_thread_;
     int tts_rate_ = 22050;
     int tts_channels_ = 1;
     int tts_width_ = 2;

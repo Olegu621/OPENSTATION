@@ -4080,9 +4080,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if (cb_.clear_playback) cb_.clear_playback();
                 json::Value result = json::Value::make_obj();
                 const auto args = volume_command_args(volume);
+                std::string volume_history_note;
                 if (volume.operation == VolumeOperation::Clarify) {
                     command_error_reply = "Уточни громкость: до какого процента или на сколько изменить?";
                     command_retry_requested = true;
+                    volume_history_note = command_error_reply;
                 } else {
                     tool_abort_.store(session_abort_.load() || name_interrupt_pending_.load());
                     tool_deadline_ms_.store(steady_now_ms() + 10000);
@@ -4090,17 +4092,31 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     tool_deadline_ms_.store(0);
                     if (session_abort_.load() || name_interrupt_pending_.load()) return true;
                     const bool ok = result.get("ok") && result.get("ok")->as_bool();
-                    LOGI("Assistant", "Transcript volume: args=%s ok=%d applied=%lld", args.dump(-1).c_str(), ok,
-                         static_cast<long long>(result.get("volumePercent") ? result.get("volumePercent")->as_int() : -1));
-                    if (!ok) command_error_reply = "Не удалось изменить громкость.";
+                    const long long applied = static_cast<long long>(
+                        result.get("volumePercent") ? result.get("volumePercent")->as_int(-1) : -1);
+                    LOGI("Assistant", "Transcript volume: args=%s ok=%d applied=%lld", args.dump(-1).c_str(), ok, applied);
+                    if (ok) {
+                        volume_history_note = applied >= 0
+                            ? ("Громкость: " + std::to_string(applied) + "%")
+                            : "Громкость изменена.";
+                    } else {
+                        command_error_reply = "Не удалось изменить громкость.";
+                        volume_history_note = command_error_reply;
+                    }
+                }
+                if (!volume_history_note.empty()) {
+                    append_history("model", volume_history_note, volume.operation != VolumeOperation::Clarify &&
+                                   result.get("ok") && result.get("ok")->as_bool());
                 }
                 {
                     std::lock_guard<std::mutex> lock(hist_mu_);
                     live_model_text_.clear();
+                    if (!volume_history_note.empty()) last_model_text_ = volume_history_note;
                     if (active_context_turn && result.get("ok"))
                         conversation_.record_tool_receipt(active_context_turn, "local-volume",
                             ConversationContext::tool_receipt("set_volume", args, result));
                 }
+                if (!volume_history_note.empty()) emit_event("reply", "model", volume_history_note);
                 // Discard the model's speculative number, audio and tool calls.
                 // Success is visible on the volume OSD; only errors need speech.
                 silent_turn = true;

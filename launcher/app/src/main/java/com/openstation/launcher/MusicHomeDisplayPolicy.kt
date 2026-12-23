@@ -21,7 +21,7 @@ internal object MusicHomeDisplayPolicy {
         val clean = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return when (clean) {
             "", "idle", "ym", "yandex_music", "yandex-music" -> "yandex"
-            "yandex", "soundcloud", "spotify", "radio", "external" -> clean
+            "yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio", "external" -> clean
             else -> clean
         }
     }
@@ -29,6 +29,8 @@ internal object MusicHomeDisplayPolicy {
     fun sourceLabel(provider: String): String = when (normalizeProvider(provider)) {
         "spotify" -> "Spotify"
         "soundcloud" -> "SoundCloud"
+        "qobuz" -> "Qobuz"
+        "tidal" -> "Tidal"
         "radio" -> "Интернет-радио"
         "yandex" -> "Яндекс Музыка"
         "external" -> "Плеер"
@@ -38,6 +40,8 @@ internal object MusicHomeDisplayPolicy {
     fun idleTitle(provider: String): String = when (normalizeProvider(provider)) {
         "spotify" -> "Spotify — музыка на станции"
         "soundcloud" -> "SoundCloud — поток и тренды"
+        "qobuz" -> "Qobuz — Hi-Res FLAC на станции"
+        "tidal" -> "Tidal — FLAC и Lossless на станции"
         "radio" -> "Интернет-радио — прямой эфир"
         "yandex" -> "Моя волна — поток музыки"
         else -> "${sourceLabel(provider)} — музыка на станции"
@@ -46,6 +50,8 @@ internal object MusicHomeDisplayPolicy {
     fun idleSubtitle(provider: String, assistantName: String): String = when (normalizeProvider(provider)) {
         "spotify" -> "Выберите «OpenStation Max» в Spotify на телефоне или нажмите «Полный плеер»"
         "soundcloud" -> "Скажите «$assistantName, включи музыку» или выберите подборку ниже"
+        "qobuz" -> "Войдите в Qobuz в полном плеере или веб-панели — поток в FLAC"
+        "tidal" -> "Войдите в Tidal в полном плеере или веб-панели — поток в Lossless"
         "radio" -> "Выберите станцию ниже или скажите «$assistantName, включи радио»"
         "yandex" -> "Скажите «$assistantName, включи музыку» или выберите подборку ниже"
         else -> "Скажите «$assistantName, включи музыку» или выберите действие ниже"

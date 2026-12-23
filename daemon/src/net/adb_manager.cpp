@@ -13,7 +13,11 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>

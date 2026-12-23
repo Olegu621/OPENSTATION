@@ -34,9 +34,20 @@ internal class AdaptiveDsp {
         val t = ((45 - volume.coerceIn(0, 100)) / 35f).coerceIn(0f, 1f)
         val lift = if (autoBass && volume > 0 && base.preset !in listOf("night", "speech", "stock"))
             2.5f * t * t * (3f - 2f * t) else 0f
-        val bands = base.postEqBands.mapIndexed { i, band ->
-            val add = when (i) { 0 -> lift * 0.60f; 1 -> lift; else -> 0f }
-            band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
+        val bands = if (base.postEqBands.size == 6) {
+            base.postEqBands.mapIndexed { i, band ->
+                val add = when (i) { 0 -> lift * 0.60f; 1 -> lift; else -> 0f }
+                band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
+            }
+        } else {
+            base.postEqBands.map { band ->
+                val add = when {
+                    band.cutoffHz <= 80f -> lift * 0.60f
+                    band.cutoffHz <= 180f -> lift
+                    else -> 0f
+                }
+                band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
+            }
         }
         return base.copy(
             preGainDb = (base.preGainDb - reduction.coerceIn(0f, 6f) - lift * 0.4f).coerceAtLeast(-12f),

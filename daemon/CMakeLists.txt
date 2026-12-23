@@ -13,6 +13,9 @@ endif()
 option(OPENSTATION_BUILD_TESTS "Build daemon unit tests and register with CTest" ${_default_build_tests})
 option(OPENSTATION_ENABLE_SANITIZERS "Enable ASan + UBSan on unit tests" OFF)
 option(OPENSTATION_PLATFORM_MIDI "Build native Linux aarch64 daemon for Yandex Station Midi (YNDX-00054 / cucumber)" OFF)
+if(OPENSTATION_PLATFORM_MIDI)
+    add_compile_definitions(_LARGEFILE64_SOURCE)
+endif()
 
 # Static MbedTLS 3.6.7 for TLS/WSS voice clients (Gemini Live, OpenAI Realtime) and HTTP
 set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
@@ -96,6 +99,8 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/net/internet_radio.cpp
         src/net/spotify_music.cpp
         src/net/soundcloud_music.cpp
+        src/net/qobuz_music.cpp
+        src/net/tidal_music.cpp
         src/net/web_tools.cpp
         src/net/grounded_search.cpp
         src/zigbee/zigbee_manager.cpp
@@ -460,15 +465,17 @@ if(OPENSTATION_BUILD_TESTS)
         )
         target_link_libraries(internet_radio_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
 
-        openstation_add_test(spotify_live_state_test
-            tests/spotify_live_state_test.cpp
-            src/net/spotify_music.cpp
-            src/net/http_client.cpp
-            src/assistant/proxy_selector.cpp
-            src/assistant/tls_ws_client.cpp
-            src/system/station_helpers.cpp
-        )
-        target_link_libraries(spotify_live_state_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        foreach(t spotify_live_state_test spotify_voice_search_test)
+            openstation_add_test(${t}
+                tests/${t}.cpp
+                src/net/spotify_music.cpp
+                src/net/http_client.cpp
+                src/assistant/proxy_selector.cpp
+                src/assistant/tls_ws_client.cpp
+                src/system/station_helpers.cpp
+            )
+            target_link_libraries(${t} PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        endforeach()
 
         openstation_add_test(pcm_duck_proxy_test
             tests/pcm_duck_proxy_test.cpp

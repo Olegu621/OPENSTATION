@@ -19,7 +19,11 @@
 #include <net/if.h>
 #include <sys/klog.h>
 #include <sys/stat.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -33,6 +37,11 @@ namespace {
 std::mutex g_wireless_hw_mu;
 
 constexpr const char* kRtwHealStatePath = "/data/local/openstation/.rtw_heal_state";
+constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
+
+bool bt_explicitly_disabled() {
+    return file_exists_plain(kBtExplicitOffPath);
+}
 
 std::string read_text_head(const char* path, size_t max_bytes = 4096) {
     std::string out;
@@ -199,7 +208,7 @@ void repair_wireless_hardware_if_needed() {
             std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
             LOGI("Hardware", "Intel wlan0 restored and Wi-Fi service refreshed");
         }
-        if ((!had_btlinux || had_vendor_bt || !had_hci0) && path_exists("/sys/class/bluetooth/hci0")) {
+        if ((!had_btlinux || had_vendor_bt || !had_hci0) && path_exists("/sys/class/bluetooth/hci0") && !bt_explicitly_disabled()) {
             std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
             LOGI("Hardware", "Intel BT HAL (btlinux-1.0) restored and Bluetooth service refreshed");
         }
@@ -241,7 +250,7 @@ void repair_wireless_hardware_if_needed() {
             std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
             LOGI("Hardware", "Realtek wlan0 restored and Wi-Fi service refreshed");
         }
-        if ((had_btlinux || !had_vendor_bt) && path_exists("/dev/ttyS1")) {
+        if ((had_btlinux || !had_vendor_bt) && path_exists("/dev/ttyS1") && !bt_explicitly_disabled()) {
             std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
             LOGI("Hardware", "Realtek BT HAL (vendor.bluetooth-1-0) restored and Bluetooth service refreshed");
         }
@@ -273,7 +282,7 @@ void repair_wireless_hardware_if_needed() {
             std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
             LOGI("Hardware", "Unisoc wlan0 restored and Wi-Fi service refreshed");
         }
-        if ((had_btlinux || !had_tty_bt0 || !had_vendor_bt) && path_exists("/dev/ttyBT0")) {
+        if ((had_btlinux || !had_tty_bt0 || !had_vendor_bt) && path_exists("/dev/ttyBT0") && !bt_explicitly_disabled()) {
             std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
             LOGI("Hardware", "Unisoc BT HAL (vendor.bluetooth-1-0) restored and Bluetooth service refreshed");
         }

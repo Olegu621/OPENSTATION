@@ -76,4 +76,46 @@ class DspEffectMapperTest {
         val hr = DspEffectMapper.computePreEqHeadroomDb(high)
         assertTrue(hr < -4.0f && hr >= -6.5f)
     }
+
+    @Test fun mapsEq16BandsOnto16BandPostEqAndFoldsFor6BandFallback() {
+        val base6 = List(6) { i ->
+            PostEqInputSpec(DspEffectMapper.DEFAULT_POST_EQ_CUTOFFS[i].toDouble(), 0.0)
+        }
+        val gains16 = DoubleArray(16) { i -> if (i == 8) 6.0 else if (i == 0) -4.0 else 0.0 }
+        val cmd16 = DspEffectMapper.resolveDspCommand(
+            enabled = true,
+            preset = "studio",
+            preGainDb = 0.0,
+            postEqInputs = base6,
+            mbcEnabledFlag = false,
+            mbcInputs = emptyList(),
+            limiterInput = null,
+            eq16Enabled = true,
+            eq16GainsDb = gains16,
+            targetPostEqCount = 16
+        )
+        assertEquals(16, cmd16.postEqBands.size)
+        assertEquals(-4f, cmd16.postEqBands[0].gainDb, 0.001f)
+        assertEquals(6f, cmd16.postEqBands[8].gainDb, 0.001f)
+        assertEquals(0f, cmd16.postEqBands[15].gainDb, 0.001f)
+        for (i in 1 until 16) {
+            assertTrue(cmd16.postEqBands[i].cutoffHz > cmd16.postEqBands[i - 1].cutoffHz)
+        }
+
+        val cmd6 = DspEffectMapper.resolveDspCommand(
+            enabled = true,
+            preset = "studio",
+            preGainDb = 0.0,
+            postEqInputs = base6,
+            mbcEnabledFlag = false,
+            mbcInputs = emptyList(),
+            limiterInput = null,
+            eq16Enabled = true,
+            eq16GainsDb = gains16,
+            targetPostEqCount = 6
+        )
+        assertEquals(6, cmd6.postEqBands.size)
+        assertTrue(cmd6.postEqBands[0].gainDb < -1.0f)
+        assertTrue(cmd6.postEqBands[3].gainDb > 1.0f)
+    }
 }

@@ -239,6 +239,7 @@ if (!c.memory_notes.empty()) {
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
+          "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenarioId). "
           "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
           "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
@@ -651,7 +652,9 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Music dispatcher action: 'play_my_wave' starts the selected service default, "
             "'play_query' with 'query' for specific artist/track, or transport/feedback commands.",
             {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off"});
-        p["kind"] = make_enum_prop("Spotify search result type, defaults to track", {"track", "album", "playlist"});
+        p["kind"] = make_enum_prop("Spotify play_query: use playlist for collections, genres, eras, activities and moods "
+                                   "(e.g. «сборник русских песен»), omitting trackTitle and artist. "
+                                   "Use album for a specific album and track for a song or artist. Omit kind if unsure.", {"track", "album", "playlist"});
         p["query"] = make_prop("STRING",
                                "Catalog search terms in their original spelling or the full Spotify URI. "
                                "For a generic request like «включи детскую музыку», use play_query with query "
@@ -894,6 +897,30 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         decls.push(make_func_decl(
             "zigbee_list_devices",
             "List paired built-in Zigbee smart home devices (lights, switches, plugs, sensors) and live states.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        decls.push(make_func_decl(
+            "yandex_iot_devices",
+            "List Yandex Smart Home devices, rooms, live states and scenarios via the configured Yandex IoT API token.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["device_id"] = make_prop("STRING", "Yandex Smart Home device ID from yandex_iot_devices (omit when running scenario_id)");
+        p["scenario_id"] = make_prop("STRING", "Yandex Smart Home scenario ID from yandex_iot_devices");
+        p["command"] = make_enum_prop("Action to perform on a device", {"on", "off", "brightness", "temperature"});
+        p["value"] = make_prop("NUMBER", "Numeric value for brightness (1..100) or temperature (C)");
+        decls.push(make_func_decl(
+            "yandex_iot_control",
+            "Control a Yandex Smart Home device or run a Yandex Smart Home scenario via api.iot.yandex.net.",
             std::move(p),
             {},
             nb));

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/spotify.css">
+  <style>
+    .qb-accent { color: #38bdf8; }
+    .qb-art { background: radial-gradient(at 75% 0, #0c4a6e, #111827 65%, #090d16); color: #38bdf8; }
+    .qb-seek { width: 100%; accent-color: #0ea5e9; }
+    .qb-wave-btn { background: linear-gradient(135deg, #0284c7, #38bdf8); color: #fff; border: none; }
+    .qb-pill { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(14,165,233,.10); border: 1px solid rgba(56,189,248,.28); }
+    .qb-form-col { display: grid; gap: 8px; margin-top: 8px; }
+  </style>
+  <script defer src="/qobuz.js"></script>
+  <title>Qobuz · OpenStation</title>
+</head>
+<body class="spotify-pane">
+  <main class="sp-layout">
+    <section class="card sp-player" aria-label="Плеер Qobuz">
+      <div class="sp-art qb-art">
+        <svg viewBox="0 0 48 48" width="52" height="52" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+          <circle cx="24" cy="24" r="15"/><circle cx="24" cy="24" r="4"/><line x1="33" y1="33" x2="40" y2="40"/>
+        </svg>
+        <img id="qbCover" alt="" referrerpolicy="no-referrer" hidden>
+      </div>
+      <div class="sp-now-playing">
+        <p class="sp-caption qb-accent">Qobuz · Hi-Res FLAC</p>
+        <h2 id="qbTitle">Музыка Qobuz</h2>
+        <p id="qbArtist" class="hint">Потоковое воспроизведение в FLAC 16/44.1 — 24/192.</p>
+      </div>
+      <div class="btn-row" style="justify-content:center;">
+        <button type="button" class="btn qb-wave-btn" id="qbPlayWave">Включить поток Qobuz</button>
+      </div>
+      <div id="qbTransport" hidden>
+        <div>
+          <label class="sp-sr-only" for="qbSeek">Позиция трека</label>
+          <input id="qbSeek" class="qb-seek" type="range" min="0" max="1000" value="0">
+          <div class="sp-timestamps"><span id="qbPosition">0:00</span><span id="qbDuration">0:00</span></div>
+        </div>
+        <div class="btn-row sp-controls">
+          <button type="button" class="btn btn-sm" data-qb-act="prev" aria-label="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-accent" data-qb-act="play_pause" id="qbPlayPause">Пауза</button>
+          <button type="button" class="btn btn-sm" data-qb-act="next" aria-label="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-sm" id="qbLikeBtn" aria-label="Нравится" title="Нравится"><img class="sp-ico sp-ico-btn" src="/sprites/heart.svg" alt="" aria-hidden="true" /></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card sp-library" aria-label="Каталог Qobuz">
+      <div class="sp-header">
+        <div class="seg-group" id="qbSections" aria-label="Разделы Qobuz">
+          <button type="button" class="seg active" data-sec="discover" aria-pressed="true">Подборка</button>
+          <button type="button" class="seg" data-sec="search" aria-pressed="false">Поиск</button>
+          <button type="button" class="seg" data-sec="likes" aria-pressed="false">Избранное</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="qbAccountToggle">Аккаунт</button>
+      </div>
+
+      <p class="hint sp-notice" id="qbNotice" role="status" hidden></p>
+
+      <div id="qbAccount" class="sp-account">
+        <div id="qbLogin">
+          <h3>Подключение Qobuz</h3>
+          <p class="hint">Учётные данные веб-плеера (<code>app_id</code> / <code>app_secret</code>) извлекаются автоматически. Войдите по <code>user_auth_token</code> из браузера (рекомендуется) или по email и паролю.</p>
+          <form class="qb-form-col" id="qbTokenForm">
+            <input id="qbTokenInput" type="password" placeholder="user_auth_token из play.qobuz.com" autocomplete="off">
+            <button class="btn btn-sm btn-accent" type="submit">Войти по токену</button>
+          </form>
+          <form class="qb-form-col" id="qbLoginForm">
+            <input id="qbEmail" type="email" placeholder="Email Qobuz" autocomplete="username">
+            <input id="qbPassword" type="password" placeholder="Пароль" autocomplete="current-password">
+            <button class="btn btn-sm" type="submit">Войти по email / паролю</button>
+          </form>
+        </div>
+        <div id="qbLinked" hidden>
+          <div class="qb-pill">
+            <div>
+              <strong id="qbUserName">Профиль</strong>
+              <div class="hint" id="qbUserSub">Подключён</div>
+            </div>
+            <button type="button" class="btn btn-sm" id="qbLogout">Выйти</button>
+          </div>
+        </div>
+        <div class="form-row" style="margin-top:10px;">
+          <label for="qbQuality">Качество потока</label>
+          <select id="qbQuality">
+            <option value="27">FLAC 24-bit / 192 кГц</option>
+            <option value="7">FLAC 24-bit / 96 кГц</option>
+            <option value="6" selected>FLAC 16-bit / 44.1 кГц (CD)</option>
+            <option value="5">MP3 320 кбит/с</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="qbCatalog" style="display:grid;gap:12px;margin-top:14px;">
+        <form id="qbSearchForm" class="input-send-row">
+          <input id="qbSearchInput" type="text" placeholder="Поиск треков и исполнителей в Qobuz..." autocomplete="off">
+          <button class="btn btn-sm btn-accent" type="submit">Найти</button>
+        </form>
+        <div id="qbTracks" class="sp-list"></div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

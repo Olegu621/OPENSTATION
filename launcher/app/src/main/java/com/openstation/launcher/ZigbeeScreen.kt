@@ -242,15 +242,23 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
 
     private fun applyStatus(status: JSONObject, confirmed: JSONObject? = null) {
         val ready = status.optBoolean("ready")
-        val array = status.getJSONArray("devices")
-        devices = (0 until array.length()).mapNotNull { index ->
+        val array = status.optJSONArray("devices") ?: org.json.JSONArray()
+        val zbList = (0 until array.length()).mapNotNull { index ->
             array.optJSONObject(index)?.let { parseDevice(it, ready) }
         }
+        val yArr = status.optJSONArray("yandexDevices") ?: org.json.JSONArray()
+        val yList = (0 until yArr.length()).mapNotNull { index ->
+            yArr.optJSONObject(index)?.let { parseYandexDevice(it) }
+        }
+        devices = (zbList + yList)
             .filter { it.ieee.isNotBlank() }.distinctBy { it.ieee }
             .sortedWith(compareBy({ it.name.lowercase() }, { it.ieee }))
+        val yCount = yList.size
         network.text = when {
-            !status.optBoolean("hardwarePresent", ready) -> "Модуль Zigbee не найден"
-            !ready -> "Модуль Zigbee недоступен"
+            !status.optBoolean("hardwarePresent", ready) && yCount == 0 -> "Модуль Zigbee не найден"
+            !ready && yCount == 0 -> "Модуль Zigbee недоступен"
+            yCount > 0 && zbList.isEmpty() -> "Яндекс Умный дом    ·    Устройств: $yCount"
+            yCount > 0 -> "Zigbee ${zbList.count { it.online }}/${zbList.size}    ·    Яндекс IoT: $yCount"
             else -> "Zigbee    ·    В сети ${devices.count { it.online }} из ${devices.size}"
         }
         val focused = findFocus()
@@ -334,7 +342,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
                 if (ticket != generation || !isAttachedToWindow) return@post
                 reading = false
                 sending = false
-                if (result?.optJSONArray("devices") != null) {
+                if (result?.optJSONArray("devices") != null || result?.optJSONArray("yandexDevices") != null) {
                     applyStatus(result, body?.takeIf { result.optBoolean("ok") })
                 } else {
                     network.text = "Нет связи со станцией"
@@ -353,12 +361,57 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     }
 
     private fun fetch(body: JSONObject?): JSONObject {
-        val path = if (body == null) "status" else "device/control"
-        val conn = URL("http://127.0.0.1:8080/api/zigbee/$path").openConnection() as HttpURLConnection
+        if (body != null && body.optString("ieee").startsWith("yiot:")) {
+            val devId = body.optString("ieee").removePrefix("yiot:")
+            val cmd = body.optString("command")
+            val yBody = JSONObject().put("deviceId", devId)
+            when (cmd) {
+                "on", "turn_on" -> yBody.put("type", "devices.capabilities.on_off").put("instance", "on").put("value", true)
+                "off", "turn_off" -> yBody.put("type", "devices.capabilities.on_off").put("instance", "on").put("value", false)
+                "toggle" -> {
+                    val cur = selected?.on ?: false
+                    yBody.put("type", "devices.capabilities.on_off").put("instance", "on").put("value", !cur)
+                }
+                "brightness" -> yBody.put("type", "devices.capabilities.range").put("instance", "brightness").put("value", body.optInt("value", 50).coerceIn(1, 100))
+                else -> return JSONObject().put("ok", false)
+            }
+            val r = httpJson("http://127.0.0.1:8080/api/yandex-iot/action", yBody)
+            val status = fetchMergedStatus()
+            status.put("ok", r.optBoolean("ok", false))
+            return status
+        }
+        if (body == null) {
+            return fetchMergedStatus()
+        }
+        val r = httpJson("http://127.0.0.1:8080/api/zigbee/device/control", body)
+        if (r.optJSONArray("yandexDevices") == null) {
+            runCatching {
+                val y = httpJson("http://127.0.0.1:8080/api/yandex-iot/status", null)
+                if (y.optBoolean("ok") && y.optBoolean("enabled")) {
+                    r.put("yandexDevices", y.optJSONArray("devices"))
+                }
+            }
+        }
+        return r
+    }
+
+    private fun fetchMergedStatus(): JSONObject {
+        val zb = runCatching { httpJson("http://127.0.0.1:8080/api/zigbee/status", null) }.getOrNull() ?: JSONObject()
+        runCatching {
+            val y = httpJson("http://127.0.0.1:8080/api/yandex-iot/status", null)
+            if (y.optBoolean("ok") && y.optBoolean("enabled")) {
+                zb.put("yandexDevices", y.optJSONArray("devices"))
+            }
+        }
+        return zb
+    }
+
+    private fun httpJson(url: String, body: JSONObject?): JSONObject {
+        val conn = URL(url).openConnection() as HttpURLConnection
         try {
             conn.instanceFollowRedirects = false
-            conn.connectTimeout = 1000
-            conn.readTimeout = 3000
+            conn.connectTimeout = 1500
+            conn.readTimeout = 4000
             if (body != null) {
                 val bytes = body.toString().toByteArray()
                 conn.requestMethod = "POST"
@@ -373,6 +426,30 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         } finally {
             conn.disconnect()
         }
+    }
+
+    private fun parseYandexDevice(d: JSONObject): ZigbeeTvDevice {
+        val id = d.optString("id")
+        val supportsOnOff = d.optBoolean("supportsOnOff")
+        val hasOn = d.optBoolean("hasOn")
+        val supportsBr = d.optBoolean("supportsBrightness")
+        val room = d.optString("room")
+        return ZigbeeTvDevice(
+            ieee = "yiot:$id",
+            name = d.optString("name").trim().ifEmpty { id },
+            model = if (room.isNotBlank()) "Яндекс · $room" else "Яндекс Умный дом",
+            category = if (supportsBr) "light" else if (supportsOnOff) "switch" else "sensor",
+            online = true,
+            on = if (hasOn) d.optBoolean("on") else if (supportsOnOff) false else null,
+            brightness = if (supportsBr) d.optInt("brightness", 0).coerceIn(0, 100) else null,
+            supportsBrightness = supportsBr,
+            supportsColor = false,
+            supportsColorTemp = false,
+            color = null,
+            colorTemp = null,
+            colorMode = "",
+            readings = ""
+        )
     }
 
     private fun parseDevice(d: JSONObject, ready: Boolean): ZigbeeTvDevice {

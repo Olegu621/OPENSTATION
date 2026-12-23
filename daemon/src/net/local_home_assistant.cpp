@@ -22,7 +22,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -218,9 +222,48 @@ export LD_LIBRARY_PATH="$PWD/runtime"
 export PROOT_LOADER="$PWD/runtime/loader"
 export PROOT_TMP_DIR="$PWD/work"
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin
+write_ha_network_files() {
+    mkdir -p "$PWD/work"
+    : > "$PWD/work/resolv.conf"
+    ns_count=0
+    add_ns() {
+        ns="$1"
+        [ "$ns_count" -ge 3 ] && return 0
+        case "$ns" in
+            ''|127.*|fe80:*|fe80*|*%*|::1|0.0.0.0) return 0 ;;
+        esac
+        if ! grep -qx "nameserver $ns" "$PWD/work/resolv.conf" 2>/dev/null; then
+            printf 'nameserver %s\n' "$ns" >> "$PWD/work/resolv.conf"
+            ns_count=$((ns_count + 1))
+        fi
+    }
+    # Prefer IPv4 DNS from Android first (Alpine/musl cannot query fe80::%iface link-local DNS reliably).
+    for p in net.dns1 net.dns2 net.dns3 net.dns4; do
+        v="$(/system/bin/getprop "$p" 2>/dev/null || true)"
+        case "$v" in
+            *:*) ;;
+            *) add_ns "$v" ;;
+        esac
+    done
+    for p in net.dns1 net.dns2 net.dns3 net.dns4; do
+        v="$(/system/bin/getprop "$p" 2>/dev/null || true)"
+        case "$v" in
+            *:*) add_ns "$v" ;;
+        esac
+    done
+    # Fall back to public resolvers if Android properties were empty or unusable.
+    add_ns 1.1.1.1
+    add_ns 8.8.8.8
+    printf 'options timeout:2 attempts:2\n' >> "$PWD/work/resolv.conf"
+    chmod 0644 "$PWD/work/resolv.conf"
+    printf '127.0.0.1 localhost\n::1 localhost\n' > "$PWD/work/hosts"
+    chmod 0644 "$PWD/work/hosts"
+}
 while true; do
+    write_ha_network_files
     code=0
     /system/bin/nice -n 10 "$PWD/runtime/proot" --kill-on-exit -r "$PWD/runtime/ha-root" -b "$PWD/ha-config:/config" \
+        -b "$PWD/work/resolv.conf:/etc/resolv.conf" -b "$PWD/work/hosts:/etc/hosts" \
         -b /dev/null -b /dev/urandom -b /proc -w / \
         /usr/local/bin/python3 -m homeassistant --config /config --skip-pip || code=$?
     # Home Assistant asks its process supervisor to restart by exiting with 100.

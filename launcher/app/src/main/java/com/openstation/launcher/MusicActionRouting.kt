@@ -33,4 +33,12 @@ internal object MusicActionRouting {
         if (act !in soundCloudActions) return false
         return svc == "soundcloud" || (scActiveOwner && svc.isEmpty())
     }
+
+    fun shouldForwardToStream(action: String, service: String, activeStreamProvider: String): Boolean {
+        val svc = service.trim().lowercase(Locale.ROOT)
+        val act = action.trim().uppercase(Locale.ROOT)
+        if (act !in soundCloudActions) return false
+        val active = activeStreamProvider.trim().lowercase(Locale.ROOT)
+        return svc == "qobuz" || svc == "tidal" || ((active == "qobuz" || active == "tidal") && svc.isEmpty())
+    }
 }

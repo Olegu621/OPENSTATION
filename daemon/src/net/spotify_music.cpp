@@ -3,7 +3,7 @@
 #include "assistant/music_router.hpp"
 #include "net/external_media_session.hpp"
 #include "net/http_client.hpp"
-#include "net/spotify_track_match.hpp"
+#include "net/spotify_voice_search.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/base64.hpp"
 
@@ -17,6 +17,7 @@
 #include <mbedtls/base64.h>
 #include <mbedtls/sha1.h>
 #include <mbedtls/sha256.h>
+#include <sstream>
 #include <string_view>
 #include <sys/random.h>
 #include <sys/stat.h>
@@ -24,7 +25,11 @@
 #include <unistd.h>
 
 #if defined(__ANDROID__)
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #endif
 
 namespace openstation {
@@ -312,6 +317,56 @@ bool select_best_spotify_tv_session(const std::string& dumpsys_output, ExternalM
 }
 
 } // namespace
+
+json::Value spotify_voice_items(const Value& result, const SpotifyTrackRequest& request,
+                                const std::string& kind) {
+    Value rows = Value::make_arr();
+    if (kind != "playlist") {
+        const auto& tracks = field(field(result, "tracks"), "items");
+        if (!tracks.is_arr()) return rows;
+        for (const auto& track : tracks.arr_val) {
+            std::vector<std::string> artists;
+            for (const auto& artist : field(track, "artists").arr_val)
+                artists.push_back(str(artist, "name"));
+            if (!spotify_track_matches(request, str(track, "name"), artists)) continue;
+            auto row = music_item(track, "track");
+            if (str(row, "kind") == "track" && field(row, "playable").as_bool())
+                rows.push(std::move(row));
+        }
+        if (!rows.arr_val.empty() || kind != "track,playlist") return rows;
+    }
+
+    // Prefer a title covering more query words ("Рэп 90-2000" over "90-е").
+    // Break ties by Spotify relevance, including translated or inflected names.
+    const auto query = spotify_catalog_name(request.query);
+    if (query.empty()) return rows;
+    std::istringstream words(query);
+    std::vector<std::string> terms;
+    for (std::string word; words >> word;)
+        terms.push_back(" " + word + " ");
+    Value best;
+    int best_score = -1;
+    for (const auto& playlist : field(field(result, "playlists"), "items").arr_val) {
+        auto row = music_item(playlist, "playlist");
+        if (str(row, "kind") != "playlist" || !field(row, "playable").as_bool()) continue;
+        const auto name = spotify_catalog_name(str(playlist, "name"));
+        if (name.empty()) continue;
+        if (name == query) {
+            best = std::move(row);
+            break;
+        }
+        const auto padded = " " + name + " ";
+        const int score = std::count_if(terms.begin(), terms.end(), [&](const std::string& term) {
+            return padded.find(term) != std::string::npos;
+        });
+        if (score > best_score) {
+            best_score = score;
+            best = std::move(row);
+        }
+    }
+    if (!best.is_null()) rows.push(std::move(best));
+    return rows;
+}
 
 SpotifyMusic::SpotifyMusic(const std::atomic<bool>& shutdown) : shutdown_(shutdown) {
     const int fd = open(kAccountPath, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -676,7 +731,7 @@ HttpResponse SpotifyMusic::status() {
     return reply(std::move(output));
 }
 
-HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest* requested_track, const std::atomic<bool>* abort) {
+HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest* voice_request, const std::atomic<bool>* abort) {
     const auto section = str(input, "section");
     auto kind = str(input, "kind");
     const auto id = str(input, "id");
@@ -685,9 +740,10 @@ HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest*
     const auto paging = "limit=" + std::to_string(limit) + "&offset=" + std::to_string(offset);
     std::string path;
     bool wrapped_items = false;
+    const bool combined = voice_request && kind == "track,playlist";
     if (section == "search") {
         const auto term = str(input, "query");
-        if (term.empty() || term.size() > 480 || (kind != "track" && kind != "album" && kind != "playlist" && kind != "episode"))
+        if (term.empty() || term.size() > 480 || (!combined && kind != "track" && kind != "album" && kind != "playlist" && kind != "episode"))
             return error("Укажите трек, исполнителя или название.", 400);
         path = "/search?type=" + kind + "&q=" + url_encode(term) + "&" + paging;
     } else if (section == "playlists") {
@@ -715,19 +771,17 @@ HttpResponse SpotifyMusic::browse(const Value& input, const SpotifyTrackRequest*
     if (response == 403 && section == "playlist")
         return error("Spotify показывает состав только своих и совместных плейлистов. Этот плейлист можно включить целиком.", 403);
     if (response != 200) return api_error(response);
+    if (voice_request) {
+        Value output = Value::make_obj();
+        output["items"] = spotify_voice_items(result, *voice_request, kind);
+        return reply(std::move(output));
+    }
     const Value& page = section == "search" ? field(result, (kind + "s").c_str()) : result;
     Value output = Value::make_obj();
     output["items"] = Value::make_arr();
     for (const auto& entry : field(page, "items").arr_val) {
         const auto& modern = field(entry, "item");
         const auto& item = wrapped_items ? (modern.is_obj() ? modern : field(entry, "track")) : entry;
-        if (requested_track) {
-            std::vector<std::string> artists;
-            for (const auto& artist : field(item, "artists").arr_val) {
-                artists.push_back(str(artist, "name"));
-            }
-            if (!spotify_track_matches(*requested_track, str(item, "name"), artists)) continue;
-        }
         auto row = music_item(item, kind);
         if (!row.is_null()) output["items"].push(std::move(row));
     }
@@ -1134,13 +1188,14 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
         }
         Value selection = Value::make_obj();
         selection["section"] = Value::make_str(action == "play_liked" ? "saved" : "search");
-        const auto search_kind = field(args, "podcast").as_bool() ? "episode" :
-                                 (kind.empty() || action == "queue_query" ? "track" : kind);
-        selection["kind"] = Value::make_str(search_kind);
-        const SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
-        const bool match_track = action != "play_liked" && search_kind == "track";
-        selection["query"] = Value::make_str(match_track ? requested_track.quoted_search_term() : query);
-        const auto response = browse(selection, match_track ? &requested_track : nullptr, abort);
+        SpotifyTrackRequest requested_track{query, str(args, "trackTitle"), str(args, "artist")};
+        const auto search = spotify_voice_search(action, kind, field(args, "podcast").as_bool(), requested_track);
+        selection["kind"] = Value::make_str(search.kind);
+        selection["query"] = Value::make_str(search.query);
+        if (search.kind == "track,playlist") requested_track.query = search.query;
+        const bool filter = action != "play_liked" &&
+                            (search.kind == "track" || search.kind == "track,playlist" || search.kind == "playlist");
+        const auto response = browse(selection, filter ? &requested_track : nullptr, abort);
         if (response.status != 200) return response;
         Value results;
         if (!json::Parser::parse(std::string(response.body.begin(), response.body.end()), results))

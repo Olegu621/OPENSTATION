@@ -77,7 +77,7 @@ private:
     HttpResponse begin(const json::Value& input);
     HttpResponse finish(const std::string& state, const std::string& code);
     HttpResponse status();
-    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* requested_track = nullptr,
+    HttpResponse browse(const json::Value& input, const SpotifyTrackRequest* voice_request = nullptr,
                         const std::atomic<bool>* abort = nullptr);
     HttpResponse tv_command(const json::Value& input, const std::atomic<bool>* abort = nullptr);
     HttpResponse command(const json::Value& input, const std::atomic<bool>* abort = nullptr);

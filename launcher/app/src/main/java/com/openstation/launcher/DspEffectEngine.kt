@@ -68,7 +68,46 @@ internal object DspEffectMapper {
     // geometric means between ISO 10-band octave centers {31.25, 62.5, 125, 250, 500, 1k, 2k, 4k, 8k, 16k} Hz.
     val PRE_EQ_CUTOFF_FREQS = floatArrayOf(44f, 88f, 177f, 354f, 707f, 1414f, 2828f, 5657f, 11314f, 22000f)
     val DEFAULT_POST_EQ_FREQS = floatArrayOf(40f, 110f, 320f, 1800f, 6500f, 13500f)
+    val DEFAULT_POST_EQ_CUTOFFS = floatArrayOf(66f, 188f, 760f, 3420f, 9370f, 20000f)
+    val EQ16_FREQS_HZ = floatArrayOf(
+        25f, 40f, 63f, 100f, 160f, 250f, 400f, 630f,
+        1000f, 1600f, 2500f, 4000f, 6300f, 10000f, 14000f, 18000f
+    )
+    val EQ16_CUTOFF_FREQS = floatArrayOf(
+        31.6f, 50.2f, 79.4f, 126.5f, 200.0f, 316.2f, 502.0f, 793.7f,
+        1264.9f, 2000.0f, 3162.3f, 5020.0f, 7937.3f, 11832.2f, 15874.5f, 20000.0f
+    )
     val DEFAULT_MBC_CUTOFFS = floatArrayOf(240f, 3200f, 22000f)
+
+    private fun interpBasePostEqAt(baseGains: FloatArray, freqHz: Float): Float {
+        val f = freqHz.coerceIn(DEFAULT_POST_EQ_FREQS.first(), DEFAULT_POST_EQ_FREQS.last())
+        val lf = kotlin.math.ln(f.toDouble())
+        for (i in 0 until DEFAULT_POST_EQ_FREQS.size - 1) {
+            val f0 = DEFAULT_POST_EQ_FREQS[i]
+            val f1 = DEFAULT_POST_EQ_FREQS[i + 1]
+            if (f <= f1) {
+                val l0 = kotlin.math.ln(f0.toDouble())
+                val l1 = kotlin.math.ln(f1.toDouble())
+                val t = ((lf - l0) / (l1 - l0)).toFloat().coerceIn(0f, 1f)
+                return baseGains[i] + (baseGains[i + 1] - baseGains[i]) * t
+            }
+        }
+        return baseGains.last()
+    }
+
+    private fun nearestBasePostBandIndex(freqHz: Float): Int {
+        val lf = kotlin.math.ln(freqHz.coerceAtLeast(20f).toDouble())
+        var bestIdx = 0
+        var bestDist = Double.MAX_VALUE
+        for (i in DEFAULT_POST_EQ_FREQS.indices) {
+            val d = abs(lf - kotlin.math.ln(DEFAULT_POST_EQ_FREQS[i].toDouble()))
+            if (d < bestDist) {
+                bestDist = d
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
 
     fun finiteOr(v: Double, fallback: Float): Float =
         if (v.isFinite()) v.toFloat() else fallback
@@ -105,22 +144,53 @@ internal object DspEffectMapper {
         postEqInputs: List<PostEqInputSpec>,
         mbcEnabledFlag: Boolean,
         mbcInputs: List<MbcInputSpec>,
-        limiterInput: LimiterInputSpec?
+        limiterInput: LimiterInputSpec?,
+        eq16Enabled: Boolean = false,
+        eq16GainsDb: DoubleArray? = null,
+        targetPostEqCount: Int = DEFAULT_POST_EQ_FREQS.size
     ): DspCommand {
         val cleanPreset = preset.ifBlank { "studio" }
         val cleanPreGain = if (enabled) finiteOr(preGainDb, 0f).coerceIn(-12f, 12f) else 0f
 
-        val postBands = ArrayList<PostEqBandSpec>(DEFAULT_POST_EQ_FREQS.size)
-        for (i in DEFAULT_POST_EQ_FREQS.indices) {
+        val baseGains = FloatArray(DEFAULT_POST_EQ_FREQS.size) { i ->
             val item = postEqInputs.getOrNull(i)
-            val hz = finiteOr(item?.cutoffHz ?: DEFAULT_POST_EQ_FREQS[i].toDouble(), DEFAULT_POST_EQ_FREQS[i])
-                .coerceIn(20f, 22000f)
-            val gdb = if (enabled && item != null) {
-                finiteOr(item.gainDb, 0f).coerceIn(-12f, 12f)
+            if (enabled && item != null) finiteOr(item.gainDb, 0f).coerceIn(-12f, 12f) else 0f
+        }
+        val cleanEq16 = FloatArray(EQ16_FREQS_HZ.size) { i ->
+            if (enabled && eq16Enabled && eq16GainsDb != null && i < eq16GainsDb.size) {
+                finiteOr(eq16GainsDb[i], 0f).coerceIn(-12f, 12f)
             } else {
                 0f
             }
-            postBands.add(PostEqBandSpec(hz, gdb))
+        }
+        val postBands = if (targetPostEqCount == EQ16_FREQS_HZ.size) {
+            ArrayList<PostEqBandSpec>(EQ16_FREQS_HZ.size).apply {
+                for (i in EQ16_FREQS_HZ.indices) {
+                    val base = if (enabled) interpBasePostEqAt(baseGains, EQ16_FREQS_HZ[i]) else 0f
+                    val gain = if (enabled) (base + cleanEq16[i]).coerceIn(-12f, 12f) else 0f
+                    add(PostEqBandSpec(EQ16_CUTOFF_FREQS[i], gain))
+                }
+            }
+        } else {
+            val foldSums = FloatArray(DEFAULT_POST_EQ_FREQS.size)
+            val foldCnt = IntArray(DEFAULT_POST_EQ_FREQS.size)
+            if (enabled && eq16Enabled && eq16GainsDb != null) {
+                for (i in EQ16_FREQS_HZ.indices) {
+                    val bucket = nearestBasePostBandIndex(EQ16_FREQS_HZ[i])
+                    foldSums[bucket] += cleanEq16[i]
+                    foldCnt[bucket]++
+                }
+            }
+            ArrayList<PostEqBandSpec>(DEFAULT_POST_EQ_FREQS.size).apply {
+                for (i in DEFAULT_POST_EQ_FREQS.indices) {
+                    val item = postEqInputs.getOrNull(i)
+                    val hz = finiteOr(item?.cutoffHz ?: DEFAULT_POST_EQ_CUTOFFS[i].toDouble(), DEFAULT_POST_EQ_CUTOFFS[i])
+                        .coerceIn(20f, 22000f)
+                    val folded = if (foldCnt[i] > 0) foldSums[i] / foldCnt[i] else 0f
+                    val gdb = if (enabled) (baseGains[i] + folded).coerceIn(-12f, 12f) else 0f
+                    add(PostEqBandSpec(hz, gdb))
+                }
+            }
         }
 
         val mbcEnabled = enabled && mbcEnabledFlag
@@ -162,7 +232,7 @@ internal object DspEffectMapper {
         )
     }
 
-    fun parseDspCommand(obj: JSONObject): DspCommand {
+    fun parseDspCommand(obj: JSONObject, targetPostEqCount: Int = DEFAULT_POST_EQ_FREQS.size): DspCommand {
         val enabled = obj.optBoolean("enabled", false)
         val preset = obj.optString("preset", "studio")
         val preGainDb = obj.optDouble("preGainDb", 0.0)
@@ -173,12 +243,20 @@ internal object DspEffectMapper {
             val bo = peqArr?.optJSONObject(i)
             postEqInputs.add(
                 PostEqInputSpec(
-                    cutoffHz = bo?.optDouble("cutoffHz", DEFAULT_POST_EQ_FREQS[i].toDouble())
-                        ?: DEFAULT_POST_EQ_FREQS[i].toDouble(),
+                    cutoffHz = bo?.optDouble("cutoffHz", DEFAULT_POST_EQ_CUTOFFS[i].toDouble())
+                        ?: DEFAULT_POST_EQ_CUTOFFS[i].toDouble(),
                     gainDb = bo?.optDouble("gainDb", 0.0) ?: 0.0
                 )
             )
         }
+        val eq16Enabled = obj.optBoolean("eq16Enabled", false)
+        val eq16Arr = obj.optJSONArray("eq16Bands")
+        val eq16Gains = if (eq16Enabled && eq16Arr != null) {
+            DoubleArray(EQ16_FREQS_HZ.size) { i ->
+                eq16Arr.optJSONObject(i)?.optDouble("gainDb", 0.0)
+                    ?: eq16Arr.optDouble(i, 0.0)
+            }
+        } else null
 
         val mbcEnabledFlag = obj.optBoolean("mbcEnabled", false)
         val mbcArr = obj.optJSONArray("mbcBands")
@@ -218,7 +296,10 @@ internal object DspEffectMapper {
             postEqInputs = postEqInputs,
             mbcEnabledFlag = mbcEnabledFlag,
             mbcInputs = mbcInputs,
-            limiterInput = limInput
+            limiterInput = limInput,
+            eq16Enabled = eq16Enabled,
+            eq16GainsDb = eq16Gains,
+            targetPostEqCount = targetPostEqCount
         )
     }
 

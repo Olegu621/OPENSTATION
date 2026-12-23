@@ -61,6 +61,7 @@
     { id: "stock", label: "Без коррекции" },
     { id: "custom", label: "Свой профиль" }
   ];
+  const EQ16_LABELS = ["25","40","63","100","160","250","400","630","1k","1.6k","2.5k","4k","6.3k","10k","14k","18k"];
 
   async function reqJson(url, method = "GET", body = null) {
     const opts = { method, headers: {} };
@@ -255,6 +256,12 @@
     });
     const activePreset = root.querySelector(".dsp-presets-bar .seg.active");
     if (activePreset) s.preset = activePreset.dataset.dspPreset || "custom";
+    const eq16Els = Array.from(root.querySelectorAll("[data-dsp-eq16-idx]"));
+    if (eq16Els.length === 16) {
+      s.eq16Bands = eq16Els
+        .sort((a, b) => Number(a.dataset.dspEq16Idx) - Number(b.dataset.dspEq16Idx))
+        .map((el) => Math.max(-12, Math.min(12, Number(el.value || 0))));
+    }
     return s;
   }
 
@@ -314,6 +321,17 @@
       const out = card.querySelector(`[data-dsp-out="${k}"]`);
       if (out) out.textContent = fmtVal(el.value, el.dataset.dspUnit || "");
     });
+    const eq16Arr = Array.isArray(s.eq16Bands) ? s.eq16Bands : [];
+    const eq16On = Boolean(s.eq16Enabled);
+    const eq16Wrap = card.querySelector(".js-dsp-eq16-wrap");
+    if (eq16Wrap) eq16Wrap.classList.toggle("is-disabled", !eq16On);
+    card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
+      const idx = Number(el.dataset.dspEq16Idx);
+      const val = Number.isFinite(Number(eq16Arr[idx])) ? Number(eq16Arr[idx]) : 0;
+      if (document.activeElement !== el) el.value = String(val);
+      const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
+      if (out) out.textContent = (Number(el.value) > 0 ? "+" : "") + Number(el.value).toFixed(1);
+    });
 
     const meter = card.querySelector(".js-mix-status");
     meter.textContent = rt.stages === 0 || rt.stages === 1
@@ -370,6 +388,9 @@
 
     const sd = rt.studioDsp || {};
     const setMeter = (cls, val) => { const el = card.querySelector(cls); if (el) el.textContent = val; };
+    setMeter(".js-f64-eq16", s.eq16Enabled && pl.enabled && s.preset !== "stock"
+      ? (sd.eq16Backend || "Активен")
+      : "выкл");
     setMeter(".js-f64-c2", sd.proC2Active ? `${Number(sd.proC2GrDb || 0).toFixed(1)} дБ` : "байпас");
     setMeter(".js-f64-l2", sd.proL2Active ? `${Number(sd.proL2GrDb || 0).toFixed(1)} дБ` : "байпас");
     setMeter(".js-f64-tp", Number.isFinite(sd.proL2TruePeakDbtp) ? `${Number(sd.proL2TruePeakDbtp).toFixed(2)} dBTP` : "—");
@@ -458,6 +479,32 @@
         <div style="margin-top:12px;">
           <div class="dsp-presets-bar">
             ${DSP_PRESETS.map((p) => `<button type="button" class="seg${(s.preset || "studio") === p.id ? " active" : ""}" data-dsp-preset="${p.id}">${p.label}</button>`).join("")}
+          </div>
+        </div>
+
+        <div class="dsp-subcard dsp-eq16-card js-dsp-eq16-wrap${s.eq16Enabled ? "" : " is-disabled"}" style="margin-top:12px;">
+          <div class="dsp-eq16-head">
+            <div>
+              <h3 style="margin:0;">16-полосный эквалайзер f64 (25 Гц — 18 кГц)</h3>
+              <span class="hint" style="margin:2px 0 0; display:block;">Точный DF2T f64 банк / DynamicsProcessing PostEQ 16 полос · <strong class="js-f64-eq16">выкл</strong></span>
+            </div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              <button type="button" class="btn btn-xs js-eq16-reset">В ноль</button>
+              <label class="pl-switch" title="Включить / выключить 16-полосный эквалайзер">
+                <input type="checkbox" data-dsp-key="eq16Enabled" ${s.eq16Enabled ? "checked" : ""} />
+                <span class="pl-slider"></span>
+              </label>
+            </div>
+          </div>
+          <div class="dsp-eq16-grid">
+            ${EQ16_LABELS.map((lbl, i) => {
+              const g = Array.isArray(s.eq16Bands) && Number.isFinite(Number(s.eq16Bands[i])) ? Number(s.eq16Bands[i]) : 0;
+              return `<div class="dsp-eq16-col">
+                <output class="dsp-eq16-val" data-dsp-eq16-out="${i}">${(g > 0 ? "+" : "") + g.toFixed(1)}</output>
+                <div class="dsp-eq16-track"><input type="range" class="dsp-eq16-slider" data-dsp-eq16-idx="${i}" min="-12" max="12" step="0.5" value="${g}" aria-label="${lbl} Гц" /></div>
+                <span class="dsp-eq16-lbl">${lbl}</span>
+              </div>`;
+            }).join("")}
           </div>
         </div>
 
@@ -832,7 +879,7 @@
 
     card.querySelectorAll('input[type="checkbox"][data-dsp-key]').forEach((el) => {
       el.addEventListener("change", () => {
-        if (["autoBass", "normalizeMix", "proC2Enabled", "proL2Enabled", "proL2TruePeak", "clarityVxEnabled"].includes(el.dataset.dspKey)) {
+        if (["autoBass", "normalizeMix", "proC2Enabled", "proL2Enabled", "proL2TruePeak", "clarityVxEnabled", "eq16Enabled"].includes(el.dataset.dspKey)) {
           const settings = { [el.dataset.dspKey]: el.checked };
           scheduleDspWrite(async isLatest => {
             const res = await reqJson("/api/plugins/settings", "POST", {id: "dsp", settings});
@@ -851,6 +898,50 @@
         }
         pushDspSettings();
       });
+    });
+
+    const pushEq16Settings = (delay = 0, forceEnable = false) => {
+      const els = Array.from(card.querySelectorAll("[data-dsp-eq16-idx]"))
+        .sort((a, b) => Number(a.dataset.dspEq16Idx) - Number(b.dataset.dspEq16Idx));
+      const eq16Bands = els.map((x) => Math.max(-12, Math.min(12, Number(x.value || 0))));
+      const payload = forceEnable ? { eq16Enabled: true, eq16Bands } : { eq16Bands };
+      scheduleDspWrite(async (isLatest) => {
+        const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings: payload });
+        if (!isLatest()) return;
+        if (res.plugin) {
+          updateDspPluginInPlace(res.plugin);
+          syncDspDomValues(card, res.plugin);
+        }
+        if (!delay) toast("16-полосный EQ применён");
+      }, delay, true);
+    };
+
+    card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
+      const idx = el.dataset.dspEq16Idx;
+      el.addEventListener("input", () => {
+        const val = Number(el.value || 0);
+        const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
+        if (out) out.textContent = (val > 0 ? "+" : "") + val.toFixed(1);
+        const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
+        const shouldEnable = Boolean(enBox && !enBox.checked && Math.abs(val) > 0.01);
+        if (shouldEnable) enBox.checked = true;
+        pushEq16Settings(220, shouldEnable);
+      });
+      el.addEventListener("change", () => {
+        const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
+        const shouldEnable = Boolean(enBox && !enBox.checked && Math.abs(Number(el.value || 0)) > 0.01);
+        if (shouldEnable) enBox.checked = true;
+        pushEq16Settings(0, shouldEnable);
+      });
+    });
+
+    card.querySelector(".js-eq16-reset")?.addEventListener("click", () => {
+      card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
+        el.value = "0";
+        const out = card.querySelector(`[data-dsp-eq16-out="${el.dataset.dspEq16Idx}"]`);
+        if (out) out.textContent = "0.0";
+      });
+      pushEq16Settings(0, false);
     });
 
     card.querySelectorAll(".js-dsp-act").forEach((btn) => {
@@ -1408,6 +1499,251 @@
     return card;
   }
 
+  function spRoleLabel(role) {
+    if (role === "master") return "Ведущая";
+    if (role === "slave") return "Ведомая";
+    if (role === "auto") return "Авто";
+    return "Ожидание";
+  }
+
+  function spChannelLabel(ch) {
+    if (ch === "left") return "Левый (L)";
+    if (ch === "right") return "Правый (R)";
+    if (ch === "stereo") return "Стерео";
+    return "—";
+  }
+
+  function syncStereoPairCard(card, pl) {
+    const rt = pl.runtime || {};
+    const s = pl.settings || {};
+    const state = pl.enabled ? (rt.state || "searching") : "off";
+    card.classList.toggle("enabled", Boolean(pl.enabled));
+    card.classList.toggle("connected", state === "connected");
+    card.classList.toggle("error", state === "error");
+
+    const sw = card.querySelector(".js-sp-toggle");
+    if (sw) sw.checked = Boolean(pl.enabled);
+
+    const statusBox = card.querySelector(".js-sp-status");
+    const titleEl = card.querySelector(".js-sp-status-title");
+    const subEl = card.querySelector(".js-sp-status-sub");
+    if (statusBox) {
+      statusBox.className = "sp-status js-sp-status " + (
+        state === "connected" ? "ok" : (state === "error" ? "err" : (pl.enabled ? "searching" : "off"))
+      );
+    }
+    if (titleEl && subEl) {
+      if (!pl.enabled) {
+        titleEl.textContent = "Выключена";
+        subEl.textContent = "Включите переключатель на обеих колонках OpenStation Max — они найдут друг друга и подключатся сами.";
+      } else if (state === "connected") {
+        const peerLabel = [rt.peerName || "OpenStation Max", rt.peerIp].filter(Boolean).join(" · ");
+        titleEl.textContent = "Подключено: " + peerLabel;
+        subEl.textContent = `${spRoleLabel(rt.effectiveRole)} · ${spChannelLabel(rt.effectiveChannel)}` +
+          (rt.peerVersion ? ` · v${rt.peerVersion}` : "") +
+          (Number(rt.rttMs) >= 0 ? ` · задержка сети ${rt.rttMs} мс` : "");
+      } else if (state === "connecting") {
+        titleEl.textContent = "Подключение к второй станции…";
+        subEl.textContent = rt.peerIp ? `Рукопожатие с ${rt.peerIp}` : "Согласование ролей и каналов…";
+      } else if (state === "error") {
+        titleEl.textContent = "Ошибка стереопары";
+        subEl.textContent = rt.error || "Не удалось подключиться к второй станции.";
+      } else {
+        titleEl.textContent = "Поиск станций в локальной сети…";
+        subEl.textContent = rt.configuredPeerIp
+          ? `Ждём ответа от ${rt.configuredPeerIp}. Убедитесь, что «Стереопара» включена на второй колонке.`
+          : "Убедитесь, что «Стереопара» включена на второй колонке OpenStation Max в той же Wi-Fi сети.";
+      }
+    }
+
+    const setTxt = (cls, val) => { const el = card.querySelector(cls); if (el) el.textContent = val; };
+    setTxt(".js-sp-role", spRoleLabel(rt.effectiveRole || "off"));
+    setTxt(".js-sp-ch", spChannelLabel(rt.effectiveChannel || s.channel || "left"));
+    setTxt(".js-sp-tx", String(rt.txPackets ?? 0));
+    setTxt(".js-sp-rx", String(rt.rxPackets ?? 0));
+    setTxt(".js-sp-drop", String(rt.rxDropped ?? 0));
+    setTxt(".js-sp-rtt", Number(rt.rttMs) >= 0 ? `${rt.rttMs} мс` : "—");
+    setTxt(".js-sp-local", (rt.captureMode === "loopback_all" ? "Весь звук (TDM 48 кГц) · " : "") +
+      (rt.localIp ? `${rt.localIp} · UDP :${rt.port || 10710}` : `UDP :${rt.port || 10710}`));
+
+    const peersWrap = card.querySelector(".js-sp-peers");
+    if (peersWrap) {
+      const peers = Array.isArray(rt.discoveredPeers) ? rt.discoveredPeers : [];
+      if (!peers.length) {
+        peersWrap.innerHTML = `<div class="hint" style="margin:0;">${pl.enabled ? "Пока другие станции с включённой стереопарой не ответили." : "Включите модуль, чтобы начать автопоиск."}</div>`;
+      } else {
+        peersWrap.innerHTML = peers.map((p) => `
+          <div class="sp-peer-row${p.connected ? " connected" : ""}">
+            <div class="sp-peer-info">
+              <strong>${esc(p.name || "OpenStation Max")}</strong>
+              <span>${esc(p.ip)}${p.version ? " · v" + esc(p.version) : ""} · ${esc(spRoleLabel(p.effectiveRole || p.role))}${Number(p.rttMs) >= 0 ? " · " + esc(p.rttMs) + " мс" : ""}</span>
+            </div>
+            ${p.connected
+              ? '<span class="pl-tag ok">Подключено</span>'
+              : `<button type="button" class="btn btn-sm btn-accent js-sp-connect" data-ip="${esc(p.ip)}" ${pl.enabled ? "" : "disabled"}>Подключить</button>`}
+          </div>`).join("");
+        peersWrap.querySelectorAll(".js-sp-connect").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            btn.disabled = true;
+            try {
+              const res = await reqJson("/api/plugins/action", "POST", {
+                id: "stereo_pair", actionId: "auto_connect", args: { peerIp: btn.dataset.ip || "" }
+              });
+              toast(res.message || "Подключение запущено");
+              await refresh();
+            } catch (err) { toast(err.message, true); }
+            finally { btn.disabled = false; }
+          });
+        });
+      }
+    }
+
+    card.querySelectorAll("[data-sp-key]").forEach((el) => {
+      if (document.activeElement === el) return;
+      const k = el.dataset.spKey;
+      const raw = (k in s) ? s[k] : (k === "role" ? "auto" : k === "channel" ? "left" : k === "delayMs" ? 0 : k === "port" ? 10710 : k === "syncVolume" ? true : "");
+      if (el.type === "checkbox") el.checked = Boolean(raw);
+      else el.value = String(raw ?? "");
+      if (k === "role" && el.value !== "master" && el.value !== "slave") el.value = "auto";
+      if (k === "delayMs") {
+        const out = card.querySelector(".js-sp-delay-out");
+        if (out) out.textContent = `${Math.round(Number(el.value || 0))} мс`;
+      }
+    });
+
+    card.querySelectorAll(".js-sp-act").forEach((btn) => {
+      btn.disabled = !pl.enabled;
+    });
+  }
+
+  function buildStereoPairCard(pl) {
+    const s = pl.settings || {};
+    const card = document.createElement("div");
+    card.className = "pl-card stereo-pair-card" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/dsp.svg"))}" alt="" aria-hidden="true" /></div>
+          <div>
+            <div class="pl-name">${esc(pl.name || "Стереопара")}</div>
+            <div class="pl-meta">v${esc(pl.version || "2.0.0")} · Автопоиск в LAN · <span class="js-sp-local">UDP :10710</span></div>
+          </div>
+        </div>
+        <label class="pl-switch" title="Включить автопоиск и стереопару">
+          <input type="checkbox" class="js-sp-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="sp-status js-sp-status off">
+        <div class="alerts-status-title js-sp-status-title">Выключена</div>
+        <div class="alerts-status-sub js-sp-status-sub"></div>
+      </div>
+      <div class="dsp-f64-meters">
+        <div class="dsp-meter-pill"><span>Роль сейчас</span><strong class="js-sp-role">—</strong></div>
+        <div class="dsp-meter-pill"><span>Канал</span><strong class="js-sp-ch">—</strong></div>
+        <div class="dsp-meter-pill"><span>RTT сети</span><strong class="js-sp-rtt">—</strong></div>
+        <div class="dsp-meter-pill"><span>TX пакеты</span><strong class="js-sp-tx">0</strong></div>
+        <div class="dsp-meter-pill"><span>RX пакеты</span><strong class="js-sp-rx">0</strong></div>
+        <div class="dsp-meter-pill"><span>Потери</span><strong class="js-sp-drop">0</strong></div>
+      </div>
+      <div class="btn-row sp-actions">
+        <button type="button" class="btn btn-sm btn-accent js-sp-act" data-act="scan">Найти станции</button>
+        <button type="button" class="btn btn-sm js-sp-act" data-act="auto_connect">Автоподключение</button>
+        <button type="button" class="btn btn-sm js-sp-act" data-act="swap_channels">Поменять L/R</button>
+        <button type="button" class="btn btn-sm js-sp-act" data-act="test_left">Тест L</button>
+        <button type="button" class="btn btn-sm js-sp-act" data-act="test_right">Тест R</button>
+        <button type="button" class="btn btn-sm js-sp-act" data-act="disconnect">Отключить</button>
+      </div>
+      <div class="alerts-grid">
+        <div class="alerts-subcard">
+          <h3>Найденные станции в сети</h3>
+          <div class="sp-peers js-sp-peers"></div>
+        </div>
+        <div class="alerts-subcard">
+          <h3>Настройки</h3>
+          <div class="form-row"><label>Роль станции</label>
+            <select data-sp-key="role">
+              <option value="auto">Авто (рекомендуется)</option>
+              <option value="master">Ведущая (отправляет канал)</option>
+              <option value="slave">Ведомая (принимает канал)</option>
+            </select>
+          </div>
+          <div class="form-row"><label>Канал ведущей станции</label>
+            <select data-sp-key="channel">
+              <option value="left">Левый (L)</option>
+              <option value="right">Правый (R)</option>
+              <option value="stereo">Стерео-дубль (оба)</option>
+            </select>
+          </div>
+          <div class="form-row"><label>Задержка ведомой <output class="js-sp-delay-out">${Math.round(Number(s.delayMs || 0))} мс</output></label>
+            <input type="range" data-sp-key="delayMs" min="0" max="120" step="5" value="${esc(s.delayMs ?? 0)}" />
+          </div>
+          <div class="form-row"><label>IP второй станции (пусто = автопоиск)</label>
+            <input type="text" data-sp-key="peerIp" value="${esc(s.peerIp || "")}" placeholder="Автопоиск в Wi-Fi" />
+          </div>
+          <div class="form-row"><label>UDP-порт звука</label>
+            <input type="number" data-sp-key="port" min="1024" max="65534" step="1" value="${esc(s.port ?? 10710)}" />
+          </div>
+          <label class="alerts-toggle"><input type="checkbox" data-sp-key="syncVolume" ${s.syncVolume !== false ? "checked" : ""} /><span>Синхронизировать громкость с ведущей</span></label>
+          <div class="btn-row" style="margin-top:8px;">
+            <button type="button" class="btn btn-sm btn-accent js-sp-save">Сохранить</button>
+          </div>
+        </div>
+      </div>`;
+
+    syncStereoPairCard(card, pl);
+
+    card.querySelector(".js-sp-toggle")?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      e.target.disabled = true;
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "stereo_pair", enabled: next });
+        toast(next ? "Стереопара включена — ищу вторую станцию…" : "Стереопара выключена");
+        await refresh();
+      } catch (err) {
+        e.target.checked = !next;
+        toast(err.message, true);
+      } finally { e.target.disabled = false; }
+    });
+
+    card.querySelector('input[type="range"][data-sp-key="delayMs"]')?.addEventListener("input", (e) => {
+      const out = card.querySelector(".js-sp-delay-out");
+      if (out) out.textContent = `${Math.round(Number(e.target.value || 0))} мс`;
+    });
+
+    card.querySelector(".js-sp-save")?.addEventListener("click", async () => {
+      const out = {};
+      card.querySelectorAll("[data-sp-key]").forEach((el) => {
+        const k = el.dataset.spKey;
+        if (el.type === "checkbox") out[k] = el.checked;
+        else if (el.type === "number" || el.type === "range") out[k] = Math.round(Number(el.value || 0));
+        else out[k] = String(el.value || "").trim();
+      });
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "stereo_pair", settings: out });
+        toast("Настройки стереопары сохранены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    card.querySelectorAll(".js-sp-act").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const actionId = btn.dataset.act;
+        btn.disabled = true;
+        try {
+          const res = await reqJson("/api/plugins/action", "POST", { id: "stereo_pair", actionId, args: {} });
+          toast(res.message || "Готово");
+          await refresh();
+        } catch (err) { toast(err.message, true); }
+        finally { btn.disabled = false; }
+      });
+    });
+
+    return card;
+  }
+
   let bannerObserver;
   function updateAlertsBanner(plist) {
     const pl = (plist || []).find((p) => p.id === "alerts");
@@ -1478,17 +1814,28 @@
     const customGrid = $("plCustomGrid");
     if (customSec && customGrid) {
       const customs = plist.filter((p) => p.id !== "dsp");
-      customGrid.replaceChildren();
-      customSec.style.display = customs.length ? "block" : "none";
-      customs.forEach((p) => {
-        if (p.uiMode === "personas" || p.id === "live-personas") {
-          customGrid.appendChild(buildPersonaCard(p));
-        } else if (p.uiMode === "alerts" || p.id === "alerts") {
-          customGrid.appendChild(buildAlertsCard(p));
-        } else {
-          customGrid.appendChild(buildGenericPluginCard(p));
-        }
-      });
+      const existingSp = customGrid.querySelector('[data-plugin-id="stereo_pair"]');
+      const spPlugin = customs.find((p) => p.uiMode === "stereo_pair" || p.id === "stereo_pair");
+      const onlyUpdateSp = existingSp && spPlugin &&
+        customGrid.children.length === customs.length &&
+        document.activeElement && existingSp.contains(document.activeElement);
+      if (onlyUpdateSp) {
+        syncStereoPairCard(existingSp, spPlugin);
+      } else {
+        customGrid.replaceChildren();
+        customSec.style.display = customs.length ? "block" : "none";
+        customs.forEach((p) => {
+          if (p.uiMode === "personas" || p.id === "live-personas") {
+            customGrid.appendChild(buildPersonaCard(p));
+          } else if (p.uiMode === "alerts" || p.id === "alerts") {
+            customGrid.appendChild(buildAlertsCard(p));
+          } else if (p.uiMode === "stereo_pair" || p.id === "stereo_pair") {
+            customGrid.appendChild(buildStereoPairCard(p));
+          } else {
+            customGrid.appendChild(buildGenericPluginCard(p));
+          }
+        });
+      }
     }
 
     if (currentModalPluginId && $("pluginDetailModal")?.style.display === "flex" && !modalDirty) {
@@ -1523,13 +1870,13 @@
     if (schema.length) {
       schema.forEach((f) => {
         const row = document.createElement("div");
-        row.className = f.type === "bool" ? "form-row toggle-row" : "form-row";
+        row.className = (f.type === "bool" || f.type === "checkbox") ? "form-row toggle-row" : "form-row";
         const lbl = document.createElement("label");
         lbl.textContent = f.label || f.key;
         row.appendChild(lbl);
         const val = curSettings[f.key] ?? f.default ?? "";
         let inp;
-        if (f.type === "bool") {
+        if (f.type === "bool" || f.type === "checkbox") {
           inp = document.createElement("input");
           inp.type = "checkbox";
           inp.checked = Boolean(val);
@@ -1537,15 +1884,29 @@
           inp = document.createElement("select");
           f.options.forEach((optVal) => {
             const o = document.createElement("option");
-            o.value = String(optVal);
-            o.textContent = String(optVal);
-            if (String(val) === String(optVal)) o.selected = true;
+            const ov = (optVal && typeof optVal === "object") ? optVal.value : optVal;
+            const ol = (optVal && typeof optVal === "object") ? (optVal.label ?? optVal.value) : optVal;
+            o.value = String(ov);
+            o.textContent = String(ol);
+            if (String(val) === String(ov)) o.selected = true;
             inp.appendChild(o);
           });
+        } else if (f.type === "range") {
+          inp = document.createElement("input");
+          inp.type = "range";
+          if (typeof f.min === "number") inp.min = String(f.min);
+          if (typeof f.max === "number") inp.max = String(f.max);
+          inp.step = typeof f.step === "number" ? String(f.step) : "1";
+          inp.value = String(val);
+          const out = document.createElement("output");
+          out.textContent = String(val);
+          inp.addEventListener("input", () => { out.textContent = inp.value; });
+          lbl.append(" ", out);
         } else {
           inp = document.createElement("input");
           inp.type = f.type === "secret" ? "password" : (f.type === "number" ? "number" : "text");
           inp.value = f.type === "secret" ? "" : String(val);
+          if (f.placeholder && f.type !== "secret") inp.placeholder = String(f.placeholder);
           if (f.type === "secret" && val) inp.placeholder = "сохранено (оставьте пустым)";
           if (f.type === "number") {
             if (typeof f.min === "number") inp.min = String(f.min);
@@ -1731,8 +2092,8 @@
     box.querySelectorAll("[data-pl-setting-key]").forEach((el) => {
       const k = el.dataset.plSettingKey;
       const t = el.dataset.plSettingType;
-      if (t === "bool") settings[k] = el.checked;
-      else if (t === "number") settings[k] = Number(el.value || 0);
+      if (t === "bool" || t === "checkbox") settings[k] = el.checked;
+      else if (t === "number" || t === "range") settings[k] = Number(el.value || 0);
       else if (t === "secret") {
         const clr = box.querySelector(`[data-pl-secret-clear="${k}"]`);
         if (clr && clr.checked) settings[k] = null;
@@ -1877,9 +2238,12 @@
       const dx = Math.abs(t.clientX - active.startX);
       const dy = Math.abs(t.clientY - active.startY);
       if (active.kind === "range") {
-        if (dy > 6 && dy > dx * 1.15) {
+        const isVertical = Boolean(active.el.classList && active.el.classList.contains("dsp-eq16-slider"));
+        const slideAxis = isVertical ? dy : dx;
+        const scrollAxis = isVertical ? dx : dy;
+        if (scrollAxis > 6 && scrollAxis > slideAxis * 1.15) {
           rollbackActive();
-        } else if (dx >= 7 && dx > dy * 1.15) {
+        } else if (slideAxis >= 7 && slideAxis > scrollAxis * 1.15) {
           active.gesture = "slide";
           if (activeTouchRollback === rollbackActive) activeTouchRollback = null;
           delete active.el.dataset.touchPending;
@@ -1980,4 +2344,9 @@
     if (tabEl.classList.contains("active") && !userIsEditing()) refresh(true);
     else refreshAlertBannerOnly();
   }, 15000);
+  setInterval(() => {
+    if (document.hidden || !tabEl.classList.contains("active") || userIsEditing()) return;
+    const sp = Array.isArray(dataState?.plugins) ? dataState.plugins.find((p) => p.id === "stereo_pair") : null;
+    if (sp && sp.enabled) refresh(true);
+  }, 3000);
 })();

@@ -86,6 +86,7 @@
     <string name="action_next">Следующий трек</string>
     <string name="action_like">Нравится</string>
     <string name="action_unlike">Убрать отметку</string>
+    <string name="action_dislike">Не нравится</string>
     <string name="action_alice">Спросить Алису</string>
     <string name="action_stop_alice">Остановить Алису</string>
 

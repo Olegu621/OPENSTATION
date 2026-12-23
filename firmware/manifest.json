@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.28",
+  "version": "2.0.29",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.28 — плагин «Стереопара» (LAN UDP L/R, задержка, синхронизация громкости); отдельный агент таймеров и будильников (timers) с мгновенной отменой единственного таймера без уточнений; PR #40: F_ckCensor для Яндекс Музыки (восстановление альбомов, настройки в «Плагинах»); PR #37: Pulsar — опциональный выбор ближайшей станции для Wyoming (UDP 6054); Issue #39: CaptureFrameSource enum, убран ложный SDK28 HDMI fallback и добавлен регрессионный тест; Issue #41: поддержка Zigbee-диммера Tuya TS0601 (_TZE284_nero8pii); фикс краша SIGSEGV при «включи на ютубе» в тишине; фикс ChatGPT OAuth Realtime (api.openai.com/v1/realtime/client_secrets) и OpenAI web_search gpt-6-sol с fallback на Gemini и российские RSS (Lenta/РИА/ТАСС); шаг громкости пульта по умолчанию = 1 деление; отдельная громкость голоса ассистента через per-TTS усиление без скачков музыки; фикс постоянного приглушения при Wyoming alwaysStream + локальный KWS; фикс Cloud STT HTTP 404 (цепочка моделей Gemini); улучшено распознавание «тише» без имени и восстановление имени «Алиса»; улучшена калибровка Dual-Sweep f64; исправлена вёрстка плеера на мобильных браузерах и Z Fold 2; опция отключения кольца в режиме сна/не беспокоить.",
-  "buildTimeUtc": "2026-12-23T05:35:07Z",
+  "changelog": "OpenStation Max 2.0.29 — глобальная стереопара для всего звука (TDMOUT_A 48 кГц loopback + аппаратное разделение L/R на SY6045S Ch1/Ch2, автопоиск и автоподключение, fallback на TAS5825M); Qobuz и Tidal + единая привязка активного музыкального плеера; 16-полосный f64-эквалайзер в DSP; Яндекс Умный дом по OAuth-токену (api.iot.yandex.net: веб, ТВ-лаунчер, ассистент); загрузка своего фона/обоев для заставки ТВ и главного экрана (JPEG/PNG/WebP до 8 МБ); PR #42: Spotify — поиск плейлиста при отсутствии точного совпадения трека; PR #43: Zigbee — раздельное управление 3 каналами Tuya TS0013 (_TZ3000_teuxbx4c); PR #45: Pulsar/Wyoming — фикс завершения записи по mute, таймаут 6 с без PCM, сериализация ходов HA и 30 с таймаут ответа; фикс DNS/интернета в Local Home Assistant (resolv.conf + hosts в PRoot); фикс BT flapping, голосового «тише» и пульта; OpenStation Mobile 1.0.5 (слияние с trial-улучшениями, исправление визуальных багов, кнопки Лайк/Дизлайк в шторке); OpenStationInstaller 2.0.29 (graceful TCP shutdown и per-transfer логгер OTA Range 206).",
+  "buildTimeUtc": "2026-12-23T18:54:23Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 14738320,
-      "sha256": "ed1e6c415222a84ec183fa7b8310bd89b66c1aa0b46491640914f41f63fd1edd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/openstationd"
+      "size": 15227272,
+      "sha256": "7f521689d908269721fc74d884707ae8979b8508ebe2065d9091c9a56974706f",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30602336,
-      "sha256": "7643d320915711c1b45ac79896ad885a1694ed911413fb2d50cf93e406362bb6",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/OpenStationLauncher.apk"
+      "size": 30618304,
+      "sha256": "28987b291f03fcb3e15a8bf7c397ade955b05e5dc409f4910dcc18de24bf3d1a",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.28/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/logo.img"
     }
   }
 }

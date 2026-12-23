@@ -105,6 +105,21 @@ object LiquidGlassKit {
 
     private const val PREFS_UI = "openstation_ui"
     private const val KEY_WALLPAPER_ID = "wallpaper_theme_id"
+    private const val KEY_CUSTOM_BG_VER = "custom_bg_updated_at"
+    private const val KEY_CUSTOM_BG_HOME = "custom_bg_use_home"
+    private const val CUSTOM_BG_FILE = "custom_bg.img"
+
+    @Volatile
+    var customBgUpdatedAt: Long = 0L
+        private set
+
+    @Volatile
+    var customBgUseOnHome: Boolean = false
+        private set
+
+    @Volatile
+    var customScreensaverBitmap: Bitmap? = null
+        private set
 
     @Volatile
     var currentThemeId: String = "obsidian_gold"
@@ -214,6 +229,105 @@ object LiquidGlassKit {
 
     fun loadThumbnail(ctx: Context, themeId: String, widthPx: Int, heightPx: Int): Bitmap? =
         decodeSampledResource(ctx, themeDrawableRes(themeId), widthPx.coerceAtLeast(32), heightPx.coerceAtLeast(18), Bitmap.Config.RGB_565)
+
+    fun decodeCustomBackgroundFile(ctx: Context, reqW: Int, reqH: Int): Bitmap? {
+        val file = java.io.File(ctx.filesDir, CUSTOM_BG_FILE)
+        if (!file.exists() || file.length() < 16L) return null
+        return try {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
+                inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, reqW, reqH)
+            }
+            val raw = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+            val scale = maxOf(reqW.toFloat() / raw.width.coerceAtLeast(1), reqH.toFloat() / raw.height.coerceAtLeast(1))
+            val sw = (raw.width * scale).toInt().coerceAtLeast(reqW)
+            val sh = (raw.height * scale).toInt().coerceAtLeast(reqH)
+            val scaled = Bitmap.createScaledBitmap(raw, sw, sh, true)
+            val cropX = ((sw - reqW) / 2).coerceAtLeast(0)
+            val cropY = ((sh - reqH) / 2).coerceAtLeast(0)
+            val cropped = Bitmap.createBitmap(scaled, cropX, cropY, reqW.coerceAtMost(sw - cropX), reqH.coerceAtMost(sh - cropY))
+            if (scaled !== raw && scaled !== cropped) scaled.recycle()
+            if (raw !== cropped) raw.recycle()
+            cropped
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Synchronized
+    fun syncCustomBackgroundFromDaemon(ctx: Context): Boolean {
+        return try {
+            val conn = java.net.URL("http://127.0.0.1:8080/api/screensaver/background/status").openConnection() as java.net.HttpURLConnection
+            conn.connectTimeout = 2000
+            conn.readTimeout = 2500
+            if (conn.responseCode != 200) {
+                conn.disconnect()
+                return false
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            conn.disconnect()
+            val j = org.json.JSONObject(body)
+            val exists = j.optBoolean("exists", false)
+            val updatedAt = j.optLong("updatedAt", 0L)
+            val useHome = j.optBoolean("useOnHome", false)
+            val prefs = ctx.getSharedPreferences(PREFS_UI, Context.MODE_PRIVATE)
+            val file = java.io.File(ctx.filesDir, CUSTOM_BG_FILE)
+            if (!exists) {
+                val had = customBgUpdatedAt != 0L || file.exists()
+                file.delete()
+                customBgUpdatedAt = 0L
+                customBgUseOnHome = false
+                customScreensaverBitmap = null
+                prefs.edit().remove(KEY_CUSTOM_BG_VER).putBoolean(KEY_CUSTOM_BG_HOME, false).apply()
+                if (had) setWallpaper(ctx, loadSavedThemeId(ctx), persist = false)
+                return had
+            }
+            val needDownload = !file.exists() || updatedAt != prefs.getLong(KEY_CUSTOM_BG_VER, 0L)
+            if (needDownload) {
+                val ic = java.net.URL("http://127.0.0.1:8080/api/screensaver/background").openConnection() as java.net.HttpURLConnection
+                ic.connectTimeout = 2500
+                ic.readTimeout = 8000
+                if (ic.responseCode != 200) {
+                    ic.disconnect()
+                    return false
+                }
+                val tmp = java.io.File(ctx.filesDir, "$CUSTOM_BG_FILE.tmp")
+                ic.inputStream.use { input ->
+                    tmp.outputStream().use { out -> input.copyTo(out) }
+                }
+                ic.disconnect()
+                if (!tmp.renameTo(file)) {
+                    file.delete()
+                    tmp.renameTo(file)
+                }
+            }
+            val homeChanged = (useHome != customBgUseOnHome)
+            customBgUpdatedAt = updatedAt
+            customBgUseOnHome = useHome
+            prefs.edit().putLong(KEY_CUSTOM_BG_VER, updatedAt).putBoolean(KEY_CUSTOM_BG_HOME, useHome).apply()
+            val dm = ctx.resources.displayMetrics
+            val w = dm.widthPixels.coerceIn(1280, 1920)
+            val h = ((w * 9L) / 16L).toInt().coerceIn(720, 1080)
+            if (needDownload || customScreensaverBitmap == null) {
+                customScreensaverBitmap = decodeCustomBackgroundFile(ctx, w, h)
+            }
+            if (useHome && (needDownload || homeChanged)) {
+                customScreensaverBitmap?.let { sharp ->
+                    sharpWallpaper = sharp
+                    val small = Bitmap.createScaledBitmap(sharp, 192, 108, true)
+                    blurredWallpaper = small
+                    wallpaperVersion++
+                }
+            } else if (!useHome && homeChanged) {
+                setWallpaper(ctx, loadSavedThemeId(ctx), persist = false)
+            }
+            needDownload || homeChanged
+        } catch (_: Throwable) {
+            false
+        }
+    }
 
     private fun renderThemePair(ctx: Context, theme: WallpaperTheme): Pair<Bitmap, Bitmap> {
         val dm = ctx.resources.displayMetrics

@@ -1384,9 +1384,12 @@ test("mobile bottom navigation keeps 5-column unclipped grid for Alice orb and M
   assert.match(css, /\.bottom-nav\s*\{[^}]*grid-template-columns:\s*repeat\(5,\s*minmax\(0,\s*1fr\)\)[^}]*overflow:\s*visible;/);
 
   const kt = fs.readFileSync(path.join(__dirname, "../../mobile/app/src/main/java/com/openstation/mobile/MainActivity.kt"), "utf8");
-  assert.doesNotMatch(kt, /\.bottom-nav\{[^}]*overflow-y:hidden/);
-  assert.doesNotMatch(kt, /\.bottom-nav\{[^}]*display:flex!important/);
-  assert.match(kt, /\.bottom-nav\{display:grid!important;grid-template-columns:repeat\(5,minmax\(0,1fr\)\)!important;[^}]*overflow:visible!important/);
+  assert.match(kt, /mobile-enhancements\.js/);
+  const enh = fs.readFileSync(path.join(__dirname, "../../mobile/app/src/main/assets/mobile-enhancements.js"), "utf8");
+  assert.doesNotMatch(enh, /bottom-nav\{[^}]*overflow-y:hidden/);
+  assert.match(enh, /nav\.bottom-nav\{[^}]*overflow:visible!important/);
+  assert.match(enh, /data-osm-theme="light"/);
+  assert.match(enh, /osm-dock-bg/);
 });
 
 test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 7 agents and Gemini key rotation", () => {

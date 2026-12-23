@@ -149,6 +149,8 @@ class StationAudioService : Service() {
         private set
     lateinit var soundCloudPlayer: SoundCloudPlayer
         private set
+    lateinit var directStreamPlayer: DirectStreamPlayer
+        private set
     @Volatile
     private var udpSocket: DatagramSocket? = null
     @Volatile
@@ -161,6 +163,7 @@ class StationAudioService : Service() {
     private var dynProc: Any? = null
     @Volatile
     private var dynHasFullDsp: Boolean = false
+    private var dynPostEqBandCount: Int = DspEffectMapper.DEFAULT_POST_EQ_FREQS.size
     private var lastCustomBands: FloatArray? = null
     private var lastBassBoostPct: Int = 20
     @Volatile
@@ -178,6 +181,7 @@ class StationAudioService : Service() {
         musicPlayer.setDuck(duck)
         radioPlayer.setDuck(duck)
         soundCloudPlayer.setDuck(duck)
+        directStreamPlayer.setDuck(duck)
     }
     private var duckCheckPending = false
     private val checkVoiceDuck = object : Runnable {
@@ -480,6 +484,7 @@ class StationAudioService : Service() {
         radioPlayer.stop()
         musicPlayer.pause()
         soundCloudPlayer.pause()
+        directStreamPlayer.pause()
         pauseRemoteDaemonPlayers()
         try {
             if (audioManager.isMusicActive) {
@@ -548,17 +553,26 @@ class StationAudioService : Service() {
         musicPlayer = YandexMusicPlayer(this)
         radioPlayer = RadioPlayer(this) { act -> handleRadioTransport(act) }
         soundCloudPlayer = SoundCloudPlayer(this)
+        directStreamPlayer = DirectStreamPlayer(this)
         musicPlayer.onActivationRequested = {
             radioPlayer.stopSilently()
             soundCloudPlayer.stopSilently()
+            directStreamPlayer.stopSilently()
         }
         radioPlayer.onActivationRequested = {
             musicPlayer.yieldToOtherPlayer()
             soundCloudPlayer.stopSilently()
+            directStreamPlayer.stopSilently()
         }
         soundCloudPlayer.onActivationRequested = {
             musicPlayer.yieldToOtherPlayer()
             radioPlayer.stopSilently()
+            directStreamPlayer.stopSilently()
+        }
+        directStreamPlayer.onActivationRequested = {
+            musicPlayer.yieldToOtherPlayer()
+            radioPlayer.stopSilently()
+            soundCloudPlayer.stopSilently()
         }
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
@@ -706,6 +720,7 @@ class StationAudioService : Service() {
         try { musicPlayer.release() } catch (_: Throwable) {}
         try { radioPlayer.release() } catch (_: Throwable) {}
         try { soundCloudPlayer.release() } catch (_: Throwable) {}
+        try { directStreamPlayer.release() } catch (_: Throwable) {}
         try {
             val p = a2dpSinkProxy
             a2dpSinkProxy = null
@@ -760,24 +775,31 @@ class StationAudioService : Service() {
 
     @TargetApi(Build.VERSION_CODES.P)
     private fun initDynamicsProcessing(): Boolean {
-        try {
-            val cfg = DynamicsProcessing.Config.Builder(
-                DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                2,
-                true, bandFreqs.size,
-                true, DspEffectMapper.DEFAULT_MBC_CUTOFFS.size,
-                true, DspEffectMapper.DEFAULT_POST_EQ_FREQS.size,
-                true
-            ).build()
-            val dp = DynamicsProcessing(0, 0, cfg)
-            dp.enabled = true
-            dynProc = dp
-            dynHasFullDsp = true
-            eqBackend = "DynamicsProcessing(API28+MBC)"
-            Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq+Limiter) on session 0")
-            return true
-        } catch (t: Throwable) {
-            Log.w(TAG, "Full multi-stage DynamicsProcessing unavailable (${t.message}), trying PreEq+Limiter")
+        for (bandCount in intArrayOf(DspEffectMapper.EQ16_FREQS_HZ.size, DspEffectMapper.DEFAULT_POST_EQ_FREQS.size)) {
+            try {
+                val cfg = DynamicsProcessing.Config.Builder(
+                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
+                    2,
+                    true, bandFreqs.size,
+                    true, DspEffectMapper.DEFAULT_MBC_CUTOFFS.size,
+                    true, bandCount,
+                    true
+                ).build()
+                val dp = DynamicsProcessing(0, 0, cfg)
+                dp.enabled = true
+                dynProc = dp
+                dynHasFullDsp = true
+                dynPostEqBandCount = bandCount
+                eqBackend = if (bandCount == DspEffectMapper.EQ16_FREQS_HZ.size) {
+                    "DynamicsProcessing(API28+MBC+EQ16)"
+                } else {
+                    "DynamicsProcessing(API28+MBC)"
+                }
+                Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq($bandCount)+Limiter) on session 0")
+                return true
+            } catch (t: Throwable) {
+                Log.w(TAG, "Multi-stage DynamicsProcessing (PostEq=$bandCount) unavailable (${t.message})")
+            }
         }
 
         try {
@@ -835,7 +857,8 @@ class StationAudioService : Service() {
     }
 
     private fun isAnyMusicPlayingFast(): Boolean =
-        musicPlayer.isPlayingFast() || radioPlayer.isPlayingFast() || soundCloudPlayer.isPlayingFast()
+        musicPlayer.isPlayingFast() || radioPlayer.isPlayingFast() ||
+            soundCloudPlayer.isPlayingFast() || directStreamPlayer.isPlayingFast()
 
     fun applyEq(preset: String, customBands: FloatArray? = null, bassBoostPct: Int = 20) {
         synchronized(dspGuard) {
@@ -1122,6 +1145,23 @@ class StationAudioService : Service() {
                     val act = obj.optString("action", "")
                     if (act.isNotEmpty()) soundCloudPlayer.handleAction(act, obj)
                 }
+                "stream_play" -> {
+                    val prov = obj.optString("provider", "")
+                    val trackObj = obj.optJSONObject("track")
+                    if (prov.isNotEmpty() && trackObj != null) {
+                        directStreamPlayer.playTracks(
+                            prov,
+                            obj.optString("sourceLabel", ""),
+                            trackObj,
+                            obj.optJSONArray("queue")
+                        )
+                    }
+                }
+                "stream_action" -> {
+                    val prov = obj.optString("provider", "")
+                    val act = obj.optString("action", "")
+                    if (act.isNotEmpty()) directStreamPlayer.handleAction(prov, act, obj)
+                }
                 "launch_radio" -> {
                     openRadioActivity()
                 }
@@ -1226,6 +1266,7 @@ class StationAudioService : Service() {
                         musicPlayer.yieldToOtherPlayer()
                         radioPlayer.stopSilently()
                         soundCloudPlayer.stopSilently()
+                        directStreamPlayer.stopSilently()
                         LiveOrbState.musicPlaying = true
                     } else if (!daemonRemotePlaying && !isAnyMusicPlayingFast()) {
                         LiveOrbState.musicPlaying = false
@@ -1584,14 +1625,18 @@ class StationAudioService : Service() {
                     btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
                     if (adapter.isEnabled) {
                         applyA2dpProfileEnabled(adapter, false)
-                        try {
-                            val setScanMode = adapter.javaClass.getMethod(
-                                "setScanMode",
-                                Int::class.javaPrimitiveType,
-                                Int::class.javaPrimitiveType
-                            )
-                            setScanMode.invoke(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE, 0)
-                        } catch (_: Throwable) {}
+                        // Avoid flipping SCAN_MODE_CONNECTABLE -> SCAN_MODE_CONNECTABLE_DISCOVERABLE
+                        // back-to-back when BLE Multi-Advertising is unavailable and RFCOMM keeps discoverable on.
+                        if (bluetoothRemoteServer?.isBleAdvertising() == true) {
+                            try {
+                                val setScanMode = adapter.javaClass.getMethod(
+                                    "setScanMode",
+                                    Int::class.javaPrimitiveType,
+                                    Int::class.javaPrimitiveType
+                                )
+                                setScanMode.invoke(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE, 0)
+                            } catch (_: Throwable) {}
+                        }
                         bluetoothRemoteServer?.ensureStarted()
                     }
                     Log.i(TAG, "Bluetooth A2DP Sink disabled (BT/BLE adapter kept active for remote)")
@@ -1834,6 +1879,7 @@ class StationAudioService : Service() {
     fun activeMusicSnapshot(): YmPlayerSnapshot = when {
         radioPlayer.isActiveOwner() -> radioPlayer.getSnapshot()
         soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.getSnapshot()
+        directStreamPlayer.isActiveOwner() -> directStreamPlayer.getSnapshot()
         else -> musicPlayer.getSnapshot()
     }
 
@@ -1878,6 +1924,7 @@ class StationAudioService : Service() {
             musicPlayer.yieldToOtherPlayer()
             radioPlayer.stopSilently()
             soundCloudPlayer.stopSilently()
+            directStreamPlayer.stopSilently()
             return
         }
         val svcClean = service.trim().lowercase()
@@ -1892,6 +1939,7 @@ class StationAudioService : Service() {
         val localHasTrack = isAnyMusicPlayingFast() ||
             musicPlayer.getSnapshot().let { it.paused && it.currentTrack != null } ||
             soundCloudPlayer.isActiveOwner() ||
+            directStreamPlayer.isActiveOwner() ||
             radioPlayer.isActiveOwner()
         if (svcClean.isEmpty() && !isAnyMusicPlayingFast()) {
             val remote = lastDaemonMediaSnap
@@ -1955,6 +2003,27 @@ class StationAudioService : Service() {
             return
         }
         if (svcClean == "soundcloud") return
+        val activeStreamProv = if (directStreamPlayer.isActiveOwner()) directStreamPlayer.activeProvider() else ""
+        if (MusicActionRouting.shouldForwardToStream(act, service, activeStreamProv)) {
+            val targetProv = if (svcClean == "qobuz" || svcClean == "tidal") svcClean else activeStreamProv
+            if (!directStreamPlayer.isActiveOwner() || directStreamPlayer.activeProvider() != targetProv) {
+                val cmdAct = when {
+                    MusicActionRouting.isIdleStartAction(act) -> "play_wave"
+                    act == "NEXT" || act == "MOVE_FORWARD" -> "next"
+                    act == "PREV" || act == "PREVIOUS" || act == "MOVE_BACKWARD" -> "prev"
+                    else -> null
+                }
+                if (cmdAct != null) {
+                    thread(name = "StreamIdleCmd", isDaemon = true) {
+                        postJsonToDaemon("/api/music/$targetProv/command", JSONObject().put("action", cmdAct))
+                    }
+                }
+            } else {
+                directStreamPlayer.handleAction(targetProv, if (act == "LIKE") "TOGGLE_LIKE" else act)
+            }
+            return
+        }
+        if (svcClean == "qobuz" || svcClean == "tidal") return
         // When idle and no explicit service was forced, respect the user's preferred music provider
         // using a strict whitelist so STOP/DISLIKE/LIKE never inadvertently start playback.
         if (svcClean.isEmpty() && !localHasTrack) {
@@ -1983,6 +2052,21 @@ class StationAudioService : Service() {
                     if (scAct != null) {
                         thread(name = "ScPreferredPlay", isDaemon = true) {
                             postJsonToDaemon("/api/music/soundcloud/command", JSONObject().put("action", scAct))
+                        }
+                        return
+                    }
+                    if (nonStartIdleNoOp) return
+                }
+                "qobuz", "tidal" -> {
+                    val stAct = when {
+                        MusicActionRouting.isIdleStartAction(act) -> "play_wave"
+                        act == "NEXT" || act == "MOVE_FORWARD" -> "next"
+                        act == "PREV" || act == "PREVIOUS" || act == "MOVE_BACKWARD" -> "prev"
+                        else -> null
+                    }
+                    if (stAct != null) {
+                        thread(name = "StreamPreferredPlay", isDaemon = true) {
+                            postJsonToDaemon("/api/music/$pref/command", JSONObject().put("action", stAct))
                         }
                         return
                     }
@@ -2051,6 +2135,7 @@ class StationAudioService : Service() {
                     when {
                         radioPlayer.isActiveOwner() -> radioPlayer.emitSnapshot(forceDaemon = true)
                         soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.emitSnapshot(forceDaemon = true)
+                        directStreamPlayer.isActiveOwner() -> directStreamPlayer.emitSnapshot(forceDaemon = true)
                         else -> musicPlayer.emitSnapshot(forceDaemon = true)
                     }
                     syncInitialAssistantState()
@@ -2316,7 +2401,7 @@ class StationAudioService : Service() {
 
     private fun applyDspCommand(obj: JSONObject) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !running) return
-        val cmd = DspEffectMapper.parseDspCommand(obj)
+        val cmd = DspEffectMapper.parseDspCommand(obj, dynPostEqBandCount)
         val bass = obj.optBoolean("autoBass", false)
         val normalize = obj.optBoolean("normalizeMix", false)
         dspHandler.post {

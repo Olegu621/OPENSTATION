@@ -14,7 +14,11 @@
 #include <mbedtls/sha256.h>
 #include <string_view>
 #include <sys/stat.h>
+#if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#else
+#include "platform/android_compat.hpp"
+#endif
 #include <unistd.h>
 #include <vector>
 

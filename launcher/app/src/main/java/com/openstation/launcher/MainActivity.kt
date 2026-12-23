@@ -2080,8 +2080,7 @@ class MainActivity : Activity() {
                 },
                 QuickMix("Каталог Spotify", "Полный плеер", R.drawable.ic_wave, "#22C55E", "#166534") {
                     launchYandexMusic(provider = "spotify")
-                },
-                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+                }
             )
             "soundcloud" -> listOf(
                 QuickMix("Волна SC", "Подборка SoundCloud", R.drawable.ic_wave, "#FF5500", "#C2410C") {
@@ -2092,8 +2091,29 @@ class MainActivity : Activity() {
                 },
                 QuickMix("SoundCloud", "Полный плеер", R.drawable.ic_chart, "#EA580C", "#7C2D12") {
                     launchYandexMusic(provider = "soundcloud")
+                }
+            )
+            "qobuz" -> listOf(
+                QuickMix("Поток Qobuz", "Hi-Res подборка", R.drawable.ic_wave, "#0EA5E9", "#0369A1") {
+                    postAsync("http://127.0.0.1:8080/api/music/qobuz/command", """{"action":"play_wave"}""")
                 },
-                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+                QuickMix("Избранное", "Треки Qobuz", R.drawable.ic_heart_filled, "#38BDF8", "#075985") {
+                    postAsync("http://127.0.0.1:8080/api/music/qobuz/command", """{"action":"play_liked"}""")
+                },
+                QuickMix("Qobuz", "Полный плеер", R.drawable.ic_chart, "#0284C7", "#0C4A6E") {
+                    launchYandexMusic(provider = "qobuz")
+                }
+            )
+            "tidal" -> listOf(
+                QuickMix("Поток Tidal", "Lossless подборка", R.drawable.ic_wave, "#14B8A6", "#0F766E") {
+                    postAsync("http://127.0.0.1:8080/api/music/tidal/command", """{"action":"play_wave"}""")
+                },
+                QuickMix("Избранное", "Треки Tidal", R.drawable.ic_heart_filled, "#2DD4BF", "#115E59") {
+                    postAsync("http://127.0.0.1:8080/api/music/tidal/command", """{"action":"play_liked"}""")
+                },
+                QuickMix("Tidal", "Полный плеер", R.drawable.ic_chart, "#0D9488", "#134E4A") {
+                    launchYandexMusic(provider = "tidal")
+                }
             )
             "radio" -> listOf(
                 QuickMix("Включить радио", "Прямой эфир", R.drawable.ic_sp_antenna, "#0EA5E9", "#0369A1") {
@@ -2114,8 +2134,7 @@ class MainActivity : Activity() {
                 },
                 QuickMix("Чарт", "Топ сейчас", R.drawable.ic_chart, "#22C55E", "#15803D") {
                     player()?.playChartTracks() ?: launchYandexMusic()
-                },
-                QuickMix("Радио", "Онлайн-станции", R.drawable.ic_sp_antenna, "#64748B", "#334155") { launchRadio() }
+                }
             )
         }
         quick.forEachIndexed { idx, q ->

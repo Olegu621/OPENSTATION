@@ -101,6 +101,11 @@ void expect_asr(int fd) {
     CHECK(start.data.get("width") && start.data.get("width")->as_int() == 2);
 }
 
+void send_ha_event(int fd, const std::string& type) {
+    const auto line = "{\"type\":\"" + type + "\"}\n";
+    CHECK(::send(fd, line.data(), line.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(line.size()));
+}
+
 // Each scenario starts a fresh server and arbiter, so no cooldown or stale
 // datagrams from one simulated utterance can affect the next one.
 struct Fixture {
@@ -150,8 +155,7 @@ struct Fixture {
         CHECK(::setsockopt(ha, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) == 0);
         await([&] { return server.client_connected(); });
         CHECK(server.election_token() == 0);
-        const std::string run = "{\"type\":\"run-satellite\"}\n";
-        CHECK(::send(ha, run.data(), run.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(run.size()));
+        send_ha_event(ha, "run-satellite");
         await([&] { return server.election_token() != 0; });
     }
 
@@ -206,6 +210,17 @@ struct Fixture {
         }
         CHECK(!should_stream && !server.is_streaming() && !readable(ha, 10));
     }
+
+    void start_capture() {
+        trigger();
+        wait_for_result(true);
+        receive(ha, "detection");
+        expect_asr(ha);
+        // A distinct live frame delimits the buffered audio without a timing guess.
+        frame(0x3939);
+        while (receive(ha, "audio-chunk").payload != std::string(640, '\x39')) {}
+        CHECK(server.is_streaming());
+    }
 };
 
 void win(bool local_alert = false) {
@@ -249,6 +264,147 @@ void cancel_on_mute() {
     f.check_state("ready");
 }
 
+void mute_after_win() {
+    Fixture f;
+    f.start_capture();
+    f.wake.set_muted(true);
+    f.wake.set_native_ready(false);
+    receive(f.ha, "audio-stop");
+    CHECK(!f.server.is_streaming());
+    send_ha_event(f.ha, "error"); // end the old turn while still muted
+    send_ha_event(f.ha, "ping");
+    receive(f.ha, "pong");
+    CHECK(!f.server.election_token());
+    f.server.trigger_button_session();
+    f.wake.set_muted(false);
+    f.wake.set_native_ready(true);
+    f.frame(marked);
+    CHECK(!readable(f.ha, 100));
+    f.server.trigger_button_session();
+    expect_asr(f.ha);
+    f.frame(marked);
+    CHECK(receive(f.ha, "audio-chunk").payload == std::string(640, '\x27'));
+}
+
+void config_mute_ends_button_capture() {
+    Fixture f(false);
+    f.server.trigger_button_session();
+    expect_asr(f.ha);
+    DaemonConfig cfg;
+    cfg.assistant.mode = "wyoming";
+    cfg.assistant.wake_word_enabled = false;
+    cfg.wyoming.pulsar_nearest = true;
+    cfg.audio.mic_muted = true;
+    f.wake.configure(cfg);
+    receive(f.ha, "audio-stop");
+    CHECK(!f.server.is_streaming());
+    cfg.audio.mic_muted = false;
+    f.wake.configure(cfg);
+    f.frame(marked);
+    CHECK(!readable(f.ha, 100));
+}
+
+void serialize_ha_turns() {
+    Fixture f;
+    f.start_capture();
+    send_ha_event(f.ha, "transcript");
+    receive(f.ha, "audio-stop");
+    // Let the wake detector's normal cooldown expire before trying another wake.
+    while (millis() - f.started < 1100) {
+        f.frame();
+        std::this_thread::sleep_for(20ms);
+    }
+    CHECK(!f.server.election_token() && f.wake.on_native());
+    f.check_state("ready", "station-max", 1, 0);
+    f.server.trigger_button_session();
+    CHECK(!f.server.is_streaming());
+    send_ha_event(f.ha, "synthesize");
+    send_ha_event(f.ha, "ping");
+    receive(f.ha, "pong");
+    CHECK(!f.server.election_token());
+    send_ha_event(f.ha, "audio-start");
+    send_ha_event(f.ha, "ping");
+    receive(f.ha, "pong");
+    f.server.trigger_button_session();
+    CHECK(!f.server.is_streaming() && !f.server.election_token());
+    send_ha_event(f.ha, "audio-stop");
+    await([&] { return f.server.election_token() != 0; });
+    f.server.trigger_button_session();
+    expect_asr(f.ha);
+    f.frame(marked);
+    CHECK(receive(f.ha, "audio-chunk").payload == std::string(640, '\x27'));
+}
+
+void capture_deadline_without_frames() {
+    Fixture f;
+    f.start_capture();
+    // No PCM callbacks, status polls or incoming HA events to drive the timeout.
+    CHECK(readable(f.ha, 7500));
+    receive(f.ha, "audio-stop");
+    CHECK(millis() - f.started >= 6250);
+    CHECK(!f.server.is_streaming() && !f.server.election_token());
+    f.frame(marked);
+    CHECK(!readable(f.ha, 100));
+    send_ha_event(f.ha, "error");
+    await([&] { return f.server.election_token() != 0; });
+}
+
+void reconnect_replaces_deadline() {
+    Fixture f;
+    f.server.trigger_button_session(400);
+    expect_asr(f.ha);
+    ::close(f.ha);
+    await([&] { return !f.server.client_connected(); });
+    f.connect_ha();
+    f.server.trigger_button_session(1500);
+    expect_asr(f.ha);
+    CHECK(!readable(f.ha, 500));
+    f.frame(marked);
+    CHECK(receive(f.ha, "audio-chunk").payload == std::string(640, '\x27'));
+    CHECK(readable(f.ha, 2000));
+    receive(f.ha, "audio-stop");
+}
+
+void configure_before_start() {
+    WyomingConfig cfg;
+    cfg.enabled = true;
+    cfg.pulsar_nearest = true;
+    cfg.port = tcp_port;
+    const auto addr = local(tcp_port);
+    auto dial = [&] {
+        const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        CHECK(fd >= 0);
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) == 0) return fd;
+        ::close(fd);
+        return -1;
+    };
+    WyomingServer server;
+    server.update_config(cfg);
+    CHECK(dial() < 0);
+    CHECK(server.start(cfg, {}, {}));
+    int fd = dial();
+    CHECK(fd >= 0);
+    send_ha_event(fd, "run-satellite");
+    await([&] { return server.election_token() != 0; });
+    server.update_config(cfg);
+    send_ha_event(fd, "ping");
+    CHECK(readable(fd, 1000));
+    receive(fd, "pong");
+    cfg.enabled = false;
+    server.update_config(cfg);
+    ::close(fd);
+    CHECK(dial() < 0);
+    cfg.enabled = true;
+    server.update_config(cfg);
+    fd = dial();
+    CHECK(fd >= 0);
+    ::close(fd);
+    server.stop();
+    cfg.pulsar_nearest = false;
+    server.update_config(cfg);
+    CHECK(dial() < 0);
+}
+
 void disabled_wake() {
     Fixture f(false);
     f.wake.on_native();
@@ -279,8 +435,7 @@ void unavailable_network() {
 void pause_during_vote() {
     Fixture f;
     f.trigger();
-    const std::string pause = "{\"type\":\"pause-satellite\"}\n";
-    CHECK(::send(f.ha, pause.data(), pause.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(pause.size()));
+    send_ha_event(f.ha, "pause-satellite");
     await([&] { return !f.server.satellite_running(); });
     f.wait_for_result(false);
     f.check_state("waiting_ha");
@@ -303,11 +458,17 @@ void reject_stale_session() {
 
 int main() {
     require_loopback_build();
+    configure_before_start();
     win();
     win(true);
     lose_then_manual();
     lose_then_manual(true);
     cancel_on_mute();
+    mute_after_win();
+    config_mute_ends_button_capture();
+    serialize_ha_turns();
+    capture_deadline_without_frames();
+    reconnect_replaces_deadline();
     disabled_wake();
     reject_stale_session();
     unavailable_network();

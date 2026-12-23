@@ -76,13 +76,13 @@ class YandexMusicActivity : Activity() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val providerWorker = Executors.newSingleThreadExecutor()
-    private lateinit var yandexProvider: TextView
-    private lateinit var soundcloudProvider: TextView
-    private lateinit var spotifyProvider: TextView
+    private lateinit var activeProviderBtn: TextView
     private lateinit var yandexBody: View
     private lateinit var providerContent: LinearLayout
     private var spotifyView: WebView? = null
     private var soundcloudView: WebView? = null
+    private var qobuzView: WebView? = null
+    private var tidalView: WebView? = null
     private var scLoginDialog: AlertDialog? = null
     private var oauthTokenDialog: AlertDialog? = null
     private var selectedProvider = "yandex"
@@ -224,6 +224,10 @@ class YandexMusicActivity : Activity() {
         } else if (selectedProvider == "soundcloud") {
             soundcloudView?.onResume()
             soundcloudView?.evaluateJavascript("window.scVisible && window.scVisible(true)", null)
+        } else if (selectedProvider == "qobuz") {
+            qobuzView?.onResume()
+        } else if (selectedProvider == "tidal") {
+            tidalView?.onResume()
         }
     }
 
@@ -233,22 +237,22 @@ class YandexMusicActivity : Activity() {
         spotifyView?.onPause()
         soundcloudView?.evaluateJavascript("window.scVisible && window.scVisible(false)", null)
         soundcloudView?.onPause()
+        qobuzView?.onPause()
+        tidalView?.onPause()
         super.onPause()
     }
 
     override fun onDestroy() {
         handler.removeCallbacksAndMessages(null)
         providerWorker.shutdownNow()
-        spotifyView?.let { view ->
-            providerContent.removeView(view)
-            view.destroy()
-        }
+        destroyWebView(spotifyView)
         spotifyView = null
-        soundcloudView?.let { view ->
-            providerContent.removeView(view)
-            view.destroy()
-        }
+        destroyWebView(soundcloudView)
         soundcloudView = null
+        destroyWebView(qobuzView)
+        qobuzView = null
+        destroyWebView(tidalView)
+        tidalView = null
         scLoginDialog?.dismiss()
         passportDialog?.dismiss()
         qrAuthDialog?.dismiss()
@@ -266,7 +270,7 @@ class YandexMusicActivity : Activity() {
         }
         val tab = intent?.getStringExtra("tab")
         val explicitProvider = intent?.getStringExtra("provider")?.trim()?.lowercase()
-        val hasProv = explicitProvider == "yandex" || explicitProvider == "soundcloud" || explicitProvider == "spotify"
+        val hasProv = explicitProvider in setOf("yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio")
         val openScLogin = intent?.getBooleanExtra("open_sc_login", false) == true
         explicitYandex = hasProv || openScLogin || !tok.isNullOrBlank() || !tab.isNullOrBlank() || intent?.getBooleanExtra("open_login", false) == true
         if (hasProv) {
@@ -358,31 +362,95 @@ class YandexMusicActivity : Activity() {
         }
     }
 
+    private fun showSinglePlayerPickerDialog() {
+        val ids = arrayOf("yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio")
+        val labels = arrayOf("Яндекс Музыка", "SoundCloud", "Spotify", "Qobuz", "Tidal", "Интернет-радио")
+        val checked = ids.indexOf(selectedProvider).coerceAtLeast(0)
+        AlertDialog.Builder(this)
+            .setTitle("Единый плеер станции")
+            .setSingleChoiceItems(labels, checked) { dialog, which ->
+                dialog.dismiss()
+                val chosen = ids[which]
+                if (chosen == "radio") {
+                    selectProvider("radio", persist = true)
+                    try {
+                        startActivity(Intent(this, RadioActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        })
+                        finish()
+                    } catch (_: Throwable) {}
+                } else {
+                    selectProvider(chosen, persist = true)
+                }
+            }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun destroyWebView(v: WebView?) {
+        if (v == null) return
+        try {
+            (v.parent as? ViewGroup)?.removeView(v)
+            v.stopLoading()
+            v.onPause()
+            v.destroy()
+        } catch (_: Throwable) {}
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createSimpleStreamView(pagePath: String): WebView = WebView(this).apply {
+        setBackgroundColor(Color.TRANSPARENT)
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.allowFileAccess = false
+        settings.allowContentAccess = false
+        isFocusable = true
+        webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                val uri = request.url
+                if (uri.scheme == "http" && uri.host == "127.0.0.1" && uri.port == 8080) return false
+                if (uri.scheme == "https") {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                }
+                return true
+            }
+        }
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        providerContent.addView(this)
+        loadUrl("http://127.0.0.1:8080$pagePath?tv=1")
+    }
+
     private fun selectProvider(value: String, persist: Boolean) {
         val nextProv = when (value.trim().lowercase()) {
             "spotify" -> "spotify"
             "soundcloud" -> "soundcloud"
+            "qobuz" -> "qobuz"
+            "tidal" -> "tidal"
+            "radio" -> "radio"
             else -> "yandex"
         }
         selectedProvider = nextProv
+        if (::activeProviderBtn.isInitialized) {
+            activeProviderBtn.text = "${MusicHomeDisplayPolicy.sourceLabel(nextProv)} ▾"
+            activeProviderBtn.isSelected = true
+        }
         val isYandex = nextProv == "yandex"
         val isSpotify = nextProv == "spotify"
         val isSc = nextProv == "soundcloud"
-        yandexProvider.isSelected = isYandex
-        soundcloudProvider.isSelected = isSc
-        spotifyProvider.isSelected = isSpotify
+        val isQobuz = nextProv == "qobuz"
+        val isTidal = nextProv == "tidal"
         yandexBody.visibility = if (isYandex) View.VISIBLE else View.GONE
         for (view in listOf(tabWave, tabSearch, tabCollection, tabFk, tabAuth, tvAcctBadge))
             view.visibility = if (isYandex) View.VISIBLE else View.GONE
+        // Single-player policy: destroy every inactive WebView so only one player stays loaded.
         if (isSpotify) {
             if (spotifyView == null) spotifyView = createSpotifyView()
             spotifyView?.visibility = View.VISIBLE
             spotifyView?.onResume()
             spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(true)", null)
         } else {
-            spotifyView?.evaluateJavascript("window.spotifyVisible && window.spotifyVisible(false)", null)
-            spotifyView?.onPause()
-            spotifyView?.visibility = View.GONE
+            destroyWebView(spotifyView)
+            spotifyView = null
         }
         if (isSc) {
             if (soundcloudView == null) soundcloudView = createSoundCloudView()
@@ -390,9 +458,24 @@ class YandexMusicActivity : Activity() {
             soundcloudView?.onResume()
             soundcloudView?.evaluateJavascript("window.scVisible && window.scVisible(true)", null)
         } else {
-            soundcloudView?.evaluateJavascript("window.scVisible && window.scVisible(false)", null)
-            soundcloudView?.onPause()
-            soundcloudView?.visibility = View.GONE
+            destroyWebView(soundcloudView)
+            soundcloudView = null
+        }
+        if (isQobuz) {
+            if (qobuzView == null) qobuzView = createSimpleStreamView("/qobuz.html")
+            qobuzView?.visibility = View.VISIBLE
+            qobuzView?.onResume()
+        } else {
+            destroyWebView(qobuzView)
+            qobuzView = null
+        }
+        if (isTidal) {
+            if (tidalView == null) tidalView = createSimpleStreamView("/tidal.html")
+            tidalView?.visibility = View.VISIBLE
+            tidalView?.onResume()
+        } else {
+            destroyWebView(tidalView)
+            tidalView = null
         }
         if (!persist) return
         explicitYandex = false
@@ -594,18 +677,11 @@ class YandexMusicActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        yandexProvider = makeTextPill("Яндекс Музыка") { selectProvider("yandex", persist = true) }.apply {
+        activeProviderBtn = makeTextPill("${MusicHomeDisplayPolicy.sourceLabel(selectedProvider)} ▾") {
+            showSinglePlayerPickerDialog()
+        }.apply {
             isSelected = true
-        }
-        soundcloudProvider = makeTextPill("SoundCloud") { selectProvider("soundcloud", persist = true) }
-        spotifyProvider = makeTextPill("Spotify") { selectProvider("spotify", persist = true) }
-        val radioProvider = makeTextPill("Радио") {
-            try {
-                startActivity(Intent(this, RadioActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                })
-                finish()
-            } catch (_: Throwable) {}
+            setPadding(dp(12), dp(7), dp(12), dp(7))
         }
         tvAcctBadge = makeTextPill("Проверка...") { switchTab("auth") }.apply {
             textSize = 11.5f
@@ -614,10 +690,7 @@ class YandexMusicActivity : Activity() {
                 marginEnd = dp(6)
             }
         }
-        listOf(yandexProvider, soundcloudProvider, spotifyProvider, radioProvider).forEach {
-            it.setPadding(dp(7), dp(7), dp(7), dp(7))
-            brandCol.addView(it)
-        }
+        brandCol.addView(activeProviderBtn)
         brandCol.addView(tvAcctBadge)
 
         val tabsRow = LinearLayout(this).apply {

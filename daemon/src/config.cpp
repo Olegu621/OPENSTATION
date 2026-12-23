@@ -569,6 +569,7 @@ void DaemonConfig::sanitize_and_validate() {
         home_assistant.url = strip_ascii(home_assistant.url, 256);
         while (!home_assistant.url.empty() && home_assistant.url.back() == '/') home_assistant.url.pop_back();
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
+        yandex_iot.token = strip_ascii(yandex_iot.token, 2048);
     }
 
     zigbee.channel = std::clamp(zigbee.channel, 11, 26);
@@ -837,6 +838,11 @@ json::Value DaemonConfig::to_json() const {
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
     root["homeAssistant"] = std::move(ha);
+
+    Value yiot = Value::make_obj();
+    yiot["enabled"] = Value::make_bool(yandex_iot.enabled);
+    yiot["token"] = Value::make_str(yandex_iot.token);
+    root["yandexIot"] = std::move(yiot);
 
     Value zb = Value::make_obj();
     zb["enabled"] = Value::make_bool(zigbee.enabled);
@@ -1240,6 +1246,15 @@ void DaemonConfig::from_json(const json::Value& v) {
             home_assistant.token.clear();
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
             home_assistant.token = x->as_str();
+        }
+    }
+
+    if (auto* yiot = v.get("yandexIot"); yiot && yiot->is_obj()) {
+        if (auto* x = yiot->get("enabled"); x && x->is_bool()) yandex_iot.enabled = x->as_bool();
+        if (auto* clr = yiot->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
+            yandex_iot.token.clear();
+        } else if (auto* x = yiot->get("token"); x && x->is_str() && !x->as_str().empty()) {
+            yandex_iot.token = x->as_str();
         }
     }
 

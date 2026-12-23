@@ -15,6 +15,7 @@ import android.media.MediaMetadata
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -95,6 +96,12 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             override fun onStop() {
                 if (music.playing) dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
             }
+            override fun onCustomAction(action: String, extras: Bundle?) {
+                when (action) {
+                    ACTION_LIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "LIKE"))
+                    ACTION_DISLIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "DISLIKE"))
+                }
+            }
         })
         session.isActive = false
         client = StationMediaClient(this, baseHttpClient)
@@ -124,6 +131,7 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             ACTION_PREV -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PREV"))
             ACTION_NEXT -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "NEXT"))
             ACTION_LIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "LIKE"))
+            ACTION_DISLIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "DISLIKE"))
             ACTION_ALICE -> toggleAssistant()
         }
         return START_STICKY
@@ -327,8 +335,18 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             PlaybackState.ACTION_SKIP_TO_NEXT or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_STOP
+        val likeIcon = if (music.liked) R.drawable.ic_like_filled else R.drawable.ic_like
+        val likeLabel = getString(if (music.liked) R.string.action_unlike else R.string.action_like)
         return PlaybackState.Builder()
             .setActions(actions)
+            .addCustomAction(PlaybackState.CustomAction.Builder(ACTION_LIKE, likeLabel, likeIcon).build())
+            .addCustomAction(
+                PlaybackState.CustomAction.Builder(
+                    ACTION_DISLIKE,
+                    getString(R.string.action_dislike),
+                    R.drawable.ic_dislike,
+                ).build()
+            )
             .setState(state, position, if (music.playing) 1f else 0f)
             .build()
     }
@@ -471,10 +489,10 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             REQUEST_NEXT,
         ))
         builder.addAction(action(
-            if (assistant.isBusy) R.drawable.ic_stop else R.drawable.ic_mic,
-            getString(if (assistant.isBusy) R.string.action_stop_alice else R.string.action_alice),
-            ACTION_ALICE,
-            REQUEST_ALICE,
+            R.drawable.ic_dislike,
+            getString(R.string.action_dislike),
+            ACTION_DISLIKE,
+            REQUEST_DISLIKE,
         ))
         return builder.build()
     }
@@ -610,6 +628,7 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         private const val ACTION_PREV = "com.openstation.mobile.PREV"
         private const val ACTION_NEXT = "com.openstation.mobile.NEXT"
         private const val ACTION_LIKE = "com.openstation.mobile.LIKE"
+        private const val ACTION_DISLIKE = "com.openstation.mobile.DISLIKE"
         private const val ACTION_ALICE = "com.openstation.mobile.ALICE"
 
         private const val REQUEST_CONTENT = 100
@@ -618,6 +637,7 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         private const val REQUEST_PLAY = 103
         private const val REQUEST_NEXT = 104
         private const val REQUEST_ALICE = 105
+        private const val REQUEST_DISLIKE = 106
 
         fun start(context: Context, baseUrl: String) {
             try {

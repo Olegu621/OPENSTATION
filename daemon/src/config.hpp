@@ -288,6 +288,11 @@ struct HomeAssistantConfig {
     std::string token; // long-lived access token; never exposed via status JSON
 };
 
+struct YandexIotConfig {
+    bool enabled = false;
+    std::string token; // Yandex Smart Home OAuth token (api.iot.yandex.net); never exposed via status JSON
+};
+
 struct ZigbeeConfig {
     bool enabled = true;
     int channel = 15;      // IEEE 802.15.4 channel 11..26
@@ -320,6 +325,7 @@ struct DaemonConfig {
     NightSchedule night;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
+    YandexIotConfig yandex_iot;
     ZigbeeConfig zigbee;
 
     json::Value to_json() const;

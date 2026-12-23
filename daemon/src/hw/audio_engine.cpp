@@ -8,6 +8,8 @@
 
 #if defined(__ANDROID__)
 #include <aaudio/AAudio.h>
+#else
+#include "platform/aaudio_compat.hpp"
 #endif
 #include <algorithm>
 #include <cctype>
@@ -596,6 +598,16 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     }
 
     const bool measuring = room_.active(steady_now_ms());
+    // Tap full-system TDMOUT_A stereo loopback (Android music + BT + daemon audio) before decimation.
+    // Channels lb_ch/lb_ch+1 are the speaker output reference, never microphones 0..6.
+    if (!room_input && !measuring && has_stereo_lb && frames > 0) {
+        StereoLoopbackTapCallback lb_tap;
+        {
+            std::lock_guard<std::mutex> tlk(stereo_tap_mu_);
+            lb_tap = stereo_lb_tap_cb_;
+        }
+        if (lb_tap) lb_tap(clean, frames, tracked_ch, lb_ch, sample_rate);
+    }
     // 2. Mix/select mono mic channel and aligned loopback reference in float32
     f48_buf_.resize(frames);
     float* f48 = f48_buf_.data();
@@ -2003,6 +2015,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
         if (cur_epoch != play_dsp_epoch_ || (room_session < 0 && playback_was_idle)) {
             play_resampler_.reset();
             play_resampler_oneshot_.reset();
+            eq16_.reset();
             pro_c2_.reset();
             pro_l2_.reset();
             play_dsp_epoch_ = cur_epoch;
@@ -2017,9 +2030,18 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
         const size_t out_frames = play_dsp_l_.size();
         chunk.samples_48k_stereo.resize(out_frames * 2);
 
-        const bool apply_dynamics = (room_session < 0) && (sdsp.pro_c2_enabled || sdsp.pro_l2_enabled);
-        const bool run_c2 = apply_dynamics && sdsp.pro_c2_enabled && sdsp.pro_c2_amount > 0.01;
-        const bool run_l2 = apply_dynamics && sdsp.pro_l2_enabled;
+        const bool apply_eq16 = (room_session < 0) && sdsp.eq16_enabled;
+        if (apply_eq16) {
+            eq16_.configure(sdsp.eq16_bands, 2.1, 48000.0);
+        }
+        const bool run_eq16 = apply_eq16 && eq16_.has_active_bands();
+        if (run_eq16 != play_dsp_eq16_was_on_) {
+            eq16_.reset();
+            play_dsp_eq16_was_on_ = run_eq16;
+        }
+        const bool apply_dynamics = (room_session < 0) && (run_eq16 || sdsp.pro_c2_enabled || sdsp.pro_l2_enabled);
+        const bool run_c2 = (room_session < 0) && sdsp.pro_c2_enabled && sdsp.pro_c2_amount > 0.01;
+        const bool run_l2 = (room_session < 0) && sdsp.pro_l2_enabled;
         if (run_c2 != play_dsp_c2_was_on_) {
             pro_c2_.reset();
             play_dsp_c2_was_on_ = run_c2;
@@ -2035,6 +2057,9 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
                     play_dsp_l_[i] *= pg;
                     play_dsp_r_[i] *= pg;
                 }
+            }
+            if (run_eq16) {
+                eq16_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
             }
             if (run_c2) {
                 const double amt = std::clamp(sdsp.pro_c2_amount, 0.0, 1.0);
@@ -2071,6 +2096,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
             const auto l2t = pro_l2_.telemetry();
             {
                 std::lock_guard<std::mutex> slk(studio_dsp_mu_);
+                studio_dsp_tele_.eq16_active = run_eq16;
                 studio_dsp_tele_.pro_c2_active = run_c2;
                 studio_dsp_tele_.pro_c2_gr_db = run_c2 ? pro_c2_.last_gain_reduction_db() : 0.0;
                 studio_dsp_tele_.pro_l2_active = run_l2;
@@ -2081,6 +2107,7 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
             }
         } else if (room_session < 0) {
             std::lock_guard<std::mutex> slk(studio_dsp_mu_);
+            studio_dsp_tele_.eq16_active = false;
             studio_dsp_tele_.pro_c2_active = false;
             studio_dsp_tele_.pro_c2_gr_db = 0.0;
             studio_dsp_tele_.pro_l2_active = false;

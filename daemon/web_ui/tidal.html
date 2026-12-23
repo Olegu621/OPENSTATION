@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="same-origin">
+  <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/spotify.css">
+  <style>
+    .td-accent { color: #2dd4bf; }
+    .td-art { background: radial-gradient(at 75% 0, #115e59, #111827 65%, #090d16); color: #2dd4bf; }
+    .td-seek { width: 100%; accent-color: #14b8a6; }
+    .td-wave-btn { background: linear-gradient(135deg, #0d9488, #2dd4bf); color: #042f2e; font-weight: 700; border: none; }
+    .td-pill { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(20,184,166,.10); border: 1px solid rgba(45,212,191,.28); }
+    .td-form-col { display: grid; gap: 8px; margin-top: 8px; }
+    .td-code-box { padding: 10px 12px; border-radius: 12px; background: rgba(20,184,166,.14); border: 1px solid rgba(45,212,191,.35); }
+  </style>
+  <script defer src="/tidal.js"></script>
+  <title>Tidal · OpenStation</title>
+</head>
+<body class="spotify-pane">
+  <main class="sp-layout">
+    <section class="card sp-player" aria-label="Плеер Tidal">
+      <div class="sp-art td-art">
+        <svg viewBox="0 0 48 48" width="52" height="52" fill="currentColor" aria-hidden="true">
+          <path d="M12 16l6-6 6 6-6 6zm12 0l6-6 6 6-6 6zm-6 12l6-6 6 6-6 6zm18-12l6-6 6 6-6 6z"/>
+        </svg>
+        <img id="tdCover" alt="" referrerpolicy="no-referrer" hidden>
+      </div>
+      <div class="sp-now-playing">
+        <p class="sp-caption td-accent">Tidal · Lossless FLAC</p>
+        <h2 id="tdTitle">Музыка Tidal</h2>
+        <p id="tdArtist" class="hint">Потоковое воспроизведение в FLAC / AAC через ваш аккаунт Tidal.</p>
+      </div>
+      <div class="btn-row" style="justify-content:center;">
+        <button type="button" class="btn td-wave-btn" id="tdPlayWave">Включить поток Tidal</button>
+      </div>
+      <div id="tdTransport" hidden>
+        <div>
+          <label class="sp-sr-only" for="tdSeek">Позиция трека</label>
+          <input id="tdSeek" class="td-seek" type="range" min="0" max="1000" value="0">
+          <div class="sp-timestamps"><span id="tdPosition">0:00</span><span id="tdDuration">0:00</span></div>
+        </div>
+        <div class="btn-row sp-controls">
+          <button type="button" class="btn btn-sm" data-td-act="prev" aria-label="Предыдущий трек"><img class="sp-ico sp-ico-btn" src="/sprites/prev.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-accent" data-td-act="play_pause" id="tdPlayPause">Пауза</button>
+          <button type="button" class="btn btn-sm" data-td-act="next" aria-label="Следующий трек"><img class="sp-ico sp-ico-btn" src="/sprites/next.svg" alt="" aria-hidden="true" /></button>
+          <button type="button" class="btn btn-sm" id="tdLikeBtn" aria-label="Нравится" title="Нравится"><img class="sp-ico sp-ico-btn" src="/sprites/heart.svg" alt="" aria-hidden="true" /></button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card sp-library" aria-label="Каталог Tidal">
+      <div class="sp-header">
+        <div class="seg-group" id="tdSections" aria-label="Разделы Tidal">
+          <button type="button" class="seg active" data-sec="discover" aria-pressed="true">Подборка</button>
+          <button type="button" class="seg" data-sec="search" aria-pressed="false">Поиск</button>
+          <button type="button" class="seg" data-sec="likes" aria-pressed="false">Избранное</button>
+        </div>
+        <button type="button" class="btn btn-sm" id="tdAccountToggle">Аккаунт</button>
+      </div>
+
+      <p class="hint sp-notice" id="tdNotice" role="status" hidden></p>
+
+      <div id="tdAccount" class="sp-account">
+        <div id="tdLogin">
+          <h3>Подключение Tidal</h3>
+          <p class="hint">Вариант 1: вход по коду устройства (OAuth Device Code) с вашим <code>Client ID</code> из <code>developer.tidal.com</code>.</p>
+          <form class="td-form-col" id="tdDeviceForm">
+            <input id="tdClientId" type="text" placeholder="Tidal Client ID" autocomplete="off">
+            <input id="tdClientSecret" type="password" placeholder="Client Secret (если требуется)" autocomplete="off">
+            <button class="btn btn-sm btn-accent" type="submit">Получить код входа</button>
+          </form>
+          <div id="tdDeviceBox" class="td-code-box" hidden style="margin-top:8px;">
+            <div>Код подтверждения: <strong id="tdUserCode"></strong></div>
+            <a id="tdVerifyLink" target="_blank" rel="noopener noreferrer">Открыть link.tidal.com</a>
+          </div>
+          <p class="hint" style="margin-top:10px;">Вариант 2: вставьте готовый <code>access_token</code> (и опционально <code>refresh_token</code>):</p>
+          <form class="td-form-col" id="tdTokenForm">
+            <input id="tdTokenInput" type="password" placeholder="access_token Tidal" autocomplete="off">
+            <input id="tdRefreshInput" type="password" placeholder="refresh_token (необязательно)" autocomplete="off">
+            <input id="tdCountryInput" type="text" maxlength="2" placeholder="Код страны (например US, DE, PL)" autocomplete="off">
+            <button class="btn btn-sm" type="submit">Войти по токену</button>
+          </form>
+        </div>
+        <div id="tdLinked" hidden>
+          <div class="td-pill">
+            <div>
+              <strong id="tdUserName">Профиль</strong>
+              <div class="hint" id="tdUserSub">Подключён</div>
+            </div>
+            <button type="button" class="btn btn-sm" id="tdLogout">Выйти</button>
+          </div>
+        </div>
+        <div class="form-row" style="margin-top:10px;">
+          <label for="tdQuality">Качество потока</label>
+          <select id="tdQuality">
+            <option value="LOSSLESS" selected>FLAC 16-bit / 44.1 кГц (Lossless)</option>
+            <option value="HIGH">AAC 320 кбит/с</option>
+            <option value="LOW">AAC 96 кбит/с</option>
+            <option value="HI_RES_LOSSLESS">Hi-Res FLAC (если BTS)</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="tdCatalog" style="display:grid;gap:12px;margin-top:14px;">
+        <form id="tdSearchForm" class="input-send-row">
+          <input id="tdSearchInput" type="text" placeholder="Поиск треков и исполнителей в Tidal..." autocomplete="off">
+          <button class="btn btn-sm btn-accent" type="submit">Найти</button>
+        </form>
+        <div id="tdTracks" class="sp-list"></div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>
