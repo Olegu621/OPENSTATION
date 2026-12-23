@@ -47,6 +47,32 @@ struct ZigbeeDevice {
     // Live state is read from the device after startup.
     bool has_on = false;
     bool on_state = false;
+    struct Gang {
+        std::string name, room;
+        bool known = false, on = false, pending = false;
+    };
+    std::array<Gang, 4> gangs{};
+    bool is_ts0013() const {
+        return model == "TS0013" && manufacturer == "_TZ3000_teuxbx4c";
+    }
+    // Local IDs are used only by the UI and integrations, never on the radio.
+    uint64_t logical_id(unsigned ep) const {
+        return ep == 1 ? ieee : ieee ^ (0x0200000000000000ULL | ep);
+    }
+    ZigbeeDevice view(unsigned ep) const {
+        auto v = *this;
+        if (!is_ts0013() || ep < 1 || ep > 3) return v;
+        v.endpoints = {static_cast<uint8_t>(ep)};
+        v.on_ep = ep;
+        if (ep > 1) {
+            v.ieee = logical_id(ep);
+            v.name = gangs[ep].name.empty() ? "TS0013 " + std::to_string(ep) : gangs[ep].name;
+            v.room = gangs[ep].room;
+            v.has_on = gangs[ep].known;
+            v.on_state = gangs[ep].on;
+        }
+        return v;
+    }
     bool has_brightness = false;
     int brightness_pct = 100;
     uint8_t on_ep = 0, level_ep = 0;
@@ -301,7 +327,9 @@ private:
 
     uint16_t allocate_short_addr_locked();
     ZigbeeDevice* find_device_by_short_locked(uint16_t short_addr);
-    ZigbeeDevice* find_device_by_query_locked(const std::string& q);
+    ZigbeeDevice* find_device_by_query_locked(const std::string& q, unsigned& endpoint);
+    bool unique_gang_locked(uint64_t id) const;
+    std::vector<ZigbeeDevice> views_locked() const;
     static void update_device_category_locked(ZigbeeDevice& d);
     static std::string normalize_ascii_lower(const std::string& s);
 

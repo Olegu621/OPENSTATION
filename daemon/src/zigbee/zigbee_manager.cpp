@@ -1252,7 +1252,12 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         if (it == devices_.end()) return;
         const bool was_interviewed = it->second.interviewed;
         handle_aps_frame(it->second, nwk, aps);
-        dev_copy = it->second;
+        const unsigned ep = aps.cluster_id == 6 && (aps.src_ep == 2 || aps.src_ep == 3) ? aps.src_ep : 1;
+        if (ep != 1 && it->second.is_ts0013() && !unique_gang_locked(it->second.logical_id(ep))) {
+            it->second.reported.clear();
+            return;
+        }
+        dev_copy = it->second.view(ep);
         it->second.reported.clear();
         const bool became_interviewed = (!was_interviewed && it->second.interviewed);
         notify = became_interviewed || (aps.frame_type == 0 && (aps.profile_id == 0x0104 || aps.profile_id == 0xC05E));
@@ -1551,7 +1556,10 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     }
                 }
                 if (dev.category == "light" || dev.category == "switch" || dev.category == "plug") {
-                    if (dev.on_ep == ep && serves(0x0006)) read_light_locked(dev, 0x0006, true);
+                    if (dev.is_ts0013() && (ep == 2 || ep == 3) && serves(6)) {
+                        dev.gangs[ep].pending = true;
+                        send_zcl_frame(dev, ep, 6, 0, 0, {0, 0});
+                    } else if (dev.on_ep == ep && serves(0x0006)) read_light_locked(dev, 0x0006, true);
                     if (dev.level_ep == ep && serves(0x0008)) read_light_locked(dev, 0x0008, true);
                 }
                 if (color_server) {
@@ -1587,6 +1595,11 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
         if (!dev.button_event_mode) configure_button_locked(dev, true);
         return;
     }
+    // Tuya TS0013 needs this exact Basic read to enable independent outputs.
+    // See zigbee-herdsman-converters configureMagicPacket.
+    if (dev.is_ts0013()) {
+        send_zcl_frame(dev, 1, 0, 0x10, 0, {4, 0, 0, 0, 1, 0, 5, 0, 7, 0, 0xfe, 0xff});
+    }
     // Older databases only stored the union of clusters. One interview
     // recovers all missing endpoint mappings.
     const bool light = dev.category == "light" || dev.category == "switch" || dev.category == "plug";
@@ -1595,7 +1608,16 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
                             (!dev.tuya_ep && dev.has_cluster(0xEF00));
     if ((dev.endpoints.size() > 1 && unknown_ep) || (!dev.color_ep && dev.has_cluster(0x0300)))
         queue_interview_steps(dev.ieee);
-    if (light && dev.has_cluster(0x0006)) read_light_locked(dev, 0x0006, true);
+    if (dev.is_ts0013()) {
+        dev.on_ep = 1;
+        read_light_locked(dev, 0x0006, true);
+        for (uint8_t ep : {2, 3}) {
+            dev.gangs[ep].pending = true;
+            send_zcl_frame(dev, ep, 6, 0, 0, {0, 0});
+        }
+    } else if (light && dev.has_cluster(0x0006)) {
+        read_light_locked(dev, 0x0006, true);
+    }
     if (light && dev.has_cluster(0x0008)) read_light_locked(dev, 0x0008, true);
     const uint8_t ep = dev.endpoints.empty() ? 1 : dev.endpoints.front();
     if (dev.has_cluster(0x0300)) {
@@ -1673,6 +1695,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     uint8_t cmd_id = 0, tsn = 0;
     bool cluster_spec = false;
     const bool button = zigbee::is_aqara_t1_button(dev.model);
+    const bool was_ts0013 = dev.is_ts0013();
     const bool tuya_dimmer = zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer);
     auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button, tuya_dimmer);
 
@@ -1805,6 +1828,20 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     } else for (const auto& u : updates) {
         if ((cluster_id == 0x0006 && u.key == "on" && !button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
+            if (cluster_id == 6 && dev.is_ts0013() && src_ep != 1) {
+                if (src_ep == 2 || src_ep == 3) {
+                    auto& g = dev.gangs[src_ep];
+                    g.known = true;
+                    g.on = u.bool_val;
+                    dev.reported.push_back("on");
+                    if (g.pending) {
+                        g.pending = false;
+                        send_zcl_frame(dev, src_ep, 6, 0, 6, {0, 0, 0, 0x10, 1, 0, 8, 7});
+                    }
+                }
+                continue;
+            }
+            if (cluster_id == 6 && dev.is_ts0013()) dev.on_ep = 1;
             const bool level = cluster_id == 0x0008;
             auto& ep = level ? dev.level_ep : dev.on_ep;
             if (ep && ep != src_ep) continue;
@@ -1903,6 +1940,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     }
     update_device_category_locked(dev);
     configure_button_locked(dev);
+    if (!was_ts0013 && dev.is_ts0013()) restore_reporting_locked(dev);
     db_dirty_ = true;
 }
 
@@ -2227,29 +2265,64 @@ ZigbeeDevice* ZigbeeManager::find_device_by_short_locked(uint16_t short_addr) {
     return nullptr;
 }
 
-ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q) {
+// Never publish two relays under the same ID. Adjacent IEEE addresses
+// can otherwise produce the same alias for EP2 and EP3.
+bool ZigbeeManager::unique_gang_locked(uint64_t id) const {
+    if (devices_.count(id)) return false;
+    unsigned matches = 0;
+    for (const auto& kv : devices_) {
+        const auto& d = kv.second;
+        if (d.is_ts0013() && (id == d.logical_id(2) || id == d.logical_id(3))) ++matches;
+    }
+    return matches == 1;
+}
+
+std::vector<ZigbeeDevice> ZigbeeManager::views_locked() const {
+    std::vector<ZigbeeDevice> out;
+    for (const auto& kv : devices_) {
+        const auto& d = kv.second;
+        out.push_back(d.view(1));
+        if (d.is_ts0013() && transport_.load() == TransportMode::Spinel) {
+            for (unsigned ep : {2, 3}) {
+                if (unique_gang_locked(d.logical_id(ep))) out.push_back(d.view(ep));
+            }
+        }
+    }
+    return out;
+}
+
+ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q, unsigned& endpoint) {
+    endpoint = 1;
     if (q.find_first_not_of(" \t\r\n") == std::string::npos) return nullptr;
     if (auto hex = zigbee::hex_to_ieee(q)) {
         auto it = devices_.find(*hex);
         if (it != devices_.end()) return &it->second;
+        if (transport_.load() == TransportMode::Spinel && unique_gang_locked(*hex)) {
+            for (auto& kv : devices_) {
+                if (!kv.second.is_ts0013()) continue;
+                for (unsigned ep : {2, 3}) {
+                    if (kv.second.logical_id(ep) != *hex) continue;
+                    endpoint = ep;
+                    return &kv.second;
+                }
+            }
+        }
         if (q.size() >= 16 || q.rfind("0x", 0) == 0 || q.rfind("0X", 0) == 0) return nullptr;
     }
-    const std::string lq = ascii_and_ru_lower(q);
-    // Neither duplicate names nor several partial matches are safe to act on.
+    const auto lq = ascii_and_ru_lower(q);
+    const auto views = views_locked();
+    // Reject ambiguous matches, including collisions between names and rooms.
     for (bool exact : {true, false}) {
-        ZigbeeDevice* match = nullptr;
-        for (auto& kv : devices_) {
-            const auto name = ascii_and_ru_lower(kv.second.name);
-            const auto room = ascii_and_ru_lower(kv.second.room);
-            const bool hit = exact
-                ? (name == lq || (!room.empty() && room == lq))
-                : (name.find(lq) != std::string::npos ||
-                   (!room.empty() && room.find(lq) != std::string::npos));
+        std::string match;
+        for (const auto& d : views) {
+            const auto name = ascii_and_ru_lower(d.name), room = ascii_and_ru_lower(d.room);
+            const bool hit = exact ? (name == lq || room == lq) :
+                name.find(lq) != std::string::npos || room.find(lq) != std::string::npos;
             if (!hit) continue;
-            if (match) return nullptr;
-            match = &kv.second;
+            if (!match.empty()) return nullptr;
+            match = zigbee::ieee_to_hex(d.ieee);
         }
-        if (match) return match;
+        if (!match.empty()) return find_device_by_query_locked(match, endpoint);
     }
     return nullptr;
 }
@@ -2359,19 +2432,34 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
     ZigbeeDevice dev_copy;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        ZigbeeDevice* d = find_device_by_query_locked(id_or_name);
+        unsigned channel = 1;
+        ZigbeeDevice* d = find_device_by_query_locked(id_or_name, channel);
         if (!d) {
             if (error_out) *error_out = "device_not_found";
             return false;
         }
         const uint8_t ep = d->light_endpoint(0x0300);
-        const uint8_t on_ep = d->light_endpoint(0x0006);
+        const uint8_t on_ep = d->is_ts0013() ? channel : d->light_endpoint(0x0006);
         auto turn_on_for_color = [&] {
             if (!d->has_on || !d->on_state) send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
-        if (transport_.load() == TransportMode::Zbhci) {
+        if (d->is_ts0013() && transport_.load() == TransportMode::Spinel) {
+            if (cmd != "refresh") {
+                uint8_t op;
+                if (cmd == "on" || cmd == "turn_on") op = 1;
+                else if (cmd == "off" || cmd == "turn_off") op = 0;
+                else if (cmd == "toggle") op = 2;
+                else {
+                    if (error_out) *error_out = "unsupported_command";
+                    return false;
+                }
+                send_zcl_frame(*d, on_ep, 6, 1, op, {});
+            }
+            // Only a report or read response changes the displayed relay state.
+            send_zcl_frame(*d, on_ep, 6, 0, 0, {0, 0});
+        } else if (transport_.load() == TransportMode::Zbhci) {
             if (cmd == "on" || cmd == "turn_on") {
                 send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOn, d->short_addr, on_ep));
                 d->has_on = true;
@@ -2623,7 +2711,7 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             return false;
         }
         db_dirty_ = true;
-        dev_copy = *d;
+        dev_copy = d->view(channel);
     }
     if (cb_.on_device_updated) cb_.on_device_updated(zigbee::ieee_to_hex(dev_copy.ieee), dev_copy);
     emit_zigbee_event("device_updated", &dev_copy);
@@ -2632,8 +2720,9 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
 
 std::string ZigbeeManager::find_device_ieee(const std::string& id_or_name) const {
     std::lock_guard<std::mutex> lk(state_mu_);
-    auto* d = const_cast<ZigbeeManager*>(this)->find_device_by_query_locked(id_or_name);
-    return d ? zigbee::ieee_to_hex(d->ieee) : std::string();
+    unsigned ep = 1;
+    auto* d = const_cast<ZigbeeManager*>(this)->find_device_by_query_locked(id_or_name, ep);
+    return d ? zigbee::ieee_to_hex(d->logical_id(ep)) : std::string();
 }
 
 bool ZigbeeManager::rename_device(const std::string& ieee_hex,
@@ -2646,10 +2735,11 @@ bool ZigbeeManager::rename_device(const std::string& ieee_hex,
     if (clean_name.empty() && !new_room) return false;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        auto it = devices_.find(*parsed);
-        if (it == devices_.end()) return false;
-        if (!clean_name.empty()) it->second.name = clean_name;
-        if (new_room) it->second.room = clean_room;
+        unsigned ep = 1;
+        auto* d = find_device_by_query_locked(zigbee::ieee_to_hex(*parsed), ep);
+        if (!d) return false;
+        if (!clean_name.empty()) (ep == 1 ? d->name : d->gangs[ep].name) = clean_name;
+        if (new_room) (ep == 1 ? d->room : d->gangs[ep].room) = clean_room;
         db_dirty_ = true;
     }
     save_network_db(true);
@@ -2745,9 +2835,7 @@ bool ZigbeeManager::reset_network() {
 
 std::vector<ZigbeeDevice> ZigbeeManager::list_devices() const {
     std::lock_guard<std::mutex> lk(state_mu_);
-    std::vector<ZigbeeDevice> out;
-    out.reserve(devices_.size());
-    for (const auto& kv : devices_) out.push_back(kv.second);
+    auto out = views_locked();
     std::sort(out.begin(), out.end(), [](const ZigbeeDevice& a, const ZigbeeDevice& b) {
         return a.name < b.name;
     });
@@ -2778,8 +2866,7 @@ json::Value ZigbeeManager::get_status_json() const {
     root["channel"] = Value::make_int(channel_);
 
     Value devs = Value::make_arr();
-    for (const auto& kv : devices_) {
-        const auto& d = kv.second;
+    for (const auto& d : views_locked()) {
         Value o = Value::make_obj();
         o["ieee"] = Value::make_str(zigbee::ieee_to_hex(d.ieee));
         char sbuf[16];
@@ -2835,15 +2922,15 @@ std::string ZigbeeManager::get_assistant_summary() const {
     if (!hw_present_.load()) return "";
     std::lock_guard<std::mutex> lk(state_mu_);
     std::string out = "- Встроенный Zigbee 3.0 координатор: ";
-    out += ready_.load() ? ("активен (канал " + std::to_string(channel_) + ", устройств: " + std::to_string(devices_.size()) + ")")
+    const auto views = views_locked();
+    out += ready_.load() ? ("активен (канал " + std::to_string(channel_) + ", устройств: " + std::to_string(views.size()) + ")")
                          : "ожидает инициализации";
     if (devices_.empty()) {
         out += ". Для поиска устройств используйте zigbee_permit_join.\n";
         return out;
     }
     out += ":\n";
-    for (const auto& kv : devices_) {
-        const auto& d = kv.second;
+    for (const auto& d : views) {
         out += "  * " + d.name + (d.room.empty() ? "" : (" [" + d.room + "]")) +
                " [" + zigbee::ieee_to_hex(d.ieee) + "] (" + d.category + ")";
         if (d.has_on) out += d.on_state ? " ВКЛ" : " ВЫКЛ";
@@ -2965,6 +3052,14 @@ bool ZigbeeManager::load_network_db() {
                 d.has_brightness = true;
                 update_device_category_locked(d);
             }
+            if (d.is_ts0013()) {
+                d.on_ep = 1;
+                for (unsigned ep : {2, 3}) {
+                    auto key = "gang" + std::to_string(ep);
+                    if (auto* x = item.get(key + "Name"); x && x->is_str()) d.gangs[ep].name = sanitize_device_text(x->as_str());
+                    if (auto* x = item.get(key + "Room"); x && x->is_str()) d.gangs[ep].room = sanitize_device_text(x->as_str());
+                }
+            }
             devices_[d.ieee] = std::move(d);
         }
     }
@@ -3002,6 +3097,13 @@ bool ZigbeeManager::save_network_db(bool force) {
             o["manufacturer"] = Value::make_str(d.manufacturer);
             o["model"] = Value::make_str(d.model);
             o["category"] = Value::make_str(d.category);
+            if (d.is_ts0013()) {
+                for (unsigned ep : {2, 3}) {
+                    const auto key = "gang" + std::to_string(ep);
+                    o[key + "Name"] = Value::make_str(d.gangs[ep].name);
+                    o[key + "Room"] = Value::make_str(d.gangs[ep].room);
+                }
+            }
             if (d.tuya_ep) o["tuyaEp"] = Value::make_int(d.tuya_ep);
             if (d.tuya_setpoint_known) {
                 o["tuyaSetpointDp"] = Value::make_int(d.tuya_setpoint_dp);
