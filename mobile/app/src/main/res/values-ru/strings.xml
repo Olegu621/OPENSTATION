@@ -90,4 +90,22 @@
     <string name="action_alice">Спросить Алису</string>
     <string name="action_stop_alice">Остановить Алису</string>
 
+    <!-- Автообновление приложения -->
+    <string name="update_checking">Проверяем обновления приложения…</string>
+    <string name="update_up_to_date">Установлена последняя версия (%1$s)</string>
+    <string name="update_check_failed">Не удалось проверить обновления</string>
+    <string name="update_available_title">Доступно обновление %1$s</string>
+    <string name="update_available_body">Вышла новая версия OpenStation Mobile %1$s (у вас %2$s, размер %3$s).</string>
+    <string name="update_download_install">Скачать и установить</string>
+    <string name="update_later">Позже</string>
+    <string name="update_skip">Пропустить</string>
+    <string name="update_downloading_title">Загрузка обновления %1$s</string>
+    <string name="update_downloading">Скачано: %1$d%%</string>
+    <string name="update_download_failed">Ошибка загрузки обновления: %1$s</string>
+    <string name="update_perm_title">Разрешить установку</string>
+    <string name="update_perm_body">Разрешите OpenStation Mobile устанавливать обновления из этого источника в настройках Android.</string>
+    <string name="update_open_settings">Открыть настройки</string>
+    <string name="update_perm_denied">Разрешение на установку не выдано</string>
+    <string name="update_install_failed">Не удалось запустить установщик Android</string>
+
 </resources>

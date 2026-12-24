@@ -328,7 +328,7 @@
     card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
       const idx = Number(el.dataset.dspEq16Idx);
       const val = Number.isFinite(Number(eq16Arr[idx])) ? Number(eq16Arr[idx]) : 0;
-      if (document.activeElement !== el) el.value = String(val);
+      if (document.activeElement !== el && el.dataset.eq16Dragging !== "1") el.value = String(val);
       const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
       if (out) out.textContent = (Number(el.value) > 0 ? "+" : "") + Number(el.value).toFixed(1);
     });
@@ -918,6 +918,14 @@
 
     card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
       const idx = el.dataset.dspEq16Idx;
+      const startEqDrag = () => { el.dataset.eq16Dragging = "1"; };
+      const endEqDrag = () => { delete el.dataset.eq16Dragging; };
+      el.addEventListener("pointerdown", startEqDrag);
+      el.addEventListener("touchstart", startEqDrag, { passive: true });
+      el.addEventListener("pointerup", endEqDrag);
+      el.addEventListener("touchend", endEqDrag);
+      el.addEventListener("pointercancel", endEqDrag);
+      el.addEventListener("touchcancel", endEqDrag);
       el.addEventListener("input", () => {
         const val = Number(el.value || 0);
         const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
@@ -928,6 +936,7 @@
         pushEq16Settings(220, shouldEnable);
       });
       el.addEventListener("change", () => {
+        endEqDrag();
         const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
         const shouldEnable = Boolean(enBox && !enBox.checked && Math.abs(Number(el.value || 0)) > 0.01);
         if (shouldEnable) enBox.checked = true;
@@ -1745,6 +1754,28 @@
   }
 
   let bannerObserver;
+  function applyNewYearClasses(webOn, garlandOn) {
+    document.documentElement.classList.toggle("os-new-year", Boolean(webOn));
+    document.body.classList.toggle("os-new-year", Boolean(webOn));
+    document.documentElement.classList.toggle("os-new-year-garland", Boolean(webOn && garlandOn));
+  }
+  function updateNewYearTheme(plist) {
+    const pl = (plist || []).find((p) => p.id === "new_year");
+    const st = pl && pl.settings ? pl.settings : {};
+    const webOn = Boolean(pl && pl.enabled && st.webTheme !== false);
+    const garlandOn = st.garland !== false;
+    applyNewYearClasses(webOn, garlandOn);
+    try {
+      localStorage.setItem("os_new_year_web", webOn ? "1" : "0");
+      localStorage.setItem("os_new_year_garland", garlandOn ? "1" : "0");
+    } catch (_) {}
+  }
+  try {
+    if (localStorage.getItem("os_new_year_web") === "1") {
+      applyNewYearClasses(true, localStorage.getItem("os_new_year_garland") !== "0");
+    }
+  } catch (_) {}
+
   function updateAlertsBanner(plist) {
     const pl = (plist || []).find((p) => p.id === "alerts");
     const alarm = pl && pl.runtime ? pl.runtime.alarm : null;
@@ -1992,6 +2023,7 @@
       setPersonaVoiceContext(status);
       render();
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
+      updateNewYearTheme(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
       if (!background) toast("Ошибка загрузки плагинов: " + err.message, true);
     }
@@ -2001,7 +2033,9 @@
   async function refreshAlertBannerOnly() {
     try {
       const data = await reqJson("/api/plugins");
-      updateAlertsBanner(Array.isArray(data.plugins) ? data.plugins : []);
+      const plist = Array.isArray(data.plugins) ? data.plugins : [];
+      updateAlertsBanner(plist);
+      updateNewYearTheme(plist);
     } catch {
       /* daemon restarting — keep the last banner state */
     }

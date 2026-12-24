@@ -4,6 +4,7 @@
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "assistant/giga_am_asr.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "assistant/openai_realtime.hpp"
 #include "assistant/chatgpt_oauth.hpp"
@@ -61,6 +62,7 @@
 #include "plugins/volume_curve_plugin.hpp"
 #include "plugins/stereo_pair_plugin.hpp"
 #include "plugins/volume_display_plugin.hpp"
+#include "plugins/new_year_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
@@ -116,7 +118,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.29";
+constexpr const char* kFirmwareVersion = "2.0.30";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1966,6 +1968,7 @@ int main(int argc, char** argv) {
         send_udp_json(8086, lcmd.dump(-1));
     };
 
+    std::shared_ptr<openstation::NewYearPlugin> new_year_plugin;
     auto push_style_sync_to_launcher = [&](const DaemonConfig& c) {
         if (!is_udp_port_bound(8086)) return;
         const auto eq=playback_eq(c);
@@ -1991,6 +1994,9 @@ int main(int argc, char** argv) {
         scmd["provider"] = json::Value::make_str(is_oa ? "openai" : c.assistant.mode);
         scmd["voiceGender"] = json::Value::make_str(
             voice_is_male(is_oa ? "openai" : "gemini", active_voice(c.assistant)) ? "male" : "female");
+        if (new_year_plugin) {
+            scmd["newYear"] = new_year_plugin->state_json();
+        }
         send_udp_json(8086, scmd.dump(-1));
     };
 
@@ -2236,7 +2242,8 @@ int main(int argc, char** argv) {
                                        bool show_osd,
                                        int* out_woo = nullptr,
                                        int* out_twe = nullptr,
-                                       int* out_hp = nullptr) {
+                                       int* out_hp = nullptr,
+                                       bool is_hw_remote = false) {
         int clamped = 0;
         int prev = 0;
         bool sent_udp = false;
@@ -2254,6 +2261,7 @@ int main(int argc, char** argv) {
                 vcmd["percent"] = json::Value::make_int(clamped);
                 vcmd["showUi"] = json::Value::make_bool(false);
                 vcmd["showOsd"] = json::Value::make_bool(show_osd);
+                if (is_hw_remote) vcmd["hwRemote"] = json::Value::make_bool(true);
                 sent_udp = send_udp_json(8086, vcmd.dump(-1));
                 last_daemon_vol_cmd_ms.store(steady_ms_now());
             }
@@ -2743,7 +2751,7 @@ int main(int argc, char** argv) {
                 const int delta_pct = std::max(1, (100 + max_steps / 2) / max_steps);
                 const int cur = volume_osd_pct.load();
                 if (cur > 0) pre_mute_volume_pct.store(cur);
-                step_android_volume_pct(up ? delta_pct : -delta_pct, true);
+                step_android_volume_pct(up ? delta_pct : -delta_pct, true, nullptr, nullptr, nullptr, true);
                 break;
             }
             case HwEventType::RemoteVolumeMute: {
@@ -7685,6 +7693,19 @@ int main(int argc, char** argv) {
             [&](bool enabled) { leds.set_stock_volume_osd(enabled, volume_osd_pct.load()); },
             [&]() { leds.trigger_volume_osd(volume_osd_pct.load()); }
         }));
+    new_year_plugin = std::make_shared<openstation::NewYearPlugin>(
+        openstation::NewYearHost{
+            [&](const openstation::NewYearState& st) {
+                leds.set_new_year_mode(st.enabled && st.led_mood);
+                DaemonConfig c;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    c = cfg;
+                }
+                push_style_sync_to_launcher(c);
+            }
+        });
+    plugins.register_native_plugin(new_year_plugin);
 
     // Host API v3 built-in plugins: live personas + 24/7 alerts.
     auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
@@ -8201,15 +8222,25 @@ int main(int argc, char** argv) {
     };
     dcb.is_stt_ready = [&]() {
         std::lock_guard<std::mutex> lk(cfg_mu);
-        return !cfg.assistant.gemini_api_key.empty() || chatgpt_oauth.is_logged_in();
+        return (cfg.assistant.giga_am_asr_enabled && GigaAmAsr::model_files_available()) ||
+               !cfg.assistant.gemini_api_key.empty() || chatgpt_oauth.is_logged_in();
     };
     dcb.transcribe_audio = [&](const std::vector<int16_t>& pcm, std::string& out_text, std::string& out_err) -> bool {
+        bool use_giga = false;
         std::string key, proxy, oauth_proxy;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
+            use_giga = cfg.assistant.giga_am_asr_enabled;
             key = cfg.assistant.gemini_api_key;
             proxy = cfg.assistant.gemini_proxy_host;
             oauth_proxy = cfg.assistant.openai_oauth_proxy;
+        }
+        if (use_giga && GigaAmAsr::model_files_available()) {
+            std::string g_err;
+            if (GigaAmAsr::shared().recognize(pcm, out_text, g_err, &g_stop) && !out_text.empty()) {
+                return true;
+            }
+            LOGW("Dictation", "GigaAM v4 STT failed, falling back: %s", g_err.c_str());
         }
         if (!key.empty()) {
             return openstation::gemini_transcribe_16k_pcm(pcm, key, proxy, out_text, out_err);
@@ -8217,7 +8248,7 @@ int main(int argc, char** argv) {
         if (chatgpt_oauth.is_logged_in()) {
             return chatgpt_oauth.transcribe_16k_pcm(pcm, oauth_proxy, out_text, out_err, &g_stop);
         }
-        out_err = "Нет ключа Gemini API или входа в ChatGPT";
+        out_err = "Нет локальной модели GigaAM v4, ключа Gemini API или входа в ChatGPT";
         return false;
     };
     dictation.start(std::move(dcb));
@@ -8235,7 +8266,16 @@ int main(int argc, char** argv) {
                     leds.set_voice_state(VoiceVisualState::Idle);
                     set_music_duck(false);
                 } else {
-                    if (st == "streaming") leds.set_voice_state(VoiceVisualState::Listening);
+                    // Wyoming/Pulsar sessions bypass AssistantManager's wake-chime hook.
+                    if (st == "streaming") {
+                        bool chime_enabled = false;
+                        {
+                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            chime_enabled = cfg.assistant.chime_enabled;
+                        }
+                        if (chime_enabled) audio.play_wake_chime();
+                        leds.set_voice_state(VoiceVisualState::Listening);
+                    }
                     else if (st == "thinking") leds.set_voice_state(VoiceVisualState::Thinking);
                     else if (st == "tts") leds.set_voice_state(VoiceVisualState::Speaking);
                     else leds.set_voice_state(VoiceVisualState::Idle);
@@ -11295,7 +11335,7 @@ fi
                     const int64_t hw_remote_age_ms = now_ms - last_hw_remote_vol_ms.load();
                     const bool hw_remote_echo =
                         source && source->is_str() && source->as_str() == "user_volume" &&
-                        hw_remote_age_ms >= 0 && hw_remote_age_ms < 450;
+                        hw_remote_age_ms >= 0 && hw_remote_age_ms < 500;
                     const auto* event_time = v.get("eventUptimeMs");
                     const bool stale = event_time && user_event && source->as_str() == "user_volume" &&
                         openstation::stale_volume_event(event_time->as_i64(), command_ms, now_ms);
@@ -12153,6 +12193,35 @@ fi
                     /*for_assistant=*/false, /*max_items=*/0, &g_stop);
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
             }
+            if (req.method == "GET" && req.path == "/api/assistant/gigaedge/status") {
+                json::Value out = assistant.get_status_json()["wakeWord"];
+                if (!out.is_obj()) out = json::Value::make_obj();
+                const auto asr = GigaAmAsr::shared().status();
+                json::Value aj = json::Value::make_obj();
+                aj["available"] = json::Value::make_bool(asr.available);
+                aj["loaded"] = json::Value::make_bool(asr.loaded);
+                aj["downloading"] = json::Value::make_bool(asr.downloading);
+                aj["downloadPct"] = json::Value::make_int(asr.download_pct);
+                aj["downloadText"] = json::Value::make_str(asr.download_text);
+                aj["downloadError"] = json::Value::make_str(asr.download_error);
+                aj["loadMs"] = json::Value::make_num(asr.load_ms);
+                aj["lastMs"] = json::Value::make_num(asr.last_ms);
+                aj["lastRtf"] = json::Value::make_num(asr.last_rtf);
+                aj["calls"] = json::Value::make_int(static_cast<int64_t>(asr.calls));
+                aj["errors"] = json::Value::make_int(static_cast<int64_t>(asr.errors));
+                aj["modelBytes"] = json::Value::make_int(static_cast<int64_t>(asr.model_bytes));
+                aj["lastError"] = json::Value::make_str(asr.last_error);
+                out["asr"] = std::move(aj);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/assistant/gigaedge/asr/download") {
+                std::string err;
+                const bool ok = GigaAmAsr::shared().start_download(err, &g_stop);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(ok);
+                if (!err.empty()) out["error"] = json::Value::make_str(err);
+                return HttpResponse::json(out.dump(-1), ok ? 200 : 409);
+            }
             if (req.method == "GET" && req.path == "/api/yandex-iot/status") {
                 YandexIotConfig yiot;
                 {
@@ -12332,11 +12401,45 @@ fi
                 meta["ok"] = json::Value::make_bool(true);
                 meta["exists"] = json::Value::make_bool(true);
                 meta["url"] = json::Value::make_str("/api/screensaver/background?v=" + std::to_string(now_ts));
+                send_udp_json(8086, "{\"cmd\":\"custom_bg_updated\"}");
+                return HttpResponse::json(meta.dump(-1));
+            }
+            if (req.path == "/api/screensaver/background/options" && req.method == "POST") {
+                static const char* kBgImg = "/data/local/openstation/screensaver_bg.img";
+                static const char* kBgMeta = "/data/local/openstation/screensaver_bg.json";
+                struct stat st{};
+                if (::stat(kBgImg, &st) != 0 || st.st_size <= 0) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Сначала загрузите фото\"}", 404);
+                }
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const bool use_on_home = v.get("useOnHome") && v.get("useOnHome")->as_bool(false);
+                json::Value meta = json::Value::make_obj();
+                if (FILE* mf = ::fopen(kBgMeta, "rb")) {
+                    std::string buf(4096, '\0');
+                    const size_t n = ::fread(buf.data(), 1, buf.size(), mf);
+                    ::fclose(mf);
+                    buf.resize(n);
+                    json::Value parsed;
+                    if (json::Parser::parse(buf, parsed) && parsed.is_obj()) meta = std::move(parsed);
+                }
+                meta["useOnHome"] = json::Value::make_bool(use_on_home);
+                if (FILE* mf = ::fopen(kBgMeta, "wb")) {
+                    const std::string mj = meta.dump(-1);
+                    ::fwrite(mj.data(), 1, mj.size(), mf);
+                    ::fclose(mf);
+                }
+                send_udp_json(8086, "{\"cmd\":\"custom_bg_updated\"}");
+                meta["ok"] = json::Value::make_bool(true);
+                meta["exists"] = json::Value::make_bool(true);
                 return HttpResponse::json(meta.dump(-1));
             }
             if (req.path == "/api/screensaver/background" && req.method == "DELETE") {
                 ::unlink("/data/local/openstation/screensaver_bg.img");
                 ::unlink("/data/local/openstation/screensaver_bg.json");
+                send_udp_json(8086, "{\"cmd\":\"custom_bg_updated\"}");
                 return HttpResponse::json("{\"ok\":true,\"exists\":false}");
             }
             if (req.path=="/api/home" && (req.method=="GET" || req.method=="POST")) {

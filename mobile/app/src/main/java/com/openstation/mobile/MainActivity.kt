@@ -94,6 +94,9 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
         ensurePermissionsAndStartConnect(explicitUrl, explicitBt, explicitName)
         PlaybackService.start(this, explicitUrl.orEmpty())
+        window.decorView.postDelayed({
+            if (!isFinishing && !isDestroyed) MobileUpdater.checkForUpdate(this, manual = false)
+        }, 1800L)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -685,6 +688,10 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             callback?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(resultCode, data))
             return
         }
+        if (requestCode == MobileUpdater.REQUEST_UNKNOWN_APP_SOURCES) {
+            MobileUpdater.onInstallPermissionResult(this)
+            return
+        }
         if (requestCode == REQUEST_ENABLE_BT) {
             transport.startAutoConnect()
             return
@@ -836,6 +843,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     override fun onDestroy() {
+        MobileUpdater.dismissDialogs()
         wifiDialog?.dismiss()
         wifiDialog = null
         if (this::webView.isInitialized) {

@@ -1704,9 +1704,13 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     uint8_t cmd_id = 0, tsn = 0;
     bool cluster_spec = false;
     const bool button = zigbee::is_aqara_t1_button(dev.model);
+    const bool ts0044 = zigbee::is_tuya_ts0044_button(dev.model, dev.manufacturer);
+    const bool any_button = button || ts0044;
     const bool was_ts0013 = dev.is_ts0013();
     const bool tuya_dimmer = zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer);
-    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec, button, tuya_dimmer);
+    const bool tuya_soil = zigbee::is_tuya_soil_sensor_npj9bug3(dev.model, dev.manufacturer);
+    auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec,
+                                           button, tuya_dimmer, tuya_soil, ts0044);
 
     if (!src_ep || src_ep > 240) return;
     if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end()) {
@@ -1715,7 +1719,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     // A dimmer remote sending a command, or a failed Read Attributes reply,
     // is not evidence that the sender exposes a lamp server.
     const bool light_cluster = cluster_id == 6 || cluster_id == 8 || cluster_id == 0x0300;
-    if (!dev.has_cluster(cluster_id) && !(button && cluster_id == 0x0006) &&
+    if (!dev.has_cluster(cluster_id) && !(any_button && cluster_id == 0x0006) &&
         (!light_cluster || (!cluster_spec && !updates.empty()))) {
         dev.in_clusters.push_back(cluster_id);
     }
@@ -1835,7 +1839,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
     } else for (const auto& u : updates) {
-        if ((cluster_id == 0x0006 && u.key == "on" && !button) ||
+        if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
             if (cluster_id == 6 && dev.is_ts0013() && src_ep != 1) {
                 if (src_ep == 2 || src_ep == 3) {
@@ -1865,7 +1869,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                 send_zcl_frame(dev, ep, cluster_id, 0, 6, setup);
             }
         }
-        if ((u.is_num || u.is_bool) && !(button && u.key == "on")) dev.reported.push_back(u.key);
+        if ((u.is_num || u.is_bool) && !(any_button && u.key == "on")) dev.reported.push_back(u.key);
         if (u.key == "manufacturer") {
             dev.manufacturer = sanitize_device_text(u.str_val);
             if (!dev.manufacturer.empty() && dev.name.rfind("Zigbee ", 0) == 0 && !dev.model.empty()) {
@@ -1877,7 +1881,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                 dev.name = dev.model;
             }
         } else if (u.key == "on") {
-            if (button) continue;
+            if (any_button) continue;
             dev.has_on = true;
             dev.on_state = u.bool_val;
         } else if (u.key == "brightness") {
@@ -1895,6 +1899,9 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         } else if (u.key == "humidity") {
             dev.has_humidity = true;
             dev.humidity_pct = u.num_val;
+        } else if (u.key == "soil_moisture") {
+            dev.has_soil_moisture = true;
+            dev.soil_moisture_pct = std::clamp(u.num_val, 0.0, 100.0);
         } else if (u.key == "pressure") {
             dev.has_pressure = true;
             dev.pressure_hpa = u.num_val;
@@ -1920,25 +1927,31 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.has_voltage = true;
             dev.voltage_v = u.num_val;
         } else if (u.key == "action") {
-            if (button) {
-                if (cluster_id == 0x0006) {
+            if (any_button) {
+                if (button && cluster_id == 0x0006) {
                     // Toggle/off in command mode are ambiguous. Retry setup
                     // without manufacturing a click from a command or rejoin.
                     dev.button_event_mode = false;
                     continue;
                 }
                 const auto now = steady_ms_now();
-                dev.button_event_mode = true;
+                if (button) dev.button_event_mode = true;
                 if (dev.last_action_ms >= 0 && now - dev.last_action_ms < 3000 &&
-                    dev.last_action_tsn == tsn && u.str_val == dev.last_action) continue;
+                    dev.last_action_tsn == tsn && dev.last_action_ep == src_ep && u.str_val == dev.last_action) continue;
                 dev.last_action_ms = now;
                 dev.last_action_tsn = tsn;
-                LOGI("Zigbee", "Aqara T1 action=%s ep=%u tsn=%u", u.str_val.c_str(), src_ep, tsn);
+                dev.last_action_ep = src_ep;
+                LOGI("Zigbee", "%s action=%s ep=%u tsn=%u",
+                     ts0044 ? "TS0044" : "Aqara T1", u.str_val.c_str(), src_ep, tsn);
             }
             dev.reported.push_back("action");
             dev.last_action = u.str_val;
             dev.last_action_epoch = epoch_sec_now();
         }
+    }
+    if (ts0044) {
+        dev.has_on = false;
+        dev.on_state = false;
     }
     if (zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer)) {
         dev.has_target_temp = false;
@@ -1969,7 +1982,8 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
-    if (zigbee::is_aqara_t1_button(d.model)) d.category = "button";
+    if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
+    else if (zigbee::is_tuya_soil_sensor_npj9bug3(d.model, d.manufacturer)) d.category = "sensor";
     else if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) d.category = "light";
     else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
     else if (d.has_cluster(0x0300) || d.has_cluster(0x0008)) d.category = "light";
@@ -1977,7 +1991,7 @@ void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
     else if (d.has_cluster(0x0006) && d.rx_on_when_idle) d.category = "switch";
     else if (d.has_cluster(0x0406) || d.has_occupancy) d.category = "motion";
     else if (d.has_cluster(0x0500) || d.has_contact) d.category = "contact";
-    else if (d.has_cluster(0x0402) || d.has_cluster(0x0405) || d.has_temp || d.has_humidity) d.category = "sensor";
+    else if (d.has_cluster(0x0402) || d.has_cluster(0x0405) || d.has_temp || d.has_humidity || d.has_soil_moisture) d.category = "sensor";
     else if (!d.last_action.empty()) d.category = "button";
     else if (d.has_cluster(0x0006)) d.category = "switch";
 }
@@ -2907,6 +2921,7 @@ json::Value ZigbeeManager::get_status_json() const {
         if (d.has_target_temp) st["targetTemperature"] = Value::make_num(d.target_temp_c);
         if (d.has_hvac_mode) st["hvacMode"] = Value::make_str(d.hvac_mode);
         if (d.has_humidity) st["humidity"] = Value::make_num(d.humidity_pct);
+        if (d.has_soil_moisture) st["soilMoisture"] = Value::make_num(d.soil_moisture_pct);
         if (d.has_pressure) st["pressure"] = Value::make_num(d.pressure_hpa);
         if (d.has_illuminance) st["illuminance"] = Value::make_num(d.illuminance_lux);
         if (d.has_occupancy) st["occupancy"] = Value::make_bool(d.occupancy);
@@ -2953,6 +2968,7 @@ std::string ZigbeeManager::get_assistant_summary() const {
         }
         if (d.has_temp) out += " " + std::to_string(d.temperature_c).substr(0, 5) + "°C";
         if (d.has_humidity) out += " " + std::to_string(static_cast<int>(d.humidity_pct)) + "%";
+        if (d.has_soil_moisture) out += " почва " + std::to_string(static_cast<int>(d.soil_moisture_pct)) + "%";
         if (d.has_contact) out += d.contact ? " закрыто" : " ОТКРЫТО";
         if (d.has_occupancy && d.occupancy) out += " ДВИЖЕНИЕ";
         out += "\n";
@@ -3052,7 +3068,14 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
-            if (zigbee::is_aqara_t1_button(d.model)) update_device_category_locked(d);
+            if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
+                d.has_on = false;
+                d.on_state = false;
+                update_device_category_locked(d);
+            }
+            if (zigbee::is_tuya_soil_sensor_npj9bug3(d.model, d.manufacturer)) {
+                update_device_category_locked(d);
+            }
             if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) {
                 d.has_target_temp = false;
                 d.has_hvac_mode = false;

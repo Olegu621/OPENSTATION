@@ -397,7 +397,9 @@ void AlertsPlugin::poll_once() {
     alerts::Eval radar_eval;
     json::Value radar_state;
     std::string radar_status;
-    const bool radar_ok = fetch_json(kRadarUrl, radar_state, radar_status);
+    // radar-map's aggregated state includes recent_messages and can exceed the 1 MiB
+    // default. Without extra room it is truncated and JSON parsing fails.
+    const bool radar_ok = fetch_json(kRadarUrl, radar_state, radar_status, 8 * 1024 * 1024);
     if (radar_ok) {
         radar_eval = alerts::evaluate_radar(radar_state, s);
         // Take coordinates from the matched city when geocoding was not possible.

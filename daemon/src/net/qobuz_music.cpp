@@ -735,12 +735,13 @@ HttpResponse QobuzMusic::post_command(const Value& input) {
     else if (act_up == "prev" || act_up == "previous") act_up = "PREV";
     else if (act_up == "like" || act_up == "unlike") {
         const std::string tid = str_field(input, "trackId");
-        if (valid_track_id(tid)) {
-            Value lk = Value::make_obj();
-            lk["trackId"] = Value::make_str(tid);
-            lk["liked"] = Value::make_bool(act_up == "like");
-            post_like(lk);
-        }
+        if (!is_logged_in()) return error_json("Войдите в аккаунт Qobuz.", 401);
+        if (!valid_track_id(tid)) return error_json("Некорректный ID трека.", 400);
+        Value lk = Value::make_obj();
+        lk["trackId"] = Value::make_str(tid);
+        lk["liked"] = Value::make_bool(act_up == "like");
+        const auto lres = post_like(lk);
+        if (lres.status != 200) return lres;
         act_up = (act_up == "like") ? "LIKE" : "UNLIKE";
     } else {
         return error_json("Неизвестная команда Qobuz.", 400);

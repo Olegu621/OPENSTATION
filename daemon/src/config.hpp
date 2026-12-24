@@ -183,6 +183,9 @@ struct AssistantConfig {
         "shell_exec, system_info, device_power, set_volume, set_eq_preset, set_audio_route, play_sound, set_mic_mute, set_led_ring, set_led_screen, "
         "show_screen_banner, manage_timer, tv_hdmi_cec, remote_control, type_text, music_control, manage_apps и mqtt_publish для полного управления колонкой и Android TV.";
     bool wake_word_enabled = true;
+    bool giga_ezh_enabled = false;     // Sber GigaEdge "Гига Ёж" / "Ёж" offline TFLite spotter
+    float giga_ezh_threshold = 0.518f; // Default threshold from spotter.gigaezh.1.0.0 config.yaml
+    bool giga_am_asr_enabled = true;   // Sber GigaEdge GigaAM v4 e2e RNN-T offline Russian STT (default ON when model installed)
     bool kws_idle_guard = true;
     std::string kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     float kws_threshold = 0.20f;

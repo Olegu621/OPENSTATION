@@ -3,6 +3,7 @@
 #include "assistant/assistant_manager.hpp"
 #include "assistant/agent_runner.hpp"
 #include "assistant/deepseek_voice.hpp"
+#include "assistant/giga_am_asr.hpp"
 #include "assistant/short_music_command.hpp"
 #include "assistant/artist_request.hpp"
 #include "assistant/volume_command.hpp"
@@ -313,7 +314,9 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
     const bool quick_alert_stop = voice_enabled && (c.wake_word_enabled || c.quick_music_commands);
     ww.kws_enabled = wyo_kws || (voice_enabled && ((c.wake_word_enabled && !stock_active) || command_barge || ww.quick_music_commands || quick_alert_stop));
     ww.quick_commands = voice_enabled && c.quick_commands;
-    ww.enabled = ww.kws_enabled || ww.quick_commands;
+    ww.giga_ezh_enabled = voice_enabled && c.wake_word_enabled && c.giga_ezh_enabled;
+    ww.giga_ezh_threshold = c.giga_ezh_threshold;
+    ww.enabled = ww.kws_enabled || ww.quick_commands || ww.giga_ezh_enabled;
     ww.idle_guard = c.kws_idle_guard;
     ww.keywords = c.wake_word_enabled ? c.kws_keywords : "";
     if (!wyo_kws && (command_barge || ww.quick_music_commands || quick_alert_stop)) ww.stop_keywords = with_voice_stop_keywords("", mic_sensitivity);
@@ -626,8 +629,12 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         if (cfg.mode != cfg_.mode || cfg.enabled != cfg_.enabled ||
             cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode || cfg.echo_guard != cfg_.echo_guard)
             invalidate_full_barge();
+        const bool unload_giga_asr = !cfg.giga_am_asr_enabled && cfg_.giga_am_asr_enabled;
         cfg_ = cfg;
         sens = mic_sensitivity_;
+        if (unload_giga_asr) {
+            std::thread([]() { GigaAmAsr::shared().unload(); }).detach();
+        }
     }
     {
         std::lock_guard<std::mutex> kplk(key_pool_mu_);
@@ -2240,18 +2247,19 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         } else {
             if (src!=TriggerSource::Text) {
                 const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
-                const bool deepseek_stt = deepseek_voice::selected(cfg);
-                const bool whisper_stt = !deepseek_stt && deepseek_voice::whisper_supported(cfg);
+                const bool giga_am_avail = cfg.giga_am_asr_enabled && GigaAmAsr::model_files_available();
+                const bool deepseek_stt = !giga_am_avail && deepseek_voice::selected(cfg);
+                const bool whisper_stt = !giga_am_avail && !deepseek_stt && deepseek_voice::whisper_supported(cfg);
                 if (cfg.gemini_api_key.empty() && live_route) {
                     answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
                 } else if (oauth_route && !oauth_logged) {
                     answer="Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
                 } else if (deepseek_stt && !cloud_chat::valid_key(cfg.cloud_api_key)) {
                     answer="Укажите ключ DeepSeek в веб-панели.";
-                } else if (cfg.routing == "cloud" && cfg.cloud_provider == "deepseek" &&
+                } else if (!giga_am_avail && cfg.routing == "cloud" && cfg.cloud_provider == "deepseek" &&
                            !deepseek_stt && cfg.gemini_api_key.empty() && !oauth_logged) {
-                    answer="Включите распознавание речи DeepSeek в веб-панели или добавьте ключ Gemini.";
-                } else if (!deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
+                    answer="Включите распознавание речи DeepSeek или GigaAM v4 в веб-панели или добавьте ключ Gemini.";
+                } else if (!giga_am_avail && !deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
                     const int fu_ms = std::clamp(cfg.follow_up_sec, 1, 10) * 1000;
@@ -2264,9 +2272,13 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                         set_state(AssistantState::Thinking);
                         std::string stt_err;
                         bool stt_ok = false;
-                        if (deepseek_stt) {
+                        if (giga_am_avail) {
+                            stt_ok = GigaAmAsr::shared().recognize(pcm, text, stt_err, &session_abort_) && !trim_str(text).empty();
+                            if (!stt_ok) LOGW("Assistant", "GigaAM v4 STT failed: %s", stt_err.c_str());
+                        }
+                        if (!stt_ok && !session_abort_ && deepseek_stt) {
                             stt_ok = deepseek_voice::transcribe(cfg, pcm, text, stt_err, &session_abort_);
-                        } else if (oauth_logged && cb_.transcribe_oauth_audio) {
+                        } else if (!stt_ok && !session_abort_ && oauth_logged && cb_.transcribe_oauth_audio) {
                             stt_ok = cb_.transcribe_oauth_audio(pcm, text, stt_err, &session_abort_) && !trim_str(text).empty();
                         }
                         if (!deepseek_stt && !stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
@@ -2280,10 +2292,12 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                             if (!stt_ok && stt_err.empty()) stt_err = w_err;
                         }
                         if (!stt_ok) {
-                            LOGW("Assistant", "Cloud STT failed: %s", stt_err.c_str());
+                            LOGW("Assistant", "STT failed: %s", stt_err.c_str());
                             if (auto_followup) return true;
-                            answer = deepseek_stt ? stt_err : (!oauth_logged && cfg.gemini_api_key.empty())
-                                ? "Для голосового ввода нужен вход в ChatGPT или ключ Gemini API."
+                            answer = giga_am_avail ? "Не удалось локально разобрать речь."
+                                : deepseek_stt ? stt_err
+                                : (!oauth_logged && cfg.gemini_api_key.empty())
+                                ? "Для голосового ввода нужен вход в ChatGPT, ключ Gemini API или GigaAM v4."
                                 : "Не удалось разобрать речь.";
                         }
                     }

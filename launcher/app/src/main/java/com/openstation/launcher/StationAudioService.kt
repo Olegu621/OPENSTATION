@@ -230,6 +230,10 @@ class StationAudioService : Service() {
     private var lastStationVolChangeMs = 0L
     @Volatile
     private var lastStationVolIdx = -1
+    @Volatile
+    private var lastHwRemoteVolMs = -1L
+    @Volatile
+    private var lastHwRemoteVolIdx = -1
     private val volPushLock = Any()
     private var volPushThread: HandlerThread? = null
     private var volPushHandler: Handler? = null
@@ -358,6 +362,7 @@ class StationAudioService : Service() {
                     ensureSystemStreamMatchesMusic(decision.streamIndex, maxV, muted = false)
                 }
                 volumeOverlayManager?.showVolume(decision.percent, decision.percent <= 0)
+                MainActivity.notifyVolumeFromService(decision.percent)
                 scheduleVolumePush()
                 Log.d(TAG, "BT phone AVRCP vol=$rawVol/127 -> idx=${decision.streamIndex}/$maxV (${decision.percent}%)")
             } catch (t: Throwable) {
@@ -536,8 +541,16 @@ class StationAudioService : Service() {
                     }
                 }
                 if (BtVolumeSyncPolicy.acknowledgesChange(cur, muted, lastStationVolIdx, nowMs - lastStationVolChangeMs)) return
+                if (BtVolumeSyncPolicy.isHwRemoteBounce(cur, muted, lastHwRemoteVolIdx, nowMs - lastHwRemoteVolMs)) {
+                    val targetIdx = lastHwRemoteVolIdx.coerceIn(0, maxV)
+                    recordStationVolumeChange(targetIdx)
+                    applyStreamVolumeUniform(targetIdx, maxV, 0, unmuteIfPositive = targetIdx > 0)
+                    return
+                }
                 recordStationVolumeChange(if (muted) 0 else cur)
                 ensureSystemStreamMatchesMusic(cur, maxV, muted)
+                val pctNow = BtVolumeSyncPolicy.streamIndexToPercent(cur, maxV, muted)
+                MainActivity.notifyVolumeFromService(pctNow)
                 showCurrentVolumeOverlay()
                 scheduleVolumePush()
             }
@@ -979,6 +992,17 @@ class StationAudioService : Service() {
                     val aVoice = obj.optString("voiceName", "")
                     val aGender = if (obj.has("voiceGender")) obj.optString("voiceGender", "") else null
                     LiveOrbState.updateAssistantPersona(aName, aVoice, aGender)
+                    obj.optJSONObject("newYear")?.let { ny ->
+                        val nyOn = ny.optBoolean("enabled", false) && ny.optBoolean("tvOverlay", true)
+                        val nySnow = ny.optInt("snowCount", 70).coerceIn(20, 140)
+                        val nyGarland = ny.optBoolean("garland", true)
+                        getSharedPreferences("openstation_ui", Context.MODE_PRIVATE).edit()
+                            .putBoolean("ny_enabled", nyOn)
+                            .putInt("ny_snow_count", nySnow)
+                            .putBoolean("ny_garland", nyGarland)
+                            .apply()
+                        MainActivity.applyNewYearFromService(nyOn, nySnow, nyGarland)
+                    }
                     Log.i(TAG, "Synced styles: clock=$clk, vis=$vis, autoVis=$autoVis, name=$aName")
                 }
                 "weather_event" -> {
@@ -1021,9 +1045,12 @@ class StationAudioService : Service() {
                         val delta = if (dir >= 0) steps else -steps
                         (cur + delta).coerceIn(0, maxV)
                     }
+                    lastHwRemoteVolMs = -1L
+                    lastHwRemoteVolIdx = -1
                     recordRemoteVolumeCommand(targetIdx)
                     applyStreamVolumeUniform(targetIdx, maxV, flags, unmuteIfPositive = targetIdx > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+                    MainActivity.notifyVolumeFromService(BtVolumeSyncPolicy.streamIndexToPercent(targetIdx, maxV, targetIdx <= 0))
                     if (showOsd) showCurrentVolumeOverlay()
                 }
                 "audio_route" -> {
@@ -1049,9 +1076,18 @@ class StationAudioService : Service() {
                     val maxV = max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
                     val idx = BtVolumeSyncPolicy.percentToStreamIndex(pct, maxV)
                     val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
+                    val fromHwRemote = obj.optBoolean("hwRemote", false)
+                    if (fromHwRemote) {
+                        lastHwRemoteVolIdx = idx
+                        lastHwRemoteVolMs = SystemClock.elapsedRealtime()
+                    } else {
+                        lastHwRemoteVolMs = -1L
+                        lastHwRemoteVolIdx = -1
+                    }
                     recordRemoteVolumeCommand(idx)
                     applyStreamVolumeUniform(idx, maxV, flags, unmuteIfPositive = pct > 0)
                     lastRemoteVolCmdMs = SystemClock.elapsedRealtime()
+                    MainActivity.notifyVolumeFromService(pct)
                     if (showOsd) {
                         val muted = audioManager.isStreamMute(AudioManager.STREAM_MUSIC)
                         volumeOverlayManager?.showVolume(pct, muted)
@@ -1059,6 +1095,13 @@ class StationAudioService : Service() {
                 }
                 "go_home" -> {
                     handler.post { bringLauncherHome() }
+                }
+                "custom_bg_updated" -> {
+                    thread(name = "CustomBgSync", isDaemon = true) {
+                        if (LiquidGlassKit.syncCustomBackgroundFromDaemon(this)) {
+                            MainActivity.refreshWallpaperFromService()
+                        }
+                    }
                 }
                 "find_remote" -> {
                     volumeOverlayManager?.showToastPill("ПОИСК ПУЛЬТА", "Отправляю BLE-сигнал зуммера на пульт...", "#E8C686", 2400L)
@@ -2139,6 +2182,11 @@ class StationAudioService : Service() {
                         else -> musicPlayer.emitSnapshot(forceDaemon = true)
                     }
                     syncInitialAssistantState()
+                    thread(name = "CustomBgBootSync", isDaemon = true) {
+                        if (LiquidGlassKit.syncCustomBackgroundFromDaemon(this)) {
+                            MainActivity.refreshWallpaperFromService()
+                        }
+                    }
                 }
                 try {
                     Thread.sleep(if (ok) 15000L else 2000L)

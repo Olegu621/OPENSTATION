@@ -23,6 +23,14 @@ object BtVolumeSyncPolicy {
     fun acknowledgesChange(index: Int, muted: Boolean, target: Int, ageMs: Long): Boolean =
         target >= 0 && ageMs in 0L until 900L && (if (muted) 0 else index) == target
 
+    // The BLE remote evdev node is watched by both openstationd and Android InputReader.
+    // After openstationd steps volume_set with hwRemote=true, Android often applies the same
+    // KEY_VOLUMEUP/KEY_VOLUMEDOWN a second time (+1/-1). Suppress that duplicate ±1 bounce so
+    // the popup overlay never drifts relative to the LED readout.
+    fun isHwRemoteBounce(index: Int, muted: Boolean, hwTarget: Int, hwAgeMs: Long): Boolean =
+        hwTarget >= 0 && hwAgeMs in 0L until 500L && !muted && index != hwTarget &&
+            kotlin.math.abs(index - hwTarget) == 1
+
     // A ramp runs for about 900 ms. Ignore its queued UDP packets while a
     // manual change is travelling back to the daemon, including the 25 ms delay.
     fun ignoreRampStep(rampStep: Boolean, lastManualMs: Long, nowMs: Long): Boolean =

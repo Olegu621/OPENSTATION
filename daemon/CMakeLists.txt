@@ -83,6 +83,8 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/gemini_live_parser.cpp
         src/assistant/openai_realtime.cpp
         src/assistant/chatgpt_oauth.cpp
+        src/assistant/giga_ezh_spotter.cpp
+        src/assistant/giga_am_asr.cpp
         src/assistant/wake_word.cpp
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
@@ -110,6 +112,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/plugins/volume_curve_plugin.cpp
         src/plugins/stereo_pair_plugin.cpp
         src/plugins/volume_display_plugin.cpp
+        src/plugins/new_year_plugin.cpp
         src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp
@@ -129,6 +132,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
     target_include_directories(openstationd PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/onnxruntime"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include"
         "${CMAKE_CURRENT_BINARY_DIR}/generated"
     )
@@ -408,6 +412,8 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(pulsar_lan_test tests/pulsar_lan_test.cpp src/pulsar/pulsar_lan.cpp)
         openstation_add_test(pulsar_wake_test
             tests/pulsar_wake_test.cpp
+            src/assistant/giga_ezh_spotter.cpp
+        src/assistant/giga_am_asr.cpp
             src/assistant/wake_word.cpp
             src/pulsar/pulsar_lan.cpp
             src/pulsar/pulsar_wake.cpp

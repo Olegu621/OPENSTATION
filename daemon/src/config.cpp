@@ -467,6 +467,8 @@ void DaemonConfig::sanitize_and_validate() {
     }
     if (!std::isfinite(assistant.kws_threshold)) assistant.kws_threshold = 0.20f;
     assistant.kws_threshold = std::clamp(assistant.kws_threshold, 0.01f, 0.99f);
+    if (!std::isfinite(assistant.giga_ezh_threshold)) assistant.giga_ezh_threshold = 0.518f;
+    assistant.giga_ezh_threshold = std::clamp(assistant.giga_ezh_threshold, 0.10f, 0.99f);
     if (!std::isfinite(assistant.kws_score)) assistant.kws_score = 1.5f;
     assistant.kws_score = std::clamp(assistant.kws_score, 0.1f, 10.0f);
     assistant.kws_threads = std::clamp(assistant.kws_threads, 1, 4);
@@ -739,6 +741,9 @@ json::Value DaemonConfig::to_json() const {
     ast["kwsIdleGuard"] = Value::make_bool(assistant.kws_idle_guard);
     ast["kwsKeywords"] = Value::make_str(assistant.kws_keywords);
     ast["kwsThreshold"] = Value::make_num(assistant.kws_threshold);
+    ast["gigaEzhEnabled"] = Value::make_bool(assistant.giga_ezh_enabled);
+    ast["gigaEzhThreshold"] = Value::make_num(assistant.giga_ezh_threshold);
+    ast["gigaAmAsrEnabled"] = Value::make_bool(assistant.giga_am_asr_enabled);
     ast["kwsScore"] = Value::make_num(assistant.kws_score);
     ast["kwsThreads"] = Value::make_int(assistant.kws_threads);
     ast["chimeEnabled"] = Value::make_bool(assistant.chime_enabled);
@@ -1118,6 +1123,9 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("kwsIdleGuard"); x && x->is_bool()) assistant.kws_idle_guard = x->as_bool();
         if (auto* x = ast->get("kwsKeywords"); x && x->is_str()) assistant.kws_keywords = x->as_str();
         if (auto* x = ast->get("kwsThreshold"); x && x->is_num()) assistant.kws_threshold = static_cast<float>(x->as_double());
+        if (auto* x = ast->get("gigaEzhEnabled"); x && x->is_bool()) assistant.giga_ezh_enabled = x->as_bool();
+        if (auto* x = ast->get("gigaEzhThreshold"); x && x->is_num()) assistant.giga_ezh_threshold = static_cast<float>(x->as_double());
+        if (auto* x = ast->get("gigaAmAsrEnabled"); x && x->is_bool()) assistant.giga_am_asr_enabled = x->as_bool();
         if (auto* x = ast->get("kwsScore"); x && x->is_num()) assistant.kws_score = static_cast<float>(x->as_double());
         if (auto* x = ast->get("kwsThreads"); x && x->is_num()) assistant.kws_threads = x->as_int();
         if (auto* x = ast->get("chimeEnabled"); x && x->is_bool()) assistant.chime_enabled = x->as_bool();

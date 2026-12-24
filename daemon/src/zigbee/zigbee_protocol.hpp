@@ -1171,6 +1171,24 @@ inline bool is_tuya_dimmer_nero8pii(const std::string& model, const std::string&
     return model == "TS0601" && manufacturer == "_TZE284_nero8pii";
 }
 
+// Tuya soil moisture / climate sensor TS0601 (_TZE200_npj9bug3):
+// DP3=soil moisture (%), DP5=air temp (raw/10 C), DP15=battery (%), DP109=air humidity (%).
+inline bool is_tuya_soil_sensor_npj9bug3(const std::string& model, const std::string& manufacturer) {
+    return model == "TS0601" && manufacturer == "_TZE200_npj9bug3";
+}
+
+// Tuya 4-button wireless switch TS0044 (_TZ3000_wkai4ga5):
+// cluster 0x0006 cluster-specific command 0xFD, payload 0=single, 1=double, 2=hold, ep 1..4.
+inline bool is_tuya_ts0044_button(const std::string& model, const std::string& manufacturer) {
+    return model == "TS0044" && manufacturer == "_TZ3000_wkai4ga5";
+}
+
+inline std::string tuya_ts0044_action(uint8_t ep, uint8_t value) {
+    if (ep < 1 || ep > 4 || value > 2) return "";
+    const char* kind = (value == 0) ? "single" : (value == 1 ? "double" : "hold");
+    return std::to_string(ep) + "_" + kind;
+}
+
 inline std::vector<uint8_t> aqara_event_mode_write(uint8_t tsn) {
     // EP1, FCC0, manufacturer 0x115F, Write Attributes, mode (0x0009) uint8 = 1.
     return {0x14, 0x5F, 0x11, tsn, 0x02, 0x09, 0x00, 0x20, 0x01};
@@ -1191,7 +1209,9 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                                                    uint8_t& out_tsn,
                                                    bool& out_cluster_specific,
                                                    bool aqara_t1 = false,
-                                                   bool tuya_dimmer = false) {
+                                                   bool tuya_dimmer = false,
+                                                   bool tuya_soil_sensor = false,
+                                                   bool tuya_ts0044 = false) {
     std::vector<ZclAttrUpdate> updates;
     if (payload.size() < 3) return updates;
     const uint8_t fc = payload[0];
@@ -1204,11 +1224,20 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
 
     if (out_cluster_specific) {
         if (cluster_id == 0x0006) {
-            ZclAttrUpdate u{cluster_id, src_ep, "action", false, false, true, false, 0.0, ""};
-            if (out_cmd_id == 0x00) u.str_val = "off";
-            else if (out_cmd_id == 0x01) u.str_val = "on";
-            else if (out_cmd_id == 0x02) u.str_val = "toggle";
-            if (!u.str_val.empty()) updates.push_back(std::move(u));
+            if (tuya_ts0044) {
+                if (out_cmd_id == 0xFD && off < payload.size()) {
+                    const std::string act = tuya_ts0044_action(src_ep, payload[off]);
+                    if (!act.empty()) {
+                        updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "action", false, false, true, false, 0.0, act});
+                    }
+                }
+            } else {
+                ZclAttrUpdate u{cluster_id, src_ep, "action", false, false, true, false, 0.0, ""};
+                if (out_cmd_id == 0x00) u.str_val = "off";
+                else if (out_cmd_id == 0x01) u.str_val = "on";
+                else if (out_cmd_id == 0x02) u.str_val = "toggle";
+                if (!u.str_val.empty()) updates.push_back(std::move(u));
+            }
         } else if (cluster_id == 0x0500 && out_cmd_id == 0x00 && off + 2 <= payload.size()) {
             const uint16_t zstatus = read_le16(payload.data() + off);
             const bool alarm = (zstatus & 0x0003) != 0;
@@ -1254,15 +1283,27 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                     if (dp_type == 1 && dp_len >= 1) { // Bool
                         const bool b = (dp_val[0] != 0);
                         if (dp_id == 1) {
-                            updates.push_back({cluster_id, src_ep, "on", true, false, false, b, 0.0, ""});
-                            if (!tuya_dimmer) {
-                                updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, b ? "heat" : "off"});
+                            if (!tuya_soil_sensor) {
+                                updates.push_back({cluster_id, src_ep, "on", true, false, false, b, 0.0, ""});
+                                if (!tuya_dimmer) {
+                                    updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, b ? "heat" : "off"});
+                                }
                             }
                         }
                     } else if (dp_type == 2) { // Value (int32 BE)
                         int raw = 0;
                         if (parse_be32(raw)) {
-                            if (tuya_dimmer && dp_id == 2) {
+                            if (tuya_soil_sensor) {
+                                if (dp_id == 3 && raw >= 0 && raw <= 100) {
+                                    updates.push_back({cluster_id, src_ep, "soil_moisture", false, true, false, false, static_cast<double>(raw), ""});
+                                } else if (dp_id == 5) {
+                                    updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, static_cast<double>(raw) / 10.0, ""});
+                                } else if (dp_id == 15 && raw >= 0 && raw <= 100) {
+                                    updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(raw), ""});
+                                } else if (dp_id == 109 && raw >= 0 && raw <= 100) {
+                                    updates.push_back({cluster_id, src_ep, "humidity", false, true, false, false, static_cast<double>(raw), ""});
+                                }
+                            } else if (tuya_dimmer && dp_id == 2) {
                                 const int pct = std::clamp(raw / 10, 0, 100);
                                 updates.push_back({cluster_id, src_ep, "brightness", false, true, false, false, static_cast<double>(pct), "", dp_id, 10});
                             } else if (!tuya_dimmer && (dp_id == 2 || dp_id == 16 || dp_id == 102)) {
@@ -1278,7 +1319,7 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                             }
                         }
                     } else if (dp_type == 4 && dp_len >= 1) { // Enum
-                        if (!tuya_dimmer) {
+                        if (!tuya_dimmer && !tuya_soil_sensor) {
                             const uint8_t ev = dp_val[0];
                             if (dp_id == 2 || dp_id == 4) {
                                 const char* mode = (ev == 0) ? "auto" : (ev == 1 ? "heat" : "off");

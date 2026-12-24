@@ -42,10 +42,7 @@ struct Service {
 // Pure selection policy: unknown statuses cannot silently select a different service.
 inline std::string choose(const std::vector<Service>& services,const std::map<std::string,Value>& states,
  const std::string& selected,const std::string& explicit_service,const std::string& action,std::string& failure,bool locked=false){
- if(locked&&!transport(action)){
-  for(const auto& s:services)if(s.id==selected)return selected;
-  failure="selected_service_unavailable";return "";
- }
+ (void)locked;
  if(!explicit_service.empty()){
   for(const auto& s:services)if(s.id==explicit_service)return s.id;
   std::vector<std::string> matches;
@@ -120,11 +117,11 @@ public:
  }
  std::string instructions(){auto c=catalog();const auto prov=str(c,"provider");const bool locked=field(c,"locked").as_bool();
   std::string out=locked
-   ?("ПРИНУДИТЕЛЬНЫЙ музыкальный сервис по умолчанию: "+prov+" (закреплён пользователем). Для ВСЕХ запросов на включение музыки/трека/исполнителя/жанра/подборки (включая «включи детскую музыку») ОБЯЗАТЕЛЬНО вызывай music_control без другого service. ")
+   ?("Музыкальный сервис по умолчанию: "+prov+" (выбран пользователем). Если пользователь НЕ назвал другой сервис прямо — вызывай music_control без service (запуск пойдёт на "+prov+"). Если пользователь явно назвал другой сервис (например, «включи с Яндекс Музыки», «включи Spotify», «включи SoundCloud», «включи Qobuz», «включи Tidal») — обязательно передай его точный ID в service. ")
    :("Музыкальный сервис по умолчанию: "+prov+". ");
   out+="Доступные сервисы (используй точный ID в service): ";
   for(const auto& s:field(c,"services").arr_val)out+=str(s,"id")+" = "+str(s,"name")+"; ";
-  return out+"Общие музыкальные команды выполняй через music_control (radio_control вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; жанры и подборки вроде «детская музыка» отправляй в music_control). Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис передавай в service (если сервис не закреплён). Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
+  return out+"Общие музыкальные команды выполняй через music_control (radio_control вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; жанры и подборки вроде «детская музыка» отправляй в music_control). Короткие команды «дальше», «пауза», «продолжить» обрабатываются отдельно по текущему состоянию проигрывателя. Если к тебе поступило «дальше» без играющего проигрывателя, продолжи тему только текущего открытого диалога; если темы нет, уточни «Что продолжить?». Явная просьба «продолжи сказку/рассказ» сохраняет смысл рассказа даже во время музыки. Наличие музыки не меняет смысл других запросов: на «который час» ответь временем, не вызывай музыкальные инструменты. Эти правила не меняют приоритет остановки ответа по «стоп». Явно названный сервис всегда передавай в service. Иначе service не передавай: запуск пойдёт выбранному сервису, транспорт — текущему проигрывателю. Никогда не пробуй другой сервис после ошибки. Специальные инструменты плагинов сохраняются для функций вне music_control. Не произноси вступления перед музыкальной командой. Успех silent означает конец хода без речи; ошибку объясни кратко, при ambiguous_player уточни сервис.";
  }
  Value short_command(const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
   const auto command=action=="next"?ShortMusicCommand::Next:action=="prev"?ShortMusicCommand::Prev:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;

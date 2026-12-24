@@ -261,6 +261,8 @@ void WakeWordEngine::update_settings(const WakeWordSettings& settings) {
         settings.stop_keywords != settings_.stop_keywords ||
         std::abs(settings.threshold - settings_.threshold) > 1e-4f ||
         std::abs(settings.score - settings_.score) > 1e-4f ||
+        settings.giga_ezh_enabled != settings_.giga_ezh_enabled ||
+        std::abs(settings.giga_ezh_threshold - settings_.giga_ezh_threshold) > 1e-4f ||
         settings.num_threads != settings_.num_threads ||
         settings.mic_sensitivity != settings_.mic_sensitivity) {
         settings_ = settings;
@@ -367,6 +369,7 @@ json::Value WakeWordEngine::get_status_json() {
         std::lock_guard<std::mutex> lk(stat_mu_);
         obj["status"] = Value::make_str(status_str_);
     }
+    obj["gigaEzh"] = giga_ezh_.get_status_json();
     return obj;
 }
 
@@ -478,13 +481,14 @@ void WakeWordEngine::worker_loop() {
         }
         if (kws) { g_sherpa.destroyKws(kws); kws = nullptr; }
         if (vad) { g_sherpa.destroyVad(vad); vad = nullptr; }
+        giga_ezh_.unload();
         ready_.store(false);
         vad_speech_active_.store(false);
     };
 
     auto create_engines = [&](const WakeWordSettings& cur) -> bool {
         destroy_engines();
-        const bool want_vad = cur.enabled && (cur.kws_enabled || (cur.quick_commands && quick_cb_));
+        const bool want_vad = cur.enabled && (cur.kws_enabled || (cur.quick_commands && quick_cb_) || cur.giga_ezh_enabled);
         if (!want_vad) {
             set_status("disabled");
             return false;
@@ -621,8 +625,17 @@ void WakeWordEngine::worker_loop() {
             }
         }
 
+        if (cur.giga_ezh_enabled) {
+            giga_ezh_.set_threshold(cur.giga_ezh_threshold);
+            std::string gz_err;
+            if (!giga_ezh_.load(GigaEzhSpotter::kDefaultModelPath, GigaEzhSpotter::kDefaultLibPath, 1, &gz_err)) {
+                LOGW("WakeWord", "GigaEzh spotter unavailable: %s", gz_err.c_str());
+            }
+        } else {
+            giga_ezh_.unload();
+        }
         ready_.store(true);
-        set_status(cur.kws_enabled ? "listening" : "vad_only");
+        set_status((cur.kws_enabled || giga_ezh_.is_loaded()) ? "listening" : "vad_only");
         LOGI("WakeWord", "Initialized (sherpa %s, kws=%s, quick=%s, kwsThr=%.2f, vadThr=%.2f, sens=%d%%)",
              g_sherpa.getVersion ? g_sherpa.getVersion() : "?",
              cur.kws_enabled ? "on" : "off",
@@ -927,6 +940,7 @@ void WakeWordEngine::worker_loop() {
             music_cont_wins = 0;
             idle_gate.reset();
             if (vad) g_sherpa.vadReset(vad);
+            giga_ezh_.reset();
             clear_stop_stream();
             // ResetKeywordStream keeps features and frame position. A gap needs
             // a fresh stream too, or earlier audio changes the next hit.
@@ -1150,6 +1164,13 @@ void WakeWordEngine::worker_loop() {
 
             address.push(rms_i16, cur_noise_rms, voiced,
                          WakeAddressHistory::has_sibilance(win, kVadWin));
+            if (cur_cfg.giga_ezh_enabled && giga_ezh_.is_loaded() &&
+                !during_reply_.load() && lag < 1000 &&
+                worker_generation == queue_generation_.load() && !paused_ && running_) {
+                if (giga_ezh_.feed_16k(win, kVadWin)) {
+                    emit_wake("\xD1\x91\xD0\xB6", Clock::now(), window_end_sample, audio_ms, false);
+                }
+            }
             if (pending_music.frames_left > 0) {
                 if (!cur_cfg.quick_music_commands || !music_active || !music_cb_ ||
                     mic_reply_graph || during_reply_ || stop_stream || lag >= 1000 ||

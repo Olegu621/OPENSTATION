@@ -971,6 +971,7 @@ class SpatialScreensaverOverlay(
             }
             Thread {
                 val changed = LiquidGlassKit.syncCustomBackgroundFromDaemon(context)
+                if (changed) MainActivity.refreshWallpaperFromService()
                 val fresh = LiquidGlassKit.customScreensaverBitmap
                 if (fresh != null && !fresh.isRecycled && (changed || existing == null)) {
                     handler.post {

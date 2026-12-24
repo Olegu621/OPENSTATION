@@ -112,6 +112,7 @@ class SetupActivity : Activity() {
         versionText = findViewById(R.id.versionText)
 
         versionText.text = getString(R.string.version_format, BuildConfig.VERSION_NAME)
+        versionText.setOnClickListener { MobileUpdater.checkForUpdate(this, manual = true) }
     }
 
     private fun applyPrefill() {
@@ -503,7 +504,16 @@ class SetupActivity : Activity() {
         super.onBackPressed()
     }
 
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == MobileUpdater.REQUEST_UNKNOWN_APP_SOURCES) {
+            MobileUpdater.onInstallPermissionResult(this)
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
     override fun onDestroy() {
+        MobileUpdater.dismissDialogs()
         stopAllDiscovery()
         executor.shutdownNow()
         super.onDestroy()

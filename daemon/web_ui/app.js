@@ -1192,6 +1192,9 @@
         wakePhrase: getWakePhrase(),
         systemPrompt: $("astPrompt")?.value || "",
         kwsIdleGuard: $("astWakeGuard") ? $("astWakeGuard").checked : true,
+        gigaEzhEnabled: $("astGigaEzhEn") ? $("astGigaEzhEn").checked : false,
+        gigaEzhThreshold: parseFloat($("astGigaEzhThr")?.value ?? "0.518") || 0.518,
+        gigaAmAsrEnabled: $("astGigaAmAsrEn") ? $("astGigaAmAsrEn").checked : true,
         wakeWordEnabled: $("astWakeEn") ? $("astWakeEn").checked : true,
         quickMusicCommands: $("astQuickMusic")?.checked ?? true,
         voiceVolumeStep: Math.max(1, Math.min(30, parseInt($("astVoiceVolStep")?.value ?? "10", 10) || 10)),
@@ -2142,6 +2145,22 @@
         ? `С запуска отфильтровано упоминаний — ${ww.ignoredMentions || 0}, шумов — ${ww.ignoredNoise || 0}, повторов из динамика — ${ww.ignoredPlayback || 0}.`
         : "";
     }
+    const ezhStats = $("astGigaEzhStats");
+    if (ezhStats && ww.gigaEzh) {
+      const gz = ww.gigaEzh;
+      if (!gz.installed) {
+        ezhStats.textContent = "Модель или библиотека TFLite не установлена (/data/local/openstation/models/gigaedge/).";
+      } else if (gz.loaded) {
+        const ms = Number(gz.avgInvokeMs || 0).toFixed(1);
+        const sc = Number(gz.lastScore || 0).toFixed(3);
+        const mx = Number(gz.maxScore || 0).toFixed(3);
+        ezhStats.textContent = `Активна · ${ms} мс/шаг · score ${sc} (пик ${mx}) · срабатываний: ${gz.detections || 0}`;
+      } else if (gz.lastError) {
+        ezhStats.textContent = `Ошибка: ${gz.lastError}`;
+      } else {
+        ezhStats.textContent = "Установлена (выключена).";
+      }
+    }
     const bww = $("badgeWakeWord");
     if (bww) {
       bww.textContent = ww.ready
@@ -2706,6 +2725,14 @@
         if ($("astPrompt")) $("astPrompt").value = cfgAst.systemPrompt || "";
         syncPromptPresetButtons(cfgAst.systemPrompt || "");
         if ($("astWakeGuard")) $("astWakeGuard").checked = cfgAst.kwsIdleGuard !== false;
+        if ($("astGigaEzhEn")) $("astGigaEzhEn").checked = !!cfgAst.gigaEzhEnabled;
+        if ($("astGigaAmAsrEn")) $("astGigaAmAsrEn").checked = cfgAst.gigaAmAsrEnabled !== false;
+        if ($("astGigaEzhThr")) {
+          const thr = Number(cfgAst.gigaEzhThreshold ?? 0.518);
+          $("astGigaEzhThr").value = String(Number.isFinite(thr) ? thr.toFixed(2) : "0.52");
+          if ($("lblAstGigaEzhThr")) $("lblAstGigaEzhThr").textContent = $("astGigaEzhThr").value;
+        }
+        if ($("astGigaEzhThrRow")) $("astGigaEzhThrRow").style.display = cfgAst.gigaEzhEnabled ? "" : "none";
         if ($("astWakeEn")) $("astWakeEn").checked = cfgAst.wakeWordEnabled !== false;
         if ($("astQuickMusic")) $("astQuickMusic").checked = cfgAst.quickMusicCommands !== false;
         if ($("astVoiceVolStep")) {
@@ -3367,11 +3394,65 @@
     "rotaryInvert", "rotaryStep", "locCity",
     "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel",
     "astProxyHost", "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
-    "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
+    "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astGigaEzhEn", "astGigaEzhThr", "astGigaAmAsrEn", "astChime", "astSearch", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
     "astFollowUp", "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
   });
+  if ($("astGigaEzhThr")) {
+    $("astGigaEzhThr").addEventListener("input", () => {
+      if ($("lblAstGigaEzhThr")) $("lblAstGigaEzhThr").textContent = Number($("astGigaEzhThr").value || 0.52).toFixed(2);
+    });
+  }
+  if ($("astGigaEzhEn")) {
+    $("astGigaEzhEn").addEventListener("change", () => {
+      if ($("astGigaEzhThrRow")) $("astGigaEzhThrRow").style.display = $("astGigaEzhEn").checked ? "" : "none";
+    });
+  }
+  let gigaAmPollTimer = 0;
+  async function refreshGigaAmAsrStatus() {
+    const stEl = $("astGigaAmAsrStats");
+    const btn = $("btnDownloadGigaAmAsr");
+    if (!stEl) return;
+    try {
+      const r = await api("/api/assistant/gigaedge/status");
+      const a = r?.asr || {};
+      if (a.downloading) {
+        stEl.textContent = a.downloadText || `Загрузка модели… ${Number(a.downloadPct || 0)}%`;
+        if (btn) { btn.hidden = true; btn.disabled = true; }
+        clearTimeout(gigaAmPollTimer);
+        gigaAmPollTimer = setTimeout(refreshGigaAmAsrStatus, 1500);
+        return;
+      }
+      if (a.available) {
+        if (btn) btn.hidden = true;
+        if (a.loaded) {
+          stEl.textContent = `Активна · ${Number(a.lastMs || 0).toFixed(0)} мс · RTF ${Number(a.lastRtf || 0).toFixed(2)} · вызовов: ${a.calls || 0}`;
+        } else {
+          stEl.textContent = "Модель установлена (загружается автоматически при первом голосовом запросе).";
+        }
+      } else {
+        stEl.textContent = a.downloadError
+          ? `Ошибка загрузки: ${a.downloadError} (пока работает резервный облачный STT)`
+          : "Модель не скачана — пока работает резервный облачный STT.";
+        if (btn) { btn.hidden = false; btn.disabled = false; }
+      }
+    } catch {}
+  }
+  if ($("btnDownloadGigaAmAsr")) {
+    $("btnDownloadGigaAmAsr").addEventListener("click", async () => {
+      const btn = $("btnDownloadGigaAmAsr");
+      btn.disabled = true;
+      try {
+        await api("/api/assistant/gigaedge/asr/download", "POST", {});
+        showToast("Загрузка GigaAM v4 запущена (~237 МБ)");
+        refreshGigaAmAsrStatus();
+      } catch (e) {
+        btn.disabled = false;
+        showToast("GigaAM v4: " + e.message, true);
+      }
+    });
+  }
 
   function updateVoiceBargeInHint() {
     const hints = {
@@ -3958,6 +4039,9 @@
           .catch((e) => showToast("Ошибка музыки: " + e.message, true));
       }
       return;
+    }
+    if (action === "LIKE" && typeof ymLibraryCache === "object" && ymLibraryCache) {
+      delete ymLibraryCache.liked;
     }
     sendMusicCmd({ cmd: "music_action", action });
   }
@@ -7463,7 +7547,8 @@
       if (typeof st.temperature === "number") parts.push(`${st.temperature.toFixed(1)}°C`);
       if (typeof st.targetTemperature === "number") parts.push(`🎯 ${st.targetTemperature.toFixed(1)}°C`);
       if (st.hvacMode) parts.push(st.hvacMode === "heat" ? "Нагрев" : (st.hvacMode === "off" ? "Выкл" : st.hvacMode));
-      if (typeof st.humidity === "number") parts.push(`${Math.round(st.humidity)}%`);
+      if (typeof st.humidity === "number") parts.push(typeof st.soilMoisture === "number" ? `возд. ${Math.round(st.humidity)}%` : `${Math.round(st.humidity)}%`);
+      if (typeof st.soilMoisture === "number") parts.push(`почва ${Math.round(st.soilMoisture)}%`);
       if (typeof st.illuminance === "number") parts.push(Math.round(st.illuminance)+" лк");
       if (typeof st.pressure === "number") parts.push(Math.round(st.pressure)+" гПа");
       if (st.alarm === true) parts.push("Тревога");
@@ -7476,7 +7561,13 @@
         const labels = {single:"Одно нажатие", double:"Два нажатия", triple:"Три нажатия",
           quadruple:"Четыре нажатия", quintuple:"Пять нажатий", many:"Несколько нажатий",
           hold:"Удержание", release:"Отпускание"};
-        parts.push(labels[st.action] || st.action);
+        const m = /^([1-4])_(single|double|hold)$/.exec(String(st.action));
+        if (m) {
+          const btnKinds = {single:"одиночное нажатие", double:"двойное нажатие", hold:"удержание"};
+          parts.push(`Кнопка ${m[1]} · ${btnKinds[m[2]]}`);
+        } else {
+          parts.push(labels[st.action] || st.action);
+        }
       }
       if (typeof st.on === "boolean" && !st.hvacMode && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
       const gang = d.model === "TS0013" && d.manufacturer === "_TZ3000_teuxbx4c" && d.endpoints?.length === 1 ? d.endpoints[0] : 0;
@@ -8261,7 +8352,7 @@
     if (hintEl) {
       const svc = musicServices.find((s) => s.id === voiceMusicProvider);
       const name = svc ? svc.name : voiceMusicProvider;
-      hintEl.textContent = `Активен и привязан: «${name}» (веб-панель, голос и экран ТВ). Одновременно работает только один плеер.`;
+      hintEl.textContent = `По умолчанию активен: «${name}» (веб-панель, голос и экран ТВ). Голосом можно явно назвать другой сервис (например, «включи с Яндекс Музыки»).`;
     }
     if (state && state.music) {
       state.music.preferredProvider = voiceMusicProvider;
@@ -8709,6 +8800,18 @@
         loadCustomBgStatus();
       } catch (e) { showToast("Обои: " + e.message, true); }
     });
+    const chkHome = $("customBgUseHome");
+    chkHome?.addEventListener("change", async () => {
+      if (rst && rst.hidden) return;
+      try {
+        await api("/api/screensaver/background/options", "POST", { useOnHome: !!chkHome.checked });
+        showToast(chkHome.checked ? "Обои применены и на главный экран" : "Обои только для заставки");
+        loadCustomBgStatus();
+      } catch (e) {
+        chkHome.checked = !chkHome.checked;
+        showToast("Обои: " + e.message, true);
+      }
+    });
   }
 
   const house = window.createHouse({api,showToast,haCall,loadHome});
@@ -8731,6 +8834,7 @@
       syncMusicProvider();
       loadYandexIot();
       loadCustomBgStatus();
+      refreshGigaAmAsrStatus();
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);

@@ -24,6 +24,16 @@ class BtVolumeSyncPolicyTest {
         assertNull(BtVolumeSyncPolicy.resolveIncomingAvrcpVolume(0, 32, 100, true, 5000, 4900, 0))
     }
 
+    @Test fun suppressesDuplicatePlusMinusOneBounceAfterHwRemoteStep() {
+        assertEquals(true, BtVolumeSyncPolicy.isHwRemoteBounce(22, false, 21, 35L))
+        assertEquals(true, BtVolumeSyncPolicy.isHwRemoteBounce(20, false, 21, 180L))
+        assertEquals(false, BtVolumeSyncPolicy.isHwRemoteBounce(21, false, 21, 35L))
+        assertEquals(false, BtVolumeSyncPolicy.isHwRemoteBounce(23, false, 21, 35L))
+        assertEquals(false, BtVolumeSyncPolicy.isHwRemoteBounce(22, true, 21, 35L))
+        assertEquals(false, BtVolumeSyncPolicy.isHwRemoteBounce(22, false, 21, 500L))
+        assertEquals(false, BtVolumeSyncPolicy.isHwRemoteBounce(22, false, -1, 35L))
+    }
+
     @Test fun phoneMuteAndFullScaleAreNeverLostToSystemRounding() {
         for (maximum in listOf(15, 100)) {
             for (index in 1 until maximum) {

@@ -20,6 +20,8 @@ struct HttpClientRequest {
     bool verify_tls = true;
     const std::atomic<bool>* abort_req = nullptr;
     std::function<void(size_t)> on_body_progress;
+    // Optional zero-RAM streaming sink for HTTP 200 non-chunked bodies; return false to abort.
+    std::function<bool(const char* data, size_t len)> on_body_chunk;
     // Optional pre-redirect URL validator; returning false aborts redirect before connecting.
     std::function<bool(const std::string& next_url, std::string& out_error)> allow_redirect;
     // Alternate TCP destination only. Host header, TLS SNI and certificate identity

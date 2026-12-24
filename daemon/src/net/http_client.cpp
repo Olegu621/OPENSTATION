@@ -704,6 +704,22 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     bool io_incomplete = false;
     bool body_timed_out = false;
+    const bool stream_to_sink = (!no_body && !is_chunked && resp.status_code == 200 && static_cast<bool>(req.on_body_chunk));
+    size_t streamed_bytes = 0;
+    bool sink_aborted = false;
+    if (stream_to_sink && !body_raw.empty()) {
+        size_t take = body_raw.size();
+        if (content_len >= 0 && static_cast<size_t>(content_len) < take) take = static_cast<size_t>(content_len);
+        if (take > cap) { take = cap; resp.truncated = true; }
+        if (!req.on_body_chunk(body_raw.data(), take)) {
+            sink_aborted = true;
+            io_incomplete = true;
+        } else {
+            streamed_bytes += take;
+            if (req.on_body_progress) req.on_body_progress(streamed_bytes);
+        }
+        body_raw.clear();
+    }
     // Incremental O(N) chunked terminator tracker (replaces naive "\r\n0\r\n" substring scan)
     size_t chunk_scan_pos = 0;
     bool chunk_finished = false;
@@ -737,9 +753,14 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             chunk_scan_pos = data_start + csz_sz + 2;
         }
     };
-    if (!no_body) {
+    if (!no_body && !sink_aborted) {
         while (true) {
-            if (is_chunked) {
+            if (stream_to_sink) {
+                if ((content_len >= 0 && static_cast<int64_t>(streamed_bytes) >= content_len) ||
+                    streamed_bytes >= cap) {
+                    break;
+                }
+            } else if (is_chunked) {
                 advance_chunk_scan();
                 if (chunk_finished || body_raw.size() >= raw_cap) {
                     break;
@@ -759,9 +780,27 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             int rerr = 0;
             int n = read_some(buf, sizeof(buf), rerr);
             if (n > 0) {
-                body_raw.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
-                if (req.on_body_progress && resp.status_code == 200 && !is_chunked)
-                    req.on_body_progress(body_raw.size());
+                if (stream_to_sink) {
+                    size_t take = static_cast<size_t>(n);
+                    if (content_len >= 0 && static_cast<int64_t>(streamed_bytes + take) > content_len) {
+                        take = static_cast<size_t>(content_len - static_cast<int64_t>(streamed_bytes));
+                    }
+                    if (streamed_bytes + take > cap) {
+                        take = cap - streamed_bytes;
+                        resp.truncated = true;
+                    }
+                    if (take > 0 && !req.on_body_chunk(reinterpret_cast<const char*>(buf), take)) {
+                        sink_aborted = true;
+                        io_incomplete = true;
+                        break;
+                    }
+                    streamed_bytes += take;
+                    if (req.on_body_progress) req.on_body_progress(streamed_bytes);
+                } else {
+                    body_raw.append(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                    if (req.on_body_progress && resp.status_code == 200 && !is_chunked)
+                        req.on_body_progress(body_raw.size());
+                }
                 continue;
             }
             if (n == -2) break;
@@ -778,6 +817,12 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     if (no_body) {
         resp.body.clear();
+    } else if (stream_to_sink) {
+        resp.body.clear();
+        if (content_len >= 0 && static_cast<int64_t>(streamed_bytes) < content_len && streamed_bytes < cap) {
+            io_incomplete = true;
+            resp.truncated = true;
+        }
     } else if (is_chunked) {
         std::string decoded;
         if (decode_chunked(body_raw, decoded, cap, resp.truncated)) {
@@ -814,7 +859,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     } else if (io_incomplete && resp.error.empty()) {
         resp.error = "HTTP response truncated before completion";
     }
-    resp.ok = (resp.status_code > 0 && !body_timed_out && (!io_incomplete || resp.body.size() >= cap));
+    const size_t effective_bytes = stream_to_sink ? streamed_bytes : resp.body.size();
+    resp.ok = (resp.status_code > 0 && !body_timed_out && !sink_aborted && (!io_incomplete || effective_bytes >= cap));
     return resp;
 }
 

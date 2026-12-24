@@ -1074,7 +1074,25 @@ class SoundCloudPlayer(private val context: Context) {
             }
             emitSnapshot(forceDaemon = true)
             if (!apiAlreadySynced) {
-                submitNet { syncLikeWithDaemon(tr.id, liked) }
+                submitNet {
+                    val ok = syncLikeWithDaemon(tr.id, liked)
+                    if (!ok) {
+                        var reverted = false
+                        synchronized(lock) {
+                            if (currentTrack?.id == tr.id) {
+                                currentTrack = currentTrack?.copy(liked = !liked)
+                                reverted = true
+                            }
+                            for (i in queue.indices) {
+                                if (queue[i].id == tr.id) {
+                                    queue[i] = queue[i].copy(liked = !liked)
+                                    reverted = true
+                                }
+                            }
+                        }
+                        if (reverted) emitSnapshot(forceDaemon = true)
+                    }
+                }
             }
         }
     }
@@ -1084,8 +1102,8 @@ class SoundCloudPlayer(private val context: Context) {
         applyLikeState(nextLiked, apiAlreadySynced = false)
     }
 
-    private fun syncLikeWithDaemon(trackId: String, liked: Boolean) {
-        try {
+    private fun syncLikeWithDaemon(trackId: String, liked: Boolean): Boolean {
+        return try {
             val body = JSONObject().put("trackId", trackId).put("liked", liked).toString()
             val conn = (URL("$DAEMON_BASE/api/music/soundcloud/like").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -1103,7 +1121,10 @@ class SoundCloudPlayer(private val context: Context) {
                 }
                 emitSnapshot(forceDaemon = true)
             }
-        } catch (_: Throwable) {}
+            code in 200..299
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun handleAction(rawAction: String, obj: JSONObject = JSONObject()) {

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assistant/giga_ezh_spotter.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -29,6 +30,8 @@ struct WakeWordSettings {
     int mic_sensitivity = 85;
     bool quick_commands = false;
     bool quick_music_commands = false;
+    bool giga_ezh_enabled = false;
+    float giga_ezh_threshold = 0.518f;
 };
 
 class WakeWordEngine {
@@ -109,6 +112,7 @@ private:
     std::atomic<int64_t> max_audio_lag_ms_{0};
     std::atomic<int64_t> max_window_work_ms_{0};
 
+    GigaEzhSpotter giga_ezh_;
     std::thread worker_;
 };
 

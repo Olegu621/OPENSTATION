@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.29",
+  "version": "2.0.30",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.29 — глобальная стереопара для всего звука (TDMOUT_A 48 кГц loopback + аппаратное разделение L/R на SY6045S Ch1/Ch2, автопоиск и автоподключение, fallback на TAS5825M); Qobuz и Tidal + единая привязка активного музыкального плеера; 16-полосный f64-эквалайзер в DSP; Яндекс Умный дом по OAuth-токену (api.iot.yandex.net: веб, ТВ-лаунчер, ассистент); загрузка своего фона/обоев для заставки ТВ и главного экрана (JPEG/PNG/WebP до 8 МБ); PR #42: Spotify — поиск плейлиста при отсутствии точного совпадения трека; PR #43: Zigbee — раздельное управление 3 каналами Tuya TS0013 (_TZ3000_teuxbx4c); PR #45: Pulsar/Wyoming — фикс завершения записи по mute, таймаут 6 с без PCM, сериализация ходов HA и 30 с таймаут ответа; фикс DNS/интернета в Local Home Assistant (resolv.conf + hosts в PRoot); фикс BT flapping, голосового «тише» и пульта; OpenStation Mobile 1.0.5 (слияние с trial-улучшениями, исправление визуальных багов, кнопки Лайк/Дизлайк в шторке); OpenStationInstaller 2.0.29 (graceful TCP shutdown и per-transfer логгер OTA Range 206).",
-  "buildTimeUtc": "2026-12-23T18:54:23Z",
+  "changelog": "OpenStation Max 2.0.30 — офлайн-распознавание русской речи Sber GigaAM v4 (включено по умолчанию при установленной модели, с авто-откатом в облако); встроенный плагин «Новый год» (тема «Уютный вечер», снег и гирлянда в веб-панели и нативном ТВ-лаунчере + подсветка станции); фикс голосового переключения музыкальных сервисов (явно названный плеер теперь всегда побеждает выбранный по умолчанию); фикс 16-полосного эквалайзера DSP на ПК и мобильном; фикс лайков (Qobuz, Tidal, SoundCloud, Яндекс Музыка) и подсветки сердца; фикс ±1 рассинхрона громкости с BLE-пульта и задержки в углу ТВ; фикс применения своих обоев на главный экран; PR #47: звуковой отклик при вызове для активных Wyoming/Pulsar-сессий; Issue #46: лимит JSON 8 МиБ для радара в «Оповещения 24/7»; Issue #48: поддержка Zigbee-датчика почвы TS0601 (_TZE200_npj9bug3: температура, влажность воздуха, влажность почвы, батарея + MQTT); Issue #49: поддержка 4-кнопочного пульта Zigbee TS0044 (_TZ3000_wkai4ga5: 12 событий + MQTT Event и device triggers); OpenStation Mobile 1.0.6 (автообновление прямо из приложения); OpenStationInstaller 2.0.30 (критический фикс проверки SHA-256 по manifest.json + preBuild-проверка verifyFirmwareAssets).",
+  "buildTimeUtc": "2026-12-24T06:53:57Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 15227272,
-      "sha256": "7f521689d908269721fc74d884707ae8979b8508ebe2065d9091c9a56974706f",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/openstationd"
+      "size": 15340192,
+      "sha256": "67b5afdf0a41e3d4b3138a0db5224946ae25042f25929b73a74ec54c79760d68",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 30618304,
-      "sha256": "28987b291f03fcb3e15a8bf7c397ade955b05e5dc409f4910dcc18de24bf3d1a",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/OpenStationLauncher.apk"
+      "size": 30625740,
+      "sha256": "02d3fedd622f17599a74fcb5aee9d6bf47121d49fa777e7bc3608258958d60d8",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.29/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/logo.img"
     }
   }
 }

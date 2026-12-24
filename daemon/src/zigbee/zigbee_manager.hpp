@@ -98,6 +98,8 @@ struct ZigbeeDevice {
     std::string hvac_mode = "heat";
     bool has_humidity = false;
     double humidity_pct = 0.0;
+    bool has_soil_moisture = false;
+    double soil_moisture_pct = 0.0;
     bool has_pressure = false;
     double pressure_hpa = 0.0;
     bool has_illuminance = false;
@@ -120,6 +122,7 @@ struct ZigbeeDevice {
     int64_t last_action_epoch = 0;
     // Runtime only. A sleepy switch can retransmit a report until it gets an ACK.
     uint8_t last_action_tsn = 0;
+    uint8_t last_action_ep = 0;
     int64_t last_action_ms = -1;
     int64_t button_setup_ms = -1;
     bool button_event_mode = false;

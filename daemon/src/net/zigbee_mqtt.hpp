@@ -172,17 +172,26 @@ inline std::string mirror_command(const std::string& topic, const std::vector<Zi
 struct ButtonTrigger {
     const char* action;
     const char* type;
+    const char* subtype;
 };
 
 inline constexpr ButtonTrigger kButtonTriggers[] = {
-    {"single", "button_short_press"}, {"double", "button_double_press"},
-    {"triple", "button_triple_press"}, {"quadruple", "button_quadruple_press"},
-    {"quintuple", "button_quintuple_press"}, {"many", "button_multi_press"},
-    {"hold", "button_long_press"}, {"release", "button_long_release"}
+    {"single", "button_short_press", "button_1"}, {"double", "button_double_press", "button_1"},
+    {"triple", "button_triple_press", "button_1"}, {"quadruple", "button_quadruple_press", "button_1"},
+    {"quintuple", "button_quintuple_press", "button_1"}, {"many", "button_multi_press", "button_1"},
+    {"hold", "button_long_press", "button_1"}, {"release", "button_long_release", "button_1"}
+};
+
+inline constexpr ButtonTrigger kTs0044ButtonTriggers[] = {
+    {"1_single", "button_short_press", "button_1"}, {"1_double", "button_double_press", "button_1"}, {"1_hold", "button_long_press", "button_1"},
+    {"2_single", "button_short_press", "button_2"}, {"2_double", "button_double_press", "button_2"}, {"2_hold", "button_long_press", "button_2"},
+    {"3_single", "button_short_press", "button_3"}, {"3_double", "button_double_press", "button_3"}, {"3_hold", "button_long_press", "button_3"},
+    {"4_single", "button_short_press", "button_4"}, {"4_double", "button_double_press", "button_4"}, {"4_hold", "button_long_press", "button_4"}
 };
 
 inline bool is_mqtt_button(const ZigbeeDevice& dev) {
-    return dev.category == "button" && is_aqara_t1_button(dev.model);
+    return dev.category == "button" &&
+           (is_aqara_t1_button(dev.model) || is_tuya_ts0044_button(dev.model, dev.manufacturer));
 }
 
 inline json::Value button_device(const ZigbeeDevice& dev, const std::string& id) {
@@ -216,6 +225,7 @@ inline json::Value device_state(const ZigbeeDevice& dev) {
     if (dev.has_target_temp) st["target_temperature"] = Value::make_num(dev.target_temp_c);
     if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
     if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
+    if (dev.has_soil_moisture) st["soilMoisture"] = Value::make_num(dev.soil_moisture_pct);
     if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
     if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
     if (dev.has_occupancy) st["occupancy"] = Value::make_bool(dev.occupancy);
@@ -239,8 +249,11 @@ public:
     bool push(const ZigbeeDevice& dev) {
         if (!is_mqtt_button(dev) ||
             std::find(dev.reported.begin(), dev.reported.end(), "action") == dev.reported.end()) return false;
-        for (const auto& trigger : kButtonTriggers) {
-            if (dev.last_action != trigger.action) continue;
+        const bool ts0044 = is_tuya_ts0044_button(dev.model, dev.manufacturer);
+        const ButtonTrigger* begin = ts0044 ? std::begin(kTs0044ButtonTriggers) : std::begin(kButtonTriggers);
+        const ButtonTrigger* end = ts0044 ? std::end(kTs0044ButtonTriggers) : std::end(kButtonTriggers);
+        for (const ButtonTrigger* it = begin; it != end; ++it) {
+            if (dev.last_action != it->action) continue;
             std::lock_guard<std::mutex> lock(mu_);
             if (queue_.size() >= 64) queue_.pop_front();
             queue_.push_back({dev.ieee, dev.last_action, Clock::now()});
@@ -334,12 +347,16 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                 evt["state_topic"] = Value::make_str(action_topic);
                 evt["availability_topic"] = Value::make_str(base_topic + "/availability");
                 Value evt_types = Value::make_arr();
-                for (const auto& trigger : kButtonTriggers) {
+                const bool ts0044 = is_tuya_ts0044_button(dev.model, dev.manufacturer);
+                const ButtonTrigger* t_begin = ts0044 ? std::begin(kTs0044ButtonTriggers) : std::begin(kButtonTriggers);
+                const ButtonTrigger* t_end = ts0044 ? std::end(kTs0044ButtonTriggers) : std::end(kButtonTriggers);
+                for (const ButtonTrigger* it = t_begin; it != t_end; ++it) {
+                    const auto& trigger = *it;
                     evt_types.push(Value::make_str(trigger.action));
                     auto event = Value::make_obj();
                     event["automation_type"] = Value::make_str("trigger");
                     event["type"] = Value::make_str(trigger.type);
-                    event["subtype"] = Value::make_str("button_1");
+                    event["subtype"] = Value::make_str(trigger.subtype);
                     event["topic"] = Value::make_str(action_topic);
                     event["payload"] = Value::make_str(trigger.action);
                     event["device"] = cfg_j["device"];
@@ -430,6 +447,9 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             }
             if (dev.has_humidity && !primary_is_hum) {
                 add_aux_entity("sensor", "_hum", "Humidity", "humidity", "%", "{{ value_json.humidity }}");
+            }
+            if (dev.has_soil_moisture) {
+                add_aux_entity("sensor", "_soil_moisture", "Soil moisture", "moisture", "%", "{{ value_json.soilMoisture }}");
             }
             if (dev.has_power) {
                 add_aux_entity("sensor", "_power", "Power", "power", "W", "{{ value_json.power }}");

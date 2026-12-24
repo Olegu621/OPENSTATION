@@ -959,8 +959,11 @@ HttpResponse SoundCloudMusic::post_command(const Value& input) {
     if (action == "like" || action == "unlike" || action == "dislike") {
         const std::string tid = str_field(input, "trackId");
         bool api_synced = false;
-        if (action == "like" && !is_logged_in()) {
+        if ((action == "like" || action == "unlike") && !is_logged_in()) {
             return error_json("Войдите в аккаунт SoundCloud для лайков.", 401);
+        }
+        if ((action == "like" || action == "unlike") && !valid_track_id(tid)) {
+            return error_json("Некорректный ID трека SoundCloud.", 400);
         }
         if (valid_track_id(tid) && is_logged_in()) {
             Value lk = Value::make_obj();

@@ -2470,7 +2470,10 @@ PluginHost PluginManager::make_host(const std::string& plugin_id) {
         HttpClientRequest req = in;
         req.timeout_ms = std::clamp(in.timeout_ms, 1500, 15000);
         req.max_redirects = std::clamp(in.max_redirects, 0, 5);
-        req.max_body_bytes = std::clamp<size_t>(in.max_body_bytes, 4096, 1024 * 1024);
+        // Trusted built-in plugins (e.g. alerts/radar-map) may need multi-megabyte upstream
+        // JSON. Keep third-party plugins at the historical 1 MiB limit.
+        const size_t body_limit = is_builtin ? 8 * 1024 * 1024 : 1024 * 1024;
+        req.max_body_bytes = std::clamp<size_t>(in.max_body_bytes, 4096, body_limit);
         req.verify_tls = true;
         req.abort_req = &stopping_;
         const bool allow_local_host = is_builtin || has_permission(plugin_id, plugin_perm::kNetLocal);

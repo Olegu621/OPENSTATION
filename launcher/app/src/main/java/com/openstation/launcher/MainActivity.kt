@@ -124,6 +124,43 @@ class MainActivity : Activity() {
                 act.runStartupOrbShow()
             }
         }
+
+        fun refreshWallpaperFromService() {
+            val act = activeInstance?.get() ?: return
+            act.runOnUiThread {
+                if (act.isDestroyed || act.isFinishing) return@runOnUiThread
+                act.refreshWallpaperViews()
+            }
+        }
+
+        fun applyNewYearFromService(enabled: Boolean, snowCount: Int, garland: Boolean) {
+            val act = activeInstance?.get() ?: return
+            act.runOnUiThread {
+                if (act.isDestroyed || act.isFinishing || !act::newYearOverlay.isInitialized) return@runOnUiThread
+                act.newYearOverlay.configure(enabled, snowCount, garland)
+            }
+        }
+
+        fun notifyVolumeFromService(percent: Int) {
+            val act = activeInstance?.get() ?: return
+            val clamped = percent.coerceIn(0, 100)
+            act.runOnUiThread {
+                if (act.isDestroyed || act.isFinishing) return@runOnUiThread
+                if (act.volumePct == clamped && act.daemonOnline) return@runOnUiThread
+                act.volumePct = clamped
+                if (!act.daemonOnline || !act::tvStatusLine.isInitialized) return@runOnUiThread
+                val statusStr = if (act.micMuted) {
+                    "Громкость $clamped% · Мик выкл"
+                } else {
+                    "Громкость $clamped%"
+                }
+                val statusKey = "1:$statusStr"
+                if (statusKey != act.lastStatusLineText) {
+                    act.lastStatusLineText = statusKey
+                    SpriteIcons.setBadge(act.tvStatusLine, R.drawable.ic_sp_dot_ok, statusStr, 10, 5)
+                }
+            }
+        }
     }
 
     private data class AppEntry(
@@ -179,6 +216,7 @@ class MainActivity : Activity() {
             screensaverOverlay.onHostPause()
             handler.removeCallbacks(saverIdleRunnable)
         }
+        if (::newYearOverlay.isInitialized) newYearOverlay.setHostActive(allowed && launcherResumed)
         android.util.Log.i("HdmiRender", "Main UI rendering=" + allowed)
     }
 
@@ -301,6 +339,7 @@ class MainActivity : Activity() {
     private var pluginsList: LinearLayout? = null
     private val pluginItemsById = HashMap<String, PluginItem>()
     private lateinit var weatherOverlay: WeatherOverlayView
+    private lateinit var newYearOverlay: NewYearOverlayView
 
     // Screen 2: Duo Clock, QR & BORK Station 3D visual
     private lateinit var stationCardTop: FrameLayout
@@ -661,12 +700,23 @@ class MainActivity : Activity() {
         scheduleScreensaver()
         AnimatedSpriteHelper.syncAll(windowActive = true)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostResume()
+        if (::newYearOverlay.isInitialized) {
+            val uiPrefs = getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
+            newYearOverlay.configure(
+                uiPrefs.getBoolean("ny_enabled", false),
+                uiPrefs.getInt("ny_snow_count", 70),
+                uiPrefs.getBoolean("ny_garland", true)
+            )
+            newYearOverlay.setHostActive(hdmiRenderAllowed)
+        }
         StationAudioService.setLauncherForegroundState(true)
         StationAudioService.ensureStarted(this)
         LiveOrbState.addListener(orbStateListener)
         val savedWall = LiquidGlassKit.loadSavedThemeId(this)
-        if (savedWall != LiquidGlassKit.currentThemeId) {
+        if (savedWall != LiquidGlassKit.currentThemeId && !LiquidGlassKit.customBgUseOnHome) {
             applyWallpaperTheme(savedWall, persist = false)
+        } else {
+            refreshWallpaperViews()
         }
         if (intent?.getBooleanExtra("go_home", false) == true) {
             intent.removeExtra("go_home")
@@ -707,6 +757,7 @@ class MainActivity : Activity() {
         AnimatedSpriteHelper.syncAll(windowActive = false)
         if (::heroOrbView.isInitialized) heroOrbView.setAnimationEnabled(false)
         if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostPause()
+        if (::newYearOverlay.isInitialized) newYearOverlay.setHostActive(false)
         handler.removeCallbacks(okLongPressRunnable)
         LiveOrbState.removeListener(orbStateListener)
         StationAudioService.setLauncherForegroundState(false)
@@ -1461,6 +1512,21 @@ class MainActivity : Activity() {
             scheduleScreensaver()
         }
         rootFrame.addView(screensaverOverlay.rootOverlay)
+
+        newYearOverlay = NewYearOverlayView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            elevation = dp(40).toFloat()
+            val uiPrefs = getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
+            configure(
+                uiPrefs.getBoolean("ny_enabled", false),
+                uiPrefs.getInt("ny_snow_count", 70),
+                uiPrefs.getBoolean("ny_garland", true)
+            )
+        }
+        rootFrame.addView(newYearOverlay)
 
         setContentView(rootFrame)
 
@@ -5707,8 +5773,7 @@ class MainActivity : Activity() {
             .start()
     }
 
-    private fun applyWallpaperTheme(themeId: String, persist: Boolean = true) {
-        LiquidGlassKit.setWallpaper(this, themeId, persist)
+    private fun refreshWallpaperViews() {
         if (::ivBg.isInitialized) {
             LiquidGlassKit.sharpWallpaper?.let { ivBg.setImageBitmap(it) }
         }
@@ -5721,6 +5786,11 @@ class MainActivity : Activity() {
         if (::rootFrame.isInitialized) {
             LiquidGlassKit.refreshGlassTree(rootFrame)
         }
+    }
+
+    private fun applyWallpaperTheme(themeId: String, persist: Boolean = true) {
+        LiquidGlassKit.setWallpaper(this, themeId, persist)
+        refreshWallpaperViews()
     }
 
     // -----------------------------------------------------------------------------------------

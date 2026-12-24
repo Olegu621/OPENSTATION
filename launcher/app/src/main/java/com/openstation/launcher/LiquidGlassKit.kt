@@ -313,7 +313,9 @@ object LiquidGlassKit {
             if (needDownload || customScreensaverBitmap == null) {
                 customScreensaverBitmap = decodeCustomBackgroundFile(ctx, w, h)
             }
-            if (useHome && (needDownload || homeChanged)) {
+            val needApplyHome = useHome && (needDownload || homeChanged ||
+                (customScreensaverBitmap != null && sharpWallpaper !== customScreensaverBitmap))
+            if (needApplyHome) {
                 customScreensaverBitmap?.let { sharp ->
                     sharpWallpaper = sharp
                     val small = Bitmap.createScaledBitmap(sharp, 192, 108, true)
@@ -323,7 +325,7 @@ object LiquidGlassKit {
             } else if (!useHome && homeChanged) {
                 setWallpaper(ctx, loadSavedThemeId(ctx), persist = false)
             }
-            needDownload || homeChanged
+            needDownload || homeChanged || needApplyHome
         } catch (_: Throwable) {
             false
         }

@@ -90,4 +90,22 @@
     <string name="action_alice">Ask Alice</string>
     <string name="action_stop_alice">Stop Alice</string>
 
+    <!-- In-app self-updater -->
+    <string name="update_checking">Checking for app updates…</string>
+    <string name="update_up_to_date">You are on the latest version (%1$s)</string>
+    <string name="update_check_failed">Could not check for updates</string>
+    <string name="update_available_title">Update %1$s available</string>
+    <string name="update_available_body">A new version of OpenStation Mobile %1$s is available (installed %2$s, %3$s).</string>
+    <string name="update_download_install">Download &amp; install</string>
+    <string name="update_later">Later</string>
+    <string name="update_skip">Skip</string>
+    <string name="update_downloading_title">Downloading update %1$s</string>
+    <string name="update_downloading">Downloaded: %1$d%%</string>
+    <string name="update_download_failed">Update download failed: %1$s</string>
+    <string name="update_perm_title">Allow installation</string>
+    <string name="update_perm_body">Allow OpenStation Mobile to install updates from this source in Android settings.</string>
+    <string name="update_open_settings">Open settings</string>
+    <string name="update_perm_denied">Install permission was not granted</string>
+    <string name="update_install_failed">Could not launch Android installer</string>
+
 </resources>

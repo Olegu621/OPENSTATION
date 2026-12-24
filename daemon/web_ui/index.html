@@ -208,7 +208,7 @@
         <div class="card music-unified-bar" id="musicUnifiedBar">
           <div class="music-unified-head">
             <strong>Единый плеер станции</strong>
-            <span class="hint" id="musicVoiceHint">Одновременно активен только один плеер (веб-панель, голос и экран ТВ синхронизированы).</span>
+            <span class="hint" id="musicVoiceHint">По умолчанию активен один плеер (веб-панель, голос и экран ТВ). Голосом можно явно назвать другой сервис.</span>
           </div>
           <div class="seg-group music-provider-switch" id="musicProvider" aria-label="Единый плеер станции">
             <button class="seg active" type="button" data-provider="yandex" aria-pressed="true">Яндекс Музыка</button>
@@ -1095,6 +1095,30 @@
                     <div class="hint" id="astWakeStats"></div>
                   </div>
                   <input type="checkbox" id="astWakeGuard" checked />
+                </div>
+
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astGigaEzhEn">Активация «Гига Ёж» (Сбер GigaEdge, офлайн)</label>
+                    <div class="hint">Откликается на «Ёж», «Ёжик», «Гига Ёж», «Гига Ёжик» (LiteRT / TFLite на CPU, ~35 мс).</div>
+                    <div class="hint" id="astGigaEzhStats"></div>
+                  </div>
+                  <input type="checkbox" id="astGigaEzhEn" />
+                </div>
+
+                <div class="form-row" id="astGigaEzhThrRow">
+                  <label for="astGigaEzhThr">Порог срабатывания «Ёж» <span id="lblAstGigaEzhThr">0.52</span></label>
+                  <input type="range" id="astGigaEzhThr" min="0.40" max="0.90" step="0.01" value="0.52" />
+                </div>
+
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astGigaAmAsrEn">Распознавание речи GigaAM v4 (Сбер «Ёж», офлайн STT — по умолчанию)</label>
+                    <div class="hint">Локальный русский STT с пунктуацией (основной для диктовки и облачных LLM без нативного аудио; ~290 МБ ОЗУ при использовании, грузится лениво).</div>
+                    <div class="hint" id="astGigaAmAsrStats"></div>
+                    <button type="button" class="btn btn-sm" id="btnDownloadGigaAmAsr" hidden style="margin-top:6px;">Скачать модель GigaAM v4 (237 МБ)</button>
+                  </div>
+                  <input type="checkbox" id="astGigaAmAsrEn" checked />
                 </div>
 
                 <div class="form-row toggle-row">
