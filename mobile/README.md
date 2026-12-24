@@ -95,6 +95,6 @@ APK: `app/build/outputs/apk/release/app-release.apk`.
 - Скачивание файлов через кнопки веб-панели при чистом Bluetooth без LAN не поддерживается (как в upstream); по LAN работает.
 - Веб-интерфейс по LAN берётся с живой станции; встроенный `web_ui` — снимок 2.0.27, обновляется вручную (Gradle-синхронизация с `daemon/web_ui` в этом репозитории не подключена, так как `mobile/` живёт отдельной папкой).
 - Панель станции не имеет пароля: используйте приложение в доверенной домашней сети или через VPN. HTTP cleartext разрешён; самоподписанные HTTPS-сертификаты не обходятся.
-- В лаунчере две иконки: основная (`MainActivity`) и «OpenStation Quick».
+- В лаунчере одна иконка «OpenStation Mobile»; быстрая панель открывается нажатием на виджет «OpenStation».
 
 Подробнее: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/STATION_API.md`](docs/STATION_API.md), [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md).
