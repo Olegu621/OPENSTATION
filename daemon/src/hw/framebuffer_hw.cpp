@@ -8,6 +8,7 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <platform/device_profile.hpp>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -260,6 +262,30 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
         ring_cfg_ = ring_cfg;
         screen_cfg_ = screen_cfg;
     }
+    // Station Midi (cucumber / Amlogic A5) has no Android YNDX LED framebuffers:
+    // its ring/logo/clock are per-channel sysfs LEDs. Use the dedicated backend
+    // and never probe /dev/graphics/fb4/fb5 (which only spams "not YNDX LED").
+    if (platform::current_profile().kind == platform::DeviceKind::Midi) {
+        midi_mode_ = true;
+        const bool ok = midi_leds_.open(platform::current_profile().led_sysfs_base);
+        fb4_present_.store(midi_leds_.ring_ready());
+        fb5_present_.store(false);
+        if (ok) {
+            LOGI("Framebuffer", "MIDI LED backend ready: ring=%d logo=%d clock=%d (sysfs %s)",
+                 midi_leds_.ring_ready() ? 1 : 0, midi_leds_.logo_ready() ? 1 : 0,
+                 midi_leds_.clock_ready() ? 1 : 0, platform::current_profile().led_sysfs_base);
+        } else {
+            LOGW("Framebuffer", "MIDI LED backend found no cucumber:* LED nodes under %s",
+                 platform::current_profile().led_sysfs_base);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            update_needs_spectrum_locked();
+        }
+        running_.store(true);
+        worker_ = std::thread(&FramebufferHw::worker_loop, this);
+        return;
+    }
     // Disable SPI MCU canned boot animation so we own fb4/fb5 cleanly
     auto write_sysfs_opt = [](const char* p, const char* val) {
         int sfd = open(p, O_WRONLY | O_CLOEXEC);
@@ -342,6 +368,11 @@ void FramebufferHw::stop() {
     cv_.notify_all();
     if (worker_.joinable()) {
         worker_.join();
+    }
+    if (midi_mode_) {
+        midi_leds_.clear();
+        midi_leds_.close();
+        fb4_present_.store(false);
     }
     if (fb4_.fd >= 0) {
         std::fill(fb4_.buf.begin(), fb4_.buf.end(), 0);
@@ -685,7 +716,8 @@ namespace {
 bool is_known_led_scene(const std::string& kind) {
     if (kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear" ||
         kind == "light_on" || kind == "light_off" || kind == "vacuum_on" || kind == "vacuum_off" ||
-        kind == "pc_on" || kind == "pc_off" || kind == "pc_reboot" || kind == "hourglass") {
+        kind == "pc_on" || kind == "pc_off" || kind == "pc_reboot" || kind == "hourglass" ||
+        kind == "scheduled") {
         return true;
     }
     return kind.rfind("face_", 0) == 0 && is_known_face_style(kind.substr(5));
@@ -1015,9 +1047,10 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         int max_bl = std::clamp(cfg.max_auto_brightness, 0, 255);
         if (min_bl > max_bl) std::swap(min_bl, max_bl);
         double lux = std::max(0.0, last_lux_.load());
-        // Smooth log curve from 0.1 lux -> min_auto_brightness, 250+ lux -> max_auto_brightness
-        double norm = std::clamp(std::log10(lux + 1.0) / 2.4, 0.0, 1.0);
-        int target_bl = static_cast<int>(min_bl + norm * (max_bl - min_bl));
+        // Smooth log curve from 0 lux -> min_auto_brightness, ~125+ lux -> max_auto_brightness
+        double norm = std::clamp(std::log10(lux + 1.0) / 2.1, 0.0, 1.0);
+        norm = std::pow(norm, 1.2);
+        int target_bl = static_cast<int>(std::lround(min_bl + norm * (max_bl - min_bl)));
         bl = std::clamp(target_bl, min_bl, max_bl);
     }
     float peak_spec = 0.0f;
@@ -1439,24 +1472,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         if (track_scroll_start_tp_.time_since_epoch().count() > 0) {
             track_scroll_elapsed = std::max(0.0, std::chrono::duration<double>(now - track_scroll_start_tp_).count());
         }
-        // Re-scroll current track title every 20 s while music plays (especially useful on HDMI)
-        // when visualizer_style isn't already track_title and no higher-priority overlay is active.
-        if (music_playing_ && !sleep_mode_.load() && cfg.auto_music_visualizer && cfg.mode != "off" &&
-            cfg.visualizer_style != "track_title" && !music_track_title_.empty() &&
-            now >= scr_text_until_ && voice_state_ == VoiceVisualState::Idle &&
-            now >= osd_until_ && now >= startup_until_ && now >= bt_until_ &&
-            now >= task_icon_until_ && now >= weather_until_ && !ota_active_ &&
-            (last_music_banner_tp_.time_since_epoch().count() == 0 ||
-             std::chrono::duration_cast<std::chrono::seconds>(now - last_music_banner_tp_).count() >= 20)) {
-            const int rep_dur_ms = compute_full_scroll_duration_ms(music_track_title_, 18.0, 25);
-            scr_override_text_ = music_track_title_;
-            scr_override_color_ = Rgb{110, 231, 255};
-            scr_override_one_shot_ = true;
-            scr_override_speed_ = 18.0;
-            scr_override_start_ = now;
-            scr_text_until_ = now + std::chrono::milliseconds(rep_dur_ms);
-            last_music_banner_tp_ = scr_text_until_;
-        }
+        // Track title scrolls once on track change (and continuously only when visualizer_style == "track_title").
+        // Removed forced 20s periodic re-scroll that interrupted the clock/visualizer.
         // HDMI audio on Amlogic bypasses Android Visualizer(0) PCM capture; if music is playing
         // on HDMI and spectrum stayed silent >1.5s, synthesize gentle ambient EQ bars so visualizers react.
         if (music_playing_ && hdmi_output_.load(std::memory_order_relaxed)) {
@@ -1510,12 +1527,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             bl = 0;
         } else {
             // Calibrated for the IS31FL3733 25x16 dot matrix behind Station Max acoustic cloth:
-            // autoBrightnessSensitivity (25..300%, default 100%) scales perceived lux and floor so
-            // dim indoor rooms next to a TV stay readable without blinding in pitch dark.
+            // dark rooms stay genuinely dim (~6% floor at default sensitivity=100%) instead of
+            // blinding, while indoor lighting / daylight (~100+ lux) climbs smoothly to full output.
             const double sens = std::clamp(cfg.auto_brightness_sensitivity, 25, 300) / 100.0;
             const double eff_lux = cur_lux * std::pow(sens, 1.8);
-            const double floor_norm = std::clamp(0.32 + (sens - 1.0) * 0.16, 0.14, 0.65);
-            double t_lux = std::clamp(std::log10(eff_lux + 1.0) / 2.2, 0.0, 1.0);
+            const double floor_norm = std::clamp(0.06 + (sens - 1.0) * 0.05, 0.03, 0.25);
+            double t_lux = std::clamp(std::log10(eff_lux + 1.0) / 2.0, 0.0, 1.0);
+            t_lux = std::pow(t_lux, 0.85);
             double norm = floor_norm + (1.0 - floor_norm) * t_lux;
             double scaled = norm * static_cast<double>(max_bl) * (static_cast<double>(bri_pct) / 100.0);
             bl = std::clamp(static_cast<int>(std::lround(scaled)), 1, max_bl);
@@ -1532,8 +1550,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
          (timer_active_scr && !asleep) || (ny_active && !asleep));
     if (asleep && !scr_has_override) {
         bl = sleep_clock ? effective_sleep_clock_backlight(bl, max_bl, cfg.auto_brightness) : 0;
-    } else if ((scr_has_override || (music_vis_active && !asleep)) && bl < std::max(1, max_bl / 3)) {
-        bl = std::max(1, max_bl / 3);
+    } else if ((scr_has_override || (music_vis_active && !asleep))) {
+        // Respect dark auto-brightness so music/notifications don't jump to 33% at night.
+        const int override_floor = (cfg.auto_brightness && lux_valid_.load())
+            ? std::max(1, max_bl / 12)
+            : std::max(1, max_bl / 3);
+        if (bl < override_floor) bl = override_floor;
     }
     const int nlim_scr = std::clamp(night_light_limit.load(), 0, 100);
     if (nlim_scr == 0) {
@@ -2540,7 +2562,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         } else if (kind == "light_on" || kind == "light_off" ||
                    kind == "vacuum_on" || kind == "vacuum_off" ||
                    kind == "pc_on" || kind == "pc_off" || kind == "pc_reboot" ||
-                   kind == "hourglass") {
+                   kind == "hourglass" || kind == "scheduled") {
             // Smart-home & PC monochrome scenes for the 25x16 front matrix (grayscale).
             constexpr float kPi = 3.14159265358979323846f;
             auto gray = [](float v) { return Col{v, v, v}; };
@@ -2754,51 +2776,98 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 disc_aa(cx, cy, 1.35f, gray(36.0f), 0.98f);
                 disc_aa(cx, cy, 1.35f, gray(165.0f), 0.9f, true, 0.28f);
                 disc_aa(cx, cy, 0.55f, gray(120.0f + 110.0f * pulse), 0.95f);
-            } else if (kind == "hourglass") {
-                // Monochrome hourglass animation for delayed commands (25x16).
-                auto half_hg = [](float y) {
-                    return 0.55f + 3.5f * std::pow(std::fabs((y - 8.0f) / 4.7f), 0.8f);
+            } else if (kind == "hourglass" || kind == "scheduled") {
+                // Monochrome flipping hourglass animation (v_flip, 4000 ms timeline):
+                // 0.00..1.45s drain, 1.45..2.10s 180-deg flip with ring, 2.10..3.70s full drain, 3.70..4.00s glow.
+                const float age = std::fmod(std::max(0.0f, tf), 4.0f);
+                const float pop = smoothstep01(std::clamp(age / 0.25f, 0.0f, 1.0f));
+                const float cx = 12.0f, cy = 8.0f;
+                float fp = -1.0f;
+                float dir = 1.0f, sy = 1.0f, frac = 0.0f;
+                if (age < 1.45f) {
+                    frac = std::clamp(age / 1.45f, 0.0f, 1.0f);
+                } else if (age < 2.10f) {
+                    fp = (age - 1.45f) / 0.65f;
+                    sy = std::fabs(std::cos(kPi * fp));
+                    if (fp < 0.5f) { dir = 1.0f; frac = 1.0f; }
+                    else { dir = -1.0f; frac = 0.0f; }
+                } else if (age < 3.70f) {
+                    dir = -1.0f;
+                    frac = std::clamp((age - 2.10f) / 1.60f, 0.0f, 1.0f);
+                } else {
+                    dir = -1.0f;
+                    frac = 1.0f;
+                }
+                if (sy < 0.06f) sy = 0.06f;
+                auto map_pt = [&](float dx, float dy) -> std::pair<float, float> {
+                    return {cx + dx, cy + dir * dy * sy};
                 };
-                const float cx = 12.5f;
-                const float cycle = std::fmod(tf, 3.0f);
-                const float p = std::clamp((cycle - 0.25f) / 2.15f, 0.0f, 1.0f);
-                const float top_fill = 1.0f - p;
-                const float bot_fill = p;
-                const float top_water = 3.8f + (1.0f - top_fill) * 3.5f;
-                const float bot_water = 12.3f - bot_fill * 3.3f;
-                for (int y = 4; y <= 12; ++y) {
-                    const float hw = half_hg(static_cast<float>(y)) - 0.55f;
-                    for (int x = 2; x <= 23; ++x) {
-                        const float inside = hw - std::fabs(static_cast<float>(x) - cx);
-                        if (inside <= -0.2f) continue;
-                        const float cov = std::clamp((inside + 0.5f) / 0.8f, 0.0f, 1.0f);
-                        bool sand = false;
-                        float shade = 200.0f;
-                        if (y < 8 && static_cast<float>(y) >= top_water) { sand = true; shade = 210.0f; }
-                        else if (y > 8 && static_cast<float>(y) >= bot_water) { sand = true; shade = 175.0f; }
-                        if (sand) cv.over(x, y, gray(shade), 0.9f * cov);
+                const float capD = 5.6f, capW = 4.6f, topD = 5.1f, neckD = 0.55f;
+                auto draw_seg = [&](float x0, float y0, float x1, float y1, float w, float g, float a) {
+                    auto p0 = map_pt(x0, y0);
+                    auto p1 = map_pt(x1, y1);
+                    cv.line(p0.first, p0.second, p1.first, p1.second, w, gray(g), a);
+                };
+                // Caps
+                draw_seg(-capW, -capD, capW, -capD, 0.92f, 228.0f, 0.95f * pop);
+                draw_seg(-capW,  capD, capW,  capD, 0.92f, 228.0f, 0.95f * pop);
+                // Glass walls
+                for (int sgn = -1; sgn <= 1; sgn += 2) {
+                    draw_seg(sgn * 3.45f, -topD, sgn * 0.62f, -neckD, 0.58f, 212.0f, 0.93f * pop);
+                    draw_seg(sgn * 0.62f,  neckD, sgn * 3.45f,  topD, 0.58f, 212.0f, 0.93f * pop);
+                }
+                const float amtTopLocal = (dir > 0.0f) ? (1.0f - frac) : frac;
+                const float amtBotLocal = (dir > 0.0f) ? frac : (1.0f - frac);
+                const float innerTopD = topD - 0.35f, innerNeckD = neckD + 0.15f;
+                const float span = innerTopD - innerNeckD;
+                const float topBound = -innerNeckD - span * (1.0f - amtTopLocal);
+                const float botBound = innerTopD - span * amtBotLocal;
+                for (int y = 2; y <= 14; ++y) {
+                    for (int x = 8; x <= 16; ++x) {
+                        const float dx = static_cast<float>(x) - cx;
+                        const float dy = ((static_cast<float>(y) - cy) * dir) / sy;
+                        float hw = 0.0f;
+                        bool isTop = false;
+                        if (dy < -neckD && dy >= -topD) {
+                            isTop = true;
+                            hw = 0.62f + 2.55f * std::clamp((-dy - neckD) / (topD - neckD), 0.0f, 1.0f);
+                        } else if (dy > neckD && dy <= topD) {
+                            isTop = false;
+                            hw = 0.62f + 2.55f * std::clamp((dy - neckD) / (topD - neckD), 0.0f, 1.0f);
+                        } else {
+                            continue;
+                        }
+                        if (std::fabs(dx) > hw - 0.72f) continue;
+                        if (isTop) {
+                            if (dy < topBound) {
+                                cv.over(x, y, gray(190.0f + 8.0f * std::sin(x * 1.7f + y * 2.3f)), 0.9f * pop);
+                            }
+                        } else if (dy > botBound) {
+                            const float depth = std::clamp((dy - botBound) / std::max(1.0f, innerTopD - botBound), 0.0f, 1.0f);
+                            cv.over(x, y, gray(178.0f + 58.0f * depth), 0.92f * pop);
+                        }
                     }
                 }
-                cv.line(7.8f, 2.85f, 17.2f, 2.85f, 0.9f, gray(225.0f), 0.95f);
-                cv.line(7.8f, 13.15f, 17.2f, 13.15f, 0.9f, gray(225.0f), 0.95f);
-                for (int side = -1; side <= 1; side += 2) {
-                    float px = cx + side * half_hg(3.3f);
-                    float py = 3.3f;
-                    for (float y = 3.8f; y <= 12.71f; y += 0.5f) {
-                        const float x = cx + side * half_hg(y);
-                        cv.line(px, py, x, y, 0.55f, gray(205.0f), 0.9f);
-                        px = x;
-                        py = y;
-                    }
+                const bool draining = (age < 1.45f) || (age >= 2.10f && age < 3.70f);
+                if (draining && frac < 0.985f) {
+                    const float boundTopScreenLocal = (dir > 0.0f) ? topBound : botBound;
+                    const float boundBotScreenLocal = (dir > 0.0f) ? botBound : topBound;
+                    const float yStart = cy + dir * boundTopScreenLocal * sy;
+                    const float yEnd = cy + dir * boundBotScreenLocal * sy;
+                    const float flick = 0.72f + 0.28f * std::sin(age * 34.0f);
+                    cv.line(cx, yStart, cx, yEnd, 0.66f, gray(252.0f), flick * pop);
+                    disc_aa(cx, yEnd, 0.9f, gray(250.0f), 0.85f * pop);
                 }
-                if (p > 0.04f && p < 0.98f) {
-                    const float fl = 0.55f + 0.45f * std::sin(tf * 18.0f);
-                    cv.line(cx, 8.15f, cx, 9.25f, 0.55f, gray(230.0f), 0.9f * fl);
-                    disc_aa(cx, 9.35f, 0.32f, gray(220.0f), 0.75f * fl);
+                if (fp >= 0.0f) {
+                    const float ph = std::sin(kPi * fp);
+                    disc_aa(cx, cy, 2.2f + 5.2f * ph, gray(215.0f), 0.42f * ph * pop, true, 0.45f);
+                    cv.line(cx - 7.4f, cy - 2.4f * ph, cx - 7.4f, cy - 1.1f * ph, 0.5f, gray(210.0f), 0.75f * ph * pop);
+                    cv.line(cx + 7.4f, cy + 1.1f * ph, cx + 7.4f, cy + 2.4f * ph, 0.5f, gray(210.0f), 0.75f * ph * pop);
                 }
-                const float done = smoothstep01(std::clamp((p - 0.92f) / 0.08f, 0.0f, 1.0f));
-                if (done > 0.02f) {
-                    halo(cx, 8.0f, 6.0f, gray(170.0f), 0.12f * done * (0.6f + 0.4f * std::sin(tf * 10.0f)));
+                if (age >= 3.55f) {
+                    const float k = smoothstep01(std::clamp((age - 3.55f) / 0.45f, 0.0f, 1.0f)) *
+                                    (0.75f + 0.25f * std::sin(age * 10.0f));
+                    halo(cx, cy + 2.8f, 3.8f, gray(215.0f), 0.28f * k);
                 }
             }
             flush();
@@ -3896,6 +3965,46 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     flush_fb(fb5_);
 }
 
+void FramebufferHw::render_midi_leds(double /*t_sec*/, const LedRingConfig& cfg, const LedScreenConfig& scfg) {
+    if (!midi_leds_.ready()) return;
+    std::array<Rgb, 24> logical{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int i = 0; i < 24; ++i) logical[i] = ring_pixels_[i];
+    }
+    std::array<hw::RgbColor, 24> ring_out{};
+    uint32_t sum_r = 0, sum_g = 0, sum_b = 0;
+    for (int phys = 0; phys < 24; ++phys) {
+        const int idx = ((cfg.clockwise ? (23 - phys - cfg.ring_offset) : (phys - cfg.ring_offset)) % 24 + 24) % 24;
+        const Rgb c = logical[idx];
+        ring_out[phys] = hw::RgbColor{c.r, c.g, c.b};
+        sum_r += c.r; sum_g += c.g; sum_b += c.b;
+    }
+    midi_leds_.set_ring(ring_out);
+    const uint8_t avg_r = static_cast<uint8_t>(sum_r / 24);
+    const uint8_t avg_g = static_cast<uint8_t>(sum_g / 24);
+    const uint8_t avg_b = static_cast<uint8_t>(sum_b / 24);
+    std::array<hw::RgbColor, 6> logo_out{};
+    for (int i = 0; i < 6; ++i) {
+        const Rgb c = logical[(i * 4) % 24];
+        logo_out[i] = hw::RgbColor{
+            static_cast<uint8_t>((c.r + avg_r) / 2),
+            static_cast<uint8_t>((c.g + avg_g) / 2),
+            static_cast<uint8_t>((c.b + avg_b) / 2)};
+    }
+    midi_leds_.set_logo(logo_out);
+    const bool clock_on = !sleep_mode_.load() && scfg.mode != "off";
+    if (clock_on) {
+        const time_t now_t = std::time(nullptr);
+        struct tm lt {};
+        localtime_r(&now_t, &lt);
+        midi_leds_.set_clock(lt.tm_hour, lt.tm_min, true, 170);
+    } else {
+        midi_leds_.set_clock(0, 0, false);
+    }
+    midi_leds_.set_ring_current(80);
+}
+
 void FramebufferHw::worker_loop() {
     using clock = std::chrono::steady_clock;
     auto start_tp = clock::now();
@@ -3931,7 +4040,7 @@ void FramebufferHw::worker_loop() {
             last_fb5_probe_tp = now - std::chrono::seconds(5);
         }
 
-        if (fb5_.fd >= 0 && now - last_fb5_health_tp >= std::chrono::milliseconds(3500)) {
+        if (!midi_mode_ && fb5_.fd >= 0 && now - last_fb5_health_tp >= std::chrono::milliseconds(3500)) {
             struct fb_var_screeninfo vi{};
             if (ioctl(fb5_.fd, FBIOGET_VSCREENINFO, &vi) != 0) {
                 LOGW("Framebuffer", "fb5 ioctl health check failed; resetting LED screen");
@@ -3950,12 +4059,12 @@ void FramebufferHw::worker_loop() {
             last_fb5_health_tp = now;
         }
 
-        if (fb5_.fd >= 0 && now - last_fb5_refresh_tp >= std::chrono::milliseconds(20000)) {
+        if (!midi_mode_ && fb5_.fd >= 0 && now - last_fb5_refresh_tp >= std::chrono::milliseconds(20000)) {
             fb5_.has_prev = false;
             last_fb5_refresh_tp = now;
         }
 
-        if (fb4_.fd < 0 && now - last_fb4_probe_tp >= std::chrono::milliseconds(3000)) {
+        if (!midi_mode_ && fb4_.fd < 0 && now - last_fb4_probe_tp >= std::chrono::milliseconds(3000)) {
             FbDevice cand;
             if (open_fb_by_name("YNDX LED ring", "/dev/graphics/fb4", cand)) {
                 int max_bl = 255;
@@ -3980,7 +4089,7 @@ void FramebufferHw::worker_loop() {
             last_fb4_probe_tp = now;
         }
 
-        if (fb5_.fd < 0 && now - last_fb5_probe_tp >= std::chrono::milliseconds(1200)) {
+        if (!midi_mode_ && fb5_.fd < 0 && now - last_fb5_probe_tp >= std::chrono::milliseconds(1200)) {
             FbDevice cand;
             if (open_fb_by_name("YNDX LED screen", "/dev/graphics/fb5", cand)) {
                 int max_bl = 255;
@@ -4035,6 +4144,7 @@ void FramebufferHw::worker_loop() {
 
         render_ring(t_sec, rcfg);
         render_screen(t_sec, scfg);
+        if (midi_mode_) render_midi_leds(t_sec, rcfg, scfg);
 
         {
             std::unique_lock<std::mutex> lk(mu_);

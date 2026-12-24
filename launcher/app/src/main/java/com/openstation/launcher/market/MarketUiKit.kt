@@ -126,6 +126,7 @@ object MarketUiKit {
         onClick: () -> Unit
     ): TextView {
         return TextView(ctx).apply {
+            contentDescription = label
             text = label
             textSize = 12f
             maxLines = 1

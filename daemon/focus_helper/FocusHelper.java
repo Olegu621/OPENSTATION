@@ -214,6 +214,34 @@ public class FocusHelper {
                 } else {
                     tc.play();
                 }
+            } else if ("fast_forward".equals(action) || "fast-forward".equals(action) || "ff".equals(action)) {
+                PlaybackState ps = best.getPlaybackState();
+                long acts = ps != null ? ps.getActions() : 0L;
+                if ((acts & PlaybackState.ACTION_FAST_FORWARD) != 0L) {
+                    tc.fastForward();
+                } else if (ps != null && (acts & PlaybackState.ACTION_SEEK_TO) != 0L) {
+                    tc.seekTo(Math.max(0L, ps.getPosition() + 15000L));
+                } else {
+                    tc.fastForward();
+                }
+            } else if ("rewind".equals(action) || "rew".equals(action)) {
+                PlaybackState ps = best.getPlaybackState();
+                long acts = ps != null ? ps.getActions() : 0L;
+                if ((acts & PlaybackState.ACTION_REWIND) != 0L) {
+                    tc.rewind();
+                } else if (ps != null && (acts & PlaybackState.ACTION_SEEK_TO) != 0L) {
+                    tc.seekTo(Math.max(0L, ps.getPosition() - 15000L));
+                } else {
+                    tc.rewind();
+                }
+            } else if ("seek".equals(action)) {
+                if (args.length < 4 || args[3] == null) {
+                    emitMediaJson(false, best.getPackageName(), action, "missing seek position");
+                    return;
+                }
+                long posMs = Long.parseLong(args[3].trim());
+                if (posMs < 0L) posMs = 0L;
+                tc.seekTo(posMs);
             } else {
                 emitMediaJson(false, best.getPackageName(), action, "unsupported action");
                 return;

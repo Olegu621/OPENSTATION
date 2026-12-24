@@ -159,7 +159,7 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             "low",
             false,
             false,
-            {"ha_get_states", "ha_call_service", "zigbee_list_devices", "zigbee_control", "zigbee_rename_device", "zigbee_permit_join",
+            {"ha_get_states", "ha_call_service", "ha_get_history", "ha_get_statistics", "zigbee_list_devices", "zigbee_control", "zigbee_rename_device", "zigbee_permit_join",
              "mqtt_publish", "smart_home_scene", "http_request", "manage_timer", "set_alarm"},
             "Ты — автономный агент умного дома OpenStation Max (Home Assistant, встроенный Zigbee, MQTT и локальные сценарии). "
             "Сначала проверяй реальные состояния устройств и датчиков (ha_get_states / zigbee_list_devices), "

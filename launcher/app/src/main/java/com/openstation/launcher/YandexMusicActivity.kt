@@ -65,7 +65,6 @@ class YandexMusicActivity : Activity() {
 
     companion object {
         private const val TAG = "YandexMusicAct"
-        private const val MUSIC_API = "http://127.0.0.1:8080/api/music/provider"
         const val ACTION_MUSIC_CMD = "com.openstation.launcher.MUSIC_CMD"
     }
 
@@ -239,6 +238,7 @@ class YandexMusicActivity : Activity() {
         soundcloudView?.onPause()
         qobuzView?.onPause()
         tidalView?.onPause()
+        beforeSelection = null
         super.onPause()
     }
 
@@ -263,7 +263,11 @@ class YandexMusicActivity : Activity() {
         super.onDestroy()
     }
 
+    private var fromTv = false
+    private var beforeSelection: Long? = null
+
     private fun handleIntentExtras(intent: Intent?) {
+        fromTv = intent?.getBooleanExtra("from_tv", false) == true
         val tok = intent?.getStringExtra("oauth_token")
         if (!tok.isNullOrBlank()) {
             player()?.setOAuthToken(tok, autoResumeMyWave = false)
@@ -321,28 +325,6 @@ class YandexMusicActivity : Activity() {
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun providerRequest(value: String? = null): JSONObject {
-        val connection = (URL(MUSIC_API).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 3000
-            readTimeout = 3000
-            if (value != null) {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json")
-                doOutput = true
-            }
-        }
-        try {
-            if (value != null) {
-                connection.outputStream.use { stream ->
-                    stream.write(JSONObject().put("provider", value).toString().toByteArray(Charsets.UTF_8))
-                }
-            }
-            return connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
     private fun submitProviderIo(block: () -> Unit) {
         if (isFinishing || isDestroyed || providerWorker.isShutdown) return
         try {
@@ -363,28 +345,30 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun showSinglePlayerPickerDialog() {
-        val ids = arrayOf("yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio")
-        val labels = arrayOf("Яндекс Музыка", "SoundCloud", "Spotify", "Qobuz", "Tidal", "Интернет-радио")
-        val checked = ids.indexOf(selectedProvider).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("Единый плеер станции")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                dialog.dismiss()
-                val chosen = ids[which]
-                if (chosen == "radio") {
-                    selectProvider("radio", persist = true)
-                    try {
-                        startActivity(Intent(this, RadioActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        })
-                        finish()
-                    } catch (_: Throwable) {}
-                } else {
-                    selectProvider(chosen, persist = true)
+        showMusicProviderPicker(selectedProvider) { chosen ->
+            if (chosen == "radio") {
+                selectProvider("radio", persist = true)
+                try {
+                    startActivity(Intent(this, RadioActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    })
+                    finish()
+                } catch (_: Throwable) {}
+            } else if (chosen=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)) {
+                submitProviderIo {
+                    val ok=runCatching{providerRequest("yandex")}.isSuccess
+                    handler.post {
+                        if(!isFinishing && !isDestroyed){
+                            if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
+                            startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                            finish()
+                        }
+                    }
                 }
+            } else {
+                selectProvider(chosen, persist = true)
             }
-            .setNegativeButton("Отмена", null)
-            .show()
+        }
     }
 
     private fun destroyWebView(v: WebView?) {
@@ -684,6 +668,7 @@ class YandexMusicActivity : Activity() {
             setPadding(dp(12), dp(7), dp(12), dp(7))
         }
         tvAcctBadge = makeTextPill("Проверка...") { switchTab("auth") }.apply {
+            contentDescription = "Учётная запись"
             textSize = 11.5f
             setPadding(dp(10), dp(4), dp(10), dp(4))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -691,6 +676,11 @@ class YandexMusicActivity : Activity() {
             }
         }
         brandCol.addView(activeProviderBtn)
+        if (getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)) brandCol.addView(makeTextPill("ТВ") {
+            getSharedPreferences("music_tv", MODE_PRIVATE).edit().putBoolean("classic",false).apply()
+            startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+            finish()
+        })
         brandCol.addView(tvAcctBadge)
 
         val tabsRow = LinearLayout(this).apply {
@@ -905,6 +895,13 @@ class YandexMusicActivity : Activity() {
             }
         }
         btnPrev = makeCtrlIconBtn(R.drawable.ic_prev, Color.WHITE) { doPlayerAction("PREV") }
+        ivCover.isFocusable = true
+        ivCover.contentDescription = "Открыть плеер на весь экран"
+        ivCover.setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 0.72f else 1f }
+        ivCover.setOnClickListener {
+            if (!getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) && player()?.getSnapshot()?.currentTrack != null)
+                startActivity(Intent(this, MusicTvActivity::class.java))
+        }
         btnPlayPause = makeCtrlIconBtn(R.drawable.ic_play, Color.parseColor("#E8C686")) { doPlayerAction("PLAY_PAUSE") }
         btnNext = makeCtrlIconBtn(R.drawable.ic_next, Color.WHITE) { doPlayerAction("NEXT") }
         btnLike = makeCtrlIconBtn(R.drawable.ic_heart_outline, null) { doPlayerAction("LIKE") }
@@ -917,7 +914,14 @@ class YandexMusicActivity : Activity() {
             ctrlRow.addView(btn.root)
         }
 
+        btnPrev.root.contentDescription = "Предыдущая запись"
+        btnPlayPause.root.contentDescription = "Пауза или продолжить"
+        btnNext.root.contentDescription = "Следующая запись"
+        btnLike.root.contentDescription = "Мне нравится"
+        btnShuffle.root.contentDescription = "Перемешать"
+        btnDislike.root.contentDescription = "Не нравится"
         btnMyWaveHero = LinearLayout(this).apply {
+            contentDescription = "Моя волна"
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(10), dp(18), dp(10))
@@ -1043,6 +1047,7 @@ class YandexMusicActivity : Activity() {
                 setOnFocusChangeListener { v, hasFocus ->
                     v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
                 }
+                contentDescription = shortLabel
                 setOnClickListener { startMyWave(mood.key) }
 
                 val iv = ImageView(this@YandexMusicActivity).apply {
@@ -1202,6 +1207,7 @@ class YandexMusicActivity : Activity() {
         btnColPlayAll = makeIconTextPill(R.drawable.ic_play, "Включить список", Color.parseColor("#E8C686")) {
             if (collectionTracks.isNotEmpty() && collectionMode != "playlists") {
                 val lbl = if (collectionMode == "chart") "Топ Чарт" else "Мне нравится"
+                beforeSelection = player()?.tvStarts?.get()
                 player()?.playTrackList(collectionTracks, 0, collectionMode, lbl)
                 switchTab("wave")
             }
@@ -1221,6 +1227,7 @@ class YandexMusicActivity : Activity() {
         }
 
         collectionList = ListView(this).apply {
+            contentDescription = "Коллекция"
             divider = null
             dividerHeight = dp(6)
             isVerticalScrollBarEnabled = true
@@ -1453,6 +1460,7 @@ class YandexMusicActivity : Activity() {
     private fun startMyWave(moodKey: String) {
         val p = player()
         if (p != null) {
+            beforeSelection = player()?.tvStarts?.get()
             p.playMyWave(moodKey, "", openUiOnAuthNeeded = false)
         } else {
             sendServiceCmd("play_my_wave") { putExtra("mood", moodKey) }
@@ -1494,6 +1502,7 @@ class YandexMusicActivity : Activity() {
                     renderTrackList(searchList, res, activeTrackId = lastSnapshot.currentTrack?.id) { idx ->
                         val p = player()
                         if (p != null) {
+                            beforeSelection = player()?.tvStarts?.get()
                             p.playTrackList(res, idx, "search", "Поиск: $q")
                         }
                     }
@@ -1588,6 +1597,7 @@ class YandexMusicActivity : Activity() {
                         }
                     }
                     collectionList.setOnItemClickListener { _, _, idx, _ ->
+                        beforeSelection = player()?.tvStarts?.get()
                         player()?.playTrackList(tracks, idx, requestedMode, srcLbl)
                     }
                 }
@@ -1654,6 +1664,7 @@ class YandexMusicActivity : Activity() {
                                 if (tracks.isEmpty()) {
                                     tvColStatus.text = "В плейлисте «${pl.title}» нет доступных треков"
                                 } else {
+                                    beforeSelection = player()?.tvStarts?.get()
                                     player()?.playTrackList(tracks, 0, "playlist", pl.title)
                                     switchTab("wave")
                                 }
@@ -1688,6 +1699,13 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun renderSnapshot(s: YmPlayerSnapshot) {
+        val before = beforeSelection
+        if (!getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false) && before != null && s.playing && !s.buffering && player()?.tvStarts?.get() != before && hasWindowFocus()) {
+            beforeSelection = null
+            if (!fromTv) startActivity(Intent(this, MusicTvActivity::class.java))
+            finish()
+            return
+        }
         val st = s.sourceType.lowercase()
         if (st == "radio" || st == "soundcloud" || st == "spotify" || st == "external" || st.startsWith("plugin:")) {
             return
@@ -1824,6 +1842,7 @@ class YandexMusicActivity : Activity() {
                 setBackgroundResource(R.drawable.bg_tile)
                 isSelected = isActive
                 isFocusable = true
+                contentDescription = tr.title
                 isClickable = true
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -2169,231 +2188,12 @@ class YandexMusicActivity : Activity() {
         startDeviceFlow()
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
     private fun openPassportOAuthDialog() {
         if (passportDialog?.isShowing == true) return
-        val dlgHolder = arrayOfNulls<AlertDialog>(1)
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
+        passportDialog = showMusicPassport { token ->
+            player()?.setOAuthToken(token, autoResumeMyWave = false)
+            Toast.makeText(this, "Проверяем вход…", Toast.LENGTH_SHORT).show()
         }
-
-        val wv = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        val cursorView = CursorOverlayView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        var cursorEnabled = true
-        var cx = 480f
-        var cy = 270f
-        var downTime = 0L
-
-        val cm = CookieManager.getInstance()
-        cm.setAcceptCookie(true)
-        cm.setAcceptThirdPartyCookies(wv, true)
-        wv.setInitialScale(66)
-        wv.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            databaseEnabled = true
-            useWideViewPort = true
-            loadWithOverviewMode = true
-            userAgentString =
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-            setSupportZoom(true)
-            builtInZoomControls = true
-            displayZoomControls = false
-            textZoom = 78
-        }
-
-        fun tryExtractToken(urlStr: String?): Boolean {
-            if (urlStr.isNullOrBlank()) return false
-            if (urlStr.contains("access_token=")) {
-                val tok = YandexMusicApi.normalizeOAuthToken(urlStr)
-                if (tok.isNotEmpty()) {
-                    try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
-                    player()?.setOAuthToken(tok, autoResumeMyWave = false)
-                    handler.post {
-                        Toast.makeText(this, "Авторизация Яндекс Музыки успешна!", Toast.LENGTH_SHORT).show()
-                        dlgHolder[0]?.dismiss()
-                    }
-                    return true
-                }
-            }
-            return false
-        }
-
-        wv.webChromeClient = WebChromeClient()
-        wv.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val u = request?.url?.toString() ?: return false
-                if (tryExtractToken(u)) return true
-                return u.lowercase().startsWith(YandexMusicApi.OAUTH_REDIRECT_PREFIX)
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
-                if (tryExtractToken(url)) return true
-                return url?.lowercase()?.startsWith(YandexMusicApi.OAUTH_REDIRECT_PREFIX) == true
-            }
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                tryExtractToken(url)
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                tryExtractToken(url)
-                view?.evaluateJavascript(
-                    "(function(){try{var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}m.content='width=1120,initial-scale=0.66,minimum-scale=0.4,maximum-scale=2.0,user-scalable=yes';if(!window.__osZoom){window.__osZoom=0.76;}document.documentElement.style.zoom=String(window.__osZoom);}catch(e){}})();",
-                    null
-                )
-            }
-        }
-
-        root.addView(wv)
-        root.addView(cursorView)
-
-        val topOverlay = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC0F172A"))
-                cornerRadius = dp(10).toFloat()
-            }
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.END
-            ).apply {
-                topMargin = dp(8)
-                marginEnd = dp(8)
-            }
-        }
-        val tvCursorHint = TextView(this).apply {
-            text = "MENU: курсор  ·  BACK: закрыть"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 11.5f
-            setPadding(0, 0, dp(8), 0)
-        }
-        val btnZoomOut = android.widget.ImageButton(this).apply {
-            setImageResource(R.drawable.ic_sp_zoom_out)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "Уменьшить масштаб"
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            setBackgroundResource(R.drawable.bg_pill)
-            setOnClickListener {
-                wv.evaluateJavascript(
-                    "(function(){window.__osZoom=Math.max(0.45,(window.__osZoom||0.76)-0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
-                    null
-                )
-            }
-        }
-        val btnZoomIn = android.widget.ImageButton(this).apply {
-            setImageResource(R.drawable.ic_sp_zoom_in)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            contentDescription = "Увеличить масштаб"
-            setPadding(dp(8), dp(5), dp(8), dp(5))
-            setBackgroundResource(R.drawable.bg_pill)
-            setOnClickListener {
-                wv.evaluateJavascript(
-                    "(function(){window.__osZoom=Math.min(1.3,(window.__osZoom||0.76)+0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
-                    null
-                )
-            }
-        }
-        val btnClose = TextView(this).apply {
-            text = "Закрыть"
-            setTextColor(Color.WHITE)
-            textSize = 12f
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setBackgroundResource(R.drawable.bg_pill)
-            setOnClickListener { dlgHolder[0]?.dismiss() }
-        }
-        topOverlay.addView(tvCursorHint)
-        topOverlay.addView(btnZoomOut)
-        topOverlay.addView(btnZoomIn)
-        topOverlay.addView(btnClose)
-        root.addView(topOverlay)
-
-        root.post {
-            cx = root.width * 0.5f
-            cy = root.height * 0.5f
-            cursorView.updatePos(cx, cy, cursorEnabled)
-        }
-
-        val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-            .setView(root)
-            .setOnDismissListener {
-                passportDialog = null
-                try {
-                    wv.stopLoading()
-                    (wv.parent as? ViewGroup)?.removeView(wv)
-                    wv.destroy()
-                } catch (_: Throwable) {}
-            }
-            .create()
-
-        dlg.setOnKeyListener { _, keyCode, event ->
-            val act = event.action
-            if (keyCode == KeyEvent.KEYCODE_MENU && act == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                cursorEnabled = !cursorEnabled
-                cursorView.updatePos(cx, cy, cursorEnabled)
-                Toast.makeText(this, if (cursorEnabled) "Курсор: ВКЛ" else "Режим ввода: ВКЛ", Toast.LENGTH_SHORT).show()
-                return@setOnKeyListener true
-            }
-            if (cursorEnabled) {
-                val w = max(1f, root.width.toFloat())
-                val h = max(1f, root.height.toFloat())
-                val step = dp(if (event.repeatCount > 2) 34 else if (event.repeatCount > 0) 22 else 14).toFloat()
-                when (keyCode) {
-                    KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        if (act == KeyEvent.ACTION_DOWN) { cx = max(4f, cx - step); cursorView.updatePos(cx, cy, true) }
-                        return@setOnKeyListener true
-                    }
-                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (act == KeyEvent.ACTION_DOWN) { cx = min(w - 4f, cx + step); cursorView.updatePos(cx, cy, true) }
-                        return@setOnKeyListener true
-                    }
-                    KeyEvent.KEYCODE_DPAD_UP -> {
-                        if (act == KeyEvent.ACTION_DOWN) { cy = max(4f, cy - step); cursorView.updatePos(cx, cy, true) }
-                        return@setOnKeyListener true
-                    }
-                    KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        if (act == KeyEvent.ACTION_DOWN) { cy = min(h - 4f, cy + step); cursorView.updatePos(cx, cy, true) }
-                        return@setOnKeyListener true
-                    }
-                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                        if (act == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                            downTime = SystemClock.uptimeMillis()
-                            val ev = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
-                            wv.dispatchTouchEvent(ev)
-                            ev.recycle()
-                        } else if (act == KeyEvent.ACTION_UP) {
-                            val ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx, cy, 0)
-                            wv.dispatchTouchEvent(ev)
-                            ev.recycle()
-                        }
-                        return@setOnKeyListener true
-                    }
-                }
-            }
-            false
-        }
-
-        dlgHolder[0] = dlg
-        passportDialog = dlg
-        dlg.show()
-        wv.loadUrl(YandexMusicApi.OAUTH_AUTHORIZE_URL)
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -2720,6 +2520,7 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun makeTextPill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
+        contentDescription = label
         text = label
         setTextColor(Color.parseColor("#F1F5F9"))
         textSize = 12.5f
@@ -2742,6 +2543,7 @@ class YandexMusicActivity : Activity() {
 
     private fun makeIconTextPill(iconRes: Int, label: String, iconTint: Int?, onClick: () -> Unit): LinearLayout =
         LinearLayout(this).apply {
+            contentDescription = label
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(13), dp(6))
@@ -2807,7 +2609,7 @@ class YandexMusicActivity : Activity() {
         return "%d:%02d".format(m, s)
     }
 
-    private class CursorOverlayView(ctx: Context) : View(ctx) {
+    internal class CursorOverlayView(ctx: Context) : View(ctx) {
         private var cx = 0f
         private var cy = 0f
         private var show = false
@@ -2839,5 +2641,255 @@ class YandexMusicActivity : Activity() {
             canvas.drawCircle(cx, cy, 11f, outer)
             canvas.drawCircle(cx, cy, 4.5f, inner)
         }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog {
+    fun dp(v:Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP,v.toFloat(),resources.displayMetrics).toInt()
+    var submitted = false
+    val dlgHolder = arrayOfNulls<AlertDialog>(1)
+    val root = FrameLayout(this).apply {
+        setBackgroundColor(Color.parseColor("#0B0F17"))
+    }
+
+    val wv = WebView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+    }
+    val cursorView = YandexMusicActivity.CursorOverlayView(this).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+    }
+    var cursorEnabled = true
+    var cx = 480f
+    var cy = 270f
+    var downTime = 0L
+
+    val cm = CookieManager.getInstance()
+    cm.setAcceptCookie(true)
+    cm.setAcceptThirdPartyCookies(wv, true)
+    wv.setInitialScale(66)
+    wv.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        databaseEnabled = true
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        userAgentString =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        setSupportZoom(true)
+        builtInZoomControls = true
+        displayZoomControls = false
+        textZoom = 78
+    }
+
+    fun tryExtractToken(urlStr: String?): Boolean {
+        if (urlStr.isNullOrBlank()) return false
+        if (urlStr.contains("access_token=")) {
+            val tok = YandexMusicApi.normalizeOAuthToken(urlStr)
+            if (tok.isNotEmpty()) {
+                try { CookieManager.getInstance().flush() } catch (_: Throwable) {}
+                if (submitted) return true
+                submitted = true
+                runOnUiThread {
+                    onToken(tok)
+                    dlgHolder[0]?.dismiss()
+                }
+                return true
+            }
+        }
+        return false
+    }
+
+    wv.webChromeClient = WebChromeClient()
+    wv.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val u = request?.url?.toString() ?: return false
+            if (tryExtractToken(u)) return true
+            return u.lowercase().startsWith(YandexMusicApi.OAUTH_REDIRECT_PREFIX)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
+            if (tryExtractToken(url)) return true
+            return url?.lowercase()?.startsWith(YandexMusicApi.OAUTH_REDIRECT_PREFIX) == true
+        }
+
+        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+            super.onPageStarted(view, url, favicon)
+            tryExtractToken(url)
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            tryExtractToken(url)
+            view?.evaluateJavascript(
+                "(function(){try{var m=document.querySelector('meta[name=viewport]');if(!m){m=document.createElement('meta');m.name='viewport';document.head.appendChild(m);}m.content='width=1120,initial-scale=0.66,minimum-scale=0.4,maximum-scale=2.0,user-scalable=yes';if(!window.__osZoom){window.__osZoom=0.76;}document.documentElement.style.zoom=String(window.__osZoom);}catch(e){}})();",
+                null
+            )
+        }
+    }
+
+    root.addView(wv)
+    root.addView(cursorView)
+
+    val topOverlay = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        background = GradientDrawable().apply {
+            setColor(Color.parseColor("#CC0F172A"))
+            cornerRadius = dp(10).toFloat()
+        }
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            topMargin = dp(8)
+            marginEnd = dp(8)
+        }
+    }
+    val tvCursorHint = TextView(this).apply {
+        text = "MENU: курсор  ·  BACK: закрыть"
+        setTextColor(Color.parseColor("#CBD5E1"))
+        textSize = 11.5f
+        setPadding(0, 0, dp(8), 0)
+    }
+    val btnZoomOut = android.widget.ImageButton(this).apply {
+        setImageResource(R.drawable.ic_sp_zoom_out)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        contentDescription = "Уменьшить масштаб"
+        setPadding(dp(8), dp(5), dp(8), dp(5))
+        setBackgroundResource(R.drawable.bg_pill)
+        setOnClickListener {
+            wv.evaluateJavascript(
+                "(function(){window.__osZoom=Math.max(0.45,(window.__osZoom||0.76)-0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
+                null
+            )
+        }
+    }
+    val btnZoomIn = android.widget.ImageButton(this).apply {
+        setImageResource(R.drawable.ic_sp_zoom_in)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        contentDescription = "Увеличить масштаб"
+        setPadding(dp(8), dp(5), dp(8), dp(5))
+        setBackgroundResource(R.drawable.bg_pill)
+        setOnClickListener {
+            wv.evaluateJavascript(
+                "(function(){window.__osZoom=Math.min(1.3,(window.__osZoom||0.76)+0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
+                null
+            )
+        }
+    }
+    val btnClose = TextView(this).apply {
+        text = "Закрыть"
+        setTextColor(Color.WHITE)
+        textSize = 12f
+        setPadding(dp(10), dp(4), dp(10), dp(4))
+        setBackgroundResource(R.drawable.bg_pill)
+        setOnClickListener { dlgHolder[0]?.dismiss() }
+    }
+    topOverlay.addView(tvCursorHint)
+    topOverlay.addView(btnZoomOut)
+    topOverlay.addView(btnZoomIn)
+    topOverlay.addView(btnClose)
+    root.addView(topOverlay)
+
+    root.post {
+        cx = root.width * 0.5f
+        cy = root.height * 0.5f
+        cursorView.updatePos(cx, cy, cursorEnabled)
+    }
+
+    val dlg = AlertDialog.Builder(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        .setView(root)
+        .setOnDismissListener {
+            try {
+                wv.stopLoading()
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            } catch (_: Throwable) {}
+        }
+        .create()
+
+    dlg.setOnKeyListener { _, keyCode, event ->
+        val act = event.action
+        if (keyCode == KeyEvent.KEYCODE_MENU && act == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            cursorEnabled = !cursorEnabled
+            cursorView.updatePos(cx, cy, cursorEnabled)
+            Toast.makeText(this, if (cursorEnabled) "Курсор: ВКЛ" else "Режим ввода: ВКЛ", Toast.LENGTH_SHORT).show()
+            return@setOnKeyListener true
+        }
+        if (cursorEnabled) {
+            val w = max(1f, root.width.toFloat())
+            val h = max(1f, root.height.toFloat())
+            val step = dp(if (event.repeatCount > 2) 34 else if (event.repeatCount > 0) 22 else 14).toFloat()
+            when (keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (act == KeyEvent.ACTION_DOWN) { cx = max(4f, cx - step); cursorView.updatePos(cx, cy, true) }
+                    return@setOnKeyListener true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (act == KeyEvent.ACTION_DOWN) { cx = min(w - 4f, cx + step); cursorView.updatePos(cx, cy, true) }
+                    return@setOnKeyListener true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (act == KeyEvent.ACTION_DOWN) { cy = max(4f, cy - step); cursorView.updatePos(cx, cy, true) }
+                    return@setOnKeyListener true
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (act == KeyEvent.ACTION_DOWN) { cy = min(h - 4f, cy + step); cursorView.updatePos(cx, cy, true) }
+                    return@setOnKeyListener true
+                }
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                    if (act == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        downTime = SystemClock.uptimeMillis()
+                        val ev = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, cx, cy, 0)
+                        wv.dispatchTouchEvent(ev)
+                        ev.recycle()
+                    } else if (act == KeyEvent.ACTION_UP) {
+                        val ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, cx, cy, 0)
+                        wv.dispatchTouchEvent(ev)
+                        ev.recycle()
+                    }
+                    return@setOnKeyListener true
+                }
+            }
+        }
+        false
+    }
+
+    dlgHolder[0] = dlg
+    dlg.show()
+    wv.loadUrl(YandexMusicApi.OAUTH_AUTHORIZE_URL)
+    return dlg
+}
+
+internal fun providerRequest(value: String? = null): JSONObject {
+    val connection = (URL("http://127.0.0.1:8080/api/music/provider").openConnection() as HttpURLConnection).apply {
+        connectTimeout = 3000
+        readTimeout = 3000
+        if (value != null) {
+            requestMethod = "POST"
+            setRequestProperty("Content-Type", "application/json")
+            doOutput = true
+        }
+    }
+    try {
+        if (value != null) {
+            connection.outputStream.use { stream ->
+                stream.write(JSONObject().put("provider", value).toString().toByteArray(Charsets.UTF_8))
+            }
+        }
+        return connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
+    } finally {
+        connection.disconnect()
     }
 }

@@ -222,6 +222,7 @@ inline const Persona* find_persona(const std::vector<Persona>& list, const std::
         {"макса", "bro_max"}, {"лиза", "liza_soul"}, {"лизу", "liza_soul"}, {"комик", "standup"},
         {"комика", "standup"}, {"стендап", "standup"},
         {"симбиот", "symbiote"}, {"симбиота", "symbiote"},
+        {"веном", "symbiote"}, {"венома", "symbiote"}, {"веномом", "symbiote"}, {"venom", "symbiote"},
     };
     for (const auto& a : kAliases) {
         if (q == a.word) {

@@ -293,6 +293,7 @@ std::array<float, 24> compute_spectrum_16k(const int16_t* samples, size_t count)
 void decimate_to_16k(const float* in, size_t frames, int sample_rate,
                      double& resamp_phase,
                      SpeechDecimator& decimator,
+                     HalfbandDecimator* hb96,
                      std::vector<float>& out16) {
     out16.clear();
     if (!in || frames == 0 || sample_rate <= 0) return;
@@ -303,6 +304,13 @@ void decimate_to_16k(const float* in, size_t frames, int sample_rate,
         float y = 0.0f;
         for (size_t i = 0; i < frames; ++i)
             if (decimator.push(in[i], y)) out16.push_back(y);
+    } else if (sample_rate == 96000 && hb96) {
+        // Station Midi PDM array native rate: 96k -> 48k FIR half-band -> 16k SpeechDecimator.
+        float y48 = 0.0f;
+        float y16 = 0.0f;
+        for (size_t i = 0; i < frames; ++i) {
+            if (hb96->push(in[i], y48) && decimator.push(y48, y16)) out16.push_back(y16);
+        }
     } else {
         const double ratio = static_cast<double>(sample_rate) / 16000.0;
         while (resamp_phase < static_cast<double>(frames)) {
@@ -513,6 +521,8 @@ void AudioEngine::reset_capture_dsp() {
     render_alignment_.reset();
     mic_decimator_.reset();
     loopback_decimator_.reset();
+    mic_hb96_.reset();
+    loopback_hb96_.reset();
     webrtc_apm_.reset();
     clarity_vx_.reset();
     clarity_silent_samples_ = 512;
@@ -678,11 +688,11 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     // 3. Downsample mic (and synchronized loopback ref when active) to 16 kHz
     decimate_to_16k(f48_buf_.data(), frames, sample_rate,
-                    resamp_phase_, mic_decimator_, f16_batch_buf_);
+                    resamp_phase_, mic_decimator_, &mic_hb96_, f16_batch_buf_);
     if (ref48) {
         // Clock even silent periods so the two FIR histories never drift.
         decimate_to_16k(ref48_buf_.data(), frames, sample_rate,
-                        ref_resamp_phase_, loopback_decimator_, ref16_batch_buf_);
+                        ref_resamp_phase_, loopback_decimator_, &loopback_hb96_, ref16_batch_buf_);
     }
     // Drop a final in-flight VQE frame when switching inputs. The temporary
     // microphone stream must never reach speech processing, WAV or network
@@ -1274,14 +1284,23 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
 
     struct CapAttempt { unsigned int rate; unsigned int ch; int fmt; };
     const CapAttempt attempts[] = {
+        // Station Midi PDM array is native 96 kHz (4 mics, S16/S32); try it first.
+        {96000, 4,  SNDRV_PCM_FORMAT_S16_LE},
+        {96000, 4,  SNDRV_PCM_FORMAT_S32_LE},
+        {96000, 8,  SNDRV_PCM_FORMAT_S16_LE},
+        {96000, 8,  SNDRV_PCM_FORMAT_S32_LE},
+        {96000, 16, SNDRV_PCM_FORMAT_S16_LE},
+        {96000, 16, SNDRV_PCM_FORMAT_S32_LE},
         {48000, 16, SNDRV_PCM_FORMAT_S16_LE},
         {48000, 8,  SNDRV_PCM_FORMAT_S16_LE},
+        {48000, 4,  SNDRV_PCM_FORMAT_S16_LE},
         {48000, 2,  SNDRV_PCM_FORMAT_S16_LE},
         {16000, 16, SNDRV_PCM_FORMAT_S16_LE},
         {16000, 8,  SNDRV_PCM_FORMAT_S16_LE},
         {16000, 2,  SNDRV_PCM_FORMAT_S16_LE},
         {48000, 16, SNDRV_PCM_FORMAT_S32_LE},
         {48000, 8,  SNDRV_PCM_FORMAT_S32_LE},
+        {48000, 4,  SNDRV_PCM_FORMAT_S32_LE},
         {48000, 2,  SNDRV_PCM_FORMAT_S32_LE},
     };
 
@@ -1343,7 +1362,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         int busy_grace_tries = 0;
         for (size_t att_idx = 0; att_idx < sizeof(attempts) / sizeof(attempts[0]); ++att_idx) {
             const auto& att = attempts[att_idx];
-            unsigned int try_per = (att.rate == 48000) ? 1024u : 512u;
+            unsigned int try_per = (att.rate >= 48000) ? 1024u : 512u;
             std::string stage_err;
             errno = 0;
             int cand_fd = open_alsa_pcm(cand.dev_path.c_str(), true, att.rate, att.ch, att.fmt,
@@ -2359,6 +2378,11 @@ void AudioEngine::note_hold_written(uint32_t hold_id, size_t frames_48k) {
 uint64_t AudioEngine::played_hold_frames_48k(uint32_t hold_id) const {
     std::lock_guard<std::mutex> lk(hold_mu_);
     return hold_ledger_.written(hold_id);
+}
+
+size_t AudioEngine::playback_queue_depth() const {
+    std::lock_guard<std::mutex> lk(play_mu_);
+    return play_q_.size();
 }
 
 bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {

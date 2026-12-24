@@ -1792,6 +1792,440 @@
     return card;
   }
 
+  function buildAccessibilityCard(pl) {
+    const card = document.createElement("section");
+    card.className = "pl-card" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+    card.setAttribute("aria-label", pl.name || "Спецвозможности (экранный диктор)");
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/shield.svg"))}" alt="" aria-hidden="true" /></div>
+          <div>
+            <h3 class="pl-name" style="margin:0;">${esc(pl.name || "Спецвозможности (экранный диктор)")}</h3>
+            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · Доступность · TalkBack / FocusReader</div>
+          </div>
+        </div>
+        <label class="pl-switch" for="plA11yEnabledToggle" title="Включить или выключить автовосстановление экранного диктора">
+          <input type="checkbox" id="plA11yEnabledToggle" class="js-a11y-toggle" aria-label="Удерживать выбранные службы спецвозможностей активными" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider" aria-hidden="true"></span>
+        </label>
+      </div>
+      <p class="hint" id="plA11yHint" style="margin:8px 0;">Пакет платформы Яндекса остаётся включённым, но может сбрасывать список служб спецвозможностей. Включите плагин и выберите диктор — он будет восстанавливаться автоматически после перезагрузки и при сбросе в фоне без компьютера.</p>
+      <div class="status-banner js-a11y-status" role="status" aria-live="polite">Загрузка списка служб…</div>
+      <fieldset style="border:1px solid rgba(148,163,184,.25); border-radius:12px; padding:10px 12px; margin:10px 0;">
+        <legend style="font-size:.86rem; font-weight:600; padding:0 6px;">Установленные службы AccessibilityService</legend>
+        <div class="stack js-a11y-list" style="gap:8px;"></div>
+      </fieldset>
+      <div class="form-row">
+        <label for="plA11yManual">Добавить службу вручную (package/service)</label>
+        <div class="input-send-row">
+          <input type="text" id="plA11yManual" class="js-a11y-manual" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn btn-sm js-a11y-add">Добавить</button>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-sm btn-accent js-a11y-save">Сохранить и применить</button>
+        <button type="button" class="btn btn-sm js-a11y-refresh">Обновить список</button>
+        <button type="button" class="btn btn-sm btn-danger js-a11y-disable">Отключить диктор и автовосстановление</button>
+      </div>
+      <p class="hint" style="margin:8px 0 0;">При включённой службе спецвозможностей главное меню OpenStation остаётся доступным для пульта и озвучивания даже без подключённого HDMI-телевизора. Быстрый выбор: <code>ru.local.maxguide/ru.local.maxguide.FocusReader</code> или <code>com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService</code>.</p>
+    `;
+
+    const toggleEl = card.querySelector(".js-a11y-toggle");
+    const statusEl = card.querySelector(".js-a11y-status");
+    const listEl = card.querySelector(".js-a11y-list");
+    const manualInp = card.querySelector(".js-a11y-manual");
+    let customComponents = [];
+    let lastData = null;
+
+    const renderList = (data) => {
+      if (!listEl) return;
+      const installed = Array.isArray(data?.installed) ? data.installed : [];
+      const configured = Array.isArray(data?.services) ? data.services : [];
+      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
+      const activeSet = new Set(active);
+      const cfgSet = new Set(configured);
+      const byComp = new Map();
+      installed.forEach((item) => byComp.set(item.component, item));
+      [...configured, ...customComponents].forEach((comp) => {
+        if (comp && !byComp.has(comp)) {
+          byComp.set(comp, { component: comp, label: comp, enabled: activeSet.has(comp), configured: cfgSet.has(comp), missing: true });
+        }
+      });
+      listEl.replaceChildren();
+      if (!byComp.size) {
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.textContent = "Службы AccessibilityService не найдены. Установите TalkBack или диктор и нажмите «Обновить список», либо добавьте компонент вручную.";
+        listEl.appendChild(p);
+        return;
+      }
+      byComp.forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "form-row toggle-row";
+        row.style.margin = "0";
+        const id = "pl_a11y_" + item.component.replace(/[^a-zA-Z0-9_]/g, "_");
+        const lbl = document.createElement("label");
+        lbl.htmlFor = id;
+        const title = item.label && item.label !== item.component ? `${item.label} (${item.component})` : item.component;
+        const badges = [];
+        if (item.enabled || activeSet.has(item.component)) badges.push("активна");
+        if (item.missing) badges.push("не найдена среди установленных");
+        lbl.textContent = badges.length ? `${title} — ${badges.join(", ")}` : title;
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.id = id;
+        cb.dataset.a11yComponent = item.component;
+        cb.checked = cfgSet.has(item.component) || customComponents.includes(item.component);
+        row.append(lbl, cb);
+        listEl.appendChild(row);
+      });
+    };
+
+    const applyState = (data) => {
+      lastData = data;
+      const keep = Boolean(data?.keepEnabled);
+      if (toggleEl) toggleEl.checked = keep;
+      card.classList.toggle("enabled", keep);
+      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
+      const parts = [
+        keep ? "Автовосстановление: включено" : "Автовосстановление: выключено",
+        `accessibility_enabled=${data?.accessibilityEnabled ? "1" : "0"}`,
+        active.length ? `Активны: ${active.join(", ")}` : "Активных служб нет"
+      ];
+      if ((data?.restoreCount || 0) > 0) parts.push(`Восстановлений: ${data.restoreCount}`);
+      if (data?.lastError) parts.push(`Ошибка: ${data.lastError}`);
+      if (statusEl) statusEl.textContent = parts.join(" · ");
+      renderList(data);
+    };
+
+    const collectSelected = () => {
+      const selected = [];
+      listEl?.querySelectorAll('input[type="checkbox"][data-a11y-component]').forEach((cb) => {
+        if (cb.checked) selected.push(cb.dataset.a11yComponent);
+      });
+      return selected;
+    };
+
+    const loadStatus = async () => {
+      try {
+        const data = await reqJson("/api/system/accessibility");
+        applyState(data);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "Не удалось загрузить службы: " + err.message;
+      }
+    };
+
+    toggleEl?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      e.target.disabled = true;
+      try {
+        const data = await reqJson("/api/system/accessibility", "POST", {
+          keepEnabled: next,
+          services: collectSelected(),
+          mergeCurrent: next,
+          applyNow: next
+        });
+        applyState(data);
+        toast(next ? "Автовосстановление диктора включено" : "Автовосстановление приостановлено");
+      } catch (err) {
+        e.target.checked = !next;
+        toast(err.message, true);
+      } finally {
+        e.target.disabled = false;
+      }
+    });
+
+    card.querySelector(".js-a11y-refresh")?.addEventListener("click", async () => {
+      await loadStatus();
+      setTimeout(loadStatus, 1100);
+    });
+
+    card.querySelector(".js-a11y-add")?.addEventListener("click", () => {
+      const raw = (manualInp?.value || "").trim();
+      if (!/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+\/[A-Za-z0-9_.$]+$/.test(raw)) {
+        toast("Укажите компонент в формате package/service", true);
+        manualInp?.focus();
+        return;
+      }
+      const prev = collectSelected();
+      if (!customComponents.includes(raw)) customComponents.push(raw);
+      manualInp.value = "";
+      renderList({
+        installed: lastData?.installed || [],
+        services: [...new Set([...prev, raw])],
+        activeServices: lastData?.activeServices || []
+      });
+      toast("Компонент добавлен — нажмите «Сохранить и применить»");
+    });
+
+    card.querySelector(".js-a11y-save")?.addEventListener("click", async () => {
+      const services = collectSelected();
+      const keepEnabled = Boolean(toggleEl?.checked);
+      try {
+        const data = await reqJson("/api/system/accessibility", "POST", {
+          keepEnabled,
+          services,
+          mergeCurrent: keepEnabled,
+          applyNow: keepEnabled
+        });
+        customComponents = [];
+        applyState(data);
+        toast(keepEnabled ? "Настройки диктора сохранены и применены" : "Настройки диктора сохранены");
+      } catch (err) { toast(err.message, true); }
+    });
+
+    card.querySelector(".js-a11y-disable")?.addEventListener("click", async () => {
+      try {
+        const data = await reqJson("/api/system/accessibility", "POST", { disableNow: true });
+        customComponents = [];
+        applyState(data);
+        toast("Автовосстановление и выбранные службы отключены");
+      } catch (err) { toast(err.message, true); }
+    });
+
+    if (pl.runtime && typeof pl.runtime === "object") applyState(pl.runtime);
+    loadStatus();
+    return card;
+  }
+
+  function buildGoogleCalendarCard(pl) {
+    const rt = pl.runtime || {};
+    const s = pl.settings || {};
+    const mode = rt.mode || "unconfigured";
+    const card = document.createElement("section");
+    card.className = "pl-card" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+    card.setAttribute("aria-label", pl.name || "Google Календарь");
+
+    const localYmd = (deltaDays = 0) => {
+      const offMin = Number(s.tz_offset_min ?? rt.tzOffsetMin ?? 180);
+      const d = new Date(Date.now() + offMin * 60000 + deltaDays * 86400000);
+      return d.toISOString().slice(0, 10);
+    };
+    const fmtEvtTime = (ev) => {
+      if (ev.allDay) return "Весь день";
+      const st = String(ev.start || "");
+      const m = st.match(/T(\d\d:\d\d)/);
+      const datePart = st.slice(0, 10);
+      return m ? `${datePart} ${m[1]}` : st;
+    };
+    const shiftIso = (iso, addMin) => {
+      const st = String(iso || "");
+      const m = st.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+      if (!m) return "";
+      const utc = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]) + addMin * 60000;
+      const nd = new Date(utc);
+      return nd.toISOString().slice(0, 19);
+    };
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/clock.svg"))}" alt="" aria-hidden="true" /></div>
+          <div>
+            <h3 class="pl-name" style="margin:0;">${esc(pl.name || "Google Календарь")}</h3>
+            <div class="pl-meta">v${esc(pl.version || "1.1.0")} · ${mode === "oauth2" ? "Полный доступ (OAuth2)" : (mode === "ical" ? "Только чтение (iCal)" : "Не настроен")}</div>
+          </div>
+        </div>
+        <label class="pl-switch" for="plCalEnabledToggle" title="Включить или выключить Google Календарь">
+          <input type="checkbox" id="plCalEnabledToggle" class="js-cal-toggle" aria-label="Включить плагин Google Календарь" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="status-banner js-cal-status" role="status" aria-live="polite">${esc(rt.lastError ? ("Ошибка: " + rt.lastError) : (rt.lastMessage || (mode === "unconfigured" ? "Вставьте приватную iCal-ссылку (просмотр) или настройте OAuth2 (создание и перенос)." : "Нажмите «Сегодня», чтобы загрузить события.")))}</div>
+      <div class="btn-row" style="margin:8px 0;">
+        <button type="button" class="btn btn-sm btn-accent js-cal-load" data-days="1" data-offset="0">Сегодня</button>
+        <button type="button" class="btn btn-sm js-cal-load" data-days="1" data-offset="1">Завтра</button>
+        <button type="button" class="btn btn-sm js-cal-load" data-days="7" data-offset="0">7 дней</button>
+        <button type="button" class="btn btn-sm js-cal-open-settings" style="margin-left:auto;">Настройки</button>
+      </div>
+      <div class="js-cal-events stack" style="gap:6px; margin-bottom:10px;"></div>
+      <details class="adv-details" ${mode === "oauth2" ? "" : ""}>
+        <summary style="font-size:.88rem; cursor:pointer;">Новое событие</summary>
+        <div class="adv-details-body" style="padding-top:10px; display:grid; gap:8px;">
+          <input type="text" class="js-cal-new-title" placeholder="Название (например: Встреча с врачом)" />
+          <div class="grid-2-tight">
+            <input type="date" class="js-cal-new-date" value="${esc(localYmd(0))}" aria-label="Дата события" />
+            <input type="time" class="js-cal-new-time" value="12:00" aria-label="Время начала" />
+          </div>
+          <div class="grid-2-tight">
+            <input type="number" class="js-cal-new-dur" min="5" max="1440" value="60" placeholder="Длительность, мин" aria-label="Длительность в минутах" />
+            <input type="text" class="js-cal-new-loc" placeholder="Место (необязательно)" />
+          </div>
+          <button type="button" class="btn btn-sm btn-accent js-cal-create">Создать событие</button>
+        </div>
+      </details>
+      <details class="adv-details" style="margin-top:8px;">
+        <summary style="font-size:.88rem; cursor:pointer;">Подключение OAuth2 (помощник обмена кода)</summary>
+        <div class="adv-details-body" style="padding-top:10px; display:grid; gap:8px;">
+          <p class="hint" style="margin:0;">Для создания и переноса событий укажите <code>client_id</code> и <code>client_secret</code> из Google Cloud Console (scope: <code>https://www.googleapis.com/auth/calendar.events</code>), откройте авторизацию с <code>access_type=offline&amp;prompt=consent</code> и вставьте полученный код ниже.</p>
+          <input type="text" class="js-cal-cid" placeholder="OAuth2 Client ID" value="${esc(s.client_id || "")}" />
+          <input type="password" class="js-cal-csec" placeholder="${s.client_secret ? "Client Secret сохранён (оставьте пустым)" : "OAuth2 Client Secret"}" />
+          <input type="text" class="js-cal-code" placeholder="Authorization code из ссылки ответа" />
+          <button type="button" class="btn btn-sm btn-accent js-cal-exchange">Обменять код на refresh_token</button>
+        </div>
+      </details>
+    `;
+
+    const statusEl = card.querySelector(".js-cal-status");
+    const eventsEl = card.querySelector(".js-cal-events");
+    let currentReadOnly = Boolean(rt.readOnly !== false && mode !== "oauth2");
+    let lastQuery = { date: localYmd(0), days: 1 };
+
+    const renderEvents = (events, readOnly) => {
+      if (!eventsEl) return;
+      eventsEl.replaceChildren();
+      if (!Array.isArray(events) || !events.length) {
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.style.margin = "0";
+        p.textContent = "Событий не найдено.";
+        eventsEl.appendChild(p);
+        return;
+      }
+      events.forEach((ev) => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);";
+        const info = document.createElement("div");
+        info.style.cssText = "min-width:0;flex:1;";
+        const title = document.createElement("div");
+        title.style.cssText = "font-weight:600;overflow:hidden;text-overflow:ellipsis;";
+        title.textContent = ev.title || "Без названия";
+        const meta = document.createElement("div");
+        meta.className = "hint";
+        meta.style.margin = "2px 0 0";
+        meta.textContent = [fmtEvtTime(ev), ev.location].filter(Boolean).join(" · ");
+        info.append(title, meta);
+        row.appendChild(info);
+        if (!readOnly && ev.id && !ev.allDay) {
+          const btns = document.createElement("div");
+          btns.style.cssText = "display:flex;gap:4px;flex-shrink:0;";
+          const mkMove = (lbl, addMin) => {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "btn btn-sm";
+            b.textContent = lbl;
+            b.addEventListener("click", async () => {
+              const ns = shiftIso(ev.start, addMin);
+              if (!ns) return;
+              b.disabled = true;
+              try {
+                const res = await reqJson("/api/plugins/action", "POST", {
+                  id: "google-calendar", actionId: "move_event", args: { event_id: ev.id, new_start: ns }
+                });
+                toast(res.message || "Перенесено");
+                await loadEvents(lastQuery.date, lastQuery.days);
+              } catch (err) { toast(err.message, true); }
+              finally { b.disabled = false; }
+            });
+            return b;
+          };
+          btns.append(mkMove("+1 ч", 60), mkMove("+1 д", 1440));
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "btn btn-sm btn-danger";
+          del.textContent = "×";
+          del.setAttribute("aria-label", `Удалить событие ${ev.title || ""}`);
+          del.addEventListener("click", async () => {
+            if (!confirm(`Удалить событие «${ev.title || ""}»?`)) return;
+            del.disabled = true;
+            try {
+              await reqJson("/api/plugins/action", "POST", {
+                id: "google-calendar", actionId: "delete_event", args: { event_id: ev.id }
+              });
+              toast("Событие удалено");
+              await loadEvents(lastQuery.date, lastQuery.days);
+            } catch (err) { toast(err.message, true); }
+            finally { del.disabled = false; }
+          });
+          btns.appendChild(del);
+          row.appendChild(btns);
+        }
+        eventsEl.appendChild(row);
+      });
+    };
+
+    const loadEvents = async (date, days) => {
+      lastQuery = { date, days };
+      if (statusEl) statusEl.textContent = "Загрузка событий…";
+      try {
+        const res = await reqJson("/api/plugins/action", "POST", {
+          id: "google-calendar", actionId: "list_events", args: { date, days }
+        });
+        currentReadOnly = Boolean(res.readOnly);
+        if (statusEl) statusEl.textContent = res.message || "Готово";
+        renderEvents(res.events || [], currentReadOnly);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "Ошибка: " + err.message;
+      }
+    };
+
+    renderEvents(rt.events || [], currentReadOnly);
+
+    card.querySelector(".js-cal-toggle")?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      e.target.disabled = true;
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "google-calendar", enabled: next });
+        toast(next ? "Google Календарь включён" : "Google Календарь выключен");
+        await refresh();
+      } catch (err) {
+        e.target.checked = !next;
+        toast(err.message, true);
+      } finally { e.target.disabled = false; }
+    });
+
+    card.querySelector(".js-cal-open-settings")?.addEventListener("click", () => openDetailModal(pl));
+
+    card.querySelectorAll(".js-cal-load").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const off = Number(btn.dataset.offset || 0);
+        const days = Number(btn.dataset.days || 1);
+        loadEvents(localYmd(off), days);
+      });
+    });
+
+    card.querySelector(".js-cal-create")?.addEventListener("click", async () => {
+      const title = card.querySelector(".js-cal-new-title")?.value.trim() || "";
+      const date = card.querySelector(".js-cal-new-date")?.value || localYmd(0);
+      const time = card.querySelector(".js-cal-new-time")?.value || "12:00";
+      const dur = Number(card.querySelector(".js-cal-new-dur")?.value || 60);
+      const loc = card.querySelector(".js-cal-new-loc")?.value.trim() || "";
+      if (!title) { toast("Введите название события", true); return; }
+      try {
+        const res = await reqJson("/api/plugins/action", "POST", {
+          id: "google-calendar",
+          actionId: "create_event",
+          args: { title, start: `${date}T${time}:00`, duration_minutes: dur, location: loc }
+        });
+        toast(res.message || "Событие создано");
+        if (card.querySelector(".js-cal-new-title")) card.querySelector(".js-cal-new-title").value = "";
+        await loadEvents(date, 1);
+      } catch (err) { toast(err.message, true); }
+    });
+
+    card.querySelector(".js-cal-exchange")?.addEventListener("click", async () => {
+      const cid = card.querySelector(".js-cal-cid")?.value.trim() || "";
+      const csec = card.querySelector(".js-cal-csec")?.value.trim() || "";
+      const code = card.querySelector(".js-cal-code")?.value.trim() || "";
+      if (!code) { toast("Вставьте authorization code", true); return; }
+      try {
+        const res = await reqJson("/api/plugins/action", "POST", {
+          id: "google-calendar",
+          actionId: "exchange_code",
+          args: { client_id: cid, client_secret: csec, auth_code: code }
+        });
+        toast(res.message || "OAuth2 подключён!");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    return card;
+  }
+
   let bannerObserver;
   function applyNewYearClasses(webOn, garlandOn) {
     document.documentElement.classList.toggle("os-new-year", Boolean(webOn));
@@ -1901,6 +2335,10 @@
             customGrid.appendChild(buildAlertsCard(p));
           } else if (p.uiMode === "stereo_pair" || p.id === "stereo_pair") {
             customGrid.appendChild(buildStereoPairCard(p));
+          } else if (p.uiMode === "accessibility" || p.id === "accessibility") {
+            customGrid.appendChild(buildAccessibilityCard(p));
+          } else if (p.uiMode === "google_calendar" || p.id === "google-calendar") {
+            customGrid.appendChild(buildGoogleCalendarCard(p));
           } else {
             customGrid.appendChild(buildGenericPluginCard(p));
           }

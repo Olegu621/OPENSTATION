@@ -16,11 +16,15 @@
 namespace openstation {
 
 namespace {
+#ifndef SW_MUTE_DEVICE
+#define SW_MUTE_DEVICE 14
+#endif
 constexpr int kKeyMute = 248;       // KEY_MICMUTE on gpio_keypad
 constexpr int kKeyAction = 582;     // Custom Yandex Action button
 constexpr int kRotaryUp = 104;      // KEY_PAGEUP on rotary-volume
 constexpr int kRotaryDown = 109;    // KEY_PAGEDOWN on rotary-volume
 constexpr int kSwHeadphone = 2;     // SW_HEADPHONE_INSERT
+constexpr int kSwMuteDevice = SW_MUTE_DEVICE;
 
 inline bool has_remote_capabilities(int fd) {
     unsigned char bits[KEY_MAX / 8 + 1] = {};
@@ -51,6 +55,25 @@ void InputMonitor::sync_switches(int fd, DevRole role) {
         if (hp_plugged_.exchange(inserted) != inserted && running_.load() && cb_)
             cb_(inserted ? HwEventType::JackPlugged : HwEventType::JackUnplugged);
         LOGI("InputMonitor", "3.5mm jack: %s", inserted ? "plugged" : "unplugged");
+    } else if (role == DevRole::MuteSwitch) {
+        // Station Midi 'mute' gpio-keys device: hardware mic mute switch (SW_MUTE_DEVICE)
+        // and/or KEY_MUTE. Both mean "microphone muted" while asserted.
+        uint8_t sw_bits[16] = {};
+        unsigned char key_bits[KEY_MAX / 8 + 1] = {};
+        bool sw_muted = false;
+        bool key_muted = false;
+        if (ioctl(fd, EVIOCGSW(sizeof(sw_bits)), sw_bits) >= 0) {
+            sw_muted = (sw_bits[kSwMuteDevice / 8] & (1 << (kSwMuteDevice % 8))) != 0;
+        }
+        if (ioctl(fd, EVIOCGKEY(sizeof(key_bits)), key_bits) >= 0) {
+            key_muted = (key_bits[KEY_MUTE / 8] & (1 << (KEY_MUTE % 8))) != 0;
+        }
+        const bool latched = sw_muted || key_muted;
+        mute_latched_.store(latched);
+        mute_tracker_.seed_state(latched);
+        if (cb_) cb_(latched ? HwEventType::MuteSyncOn : HwEventType::MuteSyncOff);
+        LOGI("InputMonitor", "Physical Mute switch (gpio-keys): %s (sw=%d key=%d)",
+             latched ? "latched" : "released", sw_muted ? 1 : 0, key_muted ? 1 : 0);
     }
 }
 
@@ -91,7 +114,12 @@ void InputMonitor::scan_devices() {
         }
         DevRole role;
         bool match = false;
-        if (sname.find("gpio_keypad") != std::string::npos) {
+        if (sname == "mute" || sname.find("mute-switch") != std::string::npos ||
+            sname.find("mute-key") != std::string::npos) {
+            role = DevRole::MuteSwitch;
+            match = true;
+            sync_switches(fd, role);
+        } else if (sname.find("gpio_keypad") != std::string::npos) {
             role = DevRole::Keypad;
             match = true;
             sync_switches(fd, role);
@@ -287,6 +315,28 @@ void InputMonitor::poll_loop() {
                         } else if (gesture == RemoteAssistantGesture::Long) {
                             LOGI("InputMonitor", "Action button long press on release");
                             if (cb_) cb_(HwEventType::ActionLong);
+                        }
+                    }
+                } else if (fds_[i].role == DevRole::MuteSwitch &&
+                           ((ev.type == EV_SW && ev.code == kSwMuteDevice) ||
+                            (ev.type == EV_KEY && ev.code == KEY_MUTE))) {
+                    if (ev.value == 0 || ev.value == 1) {
+                        const auto mres = mute_tracker_.on_switch_event(ev.value, now);
+                        if (mres.mute != MuteButtonTracker::Action::None) {
+                            mute_latched_.store(mres.mute == MuteButtonTracker::Action::MuteOn);
+                            if (mres.mute == MuteButtonTracker::Action::MuteOn) {
+                                LOGI("InputMonitor", "Hardware Mute switch latched IN (%s %d=1) -> MuteOn",
+                                     ev.type == EV_SW ? "SW" : "KEY", ev.code);
+                                if (cb_) cb_(HwEventType::MuteOn);
+                            } else {
+                                LOGI("InputMonitor", "Hardware Mute switch popped OUT (%s %d=0) -> MuteOff",
+                                     ev.type == EV_SW ? "SW" : "KEY", ev.code);
+                                if (cb_) cb_(HwEventType::MuteOff);
+                            }
+                        }
+                        if (mres.bluetooth_toggle) {
+                            LOGI("InputMonitor", "Hardware Mute 5-tap detected -> BluetoothToggle!");
+                            if (cb_) cb_(HwEventType::BluetoothToggle);
                         }
                     }
                 } else if (fds_[i].role == DevRole::HeadphoneJack && ev.type == EV_SW &&

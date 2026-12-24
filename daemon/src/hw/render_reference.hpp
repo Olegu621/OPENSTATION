@@ -41,6 +41,37 @@ private:
     unsigned phase_ = 0;
 };
 
+// 2:1 FIR half-band decimator for the 96 kHz PDM microphone stream (Station Midi).
+// 31-tap Hamming-windowed sinc, fc = 0.235*fs, then SpeechDecimator does 48k->16k.
+class HalfbandDecimator {
+public:
+    void reset() { *this = {}; }
+    bool push(float x, float& y) {
+        history_[pos_] = history_[pos_ + kTaps] = x;
+        if (++pos_ == kTaps) pos_ = 0;
+        if ((++phase_ & 1u) != 0) return false;
+        const float* p = history_.data() + pos_;
+        float acc = 0.0f;
+        for (size_t j = 0; j < kTaps; ++j) acc += weights_[j] * p[j];
+        y = acc;
+        return true;
+    }
+private:
+    static constexpr size_t kTaps = 31;
+    static constexpr float weights_[kTaps] = {
+        -0.00026522f, 0.00198051f, 0.00099206f, -0.00402333f, -0.00341584f,
+         0.00797249f, 0.00929309f, -0.01338072f, -0.02110218f, 0.01936538f,
+         0.04361903f, -0.02480291f, -0.09281592f, 0.02859871f, 0.31329616f,
+         0.46937739f, 0.31329616f, 0.02859871f, -0.09281592f, -0.02480291f,
+         0.04361903f, 0.01936538f, -0.02110218f, -0.01338072f, 0.00929309f,
+         0.00797249f, -0.00341584f, -0.00402333f, 0.00099206f, 0.00198051f,
+        -0.00026522f
+    };
+    std::array<float, 2 * kTaps> history_{};
+    size_t pos_ = 0;
+    unsigned phase_ = 0;
+};
+
 // One writer (playback thread), one reader (mic clock). Only frames accepted
 // by the device enter this queue, including partial writes and silence. Keep
 // the sequence intact across HAL bursts; AEC3 estimates the acoustic delay.

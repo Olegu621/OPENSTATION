@@ -238,7 +238,7 @@ if (!c.memory_notes.empty()) {
 }
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
-          "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
+          "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics. "
           "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenarioId). "
           "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
           "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
@@ -893,6 +893,34 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             std::move(p),
             {"domain", "service", "entity_id"},
             nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.outdoor_temperature");
+        p["start_time"] = make_prop("STRING", "Optional ISO-8601 UTC start time (default: 24h ago, e.g. 2026-12-24T00:00:00Z)");
+        p["end_time"] = make_prop("STRING", "Optional ISO-8601 UTC end time (default: now)");
+        p["max_points"] = make_prop("INTEGER", "Optional max returned points 5..120 (default 50)");
+        decls.push(make_func_decl(
+            "ha_get_history",
+            "Fetch recorded state history for a Home Assistant entity over a time range (uses existing HA token).",
+            std::move(p),
+            {"entity_id"},
+            false));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.energy_daily or sensor.temperature");
+        p["start_time"] = make_prop("STRING", "Optional ISO-8601 UTC start time (default: 24h ago)");
+        p["end_time"] = make_prop("STRING", "Optional ISO-8601 UTC end time (default: now)");
+        p["period"] = make_prop("STRING", "Optional recorder period: 5minute, hour, day, week, month (default: hour)");
+        decls.push(make_func_decl(
+            "ha_get_statistics",
+            "Fetch long-term statistics (recorder.get_statistics) or aggregated min/max/avg/delta from history for a Home Assistant sensor.",
+            std::move(p),
+            {"entity_id"},
+            false));
     }
 
     {

@@ -3,6 +3,7 @@
 #include "assistant/smart_dns.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "net/http_client.hpp"
+#include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -597,7 +598,12 @@ std::vector<std::string> query_smart_dns(const std::string& ca_path) {
 
 int measure_ping_ms(const char* target) {
     if (!target || !*target) return -1;
-    auto result = run_argv_with_timeout({"/system/bin/ping", "-c", "2", "-W", "1", target}, 4, 2048);
+    const char* ping_bin = "/system/bin/ping";
+    if (!platform::current_profile().has_android) {
+        ping_bin = (::access("/bin/ping", X_OK) == 0) ? "/bin/ping"
+                 : (::access("/usr/bin/ping", X_OK) == 0) ? "/usr/bin/ping" : "ping";
+    }
+    auto result = run_argv_with_timeout({ping_bin, "-c", "2", "-W", "1", target}, 4, 2048);
     if (result.timed_out || result.exit_code != 0) return -1;
     const auto pos = result.output.find(" = ");
     if (pos == std::string::npos) return -1;

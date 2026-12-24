@@ -4,6 +4,7 @@
 #include "net/external_media_session.hpp"
 #include "net/http_client.hpp"
 #include "net/spotify_voice_search.hpp"
+#include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/base64.hpp"
 
@@ -1022,6 +1023,8 @@ SpotifyMusic::~SpotifyMusic() {
 namespace {
 
 bool disconnect_local_spotify_connect_if_running() {
+    // Station Midi has no Android land no Spotify Connect receiver runtime; never spawn Android shells.
+    if (!platform::current_profile().has_android) return false;
     constexpr const char* kRoot = "/data/local/openstation/receivers/spotify";
     constexpr const char* kCtl = "/data/local/openstation/receivers/spotify/control.sh";
     struct stat st_dir {}, st_ctl {};
@@ -1040,6 +1043,7 @@ bool disconnect_local_spotify_connect_if_running() {
 
 void SpotifyMusic::pause_if_playing_async() {
     if (shutdown_.load()) return;
+    if (!platform::current_profile().has_android) return;
     std::unique_lock<std::mutex> lock(pause_mu_);
     while (pause_thread_.joinable()) {
         std::thread prev;
@@ -1053,6 +1057,7 @@ void SpotifyMusic::pause_if_playing_async() {
 }
 
 void SpotifyMusic::pause_if_playing() {
+    if (!platform::current_profile().has_android) return;
     bool tv = false;
     bool connect_playing = false;
     bool local_connect_live = false;
@@ -1618,7 +1623,10 @@ bool SpotifyMusic::handle_receiver_event(const std::string& raw_body, bool& out_
         live_.active = true;
         live_.playing = true;
         live_.paused = false;
-        if (pos_ms < 0) live_.pos_updated_ms = now_ms;
+        if (pos_ms < 0) {
+            if (ev == "started") live_.position_ms = 0;
+            live_.pos_updated_ms = now_ms;
+        }
         out_started_playback = !was_playing || ev == "started";
         status_until_ = {};
     } else if (ev == "changed" || ev == "track_changed") {
@@ -1771,9 +1779,9 @@ bool SpotifyMusic::live_snapshot_json(Value& out, int64_t now_ms, int64_t& out_u
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
     if (!live_.active && !live_.playing) return false;
     int64_t pos = live_.position_ms;
-    if (live_.playing && live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms) {
+    if (live_.playing && live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms && live_.duration_ms > 0) {
         pos += (now_ms - live_.pos_updated_ms);
-        if (live_.duration_ms > 0 && pos > live_.duration_ms) pos = live_.duration_ms;
+        if (pos > live_.duration_ms) pos = live_.duration_ms;
     }
     out = Value::make_obj();
     out["playing"] = Value::make_bool(live_.playing);

@@ -560,35 +560,54 @@ void WakeWordEngine::worker_loop() {
             music_keywords.clear();
             if (cur.quick_music_commands && !tokenizer.empty()) {
                 music_keywords = idle_keywords.empty() ? normal_keywords : idle_keywords;
-                auto add_music_kw = [&](const char* phrase, const char* mod) {
+                // Scale music quick-command thresholds slightly with mic sensitivity so high gain
+                // doesn't trigger on TV/speaker audio.
+                const double sens_bump = (cur.mic_sensitivity >= 70)
+                    ? std::clamp((cur.mic_sensitivity - 60) * 0.0012, 0.0, 0.05)
+                    : 0.0;
+                auto add_music_kw = [&](const char* phrase, double boost, double base_thr, const char* tag) {
+                    char mod[96];
+                    std::snprintf(mod, sizeof(mod), ":%.2f #%.2f %s", boost, base_thr + sens_bump, tag);
                     const auto enc = tokenizer.encode_phrase_line(std::string(phrase) + " " + mod);
                     if (!enc.empty()) music_keywords += enc + "\n";
                 };
-                add_music_kw("дальше", ":1.10 #0.19 @music_next");
-                add_music_kw("следующая", ":1.05 #0.18 @music_next_s");
-                add_music_kw("следующее", ":1.05 #0.18 @music_next_s");
-                add_music_kw("следующий", ":1.05 #0.18 @music_next_s");
-                add_music_kw("предыдущая", ":1.05 #0.18 @music_prev");
-                add_music_kw("предыдущее", ":1.05 #0.18 @music_prev");
-                add_music_kw("предыдущий", ":1.05 #0.18 @music_prev");
-                add_music_kw("пауза", ":1.10 #0.19 @music_pause");
-                add_music_kw("громче", ":1.15 #0.16 @music_louder");
-                add_music_kw("погромче", ":1.15 #0.15 @music_louder");
-                add_music_kw("сделай громче", ":1.20 #0.14 @music_louder");
-                add_music_kw("сделай погромче", ":1.20 #0.14 @music_louder");
-                add_music_kw("прибавь звук", ":1.20 #0.14 @music_louder");
-                add_music_kw("прибавь громкость", ":1.20 #0.14 @music_louder");
-                // "тише" has weak voiceless onset/fricative tokens (▁т + и + ше); boost & lower threshold
-                // and add split-fricative variant (▁т + и + ш + е) when present in tokens.txt.
-                add_music_kw("тише", ":1.45 #0.11 @music_quieter");
-                add_music_kw("потише", ":1.35 #0.11 @music_quieter");
-                add_music_kw("сделай тише", ":1.25 #0.12 @music_quieter");
-                add_music_kw("сделай потише", ":1.25 #0.12 @music_quieter");
-                add_music_kw("убавь звук", ":1.25 #0.13 @music_quieter");
-                add_music_kw("убавь громкость", ":1.25 #0.13 @music_quieter");
-                if (tokenizer.has_token("\xE2\x96\x81\xD1\x82") && tokenizer.has_token("\xD0\xB8") &&
-                    tokenizer.has_token("\xD1\x88") && tokenizer.has_token("\xD0\xB5")) {
-                    music_keywords += "\xE2\x96\x81\xD1\x82 \xD0\xB8 \xD1\x88 \xD0\xB5 :1.45 #0.11 @music_quieter\n";
+                add_music_kw("дальше", 1.10, 0.19, "@music_next");
+                add_music_kw("следующая", 1.05, 0.18, "@music_next_s");
+                add_music_kw("следующее", 1.05, 0.18, "@music_next_s");
+                add_music_kw("следующий", 1.05, 0.18, "@music_next_s");
+                add_music_kw("предыдущая", 1.05, 0.18, "@music_prev");
+                add_music_kw("предыдущее", 1.05, 0.18, "@music_prev");
+                add_music_kw("предыдущий", 1.05, 0.18, "@music_prev");
+                add_music_kw("пауза", 1.10, 0.19, "@music_pause");
+                add_music_kw("громче", 1.15, 0.19, "@music_louder");
+                add_music_kw("погромче", 1.15, 0.18, "@music_louder");
+                add_music_kw("сделай громче", 1.20, 0.17, "@music_louder");
+                add_music_kw("сделай погромче", 1.20, 0.17, "@music_louder");
+                add_music_kw("прибавь звук", 1.20, 0.17, "@music_louder");
+                add_music_kw("прибавь громкость", 1.20, 0.17, "@music_louder");
+                // ru-vosk-small/tokens.txt lacks "▁ти", so greedy encoding splits "тише" as
+                // "▁т + и + ше" (rare bare onset). Add fused-syllable variant "ти + ше" (and
+                // "ти + ш + е") while keeping thresholds high enough to resist TV/movie speech.
+                add_music_kw("тише", 1.35, 0.16, "@music_quieter");
+                add_music_kw("потише", 1.25, 0.16, "@music_quieter");
+                add_music_kw("сделай тише", 1.20, 0.16, "@music_quieter");
+                add_music_kw("сделай потише", 1.20, 0.16, "@music_quieter");
+                add_music_kw("убавь звук", 1.20, 0.17, "@music_quieter");
+                add_music_kw("убавь громкость", 1.20, 0.17, "@music_quieter");
+                {
+                    char mod[96];
+                    std::snprintf(mod, sizeof(mod), ":1.35 #%.2f @music_quieter\n", 0.16 + sens_bump);
+                    if (tokenizer.has_token("\xD1\x82\xD0\xB8") && tokenizer.has_token("\xD1\x88\xD0\xB5")) {
+                        music_keywords += std::string("\xD1\x82\xD0\xB8 \xD1\x88\xD0\xB5 ") + mod;
+                    }
+                    if (tokenizer.has_token("\xD1\x82\xD0\xB8") && tokenizer.has_token("\xD1\x88") &&
+                        tokenizer.has_token("\xD0\xB5")) {
+                        music_keywords += std::string("\xD1\x82\xD0\xB8 \xD1\x88 \xD0\xB5 ") + mod;
+                    }
+                    if (tokenizer.has_token("\xE2\x96\x81\xD1\x82") && tokenizer.has_token("\xD0\xB8") &&
+                        tokenizer.has_token("\xD1\x88") && tokenizer.has_token("\xD0\xB5")) {
+                        music_keywords += std::string("\xE2\x96\x81\xD1\x82 \xD0\xB8 \xD1\x88 \xD0\xB5 ") + mod;
+                    }
                 }
             }
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
@@ -1257,9 +1276,9 @@ void WakeWordEngine::worker_loop() {
                             if (is_next || is_prev || is_pause || is_louder || is_quieter || is_stop) {
                                 const bool is_vol = is_louder || is_quieter;
                                 const int64_t cooldown_ms = is_vol ? 550 : 1500;
-                                const int max_frames = (is_next_s || is_prev) ? 35 : (is_stop ? 18 : (is_quieter ? 34 : 26));
-                                const int min_gap = is_quieter ? 3 : 5;
-                                const bool allow_sib = is_quieter;
+                                const int max_frames = (is_next_s || is_prev) ? 35 : (is_stop ? 18 : (is_quieter ? 30 : 26));
+                                const int min_gap = 5;
+                                const bool allow_sib = false;
                                 const std::string action = is_next ? "next"
                                     : (is_prev ? "prev"
                                     : (is_pause ? "pause"

@@ -55,15 +55,15 @@
 .dash-track .player-seek-row {margin-top:0}
 .dash-controls {gap:4px;justify-content:center;align-items:center;width:100%;max-width:100%;min-width:0;box-sizing:border-box}
 #dashGrid .dash-controls button,#dashGrid .dash-fader button {
-  border:none;background:none;width:40px;height:40px;border-radius:50%;display:grid;place-items:center;padding:0;flex:0 1 40px;min-width:0;color:var(--text)
+  border:none;background:none;width:40px;height:40px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;line-height:0;padding:0;flex:0 0 40px;min-width:0;aspect-ratio:1;color:var(--text)
 }
-.dash-controls svg {width:20px;height:20px;fill:currentColor;display:block}
+.dash-controls svg {width:20px;height:20px;fill:currentColor;display:block;flex:none}
 .dash-controls [data-mini="like"] svg path {fill:transparent;stroke:currentColor;stroke-width:2}
 .dash-controls [data-mini="like"].liked svg path {fill:var(--lg-red);stroke:var(--lg-red)}
 .dash-controls [data-mini="shuffle"] svg {fill:none;stroke:currentColor}
 .dash-controls [data-mini="shuffle"].active {color:var(--accent);background:rgba(var(--accent-rgb),0.2)}
 #dashGrid .dash-fader button svg {width:20px;height:20px;display:block}
-#dashGrid .dash-controls [data-mini=play] {width:46px;height:46px;color:var(--primary-ink);background:var(--primary)}
+#dashGrid .dash-controls [data-mini=play] {width:46px;height:46px;flex:0 0 46px;aspect-ratio:1;color:var(--primary-ink);background:var(--primary)}
 .dash-controls [data-mini=play] svg {width:23px;height:23px}
 /* Speaker controls are distinct from the microphone switch. */
 #dashGrid .dash-volume {display:flex;flex-direction:column;justify-content:space-between;gap:12px}
@@ -177,8 +177,8 @@
   .dash-top {font-size:.85rem;margin:0 0 5px}
   #dashEdit {font-size:.83rem;padding-inline:5px}
   #dashSource,.dash-meta span {font-size:.83rem}
-  #dashGrid .dash-controls button {width:34px;height:34px;flex:0 1 34px}
-  #dashGrid .dash-controls [data-mini=play] {width:40px;height:40px;flex:0 0 40px}
+  #dashGrid .dash-controls button {width:34px;height:34px;flex:0 0 34px;aspect-ratio:1}
+  #dashGrid .dash-controls [data-mini=play] {width:40px;height:40px;flex:0 0 40px;aspect-ratio:1}
   #dashGrid .dash-controls svg {width:18px;height:18px}
   #dashGrid .dash-controls [data-mini=play] svg {width:20px;height:20px}
   #dashGrid .dash-volume label {font-size:.96rem}

@@ -67,6 +67,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/main.cpp
         src/config.cpp
         src/system/station_helpers.cpp
+        src/system/accessibility_guard.cpp
         src/system/tv_app_control.cpp
         src/system/smart_home.cpp
         src/hw/alsa_mixer.cpp
@@ -99,6 +100,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/net/mqtt_client.cpp
         src/net/http_client.cpp
         src/net/internet_radio.cpp
+        src/net/local_radio_player.cpp
         src/net/spotify_music.cpp
         src/net/soundcloud_music.cpp
         src/net/qobuz_music.cpp
@@ -114,12 +116,76 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/plugins/volume_display_plugin.cpp
         src/plugins/new_year_plugin.cpp
         src/plugins/pc_power_plugin.cpp
+        src/plugins/accessibility_plugin.cpp
+        src/plugins/google_calendar_plugin.cpp
         src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp
         src/web/http_ws_server.cpp
+        third_party/libhelix-aac/aacdec.c
+        third_party/libhelix-aac/aactabs.c
+        third_party/libhelix-aac/bitstream.c
+        third_party/libhelix-aac/buffers.c
+        third_party/libhelix-aac/dct4.c
+        third_party/libhelix-aac/decelmnt.c
+        third_party/libhelix-aac/dequant.c
+        third_party/libhelix-aac/fft.c
+        third_party/libhelix-aac/filefmt.c
+        third_party/libhelix-aac/huffman.c
+        third_party/libhelix-aac/hufftabs.c
+        third_party/libhelix-aac/imdct.c
+        third_party/libhelix-aac/noiseless.c
+        third_party/libhelix-aac/pns.c
+        third_party/libhelix-aac/sbr.c
+        third_party/libhelix-aac/sbrfft.c
+        third_party/libhelix-aac/sbrfreq.c
+        third_party/libhelix-aac/sbrhfadj.c
+        third_party/libhelix-aac/sbrhfgen.c
+        third_party/libhelix-aac/sbrhuff.c
+        third_party/libhelix-aac/sbrimdct.c
+        third_party/libhelix-aac/sbrmath.c
+        third_party/libhelix-aac/sbrqmf.c
+        third_party/libhelix-aac/sbrside.c
+        third_party/libhelix-aac/sbrtabs.c
+        third_party/libhelix-aac/stproc.c
+        third_party/libhelix-aac/tns.c
+        third_party/libhelix-aac/trigtabs.c
         "${WEB_ASSETS_HDR}"
     )
+
+    set(HELIX_AAC_SOURCES
+        third_party/libhelix-aac/aacdec.c
+        third_party/libhelix-aac/aactabs.c
+        third_party/libhelix-aac/bitstream.c
+        third_party/libhelix-aac/buffers.c
+        third_party/libhelix-aac/dct4.c
+        third_party/libhelix-aac/decelmnt.c
+        third_party/libhelix-aac/dequant.c
+        third_party/libhelix-aac/fft.c
+        third_party/libhelix-aac/filefmt.c
+        third_party/libhelix-aac/huffman.c
+        third_party/libhelix-aac/hufftabs.c
+        third_party/libhelix-aac/imdct.c
+        third_party/libhelix-aac/noiseless.c
+        third_party/libhelix-aac/pns.c
+        third_party/libhelix-aac/sbr.c
+        third_party/libhelix-aac/sbrfft.c
+        third_party/libhelix-aac/sbrfreq.c
+        third_party/libhelix-aac/sbrhfadj.c
+        third_party/libhelix-aac/sbrhfgen.c
+        third_party/libhelix-aac/sbrhuff.c
+        third_party/libhelix-aac/sbrimdct.c
+        third_party/libhelix-aac/sbrmath.c
+        third_party/libhelix-aac/sbrqmf.c
+        third_party/libhelix-aac/sbrside.c
+        third_party/libhelix-aac/sbrtabs.c
+        third_party/libhelix-aac/stproc.c
+        third_party/libhelix-aac/tns.c
+        third_party/libhelix-aac/trigtabs.c
+    )
+    set_source_files_properties(${HELIX_AAC_SOURCES} PROPERTIES
+        COMPILE_DEFINITIONS "ARDUINO;USE_DEFAULT_STDLIB;HELIX_LOGGING_ACTIVE=0"
+        COMPILE_OPTIONS "-w")
 
     # The 2.x OTA client only updates the daemon, not lib/*.so. Bind
     # the KWS runtime to the daemon so rollback restores the pair too.

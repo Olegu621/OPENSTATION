@@ -328,6 +328,9 @@ inline std::string map_external_media_dispatch_key(const std::string& raw_action
     if (a == "next" || a == "move_forward") return "next";
     if (a == "prev" || a == "previous" || a == "move_backward") return "previous";
     if (a == "stop") return "stop";
+    if (a == "fast_forward" || a == "fast-forward" || a == "ff") return "fast-forward";
+    if (a == "rewind" || a == "rew") return "rewind";
+    if (a == "seek") return "seek";
     return {};
 }
 

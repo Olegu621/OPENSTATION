@@ -430,6 +430,7 @@ class MarketActivity : Activity() {
                     if (idx < tabDefs.lastIndex) marginEnd = dp(2)
                 }
                 MarketUiKit.attachFocusScale(this, 1.04f, 80L)
+                contentDescription = title
                 setOnClickListener { switchTab(tab) }
             }
             tabButtons[tab] = tv
@@ -734,6 +735,7 @@ class MarketActivity : Activity() {
             val selected = (categoryName == selectedCategory)
             val pill = TextView(this).apply {
                 text = categoryName
+                contentDescription = categoryName
                 textSize = 10.5f
                 isSelected = selected
                 setTextColor(Color.parseColor(if (selected) "#E8C686" else "#CBD5E1"))
@@ -836,6 +838,7 @@ class MarketActivity : Activity() {
                 setMargins(marginPx, marginPx, marginPx, marginPx)
             }
             MarketUiKit.attachFocusScale(this, 1.03f, 95L)
+            contentDescription = app.name
             setOnClickListener { openAppDetailModal(app, this) }
         }
 
@@ -2492,6 +2495,7 @@ class MarketActivity : Activity() {
 
     private fun makeFilterTogglePill(label: String, selected: Boolean, onClick: () -> Unit): TextView {
         return TextView(this).apply {
+            contentDescription = label
             text = label
             textSize = 11.5f
             isSelected = selected

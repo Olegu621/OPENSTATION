@@ -37,6 +37,7 @@
 #include "net/yandex_iot.hpp"
 #include "net/http_client.hpp"
 #include "net/internet_radio.hpp"
+#include "net/local_radio_player.hpp"
 #include "net/mdns_responder.hpp"
 #include "net/local_home_assistant.hpp"
 #include "net/media_receivers.hpp"
@@ -50,6 +51,7 @@
 #include "net/tidal_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
+#include "net/midi_wifi.hpp"
 #include "net/wifi_scan_parser.hpp"
 #include "net/grounded_search.hpp"
 #include "ota/ota_health.hpp"
@@ -64,6 +66,8 @@
 #include "plugins/volume_display_plugin.hpp"
 #include "plugins/new_year_plugin.hpp"
 #include "plugins/pc_power_plugin.hpp"
+#include "plugins/accessibility_plugin.hpp"
+#include "plugins/google_calendar_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
@@ -71,6 +75,7 @@
 #include "system/apps_catalog_policy.hpp"
 #include "system/smart_home.hpp"
 #include "system/station_helpers.hpp"
+#include "system/accessibility_guard.hpp"
 #include "system/tv_app_control.hpp"
 #include "utils/json_min.hpp"
 #include "platform/device_profile.hpp"
@@ -119,7 +124,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.32";
+constexpr const char* kFirmwareVersion = "2.0.33";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -334,6 +339,61 @@ int main(int argc, char** argv) {
         return openstation::run_pcm_duck_proxy(argv[2], argc - 3, argv + 3);
     }
 
+    // Offline helper used by firmware/midi/install_midi.sh: remove every stock
+    // Yandex task from launch.json (nodes[].tasks = []) while preserving the
+    // rest of the launcher document. Returns non-zero on an unexpected shape.
+    if (argc >= 4 && strcmp(argv[1], "--filter-launch-json") == 0) {
+        const char* in_path = argv[2];
+        const char* out_path = argv[3];
+        FILE* in = fopen(in_path, "rb");
+        if (!in) {
+            fprintf(stderr, "filter-launch-json: cannot open %s\n", in_path);
+            return 2;
+        }
+        std::string raw;
+        char rbuf[4096];
+        size_t n = 0;
+        while ((n = fread(rbuf, 1, sizeof(rbuf), in)) > 0) raw.append(rbuf, n);
+        fclose(in);
+        openstation::json::Value root;
+        if (!openstation::json::Parser::parse(raw, root) || !root.is_obj()) {
+            fprintf(stderr, "filter-launch-json: invalid JSON in %s\n", in_path);
+            return 3;
+        }
+        auto it_nodes = root.obj_val.find("nodes");
+        if (it_nodes == root.obj_val.end() || !it_nodes->second.is_arr()) {
+            fprintf(stderr, "filter-launch-json: missing nodes[] in %s\n", in_path);
+            return 4;
+        }
+        int cleared = 0;
+        for (auto& node : it_nodes->second.arr_val) {
+            if (!node.is_obj()) continue;
+            auto it_tasks = node.obj_val.find("tasks");
+            if (it_tasks != node.obj_val.end() && it_tasks->second.is_arr()) {
+                cleared += static_cast<int>(it_tasks->second.arr_val.size());
+                it_tasks->second.arr_val.clear();
+            }
+        }
+        if (cleared == 0) {
+            fprintf(stderr, "filter-launch-json: no tasks found in %s\n", in_path);
+            return 5;
+        }
+        const std::string out_text = root.dump(2) + "\n";
+        FILE* out = fopen(out_path, "wb");
+        if (!out) {
+            fprintf(stderr, "filter-launch-json: cannot write %s\n", out_path);
+            return 6;
+        }
+        const size_t written = fwrite(out_text.data(), 1, out_text.size(), out);
+        const bool write_ok = (written == out_text.size()) && (fflush(out) == 0);
+        if (fclose(out) != 0 || !write_ok) {
+            fprintf(stderr, "filter-launch-json: write failed for %s\n", out_path);
+            return 7;
+        }
+        printf("filter-launch-json: cleared %d tasks -> %s\n", cleared, out_path);
+        return 0;
+    }
+
     // Enable jemalloc 10s dirty-page decay on Android Bionic so periodic ONNX Runtime inference
     // reuses heap pages instead of churning madvise/minor page faults on every audio chunk.
 #if defined(__ANDROID__) && defined(M_DECAY_TIME)
@@ -534,10 +594,11 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
 
     using namespace openstation;
+    const bool is_midi = platform::current_profile().kind == platform::DeviceKind::Midi;
     // Launch before hardware and HTTP initialization so a crash here is observable.
     bool trial_boot = false;
     std::string trial_boot_id;
-    if (file_exists_plain(kTrialPath)) {
+    if (!is_midi && file_exists_plain(kTrialPath)) {
         trial_boot_id = read_first_line("/proc/sys/kernel/random/boot_id");
         const auto trial = read_first_line(kTrialPath);
         const auto sep = trial.find(' ');
@@ -548,8 +609,9 @@ int main(int argc, char** argv) {
     }
     Logger::instance().init("/data/local/openstation/openstationd.log");
     LOGI("Main", "=== OpenStation Max Daemon v%s starting ===", kFirmwareVersion);
-    std::thread wireless_startup_thread(startup_wireless_hardware);
-    std::thread remove_test_tts([] {
+    std::thread wireless_startup_thread([](bool midi) { if (!midi) startup_wireless_hardware(); }, is_midi);
+    std::thread remove_test_tts([is_midi] {
+        if (is_midi) return;
         constexpr char marker[] = "/data/local/openstation/.legacy_test_tts_removed";
         constexpr char package[] = "com.k2fsa.sherpa.onnx.tts.engine";
         if (file_exists_plain(marker)) return;
@@ -583,7 +645,8 @@ int main(int argc, char** argv) {
         }
     });
 
-    std::thread ensure_launcher_ble_perms([] {
+    std::thread ensure_launcher_ble_perms([is_midi] {
+        if (is_midi) return;
         for (int attempt = 0; attempt < 30 && !g_stop.load(); ++attempt) {
             char boot[PROP_VALUE_MAX] {};
             __system_property_get("sys.boot_completed", boot);
@@ -815,6 +878,7 @@ int main(int argc, char** argv) {
     int64_t next_focus_launch_ms = 0;
     int focus_launch_failures = 0;
     auto ensure_focus_helper = [&]() {
+        if (is_midi) return;
         char bc_buf[PROP_VALUE_MAX] {};
         if (__system_property_get("sys.boot_completed", bc_buf) <= 0 || bc_buf[0] != '1') return;
         if (focus_helper_alive()) {
@@ -908,7 +972,8 @@ int main(int argc, char** argv) {
     };
 
     std::mutex media_helper_mu;
-    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action) -> bool {
+    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action, const std::string& extra_arg = "") -> bool {
+        if (is_midi) return false;
         std::lock_guard<std::mutex> lk(media_helper_mu);
         install_focus_dex();
         if (access(kFocusDex, R_OK) != 0) return false;
@@ -926,6 +991,7 @@ int main(int argc, char** argv) {
             target,
             action
         };
+        if (!extra_arg.empty()) argv.push_back(extra_arg);
         const ShellResult sr = run_argv_with_timeout(argv, 4, 8192);
         const std::string tag = "MEDIA_JSON:";
         const size_t pos = sr.output.find(tag);
@@ -946,6 +1012,8 @@ int main(int argc, char** argv) {
     std::atomic<bool> music_duck_active{false};
     std::atomic<bool> music_duck_udp_active{false};
     std::mutex music_duck_udp_mu;
+    std::function<void(bool)> music_duck_extra_cb;
+    std::function<void(const std::string&)> midi_music_action_cb;
     auto send_music_duck = [](bool duck) {
         json::Value dcmd = json::Value::make_obj();
         dcmd["cmd"] = json::Value::make_str("music_duck");
@@ -968,6 +1036,7 @@ int main(int argc, char** argv) {
         if (music_duck_udp_active.exchange(duck) != duck) {
             if (is_udp_port_bound(8086)) send_music_duck(duck);
         }
+        if (music_duck_extra_cb) music_duck_extra_cb(duck);
     };
     set_music_duck(false);
     ensure_focus_helper();
@@ -1036,6 +1105,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> dns_auto_needed{false};
     std::atomic<int64_t> dns_auto_last_ms{0};
     auto refresh_private_dns_cache = [&]() {
+        if (is_midi) return;
         std::string m = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_mode 2>/dev/null"));
         std::string h = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_specifier 2>/dev/null"));
         if (m == "null") m.clear();
@@ -1059,6 +1129,14 @@ int main(int argc, char** argv) {
         return false;
     };
     auto apply_private_dns_setting = [&](const std::string& mode, const std::string& host) -> json::Value {
+        if (is_midi) {
+            // Station Midi has no Android Private DNS; DNS lives in rootfs /etc/resolv.conf.
+            json::Value skipped = json::Value::make_obj();
+            skipped["ok"] = json::Value::make_bool(false);
+            skipped["skipped"] = json::Value::make_bool(true);
+            skipped["code"] = json::Value::make_str("not_supported_on_midi");
+            return skipped;
+        }
         std::string cmd;
         if (mode == "hostname" && !host.empty()) {
             cmd = "/system/bin/settings put global private_dns_specifier " + host + " && ";
@@ -1092,6 +1170,7 @@ int main(int argc, char** argv) {
     UinputKeys uinput;
     InputMonitor inputs;
     AudioEngine audio;
+    LocalRadioPlayer radio_player(audio, g_stop);
     openstation::chatgpt_oauth::ChatGptOAuthManager chatgpt_oauth;
     chatgpt_oauth.init();
     AssistantManager assistant;
@@ -1101,6 +1180,7 @@ int main(int argc, char** argv) {
     pulsar::PulsarWake pulsar_wake(wyoming);
     MdnsResponder mdns;
     AdbManager adb_mgr;
+    openstation::AccessibilityGuard a11y_guard;
     MqttClient mqtt;
     home::Engine house("/data/local/openstation");
     ZigbeeManager zigbee;
@@ -1141,6 +1221,10 @@ int main(int argc, char** argv) {
     std::string bt_a2dp_device;
 
     auto apply_bluetooth_mode = [&](bool enable, bool discoverable, int duration_sec = 300, bool full_adapter_off = false) {
+        if (is_midi) {
+            LOGW("Main", "Bluetooth A2DP mode is Android-only; ignored on Station Midi");
+            return;
+        }
         // Durations come from the model and the web API: 0/negative would end discovery at once
         // and huge values overflowed `duration_sec * 1000` (int). Android caps it at 3600 s.
         duration_sec = std::clamp(duration_sec, 30, 3600);
@@ -1213,6 +1297,7 @@ int main(int argc, char** argv) {
     std::function<void()> pause_sleep_media_cb;
 
     auto send_screen_key = [&](bool asleep) {
+        if (is_midi) return;
         if (uinput.send_android_action(asleep ? "sleep" : "wake")) return;
         // A discrete key stays safe if Android already handled the physical Power press.
         const char* key = asleep ? "KEYCODE_SLEEP" : "KEYCODE_WAKEUP";
@@ -1230,6 +1315,8 @@ int main(int argc, char** argv) {
     std::function<void()> on_tv_standby_route_drop_cb;
 
     auto apply_power_sleep_mode = [&](bool asleep, bool send_cec, bool update_tracker) {
+        // Station Midi has no Android display/sleep stack or HDMI-CEC transmitter.
+        if (is_midi) return;
         const int64_t now_ms = steady_ms_now();
         {
             std::lock_guard<std::mutex> lk(power_mu);
@@ -1307,6 +1394,7 @@ int main(int argc, char** argv) {
     // turning on the TV wakes the HDMI TX signal first, then sends One Touch Play + a
     // follow-up Active Source frame so the TV locks onto our input on the first attempt.
     auto dispatch_tv_hdmi_cec = [&](const std::string& act) {
+        if (is_midi) return;
         const int64_t now_ms = steady_ms_now();
         json::Value payload = json::Value::make_obj();
         payload["cmd"] = json::Value::make_str("cec");
@@ -1377,6 +1465,7 @@ int main(int argc, char** argv) {
     };
 
     auto trigger_go_home = [&]() {
+        if (is_midi) return;
         {
             std::lock_guard<std::mutex> lk(power_mu);
             power_tracker.note_other_wake(steady_ms_now());
@@ -1398,7 +1487,7 @@ int main(int argc, char** argv) {
         });
     };
 
-    repair_jtag_audio_conflict_if_needed();
+    if (!is_midi) repair_jtag_audio_conflict_if_needed();
     for (int attempt = 0; attempt < 25 && !g_stop.load(); ++attempt) {
         if (mixer.init(-1)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
@@ -1412,8 +1501,12 @@ int main(int argc, char** argv) {
         // previous Book 0x8C register writes on 2-004d from older builds are cleared immediately.
         mixer.reload_amp_defaults();
     }
-    ensure_hardvol_passthrough_active(mixer);
-    ensure_hwcomposer_video_scaling_fix_active();
+    if (!is_midi) {
+        ensure_hardvol_passthrough_active(mixer);
+        ensure_hwcomposer_video_scaling_fix_active();
+    }
+    LOGI("Audio", "Platform profile: %s (midi=%d, mixerCodec=%s)",
+         platform::current_profile().display_name, is_midi ? 1 : 0, mixer.codec_family().c_str());
     // SY6045S channel gain depends on whether Android still applies its stock -4.25 dB speaker curve.
     std::atomic<int> sy_channel_reg{openstation::sy6045s_channel_reg_for_volume_tables(
         openstation::android_flat_volume_curve_active())};
@@ -1427,7 +1520,14 @@ int main(int argc, char** argv) {
     {
         int init_pct = 10;
         int init_max = 100;
-        probe_android_stream_music(cfg.audio.effective_route(), hp_init, init_pct, init_max);
+        if (is_midi) {
+            // Station Midi has no Android AudioService: the daemon is the sole owner
+            // of the FS2105 hardware volume. Start from a moderate audible level.
+            init_pct = 30;
+            init_max = 100;
+        } else {
+            probe_android_stream_music(cfg.audio.effective_route(), hp_init, init_pct, init_max);
+        }
         volume_osd_pct.store(init_pct);
         android_vol_max.store(init_max);
         // The target is the last user volume: what the daemon persisted, or what
@@ -1439,11 +1539,11 @@ int main(int argc, char** argv) {
             write_text_file_atomic(kVolumeTargetPath, std::to_string(init_pct) + "\n");
         }
         startup_volume_target.store(target_pct);
-        LOGI("Audio", "Initial Android volume probe: %d%% (maxSteps=%d, hp=%d), target %d%%",
-             init_pct, init_max, hp_init ? 1 : 0, target_pct);
+        LOGI("Audio", "Initial %s volume probe: %d%% (maxSteps=%d, hp=%d), target %d%%",
+             is_midi ? "Midi" : "Android", init_pct, init_max, hp_init ? 1 : 0, target_pct);
     }
 
-    uinput.init();
+    if (!is_midi) uinput.init();
     leds.start(cfg.led_ring, cfg.led_screen);
     openstation::ensure_daemon_watchdog();
     if (!read_first_line(kPostOtaWizardPath).empty()) {
@@ -1472,6 +1572,7 @@ int main(int argc, char** argv) {
     std::string cached_audioserver_pid;
 
     auto push_hdmi_route_to_launcher = [&](const std::string& route, int pct, bool sync_vol = true) {
+        if (is_midi) return;
         if (!is_udp_port_bound(8086)) return;
         const int eff_cap = effective_vol_cap();
         const int clamped = std::clamp(pct, 0, eff_cap);
@@ -1502,7 +1603,7 @@ int main(int argc, char** argv) {
     // curve so remote, wheel, web UI, and voice all move HDMI gain immediately without touching
     // Android's logical 0..100% UI/AVRCP index.
     HdmiVolumeWorker hdmi_volume_worker([&](int idx) {
-        if (g_stop.load()) return false;
+        if (is_midi || g_stop.load()) return false;
         char sdk[PROP_VALUE_MAX]{};
         __system_property_get("ro.build.version.sdk", sdk);
         if (std::string(sdk) != "28") return false;
@@ -1547,6 +1648,7 @@ int main(int argc, char** argv) {
     // Keep Binder calls serialized off the audio thread and reapply if audioserver restarts.
     HdmiRouteWorker hdmi_route_worker(
         [&](bool enabled) {
+            if (is_midi) return false;
             char sdk[PROP_VALUE_MAX]{};
             __system_property_get("ro.build.version.sdk", sdk);
             if (std::string(sdk) != "28") {
@@ -1619,6 +1721,7 @@ int main(int argc, char** argv) {
             return ok;
         },
         [&]() {
+            if (is_midi) return std::string();
             if (!cached_audioserver_pid.empty()) {
                 std::string comm_path = "/proc/" + cached_audioserver_pid + "/comm";
                 if (read_first_line(comm_path.c_str()) == "audioserver") {
@@ -1663,6 +1766,7 @@ int main(int argc, char** argv) {
         });
 
     auto request_hdmi_route = [&](bool enabled) {
+        if (is_midi) return;
         const int desired = enabled ? 1 : 0;
         leds.set_hdmi_output(enabled);
         if (hdmi_requested_state.exchange(desired) != desired) {
@@ -1684,6 +1788,24 @@ int main(int argc, char** argv) {
                                     int* out_twe = nullptr,
                                     int* out_hp = nullptr) {
         int p = std::clamp(pct, 0, effective_vol_cap());
+        if (is_midi) {
+            // Station Midi: dual FS2105 amplifiers expose PCM Playback Volume /
+            // DAC Mute Switch on AMLAUGESOUND. Drive them directly; no Android
+            // launcher, softvol Master or HDMI routing participates.
+            const bool muted = (p <= 0);
+            mixer.apply_midi_volume(p, muted);
+            if (last_applied_woo != p || last_applied_twe != p || last_applied_muted != muted) {
+                last_applied_woo = p;
+                last_applied_twe = p;
+                last_applied_hp = 0;
+                last_applied_muted = muted;
+                has_last_mute_state = true;
+            }
+            if (out_woo) *out_woo = p;
+            if (out_twe) *out_twe = p;
+            if (out_hp) *out_hp = 0;
+            return;
+        }
         int woo = 3, twe = 3, hp = 0;
         std::string route_snap;
         const bool ti_codec = (mixer.codec_family() == "ti_tas5825");
@@ -1823,6 +1945,7 @@ int main(int argc, char** argv) {
     };
 
     auto reconcile_unlocked = [&]() {
+        if (is_midi) return;
         if (last_applied_woo < 0 || last_applied_twe < 0 || last_applied_hp < 0) {
             return;
         }
@@ -1938,8 +2061,10 @@ int main(int argc, char** argv) {
                 LOGI("AlsaMixer", "Hardware card '%s' (card %d) appeared; initializing mixer and routes",
                      mixer.card_id().c_str(), mixer.card_index());
                 if (mixer.codec_family() == "ti_tas5825") mixer.reload_amp_defaults();
-                ensure_hardvol_passthrough_active(mixer);
-    ensure_hwcomposer_video_scaling_fix_active();
+                if (!is_midi) {
+                    ensure_hardvol_passthrough_active(mixer);
+                    ensure_hwcomposer_video_scaling_fix_active();
+                }
                 sy_channel_reg.store(openstation::sy6045s_channel_reg_for_volume_tables(
                     openstation::android_flat_volume_curve_active()));
                 hdmi_native_curve.store(openstation::android_hdmi_volume_curve_active());
@@ -1953,6 +2078,7 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> ext_music_playing{false};
     std::atomic<bool> ext_session_playing{false};
+    std::atomic<bool> ext_session_is_video{false};
     std::function<bool()> is_spotify_playing_cb;
     auto update_led_music_playing = [&]() {
         bool ym_playing = false;
@@ -1967,6 +2093,36 @@ int main(int argc, char** argv) {
         if (any_playing && startup_ramp_trigger) startup_ramp_trigger();
     };
 
+    // Bridge the local radio stream player's state into the shared music_state used by
+    // the web UI, WebSocket events, LEDs and assistant music checks.
+    std::atomic<uint64_t> last_local_radio_version{0};
+    music_duck_extra_cb = [&](bool duck) { radio_player.set_duck(duck); };
+    radio_player.set_state_callback([&](const LocalRadioStatus& s) {
+        bool bump = false;
+        {
+            std::lock_guard<std::mutex> lk(music_mu);
+            bump = (s.version != last_local_radio_version.exchange(s.version));
+            music_state.playing = s.playing;
+            music_state.paused = s.paused;
+            music_state.buffering = s.buffering;
+            music_state.source = "radio";
+            music_state.source_label = "Интернет-радио";
+            if (!s.station_id.empty()) {
+                music_state.track_id = "radio:" + s.station_id;
+                music_state.title = s.name;
+                music_state.artist = s.genre;
+                music_state.codec_label = s.codec;
+                music_state.stream_url = s.url;
+            }
+            music_state.duration_ms = 0;
+            music_state.position_ms = s.position_ms;
+            music_state.error = s.error;
+            music_state.updated_ms = steady_ms_now();
+            if (bump) ++music_state.seq;
+        }
+        if (bump) update_led_music_playing();
+    });
+
     auto playback_eq = [&](const DaemonConfig& c){
         AudioConfig eq=c.audio;
         if(is_night(c.night)){
@@ -1977,7 +2133,7 @@ int main(int argc, char** argv) {
         return eq;
     };
     auto push_eq_to_launcher = [&](const DaemonConfig& c) {
-        if (!is_udp_port_bound(8086)) return;
+        if (is_midi || !is_udp_port_bound(8086)) return;
         const auto eq=playback_eq(c);
         json::Value lcmd = json::Value::make_obj();
         lcmd["cmd"] = json::Value::make_str("eq");
@@ -1993,7 +2149,7 @@ int main(int argc, char** argv) {
 
     std::shared_ptr<openstation::NewYearPlugin> new_year_plugin;
     auto push_style_sync_to_launcher = [&](const DaemonConfig& c) {
-        if (!is_udp_port_bound(8086)) return;
+        if (is_midi || !is_udp_port_bound(8086)) return;
         const auto eq=playback_eq(c);
         json::Value scmd = json::Value::make_obj();
         scmd["cmd"] = json::Value::make_str("style_sync");
@@ -2210,6 +2366,10 @@ int main(int argc, char** argv) {
         if (show_osd) {
             leds.trigger_volume_osd(clamped);
         }
+        if (is_midi) {
+            last_daemon_vol_cmd_ms.store(steady_ms_now());
+            return clamped;
+        }
         if (!sent_udp) {
             if (!android_boot_done()) {
                 // No launcher yet and Android still booting: volume keys now could put the
@@ -2292,6 +2452,10 @@ int main(int argc, char** argv) {
         if (show_osd) {
             leds.trigger_volume_osd(clamped);
         }
+        if (is_midi) {
+            last_daemon_vol_cmd_ms.store(steady_ms_now());
+            return clamped;
+        }
         if (!sent_udp) {
             if (!android_boot_done()) {
                 // No launcher yet and Android still booting: volume keys now could put the
@@ -2368,6 +2532,7 @@ int main(int argc, char** argv) {
     // amplifier. Once boot completes, bring Android's STREAM_MUSIC index to the same level: over
     // UDP when the launcher is up, otherwise with volume keys counted from Android's real index.
     std::thread boot_volume_sync_thread([&]() {
+        if (is_midi) return;
         while (!g_stop.load() && !android_boot_done()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
@@ -2394,6 +2559,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> remote_voice_available{false};
     std::atomic<int64_t> remote_voice_stop_deadline{0};
     std::thread remote_voice_thread([&]() {
+        if (is_midi) return;
         int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
         if (fd < 0) return;
         sockaddr_in addr{};
@@ -2446,6 +2612,10 @@ int main(int argc, char** argv) {
         return cb ? cb() : false;
     };
     auto send_music_action = [&](const char* ym_action, const char* fallback_key) {
+        if (is_midi) {
+            if (midi_music_action_cb && ym_action) midi_music_action_cb(ym_action);
+            return;
+        }
         bool ym_active = false;
         {
             std::lock_guard<std::mutex> lk(music_mu);
@@ -2543,6 +2713,12 @@ int main(int argc, char** argv) {
         } else if (act == "launcher") {
             trigger_go_home();
         } else if (act == "setup_wizard") {
+            if (is_midi) {
+                // Android launcher/wizard is absent on Station Midi: use the web panel.
+                leds.trigger_flash(124, 58, 237, 250);
+                LOGI("Input", "Long press action 'setup_wizard' ignored on Midi (use web panel)");
+                return;
+            }
             // Same manual entry as the TV settings. Keep setupCompleted and the
             // user's configuration intact. Android reuses the singleTask wizard.
             {
@@ -2607,6 +2783,10 @@ int main(int argc, char** argv) {
                 int steps = std::max(1, std::min(5, c.input.rotary_step));
                 int max_steps = std::max(1, android_vol_max.load());
                 int delta_pct = std::max(1, (100 * steps + max_steps / 2) / max_steps);
+                if (is_midi) {
+                    step_android_volume_pct(up ? delta_pct : -delta_pct, true);
+                    break;
+                }
                 int v = 0;
                 bool sent_udp = false;
                 {
@@ -2736,12 +2916,14 @@ int main(int argc, char** argv) {
                 const auto& action = ev == HwEventType::RemoteLeftLong
                     ? c.input.remote_left_long : c.input.remote_right_long;
                 if (action == "none") break;
-                // Holding an arrow adjusts a slider in the smart home and setup screens.
-                // Android delivers repeated DPAD events to the foreground window itself.
-                const auto focus = run_shell_with_timeout(
-                    "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus", 1, 512);
-                if (reserved_remote_arrows(focus.output)) break;
-                if ((action == "prev" || action == "next") && !allow_remote_track_shortcut(focus.output)) break;
+                if (!is_midi) {
+                    // Holding an arrow adjusts a slider in the smart home and setup screens.
+                    // Android delivers repeated DPAD events to the foreground window itself.
+                    const auto focus = run_shell_with_timeout(
+                        "dumpsys window windows 2>/dev/null | grep -m1 mCurrentFocus", 1, 512);
+                    if (reserved_remote_arrows(focus.output)) break;
+                    if ((action == "prev" || action == "next") && !allow_remote_track_shortcut(focus.output)) break;
+                }
                 execute_input_action(action, c);
                 break;
             }
@@ -2840,8 +3022,8 @@ int main(int argc, char** argv) {
     }
 
     // Start the optional stock Yandex spotter bridges (glibc chroot helpers) on the active web port.
-    // Both are no-ops when the corresponding script is absent.
-    {
+    // Both are no-ops when the corresponding script is absent. Station Midi cuts the stock cloud stack.
+    if (!is_midi) {
         int spotter_port = 8080;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -2905,6 +3087,25 @@ int main(int argc, char** argv) {
         const std::string zone = openstation::canonical_system_timezone(raw_zone);
         if (zone != raw_zone) {
             LOGI("Timezone", "Remapped stale OS tzdata zone '%s' -> '%s'", raw_zone.c_str(), zone.c_str());
+        }
+        if (is_midi) {
+            const std::string persist = "/data/openstation/timezone";
+            const bool persisted = write_text_file_atomic(persist.c_str(), zone + "\n");
+            // Update the rootfs /etc/localtime atomically when /etc is writable; process-local
+            // TZ selection below works either way.
+            const std::string tzfile = "/usr/share/zoneinfo/" + zone;
+            const std::string tmp_link = "/etc/localtime.openstation.tmp";
+            ::unlink(tmp_link.c_str());
+            if (::symlink(tzfile.c_str(), tmp_link.c_str()) == 0) {
+                if (::rename(tmp_link.c_str(), "/etc/localtime") != 0) {
+                    ::unlink(tmp_link.c_str());
+                }
+            }
+            openstation::refresh_process_timezone(true);
+            const std::string current = openstation::current_timezone_name();
+            LOGI("Timezone", "Applied timezone %s (persisted=%d, current=%s)",
+                 zone.c_str(), persisted ? 1 : 0, current.c_str());
+            return current == zone;
         }
         ShellResult applied = run_argv_with_timeout(
             {"/system/bin/cmd", "alarm", "set-timezone", zone}, 5, 256);
@@ -2999,13 +3200,14 @@ int main(int argc, char** argv) {
         }
 
         if (!browser_tz.empty() && timezone_available(browser_tz) && (manual_override || auto_tz_cached.load())) {
-            if (manual_override) {
+            if (manual_override && !is_midi) {
                 run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
+                auto_tz_cached.store(false);
+            } else if (manual_override) {
                 auto_tz_cached.store(false);
             }
             const std::string eff_tz = openstation::canonical_system_timezone(browser_tz);
-            char current[PROP_VALUE_MAX]{};
-            __system_property_get("persist.sys.timezone", current);
+            const std::string current = openstation::current_timezone_name();
             if (eff_tz != current) {
                 apply_system_timezone(browser_tz);
                 LOGI("Timezone", "Updated timezone to %s (via Web UI, effective=%s)", browser_tz.c_str(), eff_tz.c_str());
@@ -3032,8 +3234,7 @@ int main(int argc, char** argv) {
         snprintf(hhmm, sizeof(hhmm), "%02d:%02d", tm_loc.tm_hour, tm_loc.tm_min);
         snprintf(ymd, sizeof(ymd), "%04d-%02d-%02d", tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday);
 
-        char tz_prop[PROP_VALUE_MAX]{};
-        __system_property_get("persist.sys.timezone", tz_prop);
+        const std::string tz_name = openstation::current_timezone_name();
         std::string src;
         int64_t last_sync_ep = 0;
         {
@@ -3050,7 +3251,7 @@ int main(int argc, char** argv) {
         t["localTime"] = Value::make_str(hhmmss);
         t["localHHMM"] = Value::make_str(hhmm);
         t["localDate"] = Value::make_str(ymd);
-        t["tz"] = Value::make_str(tz_prop);
+        t["tz"] = Value::make_str(tz_name);
         t["autoTimeZone"] = Value::make_bool(auto_tz_cached.load());
         t["utcOffsetSec"] = Value::make_int(static_cast<int64_t>(tm_loc.tm_gmtoff));
         t["synced"] = Value::make_bool(now_s >= 1735689600);
@@ -3070,9 +3271,7 @@ int main(int argc, char** argv) {
         int retry_seconds = 30;
         while (!g_stop.load()) {
             {
-                char cur_tz[PROP_VALUE_MAX]{};
-                __system_property_get("persist.sys.timezone", cur_tz);
-                const std::string raw_cur(cur_tz);
+                const std::string raw_cur = openstation::current_timezone_name();
                 if (!raw_cur.empty()) {
                     const std::string healed = openstation::canonical_system_timezone(raw_cur);
                     if (healed != raw_cur) {
@@ -3081,7 +3280,13 @@ int main(int argc, char** argv) {
                 }
             }
             openstation::refresh_process_timezone(false);
-            if (Clock::now() >= next_setting_poll) {
+            if (is_midi) {
+                // Station Midi has no Android settings provider: clock sync stays enabled,
+                // automatic timezone selection is driven by the Web UI / manual choice.
+                automatic = false;
+                auto_time_enabled = true;
+                next_setting_poll = Clock::now() + std::chrono::hours(24);
+            } else if (Clock::now() >= next_setting_poll) {
                 ShellResult setting = run_argv_with_timeout(
                     {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
                 automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
@@ -3618,6 +3823,7 @@ int main(int argc, char** argv) {
     };
 
     auto launch_market_activity = [&]() {
+        if (is_midi) return;
         json::Value payload = json::Value::make_obj();
         payload["cmd"] = json::Value::make_str("launch_market");
         send_udp_json(8086, payload.dump(-1));
@@ -3628,6 +3834,7 @@ int main(int argc, char** argv) {
     };
 
     auto launch_music_activity = [&]() {
+        if (is_midi) return;
         json::Value payload = json::Value::make_obj();
         payload["cmd"] = json::Value::make_str("launch_music");
         send_udp_json(8086, payload.dump(-1));
@@ -3697,10 +3904,12 @@ int main(int argc, char** argv) {
             }
             int probe_pct = volume_osd_pct.load();
             int probe_max = android_vol_max.load();
-            probe_android_stream_music(route_snap, inputs.headphone_plugged(), probe_pct, probe_max);
-            // A late Android probe may be stale. Only refresh the scale here.
-            // The chosen startup volume or a more recent user level stays authoritative.
-            android_vol_max.store(probe_max);
+            if (!is_midi) {
+                probe_android_stream_music(route_snap, inputs.headphone_plugged(), probe_pct, probe_max);
+                // A late Android probe may be stale. Only refresh the scale here.
+                // The chosen startup volume or a more recent user level stays authoritative.
+                android_vol_max.store(probe_max);
+            }
         }
         reapply_current_volume_and_route(true, true);
         if (play_sound) {
@@ -3785,14 +3994,17 @@ int main(int argc, char** argv) {
     {
         std::lock_guard<std::mutex> lk(power_mu);
         pause_sleep_media_cb = [&]() {
+            radio_player.stop();
             audio.clear_playback_queue();
             leds.set_music_playing(false);
-            if (is_udp_port_bound(8086)) {
-                send_udp_json(8086, R"({"cmd":"music_action","action":"PAUSE_ALL"})");
-                send_udp_json(8086, R"({"cmd":"music_action","service":"yandex","action":"STOP"})");
-                send_udp_json(8086, R"({"cmd":"sleep_state","asleep":true})");
+            if (!is_midi) {
+                if (is_udp_port_bound(8086)) {
+                    send_udp_json(8086, R"({"cmd":"music_action","action":"PAUSE_ALL"})");
+                    send_udp_json(8086, R"({"cmd":"music_action","service":"yandex","action":"STOP"})");
+                    send_udp_json(8086, R"({"cmd":"sleep_state","asleep":true})");
+                }
+                uinput.send_android_action("pause");
             }
-            uinput.send_android_action("pause");
             spotify_music.pause_if_playing_async();
             // Also pause any active plugin music service (e.g. Music Assistant) without blocking sleep.
             std::thread([&]() {
@@ -3830,6 +4042,52 @@ int main(int argc, char** argv) {
         // Playback does not change the separately persisted default service.
         internet_radio.set_last_played(st);
         spotify_music.pause_if_playing();
+        if (is_midi) {
+            // Station Midi has no Android launcher/StationAudioService: decode the
+            // stream locally and feed AudioEngine directly.
+            std::string perr;
+            const bool started = radio_player.play(st, perr);
+            if (!started) {
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    music_state.source = "radio";
+                    music_state.source_label = "Интернет-радио";
+                    music_state.track_id = "radio:" + st.id;
+                    music_state.title = st.name;
+                    music_state.artist = st.genre;
+                    music_state.codec_label = st.codec;
+                    music_state.stream_url = st.url;
+                    music_state.playing = false;
+                    music_state.buffering = false;
+                    music_state.paused = false;
+                    music_state.error = perr.empty() ? "Не удалось запустить поток" : perr;
+                    music_state.updated_ms = steady_ms_now();
+                    ++music_state.seq;
+                }
+                update_led_music_playing();
+                if (out_snap) {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    *out_snap = music_state;
+                }
+                return false;
+            }
+            if (wait_ready) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6500);
+                while (!g_stop.load() && !(abort && abort->load()) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    MusicPlaybackState cur;
+                    { std::lock_guard<std::mutex> lk(music_mu); cur = music_state; }
+                    if (cur.source == "radio" && cur.playing && !cur.buffering) break;
+                    if (!cur.error.empty() && !cur.buffering) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+            }
+            if (out_snap) {
+                std::lock_guard<std::mutex> lk(music_mu);
+                *out_snap = music_state;
+            }
+            return true;
+        }
         if (!ensure_launcher_service_udp(8086)) return false;
         if (g_stop.load() || (abort && abort->load())) return false;
 
@@ -3884,6 +4142,36 @@ int main(int argc, char** argv) {
         }
         return true;
     };
+
+    // Remote/button music keys and assistant "play/pause/next/prev" on Midi drive the
+    // local radio player (the launcher/StationAudioService UDP path does not exist there).
+    if (is_midi) {
+        midi_music_action_cb = [&](const std::string& act) {
+            auto start_default_radio = [&]() -> bool {
+                if (auto def = internet_radio.default_station()) {
+                    return trigger_radio_station_play(*def, false, false, false, nullptr);
+                }
+                return false;
+            };
+            if (act == "PLAY_PAUSE") {
+                const LocalRadioStatus st = radio_player.status();
+                if (!st.active) {
+                    start_default_radio();
+                } else if (st.paused) {
+                    radio_player.resume();
+                } else if (st.playing || st.buffering) {
+                    radio_player.pause();
+                }
+            } else if (act == "PAUSE") {
+                if (radio_player.status().active && !radio_player.paused()) radio_player.pause();
+            } else if (act == "STOP") {
+                radio_player.stop();
+            } else if (act == "NEXT" || act == "PREV") {
+                auto next_st = internet_radio.adjacent_station(current_radio_station_id(), act == "NEXT" ? 1 : -1, false);
+                if (next_st) trigger_radio_station_play(*next_st, false, false, false, nullptr);
+            }
+        };
+    }
 
     auto resolve_radio_target = [&](const std::string& id,
                                     const std::string& url,
@@ -3947,6 +4235,7 @@ int main(int argc, char** argv) {
     AssistantCallbacks acb;
 
     acb.stop_remote_capture = [&]() {
+        if (is_midi) return;
         json::Value cmd = json::Value::make_obj();
         cmd["cmd"] = json::Value::make_str("remote_voice_stop");
         send_udp_json(8086, cmd.dump(-1));
@@ -3956,13 +4245,16 @@ int main(int argc, char** argv) {
         audio.play_pcm(samples, frames, rate, ch, /*hold=*/true, hold_id);
     };
     acb.clear_playback = [&]() {
-        send_udp_json(8086,R"({"cmd":"local_silence"})");
+        if (!is_midi) send_udp_json(8086, R"({"cmd":"local_silence"})");
         audio.clear_playback_queue();
     };
     acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
     acb.is_music_playing = [&]() {
         // The capture thread must not poll services or run network commands.
-        if (spotify_music.is_live_playing() || ext_session_playing.load() || ext_music_playing.load()) return true;
+        // Exclude video/TV/movie apps (SmartTube, YouTube, Kinopoisk, VLC, etc.) so dialogue
+        // in films does not trigger quick music volume commands ("громче"/"тише").
+        if (spotify_music.is_live_playing() || ext_music_playing.load()) return true;
+        if (ext_session_playing.load() && !ext_session_is_video.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused && !music_state.buffering &&
                steady_ms_now() - music_state.updated_ms <= 12000;
@@ -4048,7 +4340,7 @@ int main(int argc, char** argv) {
         }
         json::Value u = evt;
         u["cmd"] = json::Value::make_str("assistant_event");
-        send_udp_json(8086, u.dump(-1));
+        if (!is_midi) send_udp_json(8086, u.dump(-1));
 
         // Host API v3: forward transcripts/state to subscribed plugins (persona memory, alerts).
         const std::string ekind = evt.get("kind") ? evt.get("kind")->as_str() : "";
@@ -4064,6 +4356,11 @@ int main(int argc, char** argv) {
     };
     auto execute_yandex_music = [&](const json::Value& args,const std::atomic<bool>* abort)->json::Value {
         using json::Value;Value res=Value::make_obj();
+        if (is_midi) {
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Яндекс Музыка недоступна на этой станции — используйте интернет-радио");
+            return finalize_music_reply(std::move(res));
+        }
         if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
 
             std::string act = args.get("action") ? args.get("action")->as_str() : "";
@@ -4344,7 +4641,9 @@ int main(int argc, char** argv) {
         // Treat active buffering as playing (with buffering=true) so transport commands
         // like pause/stop/next remain responsive and choose() does not trip unknown.
         const int64_t stale_ms = 15000;
-        if ((snap.playing || snap.paused || snap.buffering) &&
+        // Station Midi has no StationAudioService UDP 8086 state feed: the local
+        // radio player updates music_state on transitions only.
+        if (!is_midi && (snap.playing || snap.paused || snap.buffering) &&
             (!is_udp_port_bound(8086) || ((snap.playing || snap.buffering) && steady_ms_now() - snap.updated_ms > stale_ms)))
             return music::error("player_state_stale", "Плеер не подтвердил текущее состояние");
         out["state"] = Value::make_str(snap.paused ? "paused" : (snap.playing || snap.buffering) ? "playing" : "idle");
@@ -4539,7 +4838,25 @@ int main(int argc, char** argv) {
                 }
                 sent = trigger_radio_station_play(target, music::field(args, "open_ui").as_bool(), false, false, nullptr, abort);
             } else if (action == "open") {
+                if (is_midi) {
+                    Value out = Value::make_obj();
+                    out["ok"] = Value::make_bool(true);
+                    out["opened"] = Value::make_bool(true);
+                    return out;
+                }
                 sent = ensure_launcher_service_udp(8086) && !(abort && abort->load()) && send_udp_json(8086, "{\"cmd\":\"launch_radio\"}");
+            } else if (is_midi) {
+                bool ok_cmd = true;
+                if (action == "play") radio_player.resume();
+                else if (action == "pause") radio_player.pause();
+                else if (action == "play_pause") radio_player.toggle_pause();
+                else if (action == "stop") radio_player.stop();
+                else ok_cmd = false;
+                Value out = Value::make_obj();
+                out["ok"] = Value::make_bool(ok_cmd);
+                out["confirmed"] = Value::make_bool(ok_cmd);
+                if (!ok_cmd) out["error"] = Value::make_str("unknown radio action");
+                return out;
             } else {
                 const auto before = station_music_status("radio", abort);
                 if (!music::success(before) || music::str(before, "state") == "idle")
@@ -4587,9 +4904,33 @@ int main(int argc, char** argv) {
                     return unwrap(plugins.execute_tool(tool->as_str(), params, abort));
                 }
                 return unwrap(plugins.execute_tool(tool->as_str(),args,abort));};all.push_back(svc);
-        }return all;
+        }
+        if (is_midi) {
+            // Station Midi: the stock Yandex Music / SoundCloud / Spotify / Qobuz / Tidal
+            // Android services do not exist. Keep only the local radio and plugin providers.
+            all.erase(std::remove_if(all.begin(), all.end(), [](const music::Service& svc) {
+                return svc.id == "yandex" || svc.id == "soundcloud" || svc.id == "spotify" ||
+                       svc.id == "qobuz" || svc.id == "tidal";
+            }), all.end());
+        }
+        return all;
     };
-    music::Router music_router("/data/local/openstation/music-selection.json",spotify_music.legacy_provider(),music_registry);
+    music::Router music_router("/data/local/openstation/music-selection.json", is_midi ? "radio" : spotify_music.legacy_provider(), music_registry);
+    if (is_midi) {
+        // Drop a stock/Android provider saved by an earlier installation.
+        const auto cat = music_router.catalog();
+        bool known = false;
+        if (const auto* svcs = cat.get("services"); svcs && svcs->is_arr()) {
+            for (const auto& svc : svcs->arr_val) {
+                if (music::str(svc, "id") == music_router.selected()) { known = true; break; }
+            }
+        }
+        if (!known) {
+            const auto fixed = music_router.select_config("radio", true, false, false);
+            LOGI("MusicRouter", "Midi: reset unavailable provider to '%s' (ok=%d)",
+                 music_router.selected().c_str(), music::success(fixed) ? 1 : 0);
+        }
+    }
     struct ExternalMediaState {
         ExternalMediaSession snap;
         int64_t updated_ms = 0;
@@ -4656,6 +4997,7 @@ int main(int argc, char** argv) {
             }
         }
         ext_session_playing.store(false);
+        ext_session_is_video.store(false);
         return changed;
     };
     spotify_music.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
@@ -4674,6 +5016,9 @@ int main(int argc, char** argv) {
         j["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
         j["qobuzLinked"] = json::Value::make_bool(qobuz_music.is_logged_in());
         j["tidalLinked"] = json::Value::make_bool(tidal_music.is_logged_in());
+        // Station Midi: stock Yandex/Spotify/external-media overlays do not exist; keep the
+        // local radio state (including paused/stopped) as-is.
+        if (is_midi) return;
         const bool local_playing = (j.get("playing") && j.get("playing")->as_bool(false) &&
                                     !(j.get("paused") && j.get("paused")->as_bool(false))) ||
                                    (j.get("buffering") && j.get("buffering")->as_bool(false));
@@ -4910,13 +5255,41 @@ int main(int argc, char** argv) {
                     out_ext_changed = true;
                 }
                 ext_session_playing.store(best.playing || best.buffering);
+                {
+                    std::string p_low = best.package;
+                    for (char& ch : p_low) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                    const bool is_vid =
+                        p_low.find("youtube") != std::string::npos ||
+                        p_low.find("smarttube") != std::string::npos ||
+                        p_low.find("kinopoisk") != std::string::npos ||
+                        p_low.find("netflix") != std::string::npos ||
+                        p_low.find("vlc") != std::string::npos ||
+                        p_low.find("mxtech") != std::string::npos ||
+                        p_low.find("kodi") != std::string::npos ||
+                        p_low.find("plex") != std::string::npos ||
+                        p_low.find("twitch") != std::string::npos ||
+                        p_low.find("rutube") != std::string::npos ||
+                        p_low.find("okko") != std::string::npos ||
+                        p_low.find("kion") != std::string::npos ||
+                        p_low.find("wink") != std::string::npos ||
+                        p_low.find("ivi") != std::string::npos ||
+                        p_low.find("lampa") != std::string::npos ||
+                        p_low.find("hdvideobox") != std::string::npos ||
+                        p_low.find("torrserve") != std::string::npos ||
+                        p_low.find("video") != std::string::npos;
+                    ext_session_is_video.store(is_vid);
+                }
             }
         } else {
             out_spotify_changed = spotify_music.clear_tv_session();
             out_ext_changed = clear_external_media_state();
         }
     };
-    auto dispatch_external_media_command = [&](const std::string& raw_action, const std::string& requested_pkg) -> json::Value {
+    auto dispatch_external_media_command = [&](const std::string& raw_action, const std::string& requested_pkg, const std::string& extra_arg = "") -> json::Value {
+        if (is_midi) {
+            return music::error("not_supported_on_midi",
+                                "Внешние Android-плееры недоступны на Yandex Station Midi");
+        }
         std::string act = raw_action;
         for (char& ch : act) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         std::string target_pkg = requested_pkg;
@@ -4943,7 +5316,10 @@ int main(int argc, char** argv) {
         }
         // Prefer direct MediaController.TransportControls via FocusHelper (uid=0) so commands
         // reach the target player even when another app holds Android's Media button session.
-        bool dispatched = run_media_helper_cmd(target_pkg, key);
+        bool dispatched = run_media_helper_cmd(target_pkg, key, extra_arg);
+        if (!dispatched && key == "seek") {
+            return music::error("seek_unsupported", "Перемотка не поддерживается этим Bluetooth/внешним плеером");
+        }
         if (!dispatched) {
             auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
             if (sessions.exit_code != 0) {
@@ -5028,7 +5404,10 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(ext_media_mu);
                 if (action == "play") {
                     ext_match = ext_media_state.snap.paused && !dialogue_context;
-                } else if (action == "next" || action == "prev" || action == "pause" || action == "stop") {
+                } else if (action == "play_pause") {
+                    ext_match = ext_media_state.snap.playing || ext_media_state.snap.paused || ext_media_state.snap.buffering;
+                } else if (action == "next" || action == "prev" || action == "pause" || action == "stop" ||
+                           action == "fast_forward" || action == "rewind") {
                     ext_match = ext_media_state.snap.playing || ext_media_state.snap.buffering;
                 }
                 ext_pkg = ext_media_state.snap.package;
@@ -5078,6 +5457,10 @@ int main(int argc, char** argv) {
             if (!ok) audio.play_error_chime();
         };
         if (command == QuickCommand::Home) {
+            if (is_midi) {
+                feedback(false);
+                return;
+            }
             feedback(uinput.send_android_action("home"));
             return;
         }
@@ -5096,6 +5479,11 @@ int main(int argc, char** argv) {
             return;
         }
         if (command == QuickCommand::RadioStop) {
+            if (is_midi) {
+                radio_player.stop();
+                feedback(true);
+                return;
+            }
             auto payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("radio_action");
             payload["action"] = json::Value::make_str("STOP");
@@ -5103,6 +5491,11 @@ int main(int argc, char** argv) {
             return;
         }
         if (command == QuickCommand::YouTube || command == QuickCommand::YouTubeSearch) {
+            if (is_midi) {
+                LOGI("Assistant", "YouTube quick command is unavailable on Station Midi");
+                feedback(false);
+                return;
+            }
             const bool play_now = (command == QuickCommand::YouTube);
             openstation::YouTubeVideoMatch yt_match;
             if (play_now && !action.query.empty()) {
@@ -5214,7 +5607,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (media_key) feedback(uinput.send_android_action(media_key));
+        if (media_key) feedback(!is_midi && uinput.send_android_action(media_key));
     };
     // Voice tools can send a spoken name or an IEEE ID. Do not select the
     // first substring match when several lights have similar names.
@@ -6008,6 +6401,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "adb_exec") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str(
+                    "Android-команды (adb/pm/logcat) недоступны на Yandex Station Midi. Используйте shell_exec.");
+                return res;
+            }
             bool agent_on = false;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -6822,7 +7222,7 @@ int main(int argc, char** argv) {
                         return res;
                     }
                     int id = timers.set_plugin_action(sec, label, pid, aid);
-                    leds.led_animation("hourglass", 3200);
+                    leds.led_animation("scheduled", 4000);
                     res["ok"] = Value::make_bool(true);
                     res["id"] = Value::make_int(id);
                     res["seconds"] = Value::make_int(sec);
@@ -6955,6 +7355,13 @@ int main(int argc, char** argv) {
 
         // --- TV, HDMI-CEC, Remote, Typing, Yandex Music & Apps ---
         if (name == "tv_hdmi_cec") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("HDMI-CEC недоступен на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             std::string act = args.get("action") ? normalize_cec_action(args.get("action")->as_str()) : "";
             if (act != "wake" && act != "standby" && act != "vol_up" && act != "vol_down" && act != "mute") {
                 res["ok"] = Value::make_bool(false);
@@ -6973,6 +7380,44 @@ int main(int argc, char** argv) {
         if (name == "remote_control" || name == "media_control") {
             std::string act = args.get("action") ? args.get("action")->as_str() : "";
             int repeat = args.get("repeat") ? std::clamp(args.get("repeat")->as_int(1), 1, 10) : 1;
+            if (is_midi) {
+                // Station Midi has no Android TV input sink: map media/volume keys onto the
+                // local radio player and amplifier volume instead of synthesising Android keys.
+                bool ok = false;
+                for (int r = 0; r < repeat; ++r) {
+                    if (act == "vol_up") {
+                        step_android_volume_pct(6, true);
+                        ok = true;
+                    } else if (act == "vol_down") {
+                        step_android_volume_pct(-6, true);
+                        ok = true;
+                    } else if (act == "mute") {
+                        const int cur = volume_osd_pct.load();
+                        if (cur > 0) {
+                            pre_mute_volume_pct.store(cur);
+                            set_android_volume_pct(0, true);
+                        } else {
+                            set_android_volume_pct(std::clamp(pre_mute_volume_pct.load(), 2, 100), true);
+                        }
+                        ok = true;
+                    } else if (act == "play_pause" || act == "play" || act == "pause" || act == "stop" ||
+                               act == "next" || act == "prev") {
+                        const char* mapped = act == "play" ? "RESUME" : act == "pause" ? "PAUSE" :
+                                             act == "stop" ? "STOP" : act == "next" ? "NEXT" :
+                                             act == "prev" ? "PREV" : "PLAY_PAUSE";
+                        send_music_action(mapped, act.c_str());
+                        ok = true;
+                    } else {
+                        break;
+                    }
+                }
+                res["ok"] = Value::make_bool(ok);
+                res["action"] = Value::make_str(act);
+                res["repeat"] = Value::make_int(repeat);
+                if (ok) res["silent"] = Value::make_bool(true);
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             bool ok = false;
             for (int r = 0; r < repeat; ++r) {
                 if (r > 0) usleep(45000);
@@ -6996,6 +7441,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "setup_remote") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Настройка ИК/Android-пульта недоступна на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             json::Value payload = json::Value::make_obj();
             payload["cmd"] = json::Value::make_str("setup_remote");
             bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
@@ -7016,6 +7468,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "find_remote") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Поиск BLE-пульта недоступен на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             json::Value payload = Value::make_obj();
             payload["cmd"] = Value::make_str("find_remote");
             bool sent = send_udp_json(8086, payload.dump(-1));
@@ -7029,6 +7488,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "type_text") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Ввод текста на TV недоступен на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             std::string txt = args.get("text") ? args.get("text")->as_str() : "";
             if (txt.empty()) {
                 res["ok"] = Value::make_bool(false);
@@ -7071,6 +7537,50 @@ int main(int argc, char** argv) {
                 }
             }
             auto result = music_router.execute(routed_args, abort);
+            // Fall back to active Bluetooth / external Android media session for transport & seek commands.
+            const std::string act_low = music::str(routed_args, "action");
+            const std::string svc_low = music::str(routed_args, "service");
+            const bool is_bt_req = (svc_low == "bluetooth" || svc_low == "блютуз" || svc_low == "external" || svc_low == "телефон");
+            const bool is_ext_transport = (act_low == "play" || act_low == "pause" || act_low == "play_pause" ||
+                                           act_low == "toggle" || act_low == "stop" || act_low == "next" ||
+                                           act_low == "prev" || act_low == "previous" || act_low == "seek" ||
+                                           act_low == "fast_forward" || act_low == "rewind");
+            if (!is_midi && is_ext_transport && (!music::success(result) || is_bt_req)) {
+                bool ext_active = false;
+                std::string ext_pkg;
+                int64_t ext_pos_ms = 0;
+                {
+                    std::lock_guard<std::mutex> lk(ext_media_mu);
+                    ext_active = ext_media_state.snap.active || ext_media_state.snap.playing ||
+                                 ext_media_state.snap.paused || ext_media_state.snap.buffering;
+                    ext_pkg = ext_media_state.snap.package;
+                    if (ext_active) {
+                        const int64_t now_ms = steady_ms_now();
+                        ext_pos_ms = ext_media_state.snap.position_ms;
+                        if (ext_media_state.snap.playing && ext_media_state.pos_updated_ms > 0 && now_ms > ext_media_state.pos_updated_ms) {
+                            const double rate = ext_media_state.snap.speed > 0.0f ? static_cast<double>(ext_media_state.snap.speed) : 1.0;
+                            ext_pos_ms += static_cast<int64_t>(static_cast<double>(now_ms - ext_media_state.pos_updated_ms) * rate);
+                        }
+                    }
+                }
+                if (ext_active || is_bt_req) {
+                    const std::string target_pkg = is_bt_req && ext_pkg.empty() ? "com.android.bluetooth" : ext_pkg;
+                    if (act_low == "seek") {
+                        int64_t sec_val = 0;
+                        if (const auto* sv = routed_args.get("seconds"); sv && sv->is_num()) sec_val = sv->as_i64();
+                        const std::string mode_val = music::str(routed_args, "mode");
+                        int64_t target_ms = (mode_val == "absolute")
+                            ? std::max<int64_t>(0, sec_val * 1000LL)
+                            : std::max<int64_t>(0, ext_pos_ms + sec_val * 1000LL);
+                        result = dispatch_external_media_command("seek", target_pkg, std::to_string(target_ms));
+                        if (!music::success(result) && mode_val != "absolute") {
+                            result = dispatch_external_media_command(sec_val >= 0 ? "fast_forward" : "rewind", target_pkg);
+                        }
+                    } else {
+                        result = dispatch_external_media_command(act_low, target_pkg);
+                    }
+                }
+            }
             LOGI("MusicRouter", "action=%s service=%s ok=%d timingMs=%s",
                  music::str(routed_args, "action").c_str(), music::str(result, "service").c_str(),
                  music::success(result), music::field(result, "timingMs").dump().c_str());
@@ -7084,6 +7594,12 @@ int main(int argc, char** argv) {
             const bool open_ui = args.get("open_ui") ? args.get("open_ui")->as_bool(false) : false;
 
             if (act == "open") {
+                if (is_midi) {
+                    res["ok"] = Value::make_bool(true);
+                    res["action"] = Value::make_str("open");
+                    res["opened"] = Value::make_bool(true);
+                    return res;
+                }
                 const bool udp_ok = ensure_launcher_service_udp(8086);
                 Value payload = Value::make_obj();
                 payload["cmd"] = Value::make_str("launch_radio");
@@ -7134,6 +7650,14 @@ int main(int argc, char** argv) {
             }
 
             if (act == "pause" || act == "stop") {
+                if (is_midi) {
+                    if (act == "pause") radio_player.pause(); else radio_player.stop();
+                    res["ok"] = Value::make_bool(true);
+                    res["action"] = Value::make_str(act);
+                    res["silent"] = Value::make_bool(true);
+                    res["stopSession"] = Value::make_bool(true);
+                    return res;
+                }
                 const bool sent = is_udp_port_bound(8086) && [&]() {
                     Value payload = Value::make_obj();
                     payload["cmd"] = Value::make_str("radio_action");
@@ -7212,6 +7736,15 @@ int main(int argc, char** argv) {
         auto execute_youtube_video_launch = [&](const std::string& query_raw,
                                                 bool play_direct) -> json::Value {
             Value out = Value::make_obj();
+            if (is_midi) {
+                // Station Midi has no Android TV player / YouTube app stack.
+                out["ok"] = Value::make_bool(false);
+                out["code"] = Value::make_str("not_supported_on_midi");
+                out["error"] = Value::make_str(
+                    "Видео с YouTube и SmartTube недоступно на Yandex Station Midi");
+                out["stopSession"] = Value::make_bool(true);
+                return out;
+            }
             std::string q = query_raw;
             while (!q.empty() && std::isspace(static_cast<unsigned char>(q.front()))) q.erase(q.begin());
             while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
@@ -7269,6 +7802,14 @@ int main(int argc, char** argv) {
         };
 
         if (name == "play_video") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str(
+                    "Видео с YouTube и SmartTube недоступно на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             std::string q = args.get("query") ? args.get("query")->as_str() : "";
             std::string act = args.get("action") ? args.get("action")->as_str("play") : "play";
             std::string app_arg = args.get("app") ? args.get("app")->as_str() : "";
@@ -7284,6 +7825,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "manage_apps") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Android-приложения недоступны на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             if (act == "list") {
                 res["ok"] = Value::make_bool(true);
@@ -7407,12 +7955,25 @@ int main(int argc, char** argv) {
         }
 
         if (name == "list_apps") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Android-приложения недоступны на Yandex Station Midi");
+                return res;
+            }
             res["ok"] = Value::make_bool(true);
             res["apps"] = list_apps_json_arr();
             return res;
         }
 
         if (name == "launch_app") {
+            if (is_midi) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("not_supported_on_midi");
+                res["error"] = Value::make_str("Android-приложения недоступны на Yandex Station Midi");
+                res["stopSession"] = Value::make_bool(true);
+                return res;
+            }
             std::string q = args.get("app") ? args.get("app")->as_str() : "";
             if (openstation::is_market_query(q)) {
                 launch_market_activity();
@@ -7484,6 +8045,34 @@ int main(int argc, char** argv) {
             return openstation::ha_fetch_states_with(
                 ha, openstation::http_perform, domain, query,
                 /*for_assistant=*/true, /*max_items=*/60, &g_stop).body;
+        }
+
+        if (name == "ha_get_history") {
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            const std::string entity_id = args.get("entity_id") ? args.get("entity_id")->as_str() : "";
+            const std::string start_time = args.get("start_time") ? args.get("start_time")->as_str() : "";
+            const std::string end_time = args.get("end_time") ? args.get("end_time")->as_str() : "";
+            const size_t max_pts = args.get("max_points") ? static_cast<size_t>(std::clamp(args.get("max_points")->as_int(50), 5, 120)) : 50;
+            return openstation::ha_fetch_history_with(
+                ha, openstation::http_perform, entity_id, start_time, end_time, max_pts, &g_stop).body;
+        }
+
+        if (name == "ha_get_statistics") {
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            const std::string entity_id = args.get("entity_id") ? args.get("entity_id")->as_str() : "";
+            const std::string start_time = args.get("start_time") ? args.get("start_time")->as_str() : "";
+            const std::string end_time = args.get("end_time") ? args.get("end_time")->as_str() : "";
+            const std::string period = args.get("period") ? args.get("period")->as_str() : "hour";
+            return openstation::ha_fetch_statistics_with(
+                ha, openstation::http_perform, entity_id, start_time, end_time, period, &g_stop).body;
         }
 
         if (name == "ha_call_service") {
@@ -7814,6 +8403,34 @@ int main(int argc, char** argv) {
         });
     plugins.register_native_plugin(new_year_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
+    plugins.register_native_plugin(std::make_shared<openstation::GoogleCalendarPlugin>());
+    if (!is_midi) {
+        plugins.register_native_plugin(std::make_shared<openstation::AccessibilityPlugin>(
+            openstation::AccessibilityPluginHost{
+                [&]() {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    return cfg.accessibility;
+                },
+                [&](const AccessibilityConfig& next_a11y, bool apply_now) {
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        cfg.accessibility = next_a11y;
+                    }
+                    a11y_guard.update_config(next_a11y, apply_now);
+                },
+                [&](const std::vector<std::string>& to_drop, std::string& out_err) {
+                    return a11y_guard.disable_configured_now(to_drop, out_err);
+                },
+                [&](bool refresh_installed) {
+                    return a11y_guard.build_status_json(refresh_installed);
+                },
+                [&]() {
+                    json::Value rcmd = json::Value::make_obj();
+                    rcmd["cmd"] = json::Value::make_str("refresh_a11y_services");
+                    send_udp_json(8086, rcmd.dump(-1));
+                }
+            }));
+    }
 
     // Host API v3 built-in plugins: live personas + 24/7 alerts.
     auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
@@ -8065,6 +8682,7 @@ int main(int argc, char** argv) {
     // grant it, so the update silently never installs. Grant the app-op once per user-installed
     // package (it only takes effect for apps that declare REQUEST_INSTALL_PACKAGES).
     std::thread install_grant_worker([&]() {
+        if (is_midi) return;
         std::set<std::string> granted;
         int wait_ticks = 60;  // first pass a minute after start, then every 10 minutes
         while (!g_stop.load()) {
@@ -8146,6 +8764,14 @@ int main(int argc, char** argv) {
             c = cfg;
         }
         json::Value out = json::Value::make_obj();
+        if (is_midi) {
+            // Station Midi uses the rootfs /etc/resolv.conf; Android `settings put
+            // global private_dns_*` does not exist, so auto-switching is skipped.
+            out["ok"] = json::Value::make_bool(false);
+            out["skipped"] = json::Value::make_bool(true);
+            out["code"] = json::Value::make_str("not_supported_on_midi");
+            return out;
+        }
         if (!force_switch && !c.network.auto_dns) {
             out["ok"] = json::Value::make_bool(false);
             out["skipped"] = json::Value::make_bool(true);
@@ -8416,6 +9042,7 @@ int main(int argc, char** argv) {
 
     std::mutex audio_recover_mu;
     auto recover_android_audio_services = [&]() {
+        if (is_midi) return;
         std::lock_guard<std::mutex> lk(audio_recover_mu);
         if (g_stop.load()) return;
         const std::string cmd = R"SH(
@@ -8556,9 +9183,12 @@ fi
     });
 
     mdns.start(start_cfg.device_hostname, start_cfg.web_port, start_cfg.wyoming.port);
-    adb_mgr.start(start_cfg.network, start_cfg.device_hostname, [&](int adb_port) {
-        mdns.update_adb_port(adb_port);
-    });
+    if (!is_midi) {
+        adb_mgr.start(start_cfg.network, start_cfg.device_hostname, [&](int adb_port) {
+            mdns.update_adb_port(adb_port);
+        });
+        a11y_guard.start(start_cfg.accessibility);
+    }
 
     zigbee::ButtonEvents zb_events;
     ZigbeeCallbacks zcb;
@@ -8699,6 +9329,8 @@ fi
         root["firmwareVersion"] = Value::make_str(kFirmwareVersion);
         root["autonomous"] = Value::make_bool(true);
         root["device"] = Value::make_str(platform::current_profile().display_name);
+        root["platform"] = Value::make_str(is_midi ? "midi" : "max");
+        root["hasAndroid"] = Value::make_bool(platform::current_profile().has_android);
         {
             std::lock_guard<std::mutex> lk(dns_mu);
             root["privateDnsMode"] = Value::make_str(private_dns_mode_cache);
@@ -8871,6 +9503,33 @@ fi
     };
 
     auto dispatch_remote_action = [&](const std::string& action) -> bool {
+        if (is_midi) {
+            // WebSocket remote keys: only media/volume actions have a Midi equivalent.
+            if (action == "vol_up" || action == "vol_down") {
+                const bool up = (action == "vol_up");
+                const int max_steps = std::max(1, android_vol_max.load());
+                const int delta_pct = std::max(1, (100 + max_steps / 2) / max_steps);
+                if (volume_osd_pct.load() > 0) pre_mute_volume_pct.store(volume_osd_pct.load());
+                step_android_volume_pct(up ? delta_pct : -delta_pct, true);
+                return true;
+            }
+            if (action == "mute") {
+                const int cur = volume_osd_pct.load();
+                if (cur > 0) {
+                    pre_mute_volume_pct.store(cur);
+                    set_android_volume_pct(0, true);
+                } else {
+                    set_android_volume_pct(std::clamp(pre_mute_volume_pct.load(), 2, 100), true);
+                }
+                return true;
+            }
+            if (action == "next" || action == "prev" || action == "play_pause") {
+                const char* mapped = action == "next" ? "NEXT" : action == "prev" ? "PREV" : "PLAY_PAUSE";
+                send_music_action(mapped, action.c_str());
+                return true;
+            }
+            return false;
+        }
         if (action == "home") {
             trigger_go_home();
             return true;
@@ -8975,6 +9634,7 @@ fi
     ::unlink("/data/local/openstation/openstationd.ready");
     MediaReceiverManager media_receivers(g_stop);
     std::thread spotify_poll_thread([&]() {
+        if (is_midi) return;
         int ticks = 0;
         int idle_ext_ticks = 0;
         while (!g_stop.load()) {
@@ -9021,7 +9681,7 @@ fi
         }
     });
     LocalHomeAssistant local_home_assistant(kFirmwareVersion);
-    local_home_assistant.start();
+    if (!is_midi) local_home_assistant.start();
     stability::RecoveryBudget capture_budget, launcher_budget;
     std::atomic<int> capture_retries{0}, launcher_retries{0};
     auto health_report = [&]() {
@@ -9296,6 +9956,8 @@ fi
                 using json::Value;
                 Value cap = Value::make_obj();
                 cap["firmwareVersion"] = Value::make_str(kFirmwareVersion);
+                cap["platform"] = Value::make_str(is_midi ? "midi" : "max");
+                cap["hasAndroid"] = Value::make_bool(platform::current_profile().has_android);
                 auto voice_options = [](const char* provider) {
                     Value voices = Value::make_arr();
                     for (const auto& voice : voices_for(provider)) {
@@ -9324,6 +9986,56 @@ fi
                 cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
                 cap["inputActions"] = make_str_arr({"assistant", "wyoming", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "setup_wizard", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
+            }
+            if (is_midi) {
+                // Android-only subsystems cut on Station Midi (no Android runtime / framework).
+                const bool android_only_endpoint =
+                    req.path.rfind("/api/remote/", 0) == 0 ||
+                    req.path == "/api/apps" || req.path.rfind("/api/apps/", 0) == 0 ||
+                    req.path.rfind("/api/bluetooth/", 0) == 0 ||
+                    req.path == "/api/system/ime" ||
+                    req.path == "/api/system/accessibility" ||
+                    req.path.rfind("/api/system/accessibility/", 0) == 0 ||
+                    req.path == "/api/system/wifi_adb" ||
+                    req.path == "/api/system/startup_show" ||
+                    req.path == "/api/ota" || req.path.rfind("/api/ota/", 0) == 0 ||
+                    req.path.rfind("/api/bootanim/", 0) == 0 ||
+                    req.path.rfind("/api/screensaver/", 0) == 0 ||
+                    req.path == "/api/panel" ||
+                    req.path.rfind("/api/yandex-iot", 0) == 0 ||
+                    req.path == "/api/led/calibrate" ||
+                    req.path == "/api/ha/local" || req.path.rfind("/api/ha/", 0) == 0;
+                if (android_only_endpoint) {
+                    using json::Value;
+                    Value err = Value::make_obj();
+                    err["ok"] = Value::make_bool(false);
+                    err["code"] = Value::make_str("not_supported_on_midi");
+                    err["error"] = Value::make_str("Функция недоступна на Yandex Station Midi");
+                    return HttpResponse::json(err.dump(-1), 501);
+                }
+            }
+            if (is_midi && req.path.rfind("/api/music/", 0) == 0) {
+                const bool stock_music_endpoint =
+                    req.path.rfind("/api/music/soundcloud/", 0) == 0 ||
+                    req.path.rfind("/api/music/qobuz/", 0) == 0 ||
+                    req.path.rfind("/api/music/tidal/", 0) == 0 ||
+                    req.path.rfind("/api/music/spotify/", 0) == 0 ||
+                    req.path == "/api/music/spotify" ||
+                    req.path == "/api/music/receivers" ||
+                    req.path == "/api/music/state" ||
+                    req.path == "/api/music/fkcensor" ||
+                    req.path == "/api/music/ym_search" ||
+                    req.path == "/api/music/ym_collection" ||
+                    req.path == "/api/music/ym_play_exact" ||
+                    req.path == "/api/music/external/command";
+                if (stock_music_endpoint) {
+                    using json::Value;
+                    Value err = Value::make_obj();
+                    err["ok"] = Value::make_bool(false);
+                    err["code"] = Value::make_str("not_supported_on_midi");
+                    err["error"] = Value::make_str("Функция недоступна на Yandex Station Midi");
+                    return HttpResponse::json(err.dump(-1), 501);
+                }
             }
             if (req.path.rfind("/api/music/soundcloud/", 0) == 0) {
                 auto response = soundcloud_music.handle(req);
@@ -9444,22 +10156,27 @@ fi
                     }
                 }
                 if (req.path == "/api/music/provider" && music::success(result)) {
-                    if (has_provider_id) {
-                        const std::string new_prov = music::str(result, "provider");
-                        spotify_music.set_provider(new_prov);
-                        // Stop every other active player only when actually switching providers.
-                        if (new_prov != prev_prov) {
-                            if (new_prov != "spotify") {
-                                spotify_music.pause_if_playing_async();
-                                sync_spotify_led_and_launcher(true);
-                            }
-                            if (is_udp_port_bound(8086)) {
-                                send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                    if (is_midi) {
+                        // Stock Android players do not exist on Station Midi.
+                        assistant.invalidate_warm_gemini(true);
+                    } else {
+                        if (has_provider_id) {
+                            const std::string new_prov = music::str(result, "provider");
+                            spotify_music.set_provider(new_prov);
+                            // Stop every other active player only when actually switching providers.
+                            if (new_prov != prev_prov) {
+                                if (new_prov != "spotify") {
+                                    spotify_music.pause_if_playing_async();
+                                    sync_spotify_led_and_launcher(true);
+                                }
+                                if (is_udp_port_bound(8086)) {
+                                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                                }
                             }
                         }
+                        assistant.invalidate_warm_gemini(true);
+                        push_music_provider_to_launcher();
                     }
-                    assistant.invalidate_warm_gemini(true);
-                    push_music_provider_to_launcher();
                 }
                 return HttpResponse::json(result.dump(),music::success(result)?200:400);
             }
@@ -9572,7 +10289,9 @@ fi
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(sent);
                 out["station"] = target.to_json();
-                if (!sent) out["error"] = json::Value::make_str("StationAudioService (UDP 8086) did not respond");
+                if (!sent) out["error"] = json::Value::make_str(is_midi
+                    ? (snap.error.empty() ? "Поток не запустился" : snap.error)
+                    : "StationAudioService (UDP 8086) did not respond");
                 if (wait_ready) out["music"] = snap.to_json();
                 return HttpResponse::json(out.dump(-1), sent ? 200 : 503);
             }
@@ -9598,6 +10317,7 @@ fi
                     return HttpResponse::json(out.dump(-1), sent ? 200 : 503);
                 }
                 if (act == "open") {
+                    if (is_midi) return HttpResponse::json("{\"ok\":true}", 200);
                     const bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, "{\"cmd\":\"launch_radio\"}");
                     return HttpResponse::json(sent ? "{\"ok\":true}" : "{\"ok\":false}", sent ? 200 : 503);
                 }
@@ -9628,6 +10348,13 @@ fi
                 json::Value payload = json::Value::make_obj();
                 payload["cmd"] = json::Value::make_str("radio_action");
                 payload["action"] = json::Value::make_str(upper_act);
+                if (is_midi) {
+                    if (upper_act == "RESUME") radio_player.resume();
+                    else if (upper_act == "PAUSE") radio_player.pause();
+                    else if (upper_act == "PLAY_PAUSE") radio_player.toggle_pause();
+                    else if (upper_act == "STOP") radio_player.stop();
+                    return HttpResponse::json("{\"ok\":true}", 200);
+                }
                 const bool sent = ensure_launcher_service_udp(8086) && send_udp_json(8086, payload.dump(-1));
                 return HttpResponse::json(sent ? "{\"ok\":true}" : "{\"ok\":false}", sent ? 200 : 503);
             }
@@ -10049,6 +10776,7 @@ fi
                 return HttpResponse::json(bt.dump(-1));
             }
             if (req.method == "GET" && req.path == "/api/wifi/status") {
+                if (is_midi) return HttpResponse::json(openstation::midi_wifi::status_json());
                 return HttpResponse::json(run_wifi_helper_json({"--wifi-status"}, 8));
             }
             if ((req.method == "GET" || req.method == "POST") && req.path == "/api/wifi/scan") {
@@ -10061,6 +10789,7 @@ fi
                         if (const auto* r = b.get("refresh")) refresh = r->as_bool(true);
                     }
                 }
+                if (is_midi) return HttpResponse::json(openstation::midi_wifi::scan_json(refresh));
                 std::string raw_json = run_wifi_helper_json({"--wifi-scan", refresh ? "1" : "0"}, 14);
                 json::Value parsed;
                 const bool has_nets = json::Parser::parse(raw_json, parsed) && parsed.is_obj() &&
@@ -10154,12 +10883,15 @@ fi
                 if (ssid.empty() || ssid.size() > 128 || pass.size() > 128) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"Некорректное имя сети или пароль\"}", 400);
                 }
-                const std::string ssid_b64 = openstation::b64::encode_str(ssid);
-                const std::string pass_b64 = pass.empty() ? "-" : openstation::b64::encode_str(pass);
                 std::string safe_sec = "AUTO";
                 if (sec == "OPEN" || sec == "NONE" || sec == "WEP" || sec == "WPA" || sec == "WPA2" || sec == "WPA3" || sec == "WPA2/WPA3") {
                     safe_sec = sec;
                 }
+                if (is_midi) {
+                    return HttpResponse::json(openstation::midi_wifi::connect_json(ssid, pass, safe_sec, hidden));
+                }
+                const std::string ssid_b64 = openstation::b64::encode_str(ssid);
+                const std::string pass_b64 = pass.empty() ? "-" : openstation::b64::encode_str(pass);
                 return HttpResponse::json(run_wifi_helper_json(
                     {"--wifi-connect", ssid_b64, pass_b64, safe_sec, hidden ? "1" : "0"}, 24));
             }
@@ -10172,6 +10904,9 @@ fi
                 const int net_id = b.get("networkId") ? b.get("networkId")->as_int(-1) : -1;
                 if (ssid.empty() && net_id < 0) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"Укажите сеть для удаления\"}", 400);
+                }
+                if (is_midi) {
+                    return HttpResponse::json(openstation::midi_wifi::forget_json(ssid, net_id));
                 }
                 const std::string ssid_b64 = ssid.empty() ? "-" : openstation::b64::encode_str(ssid);
                 return HttpResponse::json(run_wifi_helper_json(
@@ -11176,11 +11911,17 @@ fi
                 return HttpResponse::json(spawned ? "{\"ok\":true}" : "{\"ok\":false}", spawned ? 200 : 500);
             }
             if (req.method == "POST" && req.path == "/api/system/reboot") {
-                const bool spawned = spawn_detached({
-                    "/system/bin/sh", "-c",
-                    "sleep 0.6; /system/bin/timeout 12 /system/bin/svc power reboot || "
-                    "[ -n \"$(getprop sys.powerctl)\" ] || /system/bin/reboot"
-                });
+                const bool midi_reboot = is_midi;
+                const bool spawned = midi_reboot
+                    ? spawn_detached({"/bin/sh", "-c",
+                                      "PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH; sleep 0.6; "
+                                      "(reboot || /bin/busybox reboot || /sbin/busybox reboot || "
+                                      "/usr/bin/busybox reboot || echo b > /proc/sysrq-trigger)"})
+                    : spawn_detached({
+                          "/system/bin/sh", "-c",
+                          "sleep 0.6; /system/bin/timeout 12 /system/bin/svc power reboot || "
+                          "[ -n \"$(getprop sys.powerctl)\" ] || /system/bin/reboot"
+                      });
                 if (!spawned) return HttpResponse::json("{\"ok\":false,\"error\":\"reboot_launch_failed\"}", 500);
                 return HttpResponse::json("{\"ok\":true}");
             }
@@ -11221,6 +11962,87 @@ fi
                 out["ok"] = json::Value::make_bool(active);
                 return HttpResponse::json(out.dump(-1));
             }
+            if (req.method == "POST" && req.path == "/api/system/accessibility/cache") {
+                json::Value v;
+                if (json::Parser::parse(req.body, v) && v.is_arr()) {
+                    a11y_guard.update_launcher_cache(v);
+                }
+                return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.method == "GET" && req.path == "/api/system/accessibility") {
+                if (!is_midi) {
+                    json::Value rcmd = json::Value::make_obj();
+                    rcmd["cmd"] = json::Value::make_str("refresh_a11y_services");
+                    send_udp_json(8086, rcmd.dump(-1));
+                }
+                return HttpResponse::json(a11y_guard.build_status_json(true).dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/system/accessibility") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                AccessibilityConfig next_a11y;
+                std::vector<std::string> prev_services;
+                {
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        prev_services = cfg.accessibility.services;
+                        next_a11y = cfg.accessibility;
+                        if (const auto* ke = v.get("keepEnabled"); ke && ke->is_bool()) {
+                            next_a11y.keep_enabled = ke->as_bool();
+                        }
+                        if (const auto* svcs = v.get("services"); svcs && svcs->is_arr()) {
+                            next_a11y.services.clear();
+                            for (const auto& item : svcs->arr_val) {
+                                if (!item.is_str()) continue;
+                                const std::string canon = openstation::canonical_a11y_component(item.as_str());
+                                if (!canon.empty()) next_a11y.services.push_back(canon);
+                            }
+                        }
+                        if (const auto* mc = v.get("mergeCurrent"); mc && mc->is_bool() && mc->as_bool()) {
+                            next_a11y.services = openstation::merge_a11y_services(
+                                a11y_guard.read_active_services_live(), next_a11y.services);
+                        }
+                        if (const auto* dn = v.get("disableNow"); dn && dn->is_bool() && dn->as_bool()) {
+                            next_a11y.keep_enabled = false;
+                        }
+                        cfg.accessibility = next_a11y;
+                        cfg.sanitize_and_validate();
+                        next_a11y = cfg.accessibility;
+                    }
+                    save_cfg();
+                }
+                const bool disable_now = v.get("disableNow") && v.get("disableNow")->is_bool() && v.get("disableNow")->as_bool();
+                const bool apply_now = !disable_now && (!v.get("applyNow") || v.get("applyNow")->as_bool(true));
+                {
+                    std::string perr;
+                    if (disable_now) {
+                        plugins.set_enabled("accessibility", false, perr);
+                    }
+                    json::Value ps = json::Value::make_obj();
+                    ps["services"] = json::Value::make_str(openstation::join_a11y_services(next_a11y.services));
+                    plugins.update_settings("accessibility", ps, perr);
+                    if (!disable_now) {
+                        plugins.set_enabled("accessibility", next_a11y.keep_enabled, perr);
+                    }
+                }
+                if (!apply_now && !disable_now) {
+                    a11y_guard.update_config(next_a11y, false);
+                }
+                std::string action_err;
+                if (disable_now) {
+                    const auto to_drop = openstation::merge_a11y_services(prev_services, next_a11y.services);
+                    a11y_guard.disable_configured_now(to_drop, action_err);
+                }
+                json::Value out = a11y_guard.build_status_json(true);
+                if (!action_err.empty()) {
+                    out["ok"] = json::Value::make_bool(false);
+                    out["error"] = json::Value::make_str(action_err);
+                }
+                return HttpResponse::json(out.dump(-1), action_err.empty() ? 200 : 500);
+            }
             if (req.method == "POST" && req.path == "/api/system/time/sync") {
                 json::Value v;
                 int64_t browser_ms = 0;
@@ -11240,7 +12062,9 @@ fi
                     }
                 }
                 if (has_auto_tz && auto_tz_req && tz_req.empty() && browser_ms == 0 && !use_browser) {
-                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "1"}, 4, 64);
+                    if (!is_midi) {
+                        run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "1"}, 4, 64);
+                    }
                     auto_tz_cached.store(true);
                     const std::string det = detect_timezone_by_ip(&g_stop);
                     if (!det.empty() && timezone_available(det)) {
@@ -11262,7 +12086,9 @@ fi
                         err["time"] = build_time_json();
                         return HttpResponse::json(err.dump(-1), 400);
                     }
-                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
+                    if (!is_midi) {
+                        run_argv_with_timeout({"/system/bin/settings", "put", "global", "auto_time_zone", "0"}, 4, 64);
+                    }
                     auto_tz_cached.store(false);
                     const bool tz_ok = apply_system_timezone(tz_req);
                     if (tz_ok) {
@@ -11667,6 +12493,178 @@ fi
                 if (const auto* x = v.get("startIndex"); x && x->is_num()) rpc["startIndex"] = json::Value::make_int(std::max(0, x->as_int(0)));
                 const auto res = call_ym_rpc(std::move(rpc), 8000, nullptr);
                 return HttpResponse::json(res.dump(-1), res.get("ok") && res.get("ok")->as_bool(false) ? 200 : 502);
+            }
+            if (is_midi && req.method == "POST" && req.path == "/api/music/command") {
+                // Station Midi has no Android Yandex Music app / UDP 8086 player. Translate
+                // transport commands to the local radio player; reject stock-only commands.
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string cmd = v.get("cmd") && v.get("cmd")->is_str() ? v.get("cmd")->as_str() : "";
+                std::string act = v.get("action") && v.get("action")->is_str() ? v.get("action")->as_str() : "";
+                for (char& ch : act) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                bool handled = false;
+                bool ok = false;
+                if (cmd == "music_action") {
+                    if (act == "PLAY" || act == "RESUME") {
+                        if (radio_player.status().active) radio_player.resume();
+                        else if (midi_music_action_cb) midi_music_action_cb("PLAY_PAUSE");
+                        handled = ok = true;
+                    } else if (act == "PLAY_PAUSE" || act == "PAUSE" || act == "STOP" || act == "NEXT" || act == "PREV") {
+                        if (midi_music_action_cb) midi_music_action_cb(act);
+                        handled = ok = true;
+                    }
+                } else if (cmd == "play_my_wave") {
+                    RadioStation st;
+                    std::string err;
+                    if (resolve_radio_target("", "", "", "", "", true, st, err)) {
+                        ok = trigger_radio_station_play(st, false, false, false, nullptr);
+                    }
+                    handled = true;
+                }
+                if (handled) {
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(ok);
+                    if (!ok) out["error"] = json::Value::make_str("Не удалось выполнить команду на Station Midi");
+                    return HttpResponse::json(out.dump(-1), ok ? 200 : 503);
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(false);
+                out["code"] = json::Value::make_str("not_supported_on_midi");
+                out["error"] = json::Value::make_str("Яндекс Музыка недоступна на Station Midi — используйте интернет-радио");
+                return HttpResponse::json(out.dump(-1), 501);
+            }
+            if (req.method == "GET" && req.path == "/api/display/modes") {
+                if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
+                auto read_trimmed = [](const char* path) -> std::string {
+                    FILE* f = std::fopen(path, "rb");
+                    if (!f) return {};
+                    std::string out;
+                    char buf[2048];
+                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+                    std::fclose(f);
+                    out.assign(buf, n);
+                    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
+                    return out;
+                };
+                const std::string cur_mode = read_trimmed("/sys/class/display/mode");
+                const std::string cap_raw = read_trimmed("/sys/class/amhdmitx/amhdmitx0/disp_cap");
+                json::Value modes = json::Value::make_arr();
+                std::istringstream iss(cap_raw);
+                std::string line;
+                while (std::getline(iss, line)) {
+                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '*')) line.pop_back();
+                    if (!line.empty()) modes.push(json::Value::make_str(line));
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["current"] = json::Value::make_str(cur_mode);
+                out["modes"] = std::move(modes);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/display/mode") {
+                if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() || !v.get("mode") || !v.get("mode")->is_str()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"missing mode\"}", 400);
+                }
+                const std::string req_mode = trim_ws_copy(v.get("mode")->as_str());
+                bool valid_fmt = req_mode.size() >= 3 && req_mode.size() <= 24;
+                for (unsigned char c : req_mode) {
+                    if (!(std::isalnum(c) || c == '_' || c == '-')) { valid_fmt = false; break; }
+                }
+                if (!valid_fmt) return HttpResponse::json("{\"ok\":false,\"error\":\"invalid mode format\"}", 400);
+                FILE* cf = std::fopen("/sys/class/amhdmitx/amhdmitx0/disp_cap", "rb");
+                std::string cap_raw;
+                if (cf) {
+                    char buf[2048];
+                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, cf);
+                    std::fclose(cf);
+                    cap_raw.assign(buf, n);
+                }
+                bool allowed = false;
+                if (!cap_raw.empty()) {
+                    std::istringstream iss(cap_raw);
+                    std::string line;
+                    while (std::getline(iss, line)) {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '*')) line.pop_back();
+                        if (line == req_mode) { allowed = true; break; }
+                    }
+                }
+                if (!allowed) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"mode not in disp_cap\"}", 400);
+                }
+                FILE* mf = std::fopen("/sys/class/display/mode", "wb");
+                if (!mf) return HttpResponse::json("{\"ok\":false,\"error\":\"cannot open /sys/class/display/mode\"}", 500);
+                const std::string line_w = req_mode + "\n";
+                const bool wrote = std::fwrite(line_w.data(), 1, line_w.size(), mf) == line_w.size();
+                std::fclose(mf);
+                if (!wrote) return HttpResponse::json("{\"ok\":false,\"error\":\"write failed\"}", 500);
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                out["mode"] = json::Value::make_str(req_mode);
+                out["rebootHint"] = json::Value::make_bool(true);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/music/yandex/oauth/start") {
+                if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
+                openstation::HttpClientRequest hreq;
+                hreq.url = "https://oauth.yandex.ru/device/code";
+                hreq.method = "POST";
+                hreq.headers["Content-Type"] = "application/x-www-form-urlencoded";
+                hreq.body = "client_id=23cabbbdc6cd418abb4b39c32c41195d&scope=music%3Acontent%20music%3Aread%20music%3Awrite";
+                hreq.timeout_ms = 10000;
+                hreq.max_body_bytes = 32 * 1024;
+                const auto resp = openstation::http_perform(hreq);
+                json::Value parsed;
+                if (!resp.ok || resp.status_code != 200 || !json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось запросить код входа у Яндекса\"}", 502);
+                }
+                parsed["ok"] = json::Value::make_bool(true);
+                return HttpResponse::json(parsed.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/music/yandex/oauth/poll") {
+                if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj() || !v.get("device_code") || !v.get("device_code")->is_str()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"missing device_code\"}", 400);
+                }
+                const std::string code = trim_ws_copy(v.get("device_code")->as_str());
+                std::string enc;
+                for (unsigned char c : code) {
+                    if (std::isalnum(c) || c == '-' || c == '_' || c == '.') enc.push_back(static_cast<char>(c));
+                }
+                if (enc.empty() || enc.size() > 256) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid device_code\"}", 400);
+                }
+                openstation::HttpClientRequest hreq;
+                hreq.url = "https://oauth.yandex.ru/token";
+                hreq.method = "POST";
+                hreq.headers["Content-Type"] = "application/x-www-form-urlencoded";
+                hreq.body = "grant_type=device_code&code=" + enc +
+                            "&client_id=23cabbbdc6cd418abb4b39c32c41195d&client_secret=53bc75238f0c4d08a118e51fe9203300";
+                hreq.timeout_ms = 10000;
+                hreq.max_body_bytes = 32 * 1024;
+                const auto resp = openstation::http_perform(hreq);
+                json::Value parsed;
+                if (!resp.ok || !json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"network\"}", 502);
+                }
+                if (const auto* tok = parsed.get("access_token"); tok && tok->is_str() && !tok->as_str().empty()) {
+                    const std::string access_tok = tok->as_str();
+                    ensure_launcher_service_udp(8086);
+                    json::Value cmd = json::Value::make_obj();
+                    cmd["cmd"] = json::Value::make_str("music_oauth");
+                    cmd["token"] = json::Value::make_str(access_tok);
+                    send_udp_json(8086, cmd.dump(-1));
+                    return HttpResponse::json("{\"ok\":true,\"status\":\"authorized\"}");
+                }
+                const std::string err = parsed.get("error") ? parsed.get("error")->as_str() : "authorization_pending";
+                if (err == "authorization_pending" || err == "slow_down") {
+                    return HttpResponse::json("{\"ok\":true,\"status\":\"pending\",\"error\":\"" + err + "\"}");
+                }
+                return HttpResponse::json("{\"ok\":false,\"status\":\"error\",\"error\":\"" + err + "\"}", 400);
             }
             if (req.method == "POST" && req.path == "/api/music/command") {
                 json::Value v;
@@ -12193,7 +13191,7 @@ fi
                                 return HttpResponse::json("{\"error\":\"pluginAction must be 'plugin_id:action_id'\"}", 400);
                             }
                             id = timers.set_plugin_action(sec, label, pid, aid);
-                            leds.led_animation("hourglass", 3200);
+                            leds.led_animation("scheduled", 4000);
                             out["mode"] = json::Value::make_str("plugin_action");
                             out["pluginId"] = json::Value::make_str(pid);
                             out["actionId"] = json::Value::make_str(aid);
@@ -12817,19 +13815,22 @@ fi
         write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
         // From here on a crash no longer leaves the station without OpenStation until a reboot.
         openstation::ensure_daemon_watchdog();
-        dns_init_thread = std::thread([&]() {
-            refresh_private_dns_cache();
-            for (int w = 0; w < 40 && !g_stop.load(); ++w) {
-                std::string ip = MdnsResponder::detect_local_ipv4();
-                if (!ip.empty() && ip != "127.0.0.1") break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            }
-            if (!g_stop.load()) {
-                run_dns_auto_selection("boot", false);
-            }
-        });
+        if (!is_midi) {
+            dns_init_thread = std::thread([&]() {
+                refresh_private_dns_cache();
+                for (int w = 0; w < 40 && !g_stop.load(); ++w) {
+                    std::string ip = MdnsResponder::detect_local_ipv4();
+                    if (!ip.empty() && ip != "127.0.0.1") break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                }
+                if (!g_stop.load()) {
+                    run_dns_auto_selection("boot", false);
+                }
+            });
+        }
         // Joined at shutdown: it touches leds/power_tracker, which a detached thread could outlive.
         power_sync_thread = std::thread([&] {
+            if (is_midi) return;
             ShellResult pw = run_argv_with_timeout({"/system/bin/dumpsys", "power"}, 4, 4096);
             if (pw.exit_code == 0 && pw.output.find("mWakefulness=Asleep") != std::string::npos) {
                 {
@@ -12845,20 +13846,22 @@ fi
             std::lock_guard<std::mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
-        ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
-            const auto* state_value = st.get("state");
-            const auto* percent_value = st.get("progressPct");
-            const std::string state = state_value ? state_value->as_str() : "";
-            const bool updating = state == "downloading" || state == "verifying" ||
-                                  state == "installing" || state == "restarting";
-            leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
-            if (http.ws_client_count() > 0) {
-                json::Value msg = json::Value::make_obj();
-                msg["type"] = json::Value::make_str("ota");
-                msg["data"] = st;
-                http.broadcast_ws_text(msg.dump(-1));
-            }
-        });
+        if (!is_midi) {
+            ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
+                const auto* state_value = st.get("state");
+                const auto* percent_value = st.get("progressPct");
+                const std::string state = state_value ? state_value->as_str() : "";
+                const bool updating = state == "downloading" || state == "verifying" ||
+                                      state == "installing" || state == "restarting";
+                leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
+                if (http.ws_client_count() > 0) {
+                    json::Value msg = json::Value::make_obj();
+                    msg["type"] = json::Value::make_str("ota");
+                    msg["data"] = st;
+                    http.broadcast_ws_text(msg.dump(-1));
+                }
+            });
+        }
     } else {
         LOGE("Main", "HttpServer failed to bind port %d after retries; exiting so watchdog/rollback recovers",
              start_cfg.web_port);
@@ -12956,6 +13959,7 @@ fi
     });
     // Keep dumpsys and the TV's response time off the audio, UI and main loops.
     std::thread tv_power_worker([&] {
+        if (is_midi) return;
         openstation::TvPowerPolicy policy;
         bool monitoring = false, candidate = false;
         // The extcon state is initially zero on Max even with a live receiver.
@@ -13280,7 +14284,7 @@ fi
                 LOGW("Health", "No microphone frames, requesting capture reopen");
                 audio.request_capture_reopen(false);
             }
-            if (launcher_budget.tick(uptime, monitor, is_udp_port_bound(8086))) {
+            if (launcher_budget.tick(uptime, monitor && !is_midi, is_udp_port_bound(8086))) {
                 ++launcher_retries;
                 initial_udp_synced = false;
                 if (launcher_budget.consecutive >= 2) {
@@ -13455,6 +14459,7 @@ fi
     zigbee.stop();
     house.flush(time(nullptr),true);
     adb_mgr.stop();
+    a11y_guard.stop();
     mdns.stop();
     hdmi_volume_worker.stop();
     hdmi_route_worker.stop();

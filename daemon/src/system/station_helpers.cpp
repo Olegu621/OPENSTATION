@@ -1,3 +1,4 @@
+#include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
 
 #include "assistant/proxy_selector.hpp"
@@ -67,6 +68,9 @@ bool is_udp_port_bound(int port) {
 }
 
 bool send_udp_json(int port, const std::string& payload) {
+    // UDP 8086 is the Android OpenStationLauncher player bus. Station Midi has no
+    // Android runtime, so drop those datagrams instead of talking to a dead port.
+    if (port == 8086 && !platform::current_profile().has_android) return false;
     static std::mutex s_mu;
     static int s_fd = -1;
     std::lock_guard<std::mutex> lk(s_mu);
@@ -84,6 +88,7 @@ bool send_udp_json(int port, const std::string& payload) {
 }
 
 bool ensure_launcher_service_udp(int port) {
+    if (!platform::current_profile().has_android) return false;
     if (is_udp_port_bound(port)) return true;
     LOGI("Main", "StationAudioService UDP %d not bound yet; starting foreground service...", port);
     spawn_detached({
@@ -398,7 +403,8 @@ bool ensure_daemon_watchdog() {
     }
     if (current_running) return true;
     const std::string script = std::string("# ") + kWatchdogVersion + "\n" + kWatchdogScript;
-    const bool ok = spawn_detached({"/system/bin/sh", "-c", script});
+    const char* shell = platform::current_profile().has_android ? "/system/bin/sh" : "/bin/sh";
+    const bool ok = spawn_detached({shell, "-c", script});
     LOGI("Main", "Daemon watchdog %s", ok ? "started" : "could not be started");
     return ok;
 }
@@ -407,6 +413,12 @@ bool schedule_daemon_restart(int delay_ms) {
     int clamped_ms = std::clamp(delay_ms, 200, 15000);
     double delay_sec = static_cast<double>(clamped_ms) / 1000.0;
     long pid_l = static_cast<long>(getpid());
+    if (!platform::current_profile().has_android) {
+        // Station Midi: S99openstation's supervisor restarts the daemon as soon as it exits.
+        char sh_cmd[160];
+        snprintf(sh_cmd, sizeof(sh_cmd), "sleep %.2f; kill -TERM %ld 2>/dev/null", delay_sec, pid_l);
+        return spawn_detached({"/bin/sh", "-c", sh_cmd});
+    }
     char sh_cmd[640];
     snprintf(sh_cmd, sizeof(sh_cmd),
              "sleep %.2f; kill -TERM %ld 2>/dev/null; "
@@ -415,7 +427,8 @@ bool schedule_daemon_restart(int delay_ms) {
              "LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64 "
              "/data/local/openstation/openstationd --daemon </dev/null >>/data/local/openstation/boot.log 2>&1",
              delay_sec, pid_l, pid_l, pid_l);
-    return spawn_detached({"/system/bin/sh", "-c", sh_cmd});
+    const char* shell = platform::current_profile().has_android ? "/system/bin/sh" : "/bin/sh";
+    return spawn_detached({shell, "-c", sh_cmd});
 }
 
 std::string normalize_cec_action(const std::string& raw) {
@@ -834,7 +847,8 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& args, int time
 }
 
 ShellResult run_shell_with_timeout(const std::string& command, int timeout_sec, size_t max_bytes) {
-    return run_argv_with_timeout({"/system/bin/sh", "-c", command}, std::clamp(timeout_sec, 1, 300), max_bytes);
+    const char* shell = platform::current_profile().has_android ? "/system/bin/sh" : "/bin/sh";
+    return run_argv_with_timeout({shell, "-c", command}, std::clamp(timeout_sec, 1, 300), max_bytes);
 }
 
 std::string run_cmd_capture(const char* cmd) {

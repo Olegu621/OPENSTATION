@@ -665,6 +665,7 @@ class StationAudioService : Service() {
         }
         startVisualizerLoop()
         startVolumeSyncLoop()
+        handler.postDelayed({ thread(isDaemon = true) { pushAccessibilityServicesToDaemon() } }, 4000L)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1149,6 +1150,9 @@ class StationAudioService : Service() {
                 }
                 "refresh_apps" -> {
                     handler.post { MainActivity.refreshAppsFromService() }
+                }
+                "refresh_a11y_services" -> {
+                    thread(isDaemon = true) { pushAccessibilityServicesToDaemon() }
                 }
                 "startup_show" -> {
                     handler.post { MainActivity.triggerStartupShow() }
@@ -1738,8 +1742,13 @@ class StationAudioService : Service() {
         openScLogin: Boolean = false
     ) {
         try {
-            val i = Intent(this, YandexMusicActivity::class.java).apply {
+            val accountScreen = (openLogin || tab=="auth") && !openScLogin &&
+                (provider.isBlank() || provider=="yandex") &&
+                !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)
+            val target = if(accountScreen) MusicTvActivity::class.java else YandexMusicActivity::class.java
+            val i = Intent(this, target).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if(accountScreen) putExtra("tv_account",true)
                 if (tab.isNotBlank()) putExtra("tab", tab)
                 if (openLogin) putExtra("open_login", true)
                 if (provider.isNotBlank()) putExtra("provider", provider)
@@ -2237,6 +2246,47 @@ class StationAudioService : Service() {
             conn.responseCode
             conn.disconnect()
         } catch (_: Throwable) {}
+    }
+
+    private fun pushAccessibilityServicesToDaemon() {
+        try {
+            val am = getSystemService(android.view.accessibility.AccessibilityManager::class.java) ?: return
+            val pm = packageManager
+            val arr = org.json.JSONArray()
+            val list = am.installedAccessibilityServiceList ?: return
+            for (info in list) {
+                val si = info.resolveInfo?.serviceInfo ?: continue
+                val pkg = si.packageName ?: continue
+                val cls = si.name ?: continue
+                if (pkg.isBlank() || cls.isBlank()) continue
+                val label = try {
+                    info.resolveInfo.loadLabel(pm)?.toString()?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: try { pm.getApplicationLabel(si.applicationInfo)?.toString()?.trim() } catch (_: Throwable) { null }
+                        ?: pkg
+                } catch (_: Throwable) { pkg }
+                val summary = try { info.loadSummary(pm)?.toString()?.trim().orEmpty() } catch (_: Throwable) { "" }
+                arr.put(JSONObject().apply {
+                    put("component", "$pkg/$cls")
+                    put("package", pkg)
+                    put("label", label)
+                    if (summary.isNotEmpty()) put("summary", summary)
+                })
+            }
+            val bytes = arr.toString().toByteArray(Charsets.UTF_8)
+            val conn = (URL("http://127.0.0.1:8080/api/system/accessibility/cache").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                doOutput = true
+                connectTimeout = 1200
+                readTimeout = 1200
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+            conn.outputStream.use { it.write(bytes) }
+            conn.responseCode
+            conn.disconnect()
+        } catch (t: Throwable) {
+            Log.w(TAG, "pushAccessibilityServicesToDaemon failed: ${t.message}")
+        }
     }
 
     private fun syncBluetoothAdapterState() {

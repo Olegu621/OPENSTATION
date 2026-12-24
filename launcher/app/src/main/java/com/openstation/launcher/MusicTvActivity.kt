@@ -1,0 +1,460 @@
+package com.openstation.launcher
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.*
+import android.os.*
+import android.text.TextPaint
+import android.text.TextUtils
+import android.view.*
+import android.widget.Toast
+import java.util.concurrent.Executors
+import kotlin.math.*
+
+/** A read-only observer until the listener explicitly chooses a transport action. */
+class MusicTvActivity : Activity() {
+    private val player get() = StationAudioService.instance?.musicPlayer
+    private val main = Handler(Looper.getMainLooper())
+    private val io = Executors.newFixedThreadPool(2)
+    private val settings by lazy { getSharedPreferences("music_tv", MODE_PRIVATE) }
+    private val monitor by lazy { HdmiRenderMonitor(this, main) { if (!it) finish() } }
+    private lateinit var screen: Panel
+    private var snapshot: YmPlayerSnapshot? = null
+    private var artwork: Bitmap? = null
+    private var cover = ""
+    private var previewUris=emptyList<String>()
+    private val previews=arrayOfNulls<Bitmap>(3)
+    private var titleSince=0L
+    private var titleId=""
+    private var accent = 0xff482039.toInt()
+    private var idleSince = 0L
+    private var quiet = false
+    private var focus = 2
+    private var active = false
+    private val actions = listOf("Нравится","Назад","Пауза","Далее","Перемешать","Перемотка",
+        "К альбому","Очередь","Поиск","Коллекция","Моя волна","Автооткрытие","Обложка")
+    private lateinit var root: android.widget.FrameLayout
+    private var browser: TvMusicBrowser? = null
+    private var focusStart = 0L
+    private var oldCover: Bitmap? = null
+    private var oldAccent = accent
+    private var fadeStart = 0L
+    private var sampled = 0L
+    private var saver = false
+    private val motion get() = settings.getInt("motion",0)
+    private fun transition() {
+        if (motion==2) return
+        screen.alpha=.45f
+        screen.translationY=12f
+        screen.animate().alpha(1f).translationY(0f).setDuration(if(motion==0)260L else 110L).start()
+    }
+    private fun closeBrowser(target:Int) {
+        if(target in listOf(6,8)){ openBrowser(target);return }
+        if(snapshot?.currentTrack==null && player?.getSnapshot()?.currentTrack==null && target==12)return
+        val dismissMenu=browser?.fromPlayer==true
+        browser?.suspendPage()
+        browser?.visibility=View.GONE
+        screen.visibility=View.VISIBLE
+        idleSince=SystemClock.elapsedRealtime()
+        if(dismissMenu)return
+        focus=2
+        quiet=target==12
+        transition()
+    }
+    internal fun openBrowser(id:Int,artist:YmArtist?=null) {
+        val p=player ?: return
+        val b=browser ?: TvMusicBrowser(this,p,::closeBrowser).also { browser=it;root.addView(it) }
+        screen.visibility=if(id==0)View.VISIBLE else View.GONE
+        b.visibility=View.VISIBLE
+        b.open(id,artist)
+    }
+    private val tick = object : Runnable {
+        override fun run() {
+            if (!active) return
+            val p = player
+            val s = p?.getSnapshot()
+            if (browser?.visibility!=View.VISIBLE && snapshot?.currentTrack != null && s?.currentTrack == null && s?.buffering != true && !quiet) {
+                finish()
+                return
+            }
+            snapshot = s
+            sampled = SystemClock.elapsedRealtime()
+            if (p != null && s != null) {
+                if(browser==null && s.currentTrack!=null && s.playing)browser=TvMusicBrowser(this@MusicTvActivity,p,::closeBrowser).also{it.visibility=View.GONE;root.addView(it)}
+                val next=s.queuePreview.drop(1).take(3).map{it.coverUri}
+                if(previewUris!=next && settings.getBoolean("preview",true)) {
+                    previewUris=next
+                    previews.fill(null)
+                    next.forEachIndexed{i,url->
+                        if(url.isNotBlank())io.execute {
+                            val pic=runCatching{p.api.loadCoverBitmap(url,100)}.getOrNull()
+                            main.post {if(!isDestroyed && previewUris==next){previews[i]=pic;screen.invalidate()}}
+                        }
+                    }
+                }
+                if(titleId!=s.currentTrack?.id){
+                    titleId=s.currentTrack?.id.orEmpty()
+                    titleSince=SystemClock.elapsedRealtime()
+                }
+                val uri = s.currentTrack?.coverUri.orEmpty()
+                if (uri != cover) {
+                    cover = uri
+                    oldCover = artwork
+                    oldAccent = accent
+                    artwork = null
+                    fadeStart = 0L
+                    accent = 0xff482039.toInt()
+                    if (uri.isNotEmpty()) io.execute {
+                        val image = runCatching { p.api.loadCoverBitmap(uri, 600) }.getOrNull()
+                        if (image != null) main.post {
+                            if (!isDestroyed && uri == cover && !image.isRecycled) {
+                                artwork = image
+                                fadeStart = SystemClock.elapsedRealtime()
+                                val sample = Bitmap.createScaledBitmap(image, 1, 1, true)
+                                val color = sample.getPixel(0,0)
+                                accent = Color.rgb(Color.red(color)/2+16, Color.green(color)/2+10, Color.blue(color)/2+24)
+                                screen.invalidate()
+                            }
+                        }
+                    }
+                }
+                val delay=settings.getInt("idle",15)
+                val browsing=browser?.visibility==View.VISIBLE
+                val busy=!hasWindowFocus() || (browsing && browser?.canStartListening!=true)
+                if (busy || !s.playing) idleSince=sampled
+                if (!quiet && s.currentTrack!=null && TvNavigation.listening(s.playing,busy,delay,sampled-idleSince)) {
+                    if (browsing) closeBrowser(12)
+                    else {
+                        quiet=true
+                        transition()
+                    }
+                }
+                // Buffering, automatic track changes and pause preserve listening mode.
+                if (focus in 13..15 && s.queuePreview.size <= focus - 12) focus = 2
+            }
+            screen.invalidate()
+            main.postDelayed(this, 500)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        screen = Panel()
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        root=android.widget.FrameLayout(this)
+        root.addView(screen)
+        setContentView(root)
+        saver=intent.getBooleanExtra("saver",false)
+        quiet=saver
+        if(!routeAccount(intent) && !saver && player?.getSnapshot()?.playing!=true) openBrowser(1)
+    }
+
+    private fun routeAccount(request:Intent?):Boolean{
+        if(request?.getBooleanExtra("tv_account",false)!=true || player==null)return false
+        quiet=false
+        saver=false
+        openBrowser(TvMusicBrowser.ACCOUNT)
+        if(request.getBooleanExtra("open_login",false))browser?.startAccountQr()
+        return true
+    }
+
+    override fun onNewIntent(request:Intent?){
+        super.onNewIntent(request)
+        routeAccount(request)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        active = true
+        if(player!=null && browser==null && !saver && player?.getSnapshot()?.playing!=true)openBrowser(1)
+        idleSince = SystemClock.elapsedRealtime()
+        monitor.start()
+        tick.run()
+    }
+
+    override fun onPause() {
+        active = false
+        browser?.pauseLogin()
+        okPending=false
+        main.removeCallbacks(longOk)
+        main.removeCallbacks(tick)
+        monitor.stop()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        browser?.dispose()
+        io.shutdownNow()
+        main.removeCallbacksAndMessages(null)
+        super.onDestroy()
+    }
+
+    private fun message(text: String) = Toast.makeText(this,text,Toast.LENGTH_SHORT).show()
+    private fun choose() {
+        val p = player ?: return
+        val s = snapshot ?: return
+        if(s.currentTrack==null){openBrowser(8);return}
+        when (focus) {
+            0 -> p.toggleLikeCurrent()
+            1 -> p.prev()
+            2,5 -> p.togglePlayPause()
+            3 -> p.next()
+            4 -> if (s.sourceType == "my_wave") p.dislikeCurrent() else p.toggleShuffle()
+            6,7 -> openBrowser(focus)
+            in 8..11 -> openBrowser(focus)
+            12,22 -> quiet = true
+            21 -> s.currentTrack?.let{browser?.actions(it)}
+            else -> s.queuePreview.getOrNull(focus-12)?.let {
+                p.playQueueIndex(s.currentIndex+focus-12,it.stableId)
+                focus = 2
+            }
+        }
+    }
+
+    private fun move(dx: Int, dy: Int) {
+        if(snapshot?.currentTrack==null){openBrowser(0);return}
+        val count = if(!settings.getBoolean("preview",true)) 0 else ((snapshot?.queuePreview?.size ?: 0)-1).coerceIn(0,3)
+        if(focus==7 && dx>0){focus=21;return}
+        if(focus in 21..22){
+            focus=when {
+                dy<0 -> 3
+                dy>0 && count>0 -> 12+count
+                dx<0 && focus==21 -> 7
+                else -> (focus+dx).coerceIn(21,22)
+            }
+            return
+        }
+        if (focus == 5 && dx != 0) player?.seekBy(dx*10000L)
+        val next=TvNavigation.move(focus,dx,dy,count)
+        if(next in 8..12)openBrowser(0) else focus=next
+    }
+
+    private var okPending=false
+    private val longOk=Runnable {
+        if(okPending && active){
+            okPending=false
+            val s=snapshot ?: return@Runnable
+            val t=if(focus in 13..15)s.queuePreview.getOrNull(focus-12) else s.currentTrack
+            if(t!=null){
+                val p=player ?: return@Runnable
+                val b=browser ?: TvMusicBrowser(this,p,::closeBrowser).also {browser=it;it.visibility=View.GONE;root.addView(it)}
+                b.actions(t)
+            }
+        }
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        idleSince=SystemClock.elapsedRealtime()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if(event.action==KeyEvent.ACTION_DOWN) idleSince=SystemClock.elapsedRealtime()
+        val key = event.keyCode
+        if(browser?.visibility==View.VISIBLE && key !in setOf(85,87,88,126,127,86)){
+            if(browser?.key(event)==true)return true
+            if(key==4 || key==111){
+                if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0) browser?.back()
+                return true
+            }
+            return super.dispatchKeyEvent(event)
+        }
+        if (key !in keys) return super.dispatchKeyEvent(event)
+        if(saver){if(event.action==KeyEvent.ACTION_DOWN)finish();return true}
+        if(key==23 || key==66 || key==160){
+            if(event.action==KeyEvent.ACTION_UP){
+                main.removeCallbacks(longOk)
+                if(okPending && !event.isCanceled){
+                    if(quiet)player?.togglePlayPause() else choose()
+                    screen.invalidate()
+                }
+                okPending=false
+            } else if(event.action==KeyEvent.ACTION_DOWN && event.repeatCount==0){
+                idleSince=SystemClock.elapsedRealtime()
+                okPending=true
+                if(!quiet)main.postDelayed(longOk,550L)
+            }
+            return true
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return true
+        idleSince = SystemClock.elapsedRealtime()
+        focusStart=idleSince
+        val asleep = quiet
+        if(asleep && !TvNavigation.keepListening(quiet,key)){quiet=false;transition()}
+        val direction = key in 19..22
+        if (event.repeatCount > 0 && !direction) return true
+        if (asleep && direction) {
+            focus = 2
+        } else when (key) {
+            19 -> move(0,-1)
+            20 -> move(0,1)
+            21 -> move(-1,0)
+            22 -> move(1,0)
+            4,111 -> if(asleep)quiet=false else openBrowser(1)
+            23,66,160 -> if (asleep) player?.togglePlayPause() else choose()
+            85,62 -> player?.togglePlayPause()
+            87 -> player?.next()
+            88 -> player?.prev()
+            126 -> player?.play()
+            127,86 -> player?.pause()
+        }
+
+        screen.invalidate()
+        return true
+    }
+    private val keys = setOf(19,20,21,22,4,111,23,66,160,85,62,87,88,126,127,86)
+
+    private inner class Panel : View(this@MusicTvActivity) {
+        private val ink = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val gold = 0xffffda25.toInt()
+        private val soft = 0xffccc7d6.toInt()
+        private val icons = mutableMapOf<Int,android.graphics.drawable.Drawable>()
+        private fun Canvas.label(value: String,x:Int,y:Int,size:Int,width:Int,color:Int=Color.WHITE,bold:Boolean=false,center:Boolean=false) {
+            ink.textSize=size.toFloat()
+            ink.color=color
+            ink.typeface=if(bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            ink.textAlign=if(center) Paint.Align.CENTER else Paint.Align.LEFT
+            drawText(TextUtils.ellipsize(value,ink,width.toFloat(),TextUtils.TruncateAt.END).toString(),x.toFloat(),y.toFloat(),ink)
+        }
+        private fun Canvas.box(x:Int,y:Int,w:Int,h:Int,selected:Boolean=false,bg:Int=0x18ffffff,r:Int=18) {
+            ink.color=bg
+            val rect=RectF(x.toFloat(),y.toFloat(),(x+w).toFloat(),(y+h).toFloat())
+            drawRoundRect(rect,r.toFloat(),r.toFloat(),ink)
+            if(selected){
+                ink.color=Color.WHITE
+                ink.style=Paint.Style.STROKE
+                ink.strokeWidth=4f
+                val expansion=if(motion==2)5f else 5f+6f*(1f-((SystemClock.elapsedRealtime()-focusStart)/160f).coerceIn(0f,1f))
+                rect.inset(-expansion,-expansion)
+                drawRoundRect(rect,r+5f,r+5f,ink)
+                ink.style=Paint.Style.FILL
+            }
+        }
+        private fun Canvas.coverAt(x:Int,y:Int,size:Int) {
+            val dst=RectF(x.toFloat(),y.toFloat(),(x+size).toFloat(),(y+size).toFloat())
+            save()
+            clipPath(Path().apply {addRoundRect(dst,25f,25f,Path.Direction.CW)})
+            val bmp=artwork ?: oldCover
+            if(bmp!=null && !bmp.isRecycled) {
+                ink.color=Color.WHITE
+                val old=oldCover
+                val part=if(motion==0)((SystemClock.elapsedRealtime()-fadeStart)/450f).coerceIn(0f,1f) else 1f
+                if(old!=null && !old.isRecycled && part<1f) drawBitmap(old,null,dst,ink)
+                ink.alpha=(255*part).toInt()
+                drawBitmap(bmp,null,dst,ink)
+                ink.alpha=255
+                if(part>=1f)oldCover=null
+            } else {
+                drawColor(accent)
+                label("♫",x+size/2,y+size/2+34,108,size,gold,true,true)
+            }
+            restore()
+        }
+        private fun time(ms:Long)="${ms/60000}:"+((ms/1000)%60).toString().padStart(2,'0')
+        override fun onDraw(c:Canvas): Unit = with(c) {
+            val s=snapshot ?: return
+            val t=s.currentTrack
+            val now=SystemClock.elapsedRealtime()
+            val fade=if(motion==0 && fadeStart>0)((now-fadeStart)/650f).coerceIn(0f,1f) else 1f
+            val base=if(settings.getBoolean("color",true))
+                android.animation.ArgbEvaluator().evaluate(fade,oldAccent,accent) as Int else 0xff252035.toInt()
+            val pulse=if(motion==2)1f else ((now-focusStart)/160f).coerceIn(0f,1f)
+            if(active && (fade<1f || pulse<1f))postInvalidateOnAnimation()
+            else if(active && s.playing && motion==0)postInvalidateDelayed(100)
+            val scale=min(width/1440f,height/810f)
+            save()
+            translate((width-1440*scale)/2,(height-810*scale)/2)
+            scale(scale,scale)
+            ink.shader=RadialGradient(400f,280f,1000f,base,0xff0d0d16.toInt(),Shader.TileMode.CLAMP)
+            ink.alpha=255
+            drawRect(0f,0f,1440f,810f,ink)
+            ink.shader=null
+            if(!quiet){
+                label("✳  Яндекс Музыка",64,73,32,550,gold,true)
+                label(android.text.format.DateFormat.format("HH:mm",System.currentTimeMillis()).toString(),1260,73,30,125)
+            }
+            if(t==null) {
+                label(if(s.buffering)"Загрузка…" else "Выберите музыку",500,334,55,860,Color.WHITE,true)
+                label(s.lastError.ifBlank{"ОК   Поиск      •      ←   Меню"},500,404,28,860,soft)
+            } else {
+                if(quiet)translate((if(settings.getBoolean("oled",true))8f else 0f)*sin(SystemClock.elapsedRealtime()/26000.0).toFloat(),90f)
+                coverAt(108,105,if(quiet)516 else 492)
+                label(when{ s.buffering->"ЗАГРУЗКА"; !s.playing->"НА ПАУЗЕ"; s.sourceType=="my_wave"->"МОЯ ВОЛНА"; else->"СЕЙЧАС ИГРАЕТ" },700,170,22,620,gold,true)
+                val title=(if(s.codecLabel=="F_ckCensor" && !t.restored)"★ " else "")+t.displayTitle
+                ink.textSize=if(title.length>20)43f else 58f
+                ink.typeface=Typeface.DEFAULT_BOLD
+                ink.color=Color.WHITE
+                ink.textAlign=Paint.Align.LEFT
+                val overflow=(ink.measureText(title)-638f).coerceAtLeast(0f)
+                val phase=((now-titleSince)%16000L)/8000f
+                val dx=if(motion==2)0f else overflow*((1-abs(phase-1f))*1.6f-.3f).coerceIn(0f,1f)
+                save()
+                clipRect(700,183,1340,274)
+                if(motion==0)ink.alpha=((now-titleSince)*255/400).coerceIn(0,255).toInt()
+                drawText(title,700f-dx,252f,ink)
+                restore()
+                label(t.artists,700,301,34,630,soft)
+                label(t.album,700,340,23,620,soft)
+                val y=if(quiet)413 else 368
+                box(702,y,620,7,!quiet && focus==5,0x44ffffff,4)
+                val progress=(620f*(s.positionMs+if(s.playing && !s.buffering)(now-sampled).coerceIn(0L,500L) else 0L)/s.durationMs.coerceAtLeast(1)).toInt().coerceIn(0,620)
+                box(702,y,progress,7,false,gold,4)
+                drawCircle(702f+progress,y+3f,8f,ink)
+                label(time(s.positionMs),702,y+39,21,145,soft)
+                label(time(s.durationMs),1255,y+39,21,100,soft)
+                if(!quiet){
+                    val wave=s.sourceType=="my_wave"
+                    val ids=listOf(if(t.liked)R.drawable.ic_heart_filled else R.drawable.ic_heart_outline,R.drawable.ic_prev,
+                        if(s.playing)R.drawable.ic_pause else R.drawable.ic_play,R.drawable.ic_next,
+                        if(wave)R.drawable.ic_dislike else R.drawable.ic_shuffle)
+                    ids.forEachIndexed { i,id ->
+                        val x=751+130*i
+                        val r=if(i==2)40 else 32
+                        box(x-r,455-r,r*2,r*2,focus==i,if(i==2)gold else Color.TRANSPARENT,r)
+                        icons.getOrPut(id){getDrawable(id)!!.mutate()}.apply {
+                            setTint(if(i==2)Color.BLACK else if(i==0 && t.liked || i==4 && s.shuffle && !wave)gold else Color.WHITE)
+                            setBounds(x-19,436,x+19,474)
+                            draw(c)
+                        }
+                    }
+                    for(i in 6..7){
+                        val x=700+(i-6)*196
+                        box(x,524,182,57,focus==i,0x20ffffff,29)
+                        label(actions[i],x+91,561,23,176,Color.WHITE,true,true)
+                    }
+                    for(i in 21..22){
+                        val x=1096+(i-21)*78
+                        box(x,524,58,58,focus==i,0x20ffffff,29)
+                        if(i==21)label("•••",x+29,560,22,57,Color.WHITE,true,true)
+                        else {
+                            val id=R.drawable.ic_hw_display
+                            icons.getOrPut(id){getDrawable(id)!!.mutate()}.apply{
+                                setTint(Color.WHITE);setBounds(x+15,539,x+43,567);draw(c)
+                            }
+                        }
+                    }
+                    if(settings.getBoolean("preview",true)){
+                    if(s.queuePreview.size>1)label("Дальше в очереди",108,652,27,580,Color.WHITE,true)
+                    s.queuePreview.drop(1).take(3).forEachIndexed { i,row ->
+                        val x=108+i*412
+                        box(x,667,393,83,focus==13+i,bg=if(focus==13+i)0x20ffffff else Color.TRANSPARENT)
+                        val art=previews[i]
+                        if(art!=null && !art.isRecycled){
+                            ink.color=Color.WHITE
+                            drawBitmap(art,null,Rect(x+10,676,x+75,741),ink)
+                        }
+                        val offset=if(art==null)15 else 87
+                        label(row.displayTitle,x+offset,703,22,386-offset,Color.WHITE,true)
+                        label(row.artists,x+offset,732,20,386-offset,soft)
+                    }
+                    }
+                }
+            }
+            restore()
+        }
+    }
+}

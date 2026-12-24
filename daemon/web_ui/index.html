@@ -244,12 +244,14 @@
         <div class="card login-card" id="musicLoginCard" hidden style="margin-bottom:18px;">
           <div class="login-ico"><svg class="ico" width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg></div>
           <h2>Подключите Яндекс Музыку</h2>
-          <p class="hint">Откройте вход по QR-коду на ТВ-экране станции или вставьте OAuth-токен — Моя волна, лайки и треки появятся здесь и на телевизоре.</p>
+          <p class="hint">Нажмите «Войти по коду» (работает прямо в браузере, телевизор не нужен), либо откройте QR-код на ТВ. Ссылка с <code>access_token=...</code> тоже подходит.</p>
           <div class="btn-row center-row" style="margin-bottom:12px;">
-            <button class="btn btn-accent" id="btnMusicTvLogin" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> Открыть вход на ТВ (QR)</button>
+            <button class="btn btn-accent" id="btnMusicWebLogin" type="button"><img class="sp-ico" src="/sprites/key.svg" alt="" aria-hidden="true" /> Войти по коду в браузере</button>
+            <button class="btn" id="btnMusicTvLogin" type="button"><img class="sp-ico" src="/sprites/tv.svg" alt="" aria-hidden="true" /> QR на ТВ</button>
           </div>
+          <div id="musicWebOAuthBox" class="status-banner" hidden role="status" aria-live="polite" style="margin-bottom:12px; text-align:center;"></div>
           <div class="input-send-row" style="width:100%;">
-            <input type="password" id="musicLoginOAuthInput" placeholder="Или вставьте OAuth-токен (y0_...) / ссылку" autocomplete="off" />
+            <input type="password" id="musicLoginOAuthInput" placeholder="Или вставьте OAuth-токен (y0_...) / полную ссылку с access_token=" autocomplete="off" />
             <button class="btn btn-sm btn-accent" id="btnPushMusicLoginOAuth" type="button">Войти</button>
           </div>
         </div>
@@ -394,6 +396,7 @@
               <div class="status-banner" id="musicStatusBanner">Ожидание состояния плеера...</div>
               <div class="btn-row" style="margin-bottom: 12px; margin-top: 10px;">
                 <button class="btn btn-sm btn-accent" id="btnMusicWave"><img class="sp-ico" src="/sprites/wave.svg" alt="" aria-hidden="true" /> Моя волна</button>
+                <button class="btn btn-sm" id="btnMusicPlaylistOfDay"><img class="sp-ico" src="/sprites/sparkle.svg" alt="" aria-hidden="true" /> Плейлист дня</button>
                 <button class="btn btn-sm" id="btnWaveEnergetic"><img class="sp-ico" src="/sprites/energy.svg" alt="" aria-hidden="true" /> Бодрая</button>
                 <button class="btn btn-sm" id="btnWaveJoy"><img class="sp-ico" src="/sprites/joy.svg" alt="" aria-hidden="true" /> Весёлая</button>
                 <button class="btn btn-sm" id="btnWaveCalm"><img class="sp-ico" src="/sprites/moon.svg" alt="" aria-hidden="true" /> Спокойная</button>

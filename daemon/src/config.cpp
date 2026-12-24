@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "system/accessibility_guard.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "hw/face_styles.hpp"
@@ -12,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <set>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -577,6 +579,18 @@ void DaemonConfig::sanitize_and_validate() {
     zigbee.channel = std::clamp(zigbee.channel, 11, 26);
     zigbee.tx_power_dbm = std::clamp(zigbee.tx_power_dbm, -20, 20);
     assistant.voice_volume_step = std::clamp(assistant.voice_volume_step, 1, 30);
+    {
+        std::vector<std::string> clean_a11y;
+        std::set<std::string> seen_a11y;
+        for (const auto& raw : accessibility.services) {
+            const std::string canon = canonical_a11y_component(raw);
+            if (!canon.empty() && seen_a11y.insert(canon).second) {
+                clean_a11y.push_back(canon);
+                if (clean_a11y.size() >= 16) break;
+            }
+        }
+        accessibility.services = std::move(clean_a11y);
+    }
 }
 
 json::Value DaemonConfig::to_json() const {
@@ -854,6 +868,13 @@ json::Value DaemonConfig::to_json() const {
     zb["channel"] = Value::make_int(zigbee.channel);
     zb["txPowerDbm"] = Value::make_int(zigbee.tx_power_dbm);
     root["zigbee"] = std::move(zb);
+
+    Value a11y = Value::make_obj();
+    a11y["keepEnabled"] = Value::make_bool(accessibility.keep_enabled);
+    Value a11y_svcs = Value::make_arr();
+    for (const auto& s : accessibility.services) a11y_svcs.push(Value::make_str(s));
+    a11y["services"] = std::move(a11y_svcs);
+    root["accessibility"] = std::move(a11y);
 
     return root;
 }
@@ -1270,6 +1291,16 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = zb->get("enabled"); x && x->is_bool()) zigbee.enabled = x->as_bool();
         if (auto* x = zb->get("channel"); x && x->is_num()) zigbee.channel = x->as_int();
         if (auto* x = zb->get("txPowerDbm"); x && x->is_num()) zigbee.tx_power_dbm = x->as_int();
+    }
+
+    if (auto* a11y = v.get("accessibility"); a11y && a11y->is_obj()) {
+        if (auto* x = a11y->get("keepEnabled"); x && x->is_bool()) accessibility.keep_enabled = x->as_bool();
+        if (auto* arr = a11y->get("services"); arr && arr->is_arr()) {
+            accessibility.services.clear();
+            for (const auto& item : arr->arr_val) {
+                if (item.is_str()) accessibility.services.push_back(item.as_str());
+            }
+        }
     }
 
     sanitize_and_validate();

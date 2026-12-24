@@ -7,12 +7,14 @@
 #include <fstream>
 #include <mutex>
 #include <string>
-#ifdef __ANDROID__
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
+#elif defined(OPENSTATION_PLATFORM_MIDI)
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 #else
 #include "platform/android_compat.hpp"
-#endif
 #endif
 
 namespace openstation {
@@ -54,6 +56,60 @@ inline int64_t timezone_be64(const unsigned char* p) {
     for (int i = 0; i < 8; ++i) v = (v << 8) | uint64_t(p[i]);
     return static_cast<int64_t>(v);
 }
+
+#if defined(OPENSTATION_PLATFORM_MIDI)
+inline std::string trim_tz_name(std::string s) {
+    const char* ws = " \t\r\n";
+    const size_t a = s.find_first_not_of(ws);
+    if (a == std::string::npos) return "";
+    const size_t b = s.find_last_not_of(ws);
+    return s.substr(a, b - a + 1);
+}
+
+inline bool midi_zoneinfo_available(const std::string& zone) {
+    if (zone.empty() || zone.size() >= 128) return false;
+    if (zone[0] == '/' || zone.find("..") != std::string::npos) return false;
+    for (char c : zone) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-' || c == '+')) {
+            return false;
+        }
+    }
+    struct stat st {};
+    return ::stat(("/usr/share/zoneinfo/" + zone).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+inline std::string current_timezone_name() {
+    std::ifstream f("/data/openstation/timezone");
+    std::string line;
+    if (f && std::getline(f, line)) {
+        line = trim_tz_name(line);
+        if (!line.empty()) return line;
+    }
+    char buf[512]{};
+    const ssize_t n = ::readlink("/etc/localtime", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        const std::string path(buf);
+        const std::string prefix = "/usr/share/zoneinfo/";
+        if (path.rfind(prefix, 0) == 0) return path.substr(prefix.size());
+    }
+    std::ifstream tz("/etc/timezone");
+    if (tz && std::getline(tz, line)) {
+        line = trim_tz_name(line);
+        if (!line.empty()) return line;
+    }
+    return "";
+}
+#elif defined(__ANDROID__)
+inline std::string current_timezone_name() {
+    char prop[PROP_VALUE_MAX]{};
+    __system_property_get("persist.sys.timezone", prop);
+    return std::string(prop);
+}
+#else
+inline std::string current_timezone_name() { return ""; }
+#endif
 
 inline std::string active_tzdata_path() {
     const char* update = "/data/misc/zoneinfo/current/tzdata";
@@ -175,22 +231,50 @@ inline std::string canonical_system_timezone_for_db(const std::string& zone, con
 }
 
 inline std::string canonical_system_timezone(const std::string& zone, int64_t at_unix_sec = 0) {
+#if defined(OPENSTATION_PLATFORM_MIDI)
+    (void)at_unix_sec;
+    if (zone == "Europe/Kyiv" && !midi_zoneinfo_available(zone) &&
+        midi_zoneinfo_available("Europe/Kiev")) {
+        return "Europe/Kiev";
+    }
+    return zone;
+#else
     if (at_unix_sec <= 0) at_unix_sec = static_cast<int64_t>(std::time(nullptr));
     return canonical_system_timezone_for_db(zone, active_tzdata_path(), at_unix_sec);
+#endif
 }
 
 inline bool timezone_available(const std::string& zone) {
+#if defined(OPENSTATION_PLATFORM_MIDI)
+    return midi_zoneinfo_available(zone);
+#else
     // Android uses the downloaded database if it exists, otherwise the system copy.
     const std::string db = active_tzdata_path();
     const std::string eff = canonical_system_timezone_for_db(zone, db, static_cast<int64_t>(std::time(nullptr)));
     return timezone_in_db(eff, db);
+#endif
 }
 
-// Re-sync libc localtime_r() with Android's persist.sys.timezone property whenever it changes.
-// Note: TZ is cleared once at process startup in main() before threads spawn, so Bionic tzset()
-// reads persist.sys.timezone directly without unsafe multithreaded setenv("TZ", ...).
+// Re-sync libc localtime_r() with the platform timezone whenever it changes.
 inline void refresh_process_timezone(bool force = false) {
-#ifdef __ANDROID__
+#if defined(OPENSTATION_PLATFORM_MIDI)
+    static std::mutex mu;
+    static std::string last_tz;
+    const std::string cur = current_timezone_name();
+    std::lock_guard<std::mutex> lk(mu);
+    if (force || cur != last_tz) {
+        if (!cur.empty() && midi_zoneinfo_available(cur)) {
+            const std::string tz = ":" + std::string("/usr/share/zoneinfo/") + cur;
+            ::setenv("TZ", tz.c_str(), 1);
+        } else if (::access("/etc/localtime", R_OK) == 0) {
+            ::setenv("TZ", ":/etc/localtime", 1);
+        } else {
+            ::unsetenv("TZ");
+        }
+        ::tzset();
+        last_tz = cur;
+    }
+#elif defined(__ANDROID__)
     static std::mutex mu;
     static std::string last_tz;
     char prop[PROP_VALUE_MAX]{};

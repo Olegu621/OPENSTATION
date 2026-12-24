@@ -194,6 +194,9 @@ public:
     void play_bt_chime(const std::string& kind);
     bool is_playing() const { return playing_active_.load(); }
     bool is_playback_or_tail_active(int tail_ms = 700) const;
+    // Pending decoded chunks in the playback queue (used by the local radio stream
+    // decoder for backpressure so a network burst cannot build multi-second latency).
+    size_t playback_queue_depth() const;
     bool echo_reference_aligned() const { return aec_aligned_.load(); }
     float playback_level() const { return playback_rms_.load(); }
     float processed_noise_level() const { return last_noise_floor_.load() * last_agc_gain_.load(); }
@@ -341,6 +344,7 @@ private:
     RenderAlignment render_alignment_;
     uint64_t render_epoch_ = 0;
     SpeechDecimator mic_decimator_, loopback_decimator_;
+    HalfbandDecimator mic_hb96_, loopback_hb96_;
     std::atomic<int> aec_source_{0}; // 0 off, 1 output PCM, 2 synchronous loopback, 3 native stock VQE
     std::atomic<float> stock_feedback_rms_{0.0f};
     std::atomic<bool> stock_spotter_ready_{false};
@@ -399,9 +403,8 @@ private:
     dsp_f64::RoomCalibrationResult prec_room_res_{};
     std::mutex prec_room_worker_mu_;
     std::thread prec_room_worker_;
-    std::mutex play_mu_;
-    std::condition_variable play_cv_;
-    std::queue<PlayChunk> play_q_;
+    mutable std::mutex play_mu_;
+    std::condition_variable play_cv_;    std::queue<PlayChunk> play_q_;
     bool playback_chunk_in_flight_ = false;
 
     mutable std::mutex hold_mu_;

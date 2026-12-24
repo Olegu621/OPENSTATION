@@ -2,6 +2,7 @@
 
 #include "net/http_client.hpp"
 #include "net/spotify_runtime_patch.hpp"
+#include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -221,7 +222,7 @@ void prepare_spotify_runtime(const MediaReceiverSpec& receiver, bool restart_if_
 } // namespace
 
 MediaReceiverManager::MediaReceiverManager(const std::atomic<bool>& shutdown) : shutdown_(shutdown) {
-    sync_dns_and_runtime();
+    if (platform::current_profile().has_android) sync_dns_and_runtime();
 }
 
 MediaReceiverManager::~MediaReceiverManager() {
@@ -352,6 +353,9 @@ const char* MediaReceiverManager::install_receiver(const MediaReceiverSpec& rece
 }
 
 void MediaReceiverManager::sync_dns_and_runtime() {
+    // AirPlay/Spotify Connect receivers and Android-property resolv.conf sync are
+    // Max-only; on Station Midi /tmp/resolv.conf belongs to the rootfs DHCP setup.
+    if (!platform::current_profile().has_android) return;
     write_tmp_resolv_conf_from_android_props();
     // Only patch/sync Spotify runtime once per process boot (and on install/start),
     // avoiding re-reading the ~19 MB librespot binary from flash every 5 seconds.

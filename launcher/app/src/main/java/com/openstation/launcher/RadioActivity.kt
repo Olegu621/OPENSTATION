@@ -195,10 +195,11 @@ class RadioActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        brandRow.addView(makeNavPill("Яндекс Музыка", selected = false) { openMusicProvider("yandex") })
-        brandRow.addView(makeNavPill("SoundCloud", selected = false) { openMusicProvider("soundcloud") })
-        brandRow.addView(makeNavPill("Spotify", selected = false) { openMusicProvider("spotify") })
-        brandRow.addView(makeNavPill("Радио", selected = true) { loadRadioState() })
+        brandRow.addView(makeNavPill("${MusicHomeDisplayPolicy.sourceLabel("radio")} ▾", selected = true) {
+            showMusicProviderPicker("radio") { provider ->
+                if (provider == "radio") loadRadioState() else openMusicProvider(provider)
+            }
+        })
 
         val btnHome = makeNavPill("Домой", selected = false) { finish() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
@@ -307,6 +308,11 @@ class RadioActivity : Activity() {
         btnFav = makeControlBtn(R.drawable.ic_heart_outline, 40) { toggleActiveFavorite() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
+        btnPrev.contentDescription = "Предыдущая станция"
+        btnPlayPause.contentDescription = "Пауза или продолжить"
+        btnNext.contentDescription = "Следующая станция"
+        btnStop.contentDescription = "Остановить радио"
+        btnFav.contentDescription = "Изменить избранное"
         listOf(btnPrev, btnPlayPause, btnNext, btnStop, btnFav).forEach { controlsRow.addView(it) }
         heroCard.addView(controlsRow)
 
@@ -434,9 +440,10 @@ class RadioActivity : Activity() {
     private fun makeNavPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = title
+            contentDescription = title
             textSize = 12.5f
             setTextColor(Color.parseColor("#F1F5F9"))
-            typeface = Typeface.create("sans-serif-medium", if (selected) Typeface.BOLD else Typeface.NORMAL)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             isFocusable = true
             isClickable = true
             isSelected = selected
@@ -452,6 +459,7 @@ class RadioActivity : Activity() {
     private fun makeFilterPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = title
+            contentDescription = title
             textSize = 12f
             setPadding(dp(10), dp(6), dp(10), dp(6))
             isFocusable = true
@@ -513,6 +521,19 @@ class RadioActivity : Activity() {
         }
 
     private fun openMusicProvider(provider: String) {
+        if(provider=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)){
+            submitIo {
+                val ok=runCatching{providerRequest(provider)}.isSuccess
+                runOnUiThread {
+                    if(!isFinishing && !isDestroyed){
+                        if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
+                        startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                        finish()
+                    }
+                }
+            }
+            return
+        }
         try {
             startActivity(Intent(this, YandexMusicActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -1042,6 +1063,13 @@ class RadioActivity : Activity() {
 
             val star = if (st.favorite) "★ " else ""
             holder.tvTitle.text = star + st.name
+            holder.titleCol.contentDescription = st.name.ifBlank { "Радиостанция" } +
+                (if (st.favorite) ". В избранном" else "") + (if (isCurrent && lastSnapshot.playing) ". В эфире" else "")
+            holder.btnStar.contentDescription = when {
+                isOnlineSearch -> "Добавить в мои станции"
+                st.favorite -> "Убрать из избранного"
+                else -> "Добавить в избранное"
+            }
             holder.tvTitle.typeface = Typeface.create("sans-serif-medium", if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
 
             val subParts = ArrayList<String>()

@@ -42,6 +42,93 @@
   let otaPendingRestart = false;
   let bootanimBusy = false;
   let wifiAdbBusy = false;
+  let isMidi = false;
+
+  // Station Midi (Yandex Station Midi / cucumber) has no Android runtime and no stock
+  // Yandex cloud. Prune Android/Yandex-only DOM surfaces and lock the music tab to the
+  // local radio + plugin providers once /api/status reports platform="midi".
+  function applyMidiUi() {
+    if (isMidi) return;
+    isMidi = true;
+    document.body.classList.add("platform-midi");
+    document.title = "OpenStation Midi — Панель управления";
+    const brand = document.querySelector(".brand span");
+    if (brand) brand.innerHTML = "OpenStation <strong>Midi</strong>";
+    const hide = (id) => { const el = $(id); if (el) el.classList.add("midi-hide"); };
+    const hideClosest = (id, sel) => {
+      const el = $(id);
+      if (el) { const t = el.closest(sel); if (t) t.classList.add("midi-hide"); }
+    };
+    // Header / overview / navigation
+    hide("btnQuickBt");
+    hide("btnOpenWizard");
+    hide("btnSmartOpenWizard");
+    hide("badgeOtaUpdate");
+    // Music: drop the hardcoded Yandex provider buttons immediately; syncMusicProvider()
+    // will then fill the real filtered service list from /api/music/provider.
+    const group = $("musicProvider");
+    if (group) {
+      group.replaceChildren();
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "seg active";
+      btn.dataset.provider = "radio";
+      btn.textContent = "Интернет-радио";
+      btn.setAttribute("aria-pressed", "true");
+      group.append(btn);
+    }
+    hide("musicYandexLogin");
+    hide("fkPanel");
+    hide("musicLoginCard");
+    hide("mediaReceivers");
+    hide("musicSpotify");
+    hide("musicSoundCloud");
+    hide("musicQobuz");
+    hide("musicTidal");
+    hide("musicMain");
+    hide("btnRadioTv");
+    // Sound tab: Max-only routing, channel trims and 25x16 screen studio
+    hideClosest("audioRoutes", ".form-row");
+    const thinTrim = [...document.querySelectorAll("details.adv-details > summary")]
+      .find((s) => s.textContent.includes("Тонкий баланс громкости"));
+    if (thinTrim) thinTrim.closest("details")?.classList.add("midi-hide");
+    const screenCard = [...document.querySelectorAll("#tab-sound .card > h2")]
+      .find((h) => h.textContent.trim() === "Экран станции");
+    if (screenCard) screenCard.closest(".card")?.classList.add("midi-hide");
+    // Home tab: Android / Home Assistant / Yandex IoT blocks
+    hide("haLocalCard");
+    hide("haSetupCard");
+    hide("haScenesCard");
+    hide("yandexIotCard");
+    // System tab: OTA/bootanimation/IME/startup show/Wi-Fi ADB/Private DNS/Pulsar
+    hide("otaCard");
+    hide("btnActivateIme");
+    hide("btnStartupShow");
+    hide("btnRestartWifiAdb");
+    hide("wifiAdbStatusBanner");
+    hide("wifiAdbCmdRow");
+    hideClosest("wifiAdbBadge", ".row-between");
+    hideClosest("wifiAdbEnabled", ".form-row");
+    hideClosest("wyoUseLocalKws", ".form-row");
+    hideClosest("wyoPulsarNearest", ".form-row");
+    const dnsLabel = [...document.querySelectorAll("#tab-system label")]
+      .find((l) => l.textContent.trim() === "Защищённый DNS");
+    if (dnsLabel) dnsLabel.closest(".form-row")?.classList.add("midi-hide");
+    // Assistant tab: local wake word / GigaAM / GigaEzh (no dlopen in static musl build)
+    hide("astWakePhraseRow");
+    hideClosest("astWakeEn", ".form-row");
+    hideClosest("astWakeGuard", ".form-row");
+    hideClosest("astGigaEzhEn", ".form-row");
+    hide("astGigaEzhThrRow");
+    hideClosest("astGigaAmAsrEn", ".form-row");
+    hideClosest("captureMode", ".form-row");
+    hideClosest("pdmGain", ".grid-2-tight");
+    // Lock music defaults to the local radio provider
+    currentMusicProvider = "radio";
+    voiceMusicProvider = "radio";
+    renderVoiceMusicConfig("radio", Boolean(voiceMusicLocked));
+    renderMusicProvider("radio");
+  }
 
   const COMPONENT_RU = {
     daemon: "Система",
@@ -705,6 +792,7 @@
   }
 
   function switchTab(tabName) {
+    if (isMidi && tabName === "remote") tabName = "overview";
     if (!$("tab-" + tabName)) tabName = "music";
     document.querySelectorAll(".tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabName);
@@ -730,7 +818,7 @@
     if (tabName === "system") refreshHealth();
     if (tabName === "plugins" && window.osPlugins) window.osPlugins.refresh(false);
     if (tabName === "music") {
-      refreshMediaReceivers();
+      if (!isMidi) refreshMediaReceivers();
       syncMusicProvider();
     }
     setSpotifyFrameVisibility();
@@ -776,7 +864,7 @@
     if (typeof window !== "undefined" && window.__OPENSTATION_MOBILE__ && directUrl) {
       const a = document.createElement("a");
       a.href = directUrl + (directUrl.includes("?") ? "&" : "?") + "download=1";
-      a.download = "OpenStation-Max-" + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
+      a.download = (isMidi ? "OpenStation-Midi-" : "OpenStation-Max-") + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -800,7 +888,7 @@
       ti_controls: "Нет части регуляторов TI", partial: "Не все усилители доступны", unknown: "Нет подтверждения", muted: "Выключен", idle: "Захват не нужен",
       no_frames: "Нет аудиокадров", off: "Отключено", waiting: "Нет ответа", starting: "Запуск",
       missing: "Не обнаружено", trial: "Ждём проверки загрузки", ota_error: "Ошибка последнего обновления"};
-    const board = report.revision > 0 ? "Ревизия " + report.revision : "Станция Макс";
+    const board = report.revision > 0 ? "Ревизия " + report.revision : (isMidi ? "OpenStation Midi" : "Станция Макс");
     $("healthBoard").textContent = [board, report.family === "unknown" ? "Усилитель не определён" :
       report.family === "conflict" ? "Проверьте ревизию" : report.family, "v" + report.firmware].join(" · ");
     const rows = $("healthRows");
@@ -881,8 +969,9 @@
         if (!file || file.size > 131072) throw new Error("Выберите копию настроек до 128 КБ");
         try { data = JSON.parse(await file.text()); } catch { throw new Error("Не удалось прочитать файл"); }
       }
-      if (data?.format !== "openstation-max-settings-v1" || data.device !== "yandexstation_2" || !data.settings) {
-        throw new Error("Нужна копия настроек Станции Макс");
+      const expectedDevice = isMidi ? "cucumber" : "yandexstation_2";
+      if (data?.format !== "openstation-max-settings-v1" || data.device !== expectedDevice || !data.settings) {
+        throw new Error(isMidi ? "Нужна копия настроек OpenStation Midi" : "Нужна копия настроек Станции Макс");
       }
       if (!confirm(action === "restore"
           ? "Заменить настройки звука, экрана, подсветки, кнопок, голоса и будильники из файла?"
@@ -1404,16 +1493,17 @@
 
   function applyMusicState(m) {
     m = m || {};
-    const voicePref = typeof voiceMusicProvider !== "undefined" ? voiceMusicProvider : "yandex";
+    const defaultProv = (typeof isMidi !== "undefined" && isMidi) ? "radio" : "yandex";
+    const voicePref = typeof voiceMusicProvider !== "undefined" ? voiceMusicProvider : defaultProv;
     const servicesList = (typeof musicServices !== "undefined" && Array.isArray(musicServices)) ? musicServices : [];
-    const pref = m.preferredProvider || voicePref || "yandex";
+    const pref = m.preferredProvider || voicePref || defaultProv;
     const prefLabel = (id) => {
       const svc = servicesList.find((s) => s.id === id);
       if (svc && svc.name) return svc.name;
       if (id === "spotify") return "Spotify";
       if (id === "soundcloud") return "SoundCloud";
       if (id === "radio") return "Интернет-радио";
-      return "Яндекс Музыка";
+      return (typeof isMidi !== "undefined" && isMidi) ? "Интернет-радио" : "Яндекс Музыка";
     };
     const prefTitle = (id) => {
       if (id === "spotify") return "Spotify";
@@ -1459,7 +1549,7 @@
     if (ban) {
       const errRaw = m.error || "";
       const errClean = errRaw.replace(/^AUTH_REQUIRED:\s*/i, "");
-      const acctStr = m.hasAuth ? `@${m.userLogin || "OK"}${m.hasPlus ? " · Плюс" : ""}` : "без входа";
+      const acctStr = isMidi ? "эфир" : (m.hasAuth ? `@${m.userLogin || "OK"}${m.hasPlus ? " · Плюс" : ""}` : "без входа");
       const trackStr = m.title ? `${m.artist || "?"} — ${m.title}` : "Нет активного трека";
       if (errClean) {
         setSpriteText(ban, "warn", `${errClean} (${acctStr})`);
@@ -1473,20 +1563,22 @@
         const rightMeta = unlinkedSpotifyConnect
           ? `${m.title || "Играет"} · для переключения подключите Spotify во вкладке Spotify`
           : ((isSpotify || isExternal) ? (m.title || "Играет") : acctStr);
-        setSpriteText(ban, "play", `${m.sourceLabel || "Моя волна"} · ${rightMeta}`);
+        setSpriteText(ban, "play", `${m.sourceLabel || (isMidi ? "Интернет-радио" : "Моя волна")} · ${rightMeta}`);
         ban.className = "status-banner ok optional-playing-info";
       } else if (m.paused && m.title) {
         setSpriteText(ban, "pause", `Пауза: ${trackStr} · ${(isSpotify || isExternal) ? (m.sourceLabel || "") : acctStr}`);
         ban.className = "status-banner";
       } else {
-        ban.textContent = `Готово (${acctStr}) · Нажмите «Моя волна» или введите запрос`;
+        ban.textContent = isMidi
+          ? "Выберите радиостанцию или скажите: «включи радио»"
+          : `Готово (${acctStr}) · Нажмите «Моя волна» или введите запрос`;
         ban.className = "status-banner " + (m.hasAuth ? "ok" : "");
       }
     }
     const tt = $("playerTrackTitle");
-    if (tt) tt.textContent = (m.codecLabel === "F_ckCensor" && m.title && !m.title.startsWith("★ ") ? "★ " : "") + (m.title || "Моя волна");
+    if (tt) tt.textContent = (m.codecLabel === "F_ckCensor" && m.title && !m.title.startsWith("★ ") ? "★ " : "") + (m.title || (isMidi ? "Интернет-радио" : "Моя волна"));
     const ta = $("playerTrackArtist");
-    if (ta) ta.textContent = m.artist || (m.sourceLabel || "Яндекс Музыка");
+    if (ta) ta.textContent = m.artist || (m.sourceLabel || (isMidi ? "Радио" : "Яндекс Музыка"));
     const cov = $("playerCoverImg");
     const safeCov = safeMediaUrl(m.coverUrl) || ((isRadio || (!hasActive && pref === "radio")) ? "/sprites/antenna.svg" : "/sprites/vinyl.png");
     if (cov && cov.getAttribute("src") !== safeCov) cov.src = safeCov;
@@ -1525,6 +1617,11 @@
     const miniArtist = hasActive
       ? (m.artist || m.sourceLabel || prefLabel(pref))
       : prefLabel(pref);
+    if ($("dashSource")) {
+      $("dashSource").textContent = (isRadio || (!hasActive && pref === "radio"))
+        ? "Интернет-радио"
+        : (hasActive ? (m.sourceLabel || prefLabel(pref)) : prefLabel(pref));
+    }
     document.querySelectorAll('[data-mini="title"]').forEach((e) => {
       e.textContent = miniTitle;
     });
@@ -1547,7 +1644,7 @@
     const pct = isRadio ? (m.playing ? 100 : 0) : (durMs > 0 ? Math.min(100, (100 * posMs) / durMs) : 0);
     document.querySelectorAll('[data-mini="progress"]').forEach((e) => { e.style.width = pct.toFixed(1) + "%"; });
     document.querySelectorAll('[data-mini="pos"]').forEach((e) => { e.textContent = isRadio ? "LIVE" : fmtMs(posMs); });
-    document.querySelectorAll('[data-mini="dur"]').forEach((e) => { e.textContent = isRadio ? "Радио" : (durMs > 0 ? fmtMs(durMs) : "0:00"); });
+    document.querySelectorAll('[data-mini="dur"]').forEach((e) => { e.textContent = isRadio ? "Радио" : (durMs > 0 ? fmtMs(durMs) : (isSpotify ? "—" : "0:00")); });
     document.querySelectorAll('[data-mini="seek"]').forEach((e) => {
       e.disabled = !canSeek;
       if (document.activeElement !== e && e.dataset.dragging !== "1") {
@@ -1557,7 +1654,7 @@
     });
     document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing) && !((isSpotify || isExternal) && (m.playing || m.paused)));
 
-    const isYandex = !isRadio && !isSoundCloud && !isSpotify && !isExternal;
+    const isYandex = !(typeof isMidi !== "undefined" && isMidi) && !isRadio && !isSoundCloud && !isSpotify && !isExternal;
     if (isYandex && "hasAuth" in m) {
       if ($("musicLoginCard")) $("musicLoginCard").hidden = !!m.hasAuth;
       if ($("musicMain")) $("musicMain").hidden = !m.hasAuth;
@@ -1571,6 +1668,7 @@
   }
 
   function applyBootanimState(ba) {
+    if (isMidi) return;
     ba = ba || {};
     const mode = ba.mode || "missing";
     const modeBadge = $("bootanimModeBadge");
@@ -1625,6 +1723,7 @@
   }
 
   function applyWifiAdbState(wa, d) {
+    if (isMidi) return;
     wa = wa || {};
     const netCfg = d?.config?.network || {};
     const enabled = (wa.enabled !== undefined) ? !!wa.enabled : (netCfg.wifiAdbEnabled !== false);
@@ -1689,6 +1788,7 @@
   }
 
   function applyOtaState(ota, fwVer) {
+    if (isMidi) return;
     ota = ota || {};
     const instVer = ota.installedVersion || fwVer || "—";
     if ($("otaVersionBadge")) {
@@ -2247,6 +2347,7 @@
   function applyTelemetry(d, populateInputs) {
     if (!d) return;
     state = d;
+    if (!isMidi && (d.platform === "midi" || d.hasAndroid === false)) applyMidiUi();
     const hw = d.hardware || {};
     const cfg = d.config || {};
     const au = d.audio || {};
@@ -2532,11 +2633,13 @@
     applyMusicState(d.music || {});
     if (typeof handleRadioRevision === "function") handleRadioRevision(d.radioRevision);
     renderTimers(d);
-    applyBootanimState(d.bootanim || {});
-    applyOtaState(d.ota || {}, d.firmwareVersion);
-    applyWifiAdbState(d.wifiAdb || {}, d);
+    if (!isMidi) {
+      applyBootanimState(d.bootanim || {});
+      applyOtaState(d.ota || {}, d.firmwareVersion);
+      applyWifiAdbState(d.wifiAdb || {}, d);
+    }
 
-    if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
+    if (!isMidi && otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
@@ -2551,7 +2654,7 @@
     if (Array.isArray(ast.history)) {
       renderAliceHistory(ast.history);
     }
-    syncWizardTelemetry(d, populateInputs);
+    if (!isMidi) syncWizardTelemetry(d, populateInputs);
 
     if (populateInputs && cfg.ledRing) {
       document.querySelectorAll("#ringModes .seg").forEach((b) => {
@@ -3411,6 +3514,7 @@
   }
   let gigaAmPollTimer = 0;
   async function refreshGigaAmAsrStatus() {
+    if (isMidi) return;
     const stEl = $("astGigaAmAsrStats");
     const btn = $("btnDownloadGigaAmAsr");
     if (!stEl) return;
@@ -3923,7 +4027,7 @@
   if ($("btnQuickMusic")) {
     $("btnQuickMusic").addEventListener("click", () => {
       const m = state?.music || {};
-      const pref = m.preferredProvider || voiceMusicProvider || "yandex";
+      const pref = m.preferredProvider || voiceMusicProvider || (isMidi ? "radio" : "yandex");
       if (m.playing || m.paused || m.buffering) {
         if (m.sourceType === "external") {
           api("/api/music/external/command", "POST", { action: "play_pause", package: m.externalPackage || "" })
@@ -3977,7 +4081,7 @@
   function dispatchActiveMusicAction(action) {
     const m = state?.music || {};
     const src = typeof m.sourceType === "string" ? m.sourceType : "";
-    const pref = m.preferredProvider || voiceMusicProvider || "yandex";
+    const pref = m.preferredProvider || voiceMusicProvider || (isMidi ? "radio" : "yandex");
     const active = Boolean(m.playing || m.paused || m.buffering);
     if (active && src === "external") {
       const extAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev" }[action];
@@ -4065,7 +4169,11 @@
       const dur = Number(el.dataset.durationMs || state?.music?.durationMs || 0);
       if (dur <= 0) return;
       const targetMs = Math.round((Number(el.value || 0) / 1000) * dur);
-      sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
+      if (state?.music?.sourceType === "spotify") {
+        api("/api/music/spotify/command", "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
+      } else {
+        sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
+      }
     });
   });
   document.querySelectorAll(".mini-player .mini-progress").forEach((bar) => {
@@ -4075,7 +4183,12 @@
       const rect = bar.getBoundingClientRect();
       if (rect.width <= 0) return;
       const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-      sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: Math.round(frac * dur) });
+      const targetMs = Math.round(frac * dur);
+      if (state?.music?.sourceType === "spotify") {
+        api("/api/music/spotify/command", "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
+      } else {
+        sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
+      }
     });
   });
 
@@ -4686,6 +4799,7 @@
   }
 
   async function loadApps() {
+    if (isMidi) return;
     const grid = $("appsGrid");
     if (!grid) return;
     try {
@@ -6648,7 +6762,7 @@
     el.addEventListener("click", () => {
       const m = state?.music || {};
       const active = Boolean(m.playing || m.paused || m.buffering);
-      const targetProv = active ? m.sourceType : (m.preferredProvider || voiceMusicProvider || "yandex");
+      const targetProv = active ? m.sourceType : (m.preferredProvider || voiceMusicProvider || (isMidi ? "radio" : "yandex"));
       if (targetProv === "external") {
         if (m.externalPackage) {
           api("/api/music/external/command", "POST", { action: "open", package: m.externalPackage })
@@ -6671,10 +6785,85 @@
   if ($("btnMusicTvLogin")) {
     $("btnMusicTvLogin").addEventListener("click", () => sendMusicCmd({ cmd: "launch_music", tab: "auth", openLogin: true }, "Экран входа открыт на ТВ"));
   }
+  if ($("btnMusicPlaylistOfDay")) {
+    $("btnMusicPlaylistOfDay").addEventListener("click", () => {
+      api("/api/music/ym_play_exact", "POST", { kind: "playlist_of_the_day" })
+        .then(() => showToast("Запускаем «Плейлист дня»"))
+        .catch((e) => showToast("Плейлист дня: " + e.message, true));
+    });
+  }
+  let ymWebOAuthTimer = null;
+  if ($("btnMusicWebLogin")) {
+    $("btnMusicWebLogin").addEventListener("click", async () => {
+      const box = $("musicWebOAuthBox");
+      if (ymWebOAuthTimer) { clearInterval(ymWebOAuthTimer); ymWebOAuthTimer = null; }
+      if (box) { box.hidden = false; box.textContent = "Запрашиваю код входа у Яндекса…"; }
+      try {
+        const res = await api("/api/music/yandex/oauth/start", "POST", {});
+        const code = String(res.user_code || "");
+        const url = String(res.verification_url || "https://ya.ru/device");
+        const devCode = String(res.device_code || "");
+        if (!code || !devCode) throw new Error(res.error || "Нет кода входа");
+        if (box) {
+          box.replaceChildren();
+          const line1 = document.createElement("div");
+          line1.append("Откройте ");
+          const a = document.createElement("a");
+          a.href = url.startsWith("https://") ? url : "https://ya.ru/device";
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+          a.textContent = a.href;
+          a.style.cssText = "color:var(--accent); font-weight:600; text-decoration:underline;";
+          line1.append(a, " и введите код: ");
+          const strong = document.createElement("strong");
+          strong.style.cssText = "font-size:1.15rem; letter-spacing:2px; user-select:all;";
+          strong.textContent = code;
+          line1.append(strong);
+          const line2 = document.createElement("div");
+          line2.className = "hint";
+          line2.style.marginTop = "6px";
+          line2.textContent = "Ожидаю подтверждения входа в Яндексе…";
+          box.append(line1, line2);
+        }
+        const pollMs = Math.max(3000, Math.min(10000, (Number(res.interval) || 5) * 1000));
+        let attempts = 0;
+        ymWebOAuthTimer = setInterval(async () => {
+          attempts++;
+          if (attempts > 60) {
+            clearInterval(ymWebOAuthTimer);
+            ymWebOAuthTimer = null;
+            if (box) box.textContent = "Время ожидания истекло — нажмите «Войти по коду» ещё раз.";
+            return;
+          }
+          try {
+            const st = await api("/api/music/yandex/oauth/poll", "POST", { device_code: devCode });
+            if (st.status === "authorized") {
+              clearInterval(ymWebOAuthTimer);
+              ymWebOAuthTimer = null;
+              if (box) box.textContent = "Готово! Яндекс Музыка подключена.";
+              showToast("Яндекс Музыка подключена!");
+            }
+          } catch (err) {
+            clearInterval(ymWebOAuthTimer);
+            ymWebOAuthTimer = null;
+            if (box) box.textContent = "Ошибка входа: " + err.message;
+          }
+        }, pollMs);
+      } catch (err) {
+        if (box) box.textContent = "Не удалось начать вход: " + err.message;
+      }
+    });
+  }
+  function extractYandexToken(raw) {
+    const s = String(raw || "").trim();
+    const m = s.match(/access_token=([^&\s#]+)/i);
+    if (m && m[1]) return decodeURIComponent(m[1]);
+    return s.replace(/^(OAuth|Bearer)\s+/i, "").trim();
+  }
   if ($("btnPushMusicLoginOAuth")) {
     $("btnPushMusicLoginOAuth").addEventListener("click", async () => {
       const inp = $("musicLoginOAuthInput");
-      const tok = inp ? inp.value.trim() : "";
+      const tok = extractYandexToken(inp ? inp.value : "");
       if (!tok) return;
       await sendMusicCmd({ cmd: "music_oauth", token: tok, autoPlay: true }, "Токен передан плееру");
       if (inp) inp.value = "";
@@ -7829,6 +8018,7 @@
   let mediaReceiverAction = false;
 
   async function refreshMediaReceivers() {
+    if (isMidi) return;
     if (!$("mediaReceivers") || mediaReceiverRefreshing || mediaReceiverAction) return;
     clearTimeout(mediaReceiverTimer);
     mediaReceiverRefreshing = true;
@@ -8309,16 +8499,21 @@
   }
 
   function renderMusicProvider(provider) {
-    currentMusicProvider = provider || "yandex";
-    const spotify = currentMusicProvider === "spotify";
-    const soundcloud = currentMusicProvider === "soundcloud";
-    const qobuz = currentMusicProvider === "qobuz";
-    const tidal = currentMusicProvider === "tidal";
+    currentMusicProvider = provider || (isMidi ? "radio" : "yandex");
+    if (isMidi && currentMusicProvider !== "radio" &&
+        !(Array.isArray(musicServices) && musicServices.some((s) => s.id === currentMusicProvider))) {
+      currentMusicProvider = "radio";
+    }
+    const spotify = !isMidi && currentMusicProvider === "spotify";
+    const soundcloud = !isMidi && currentMusicProvider === "soundcloud";
+    const qobuz = !isMidi && currentMusicProvider === "qobuz";
+    const tidal = !isMidi && currentMusicProvider === "tidal";
     const radio = currentMusicProvider === "radio";
     $("tab-music").classList.toggle("spotify-selected", spotify || qobuz || tidal || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
     $("tab-music").classList.toggle("soundcloud-selected", soundcloud);
-    $("tab-music").classList.toggle("radio-selected", radio);
-    $("musicYandexLogin").hidden = currentMusicProvider !== "yandex";
+    $("tab-music").classList.toggle("radio-selected", radio || isMidi);
+    $("musicYandexLogin").hidden = isMidi || currentMusicProvider !== "yandex";
+    if ($("mediaReceivers")) $("mediaReceivers").hidden = isMidi;
     renderPluginMusic();
     // Unified single-player binding: unload inactive iframes so only one player lives in memory.
     const mountFrame = (id, active, src) => {
@@ -8342,17 +8537,19 @@
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", String(active));
     });
-    setSpotifyFrameVisibility();
+    if (!isMidi) setSpotifyFrameVisibility();
   }
 
   function renderVoiceMusicConfig(provider, locked) {
-    voiceMusicProvider = provider || "yandex";
+    voiceMusicProvider = provider || (isMidi ? "radio" : "yandex");
     voiceMusicLocked = Boolean(locked);
     const hintEl = $("musicVoiceHint");
     if (hintEl) {
       const svc = musicServices.find((s) => s.id === voiceMusicProvider);
-      const name = svc ? svc.name : voiceMusicProvider;
-      hintEl.textContent = `По умолчанию активен: «${name}» (веб-панель, голос и экран ТВ). Голосом можно явно назвать другой сервис (например, «включи с Яндекс Музыки»).`;
+      const name = svc ? svc.name : (voiceMusicProvider === "radio" ? "Интернет-радио" : voiceMusicProvider);
+      hintEl.textContent = isMidi
+        ? `По умолчанию активен: «${name}» (веб-панель, кнопка станции и голос). Голосом можно выбрать радиостанцию или сервис из плагинов.`
+        : `По умолчанию активен: «${name}» (веб-панель, голос и экран ТВ). Голосом можно явно назвать другой сервис (например, «включи с Яндекс Музыки»).`;
     }
     if (state && state.music) {
       state.music.preferredProvider = voiceMusicProvider;
@@ -8388,10 +8585,10 @@
     let overrideProvider = "";
     if (openSpotifyFromLink) {
       openSpotifyFromLink = false;
-      overrideProvider = "spotify";
+      if (!isMidi) overrideProvider = "spotify";
     } else if (openSoundCloudFromLink) {
       openSoundCloudFromLink = false;
-      overrideProvider = "soundcloud";
+      if (!isMidi) overrideProvider = "soundcloud";
     } else if (openRadioFromLink) {
       openRadioFromLink = false;
       overrideProvider = "radio";
@@ -8405,16 +8602,25 @@
       await providerWrites;
       const data = await api("/api/music/provider");
       if (choice === providerChoice) {
-        musicServices = data.services || [];
+        let services = Array.isArray(data.services) ? data.services : [];
+        if (isMidi) {
+          services = services.filter((s) => s && s.id && !["yandex", "spotify", "soundcloud", "qobuz", "tidal"].includes(s.id));
+          if (!services.some((s) => s.id === "radio")) {
+            services.unshift({ id: "radio", name: "Интернет-радио", actions: ["play_my_wave", "play", "pause", "stop", "prev", "next"] });
+          }
+        }
+        musicServices = services;
         const group = $("musicProvider"); group.replaceChildren();
         for (const service of musicServices) {
           const btn = document.createElement("button"); btn.type = "button"; btn.className = "seg";
           btn.dataset.provider = service.id; btn.textContent = service.name; group.append(btn);
         }
-        renderVoiceMusicConfig(data.provider, data.locked);
+        let activeProvider = data.provider || (isMidi ? "radio" : "");
+        if (isMidi && !musicServices.some((s) => s.id === activeProvider)) activeProvider = "radio";
+        renderVoiceMusicConfig(activeProvider, data.locked);
         const keepTab = musicTabInitialized && musicServices.some((s) => s.id === currentMusicProvider);
         musicTabInitialized = true;
-        renderMusicProvider(overrideProvider || (keepTab ? currentMusicProvider : data.provider));
+        renderMusicProvider(overrideProvider || (keepTab ? currentMusicProvider : activeProvider));
       }
     } catch (_) {}
   }
@@ -8579,6 +8785,7 @@
   }
 
   async function loadYandexIot() {
+    if (isMidi) return;
     const badge = $("yiotBadge");
     const msg = $("yiotStatusMsg");
     const grid = $("yiotDevicesGrid");
@@ -8702,6 +8909,7 @@
   }
 
   function initYandexIot() {
+    if (isMidi) return;
     if (!$("yandexIotCard")) return;
     $("btnYiotSave")?.addEventListener("click", async () => {
       try {
@@ -8733,6 +8941,7 @@
   }
 
   async function loadCustomBgStatus() {
+    if (isMidi) return;
     const badge = $("customBgBadge");
     const wrap = $("customBgPreviewWrap");
     const img = $("customBgPreview");
@@ -8761,6 +8970,7 @@
   }
 
   function initCustomBg() {
+    if (isMidi) return;
     const inp = $("customBgFileInput");
     const btn = $("btnCustomBgUpload");
     const rst = $("btnCustomBgReset");
@@ -8821,23 +9031,30 @@
     initCustomBg();
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
-    switchTab((openSpotifyFromLink || openSoundCloudFromLink || openRadioFromLink) ? "music" : (savedTab || "overview"));
+    let status = null;
     try {
-      const s = await api("/api/status");
+      status = await api("/api/status");
       setConn(true);
-      applyTelemetry(s, true);
-      const hs = parseWizardHashStep();
-      if (hs || isPostOtaValid(s) || (s.config?.setupCompleted === false && !sessionStorage.getItem("os_wiz_dismissed"))) {
-        openWizard(hs || 1);
-      }
-      loadApps();
-      syncMusicProvider();
-      loadYandexIot();
-      loadCustomBgStatus();
-      refreshGigaAmAsrStatus();
+      applyTelemetry(status, true);
+      if (status.platform === "midi" || status.hasAndroid === false) applyMidiUi();
+      if (isMidi && savedTab === "remote") savedTab = "overview";
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);
+    }
+    switchTab((openSpotifyFromLink || openSoundCloudFromLink || openRadioFromLink) ? "music" : (savedTab || "overview"));
+    if (status) {
+      const hs = isMidi ? null : parseWizardHashStep();
+      if (!isMidi && (hs || isPostOtaValid(status) || (status.config?.setupCompleted === false && !sessionStorage.getItem("os_wiz_dismissed")))) {
+        openWizard(hs || 1);
+      }
+      if (!isMidi) loadApps();
+      syncMusicProvider();
+      if (!isMidi) {
+        loadYandexIot();
+        loadCustomBgStatus();
+        refreshGigaAmAsrStatus();
+      }
     }
     connectWs();
   }

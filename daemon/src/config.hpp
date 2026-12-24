@@ -302,6 +302,11 @@ struct ZigbeeConfig {
     int tx_power_dbm = 8;  // Radio TX power dBm (-20..20)
 };
 
+struct AccessibilityConfig {
+    bool keep_enabled = false;
+    std::vector<std::string> services; // canonical "pkg/pkg.Service" components to keep enabled
+};
+
 struct ListenerPreferences {
     std::string voice = "Aoede";
     std::vector<std::string> notes;
@@ -330,6 +335,7 @@ struct DaemonConfig {
     HomeAssistantConfig home_assistant;
     YandexIotConfig yandex_iot;
     ZigbeeConfig zigbee;
+    AccessibilityConfig accessibility;
 
     json::Value to_json() const;
     void from_json(const json::Value& v);

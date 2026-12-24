@@ -28,7 +28,9 @@ param(
     [switch]$UsePrebuilt,
     [switch]$SkipBuild,
     [switch]$NoReboot,
-    [switch]$Interactive
+    [switch]$Interactive,
+    [string]$DisplayMode = "",
+    [int]$Density = 0
 )
 
 $ErrorActionPreference = "Stop"
@@ -1845,6 +1847,22 @@ Invoke-AdbSh "rm -f /data/local/openstation/pause_usb_guard"
 $usbFinalCheck = (Invoke-AdbSh $usbProbeScript | Out-String).Trim()
 if ($usbFinalCheck -ne "OK") {
     throw "USB/ADB проверка после Фазы 5c не пройдена: $usbFinalCheck"
+}
+
+# --- Display config (optional): workaround for 4K60 HDMI flicker + TV density ---
+if ($DisplayMode) {
+    if ($DisplayMode -notmatch '^[a-z0-9_-]{3,24}$') {
+        throw "Недопустимый формат -DisplayMode: $DisplayMode (пример: 2160p30hz, 1080p60hz)"
+    }
+    Write-Host "Установка режима HDMI $DisplayMode (обход мигания 4K60)..." -ForegroundColor Gray
+    Invoke-AdbSh "echo '$DisplayMode' > /sys/class/display/mode"
+}
+if ($Density -gt 0) {
+    if ($Density -lt 120 -or $Density -gt 640) {
+        throw "Недопустимый -Density: $Density (ожидается 120..640)"
+    }
+    Write-Host "Установка плотности экрана $Density dpi..." -ForegroundColor Gray
+    Invoke-AdbSh "wm density $Density"
 }
 
 if (-not $NoReboot) {

@@ -115,7 +115,7 @@ json::Value LivePersonasPlugin::manifest_json() const {
         t["name"] = Value::make_str("switch_persona");
         t["description"] = Value::make_str("Переключить живого персонажа по ID, имени или русскому алиасу.");
         Value params = Value::make_obj();
-        params["persona"] = prop("STRING", "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик, симбиот");
+        params["persona"] = prop("STRING", "ID, имя или алиас: алиса, джарвис, демон, макс, лиза, комик, симбиот, веном");
         params["apply_visuals"] = prop("BOOLEAN", "Показать LED-лицо персонажа (по умолчанию true)");
         t["parameters"] = std::move(params);
         Value req = Value::make_arr();
@@ -170,7 +170,7 @@ json::Value LivePersonasPlugin::manifest_json() const {
     vcs.push(vc({"смени персонажа на макса", "позови макса"}, "bro_max", true));
     vcs.push(vc({"смени персонажа на лизу", "позови лизу"}, "liza_soul", true));
     vcs.push(vc({"включи комика", "смени персонажа на комика", "позови комика"}, "standup", true));
-    vcs.push(vc({"включи симбиота", "смени персонажа на симбиота", "позови симбиота"}, "symbiote", true));
+    vcs.push(vc({"включи симбиота", "смени персонажа на симбиота", "позови симбиота", "включи венома", "смени персонажа на венома", "позови венома", "голос венома"}, "symbiote", true));
     {
         Value o = Value::make_obj();
         Value ph = Value::make_arr();

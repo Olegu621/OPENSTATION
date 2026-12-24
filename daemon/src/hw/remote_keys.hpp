@@ -27,6 +27,10 @@ inline bool allow_remote_track_shortcut(const std::string& focus) {
 }
 
 inline bool is_remote_assistant_key(const std::string& name, int code) {
+    // Station Midi (cucumber): awinic_sar capacitive buttons expose KEY_VOICECOMMAND
+    // (582) for the assistant key; vad_keypad exposes code 256 (hardware VAD keypad).
+    if (name.find("awinic_sar") != std::string::npos && code == KEY_VOICECOMMAND) return true;
+    if (name.find("vad_keypad") != std::string::npos && (code == 256 || code == KEY_VOICECOMMAND)) return true;
     const bool yandex_remote = name.find("Yandex Remote") != std::string::npos ||
                                name.find("YNDX-0006") != std::string::npos;
     return yandex_remote && (code == KEY_SEARCH || code == KEY_VOICECOMMAND ||

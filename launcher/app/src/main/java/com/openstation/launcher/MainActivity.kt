@@ -194,14 +194,64 @@ class MainActivity : Activity() {
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    private var tvStart = 0L
+    private var hdmiKnown = false
+    private var reconnectTv = false
+
+    private fun maybeOpenMusicTv(s: YmPlayerSnapshot) {
+        if (!launcherResumed || !hdmiKnown || !hdmiRenderAllowed || !s.playing || s.buffering) return
+        val player = StationAudioService.instance?.musicPlayer ?: return
+        val serial = player.tvStarts.get()
+        if (!reconnectTv && serial == tvStart) return
+        val local = player.getSnapshot()
+        if (!local.playing || local.buffering || local.currentTrack == null ||
+            local.currentTrack.stableId != s.currentTrack?.stableId) return
+        val open = TvNavigation.mayOpen(
+            enabled = getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("auto", true),
+            home = hasWindowFocus() && currentPage == 0,
+            overlay = homeCustomOpen || appsDrawerOpen || appContextOpen || appInfoOpen ||
+                weatherOverlay.visibility == View.VISIBLE,
+            displayOn = window.decorView.display?.state == android.view.Display.STATE_ON,
+            hdmi = hdmiRenderAllowed, newSession = serial != tvStart, reconnect = reconnectTv
+        )
+        reconnectTv = false
+        tvStart = serial
+        if (!open || getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)) return
+        if (screensaverOverlay.isOpen) screensaverOverlay.close()
+        startActivity(Intent(this, MusicTvActivity::class.java))
+    }
+
     private var hdmiRenderAllowed = true
     private val hdmiRenderMonitor by lazy {
         HdmiRenderMonitor(this, handler, ::applyHdmiRendering)
     }
 
+    // Keep the existing D-pad hierarchy available to an active Android reader
+    // even when there is no TV. Animation/power policy still follows HDMI alone.
+    private val menuAccessibility by lazy {
+        getSystemService(android.view.accessibility.AccessibilityManager::class.java)
+    }
+    private val menuAccessListener =
+        android.view.accessibility.AccessibilityManager.AccessibilityStateChangeListener {
+            if (launcherResumed) syncMenuVisibility()
+        }
+
+    private fun syncMenuVisibility() {
+        val showMenu = hdmiRenderAllowed || menuAccessibility?.isEnabled == true
+        rootFrame.visibility = if (showMenu) View.VISIBLE else View.INVISIBLE
+        if (!showMenu) return
+        rootFrame.post {
+            if (!launcherResumed || !rootFrame.isShown || rootFrame.hasFocus()) return@post
+            if (screensaverOverlay.isOpen || weatherOverlay.visibility == View.VISIBLE) return@post
+            focusPageControlDirect(currentPage)
+        }
+    }
+
     private fun applyHdmiRendering(allowed: Boolean) {
+        hdmiKnown = true
+        reconnectTv = allowed && !hdmiRenderAllowed
         hdmiRenderAllowed = allowed
-        rootFrame.visibility = if (allowed) View.VISIBLE else View.INVISIBLE
+        syncMenuVisibility()
         AnimatedSpriteHelper.syncAll(windowActive = allowed)
         heroOrbView.setAnimationEnabled(allowed && heroOrbView.alpha > 0.01f && !screensaverOverlay.isOpen)
         handler.removeCallbacks(widgetEqTickRunnable)
@@ -229,7 +279,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private val musicSaver = Runnable {
+        val prefs = getSharedPreferences("music_tv", MODE_PRIVATE)
+        val s = StationAudioService.instance?.musicPlayer?.getSnapshot()
+        if (launcherResumed && hdmiKnown && hdmiRenderAllowed && hasWindowFocus() &&
+            currentPage==0 && !homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
+            weatherOverlay.visibility!=View.VISIBLE && !screensaverOverlay.isOpen &&
+            window.decorView.display?.state==android.view.Display.STATE_ON &&
+            s?.playing==true && s.currentTrack!=null && s.currentTrack.stableId==latestMusicSnap.currentTrack?.stableId &&
+            !prefs.getBoolean("classic",false) && prefs.getBoolean("saver",true) &&
+            LiveOrbState.assistantState !in setOf("connecting","listening","thinking","speaking")) {
+            startActivity(Intent(this,MusicTvActivity::class.java).putExtra("saver",true))
+        }
+    }
+
     private fun scheduleScreensaver() {
+        handler.removeCallbacks(musicSaver)
+        if(launcherResumed && hdmiRenderAllowed) handler.postDelayed(musicSaver,60000L)
         handler.removeCallbacks(saverIdleRunnable)
         if (!hdmiRenderAllowed) return
         val minutes = getSharedPreferences("openstation_ui", MODE_PRIVATE).getInt("screensaver_idle_minutes", ScreensaverIdlePolicy.DEFAULT_MINUTES)
@@ -695,6 +761,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        tvStart = StationAudioService.instance?.musicPlayer?.tvStarts?.get() ?: 0L
+        hdmiKnown = false
         launcherResumed = true
         if (!wizardAutoOpenedThisRun && setupCompletedState == null) scheduleFreshInstallWizardFallback()
         scheduleScreensaver()
@@ -740,11 +808,15 @@ class MainActivity : Activity() {
         handler.post(clockRunnable)
         handler.post(pollRunnable)
         handler.post(widgetEqTickRunnable)
+        menuAccessibility?.addAccessibilityStateChangeListener(menuAccessListener)
+        syncMenuVisibility()
         hdmiRenderMonitor.start()
     }
 
     override fun onPause() {
         launcherResumed = false
+        handler.removeCallbacks(musicSaver)
+        menuAccessibility?.removeAccessibilityStateChangeListener(menuAccessListener)
         hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
         handler.removeCallbacks(otaDialogPollRunnable)
@@ -1400,6 +1472,7 @@ class MainActivity : Activity() {
 
         // ===== 3. MORPHING BOTTOM DOCK BAR (Screens 1 & 2) =====
         bottomDockBar = buildBottomDockBar()
+        bottomDockBar.contentDescription = "Задать вопрос ассистенту"
         rootFrame.addView(bottomDockBar)
 
         // ===== 4. PERSISTENT MORPHING ALICE SPHERE OVERLAY =====
@@ -1578,6 +1651,7 @@ class MainActivity : Activity() {
             })
         }
         btnHeroOrbClick = FrameLayout(this).apply {
+            contentDescription = "Задать вопрос ассистенту"
             background = orbFocusSel
             isFocusable = true
             isClickable = true
@@ -1773,6 +1847,7 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(0, dp(4), 0, 0)
         }
+        wBtCard.contentDescription = "Блютус"
         wBtCard.addView(btHeader)
         wBtCard.addView(tvWidgetBtState)
         wLeftCol.addView(wBtCard)
@@ -1829,6 +1904,7 @@ class MainActivity : Activity() {
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
+        wWeatherCard.contentDescription = "Погода"
         wWeatherCard.addView(tvWidgetWeatherCity)
         wWeatherCard.addView(tvWidgetWeatherTemp)
         wWeatherCard.addView(tvWidgetWeatherDesc)
@@ -1854,6 +1930,7 @@ class MainActivity : Activity() {
             maxLines = 1
             setPadding(0, dp(4), 0, 0)
         }
+        wRemoteCard.contentDescription = "Найти пульт"
         wRemoteCard.addView(tvRemHead)
         wRemoteCard.addView(tvWidgetRemoteState)
         wRightCol.addView(wRemoteCard)
@@ -2067,6 +2144,11 @@ class MainActivity : Activity() {
         btnHomeNext = makeIconBtn(R.drawable.ic_next, Color.WHITE) { sendMusicAction("NEXT") }
         btnHomeLike = makeIconBtn(R.drawable.ic_heart_outline, null) { sendMusicAction("LIKE") }
         btnHomeShuffle = makeIconBtn(R.drawable.ic_shuffle, Color.parseColor("#CBD5E1")) { sendMusicAction("SHUFFLE") }
+        btnHomePrev.root.contentDescription = "Предыдущая запись"
+        btnHomePlayPause.root.contentDescription = "Пауза или продолжить"
+        btnHomeNext.root.contentDescription = "Следующая запись"
+        btnHomeLike.root.contentDescription = "Мне нравится"
+        btnHomeShuffle.root.contentDescription = "Перемешать"
         val transport = listOf(btnHomePrev to 52, btnHomePlayPause to 64, btnHomeNext to 52, btnHomeLike to 52, btnHomeShuffle to 52)
         for ((b, size) in transport) {
             b.root.layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { marginEnd = dp(12) }
@@ -2260,6 +2342,7 @@ class MainActivity : Activity() {
             isFocusable = true
             isClickable = true
             SpatialUiKit.disableSystemHighlight(this)
+            contentDescription = q.title
             setOnClickListener { q.onClick() }
         }
         tile.addView(ImageView(this).apply {
@@ -2499,6 +2582,7 @@ class MainActivity : Activity() {
                 marginEnd = dp(10)
             }
         }
+        btnStationSettings.contentDescription = "Настройки"
         applyFocusScale(btnStationSettings)
         actions.addView(btnStationSettings)
         btnSmartHome = makeTextIconPill(R.drawable.ic_home, "Умный дом", gold = false) {
@@ -2512,6 +2596,7 @@ class MainActivity : Activity() {
         applyFocusScale(btnSmartHome)
         actions.addView(btnSmartHome)
         btnOtaUpdate = TextView(this).apply {
+            contentDescription = "Обновления"
             id = View.generateViewId()
             text = "OTA"
             setTextColor(Color.parseColor("#E2E8F0"))
@@ -2551,6 +2636,7 @@ class MainActivity : Activity() {
             setOnClickListener { showWebRemoteQrModal() }
         }
         qrColCard = qrCol
+        qrCol.contentDescription = "Подключить телефон"
         applyFocusScale(qrCol)
         val qrFrame = FrameLayout(this).apply {
             setPadding(dp(6), dp(6), dp(6), dp(6))
@@ -2996,6 +3082,7 @@ class MainActivity : Activity() {
             )
             isFocusable = true
             isClickable = true
+            contentDescription = p.name
             setOnClickListener { togglePlugin(p) }
         }
         applyFocusScale(row)
@@ -3264,6 +3351,12 @@ class MainActivity : Activity() {
     }
 
     private fun setPage(targetIdx: Int, animate: Boolean) {
+        if (targetIdx == 1 && currentPage == 0 && animate && launcherResumed &&
+            !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
+            preferredMusicProvider == "yandex" && StationAudioService.instance?.musicPlayer != null) {
+            launchYandexMusic(provider="yandex")
+            return
+        }
         val clamped = targetIdx.coerceIn(0, 2)
         val prevPage = currentPage
         if (clamped != prevPage && reorderingPkg != null) {
@@ -3302,7 +3395,7 @@ class MainActivity : Activity() {
         }
 
         val targetPos = HomePageOrder.position(clamped).toFloat()
-        if (!animate || abs(targetPos - currentPagePos) < 0.005f) {
+        if (!hdmiRenderAllowed || !animate || abs(targetPos - currentPagePos) < 0.005f) {
             currentPagePos = targetPos
             applyPageVisuals(currentPagePos)
             focusInitialControlOnPage(clamped, immediate = true)
@@ -3667,6 +3760,7 @@ class MainActivity : Activity() {
         textCol.addView(tvValue)
         root.addView(badge)
         root.addView(textCol)
+        root.contentDescription = title
         return HwTileViews(root, iv, tvValue)
     }
 
@@ -3718,6 +3812,7 @@ class MainActivity : Activity() {
 
     private fun makeTextIconPill(iconRes: Int, label: String, gold: Boolean, onClick: () -> Unit): LinearLayout =
         LinearLayout(this).apply {
+            contentDescription = label
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(4), dp(14), dp(4))
@@ -3976,6 +4071,7 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(12), dp(10), dp(10))
             tag = app.pkg
+            contentDescription = app.label
             LiquidGlassKit.applyGlass(
                 this,
                 radiusDp = 18f,
@@ -4829,6 +4925,7 @@ class MainActivity : Activity() {
 
     private fun renderMusicSnapshot(snap: YmPlayerSnapshot, forceViews: Boolean = false) {
         latestMusicSnap = snap
+        maybeOpenMusicTv(snap)
         updateMusicArtwork(snap.currentTrack)
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
             screensaverOverlay.updateMusic(snap, homeCoverBitmap?.takeIf { !it.isRecycled })
@@ -5062,6 +5159,12 @@ class MainActivity : Activity() {
     private fun launchYandexMusic(sourceView: View? = null, provider: String? = null) {
         launchWithGlassTransition(sourceView) {
             try {
+                if ((provider == "yandex" || provider == null && preferredMusicProvider == "yandex") &&
+                    !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
+                    StationAudioService.instance?.musicPlayer != null) {
+                    startActivity(Intent(this, MusicTvActivity::class.java))
+                    return@launchWithGlassTransition
+                }
                 val i = Intent(this, YandexMusicActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     if (!provider.isNullOrBlank()) putExtra("provider", provider)
@@ -6539,6 +6642,7 @@ class MainActivity : Activity() {
 
     private fun makeModalChoicePill(label: String, selected: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
+            contentDescription = label
             text = label
             textSize = 12f
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)

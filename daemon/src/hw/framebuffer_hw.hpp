@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "hw/midi_leds.hpp"
 #include "hw/screen_animation_policy.hpp"
 #include "hw/stock_volume_animation.hpp"
 #include "utils/json_min.hpp"
@@ -131,6 +132,7 @@ private:
 
     void render_ring(double t_sec, const LedRingConfig& cfg);
     void render_screen(double t_sec, const LedScreenConfig& cfg);
+    void render_midi_leds(double t_sec, const LedRingConfig& cfg, const LedScreenConfig& scfg);
     void set_pixel(FbDevice& dev, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b);
 
     std::atomic<bool> running_{false};
@@ -257,6 +259,8 @@ private:
 
     FbDevice fb4_;
     FbDevice fb5_;
+    bool midi_mode_ = false;
+    hw::MidiLedBackend midi_leds_;
     int fb4_max_bl_ = 255;
     int fb5_max_bl_ = 255;
     int last_fb4_bl_ = -1;

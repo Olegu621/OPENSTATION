@@ -14,6 +14,22 @@ static json::Value parse(const std::string& payload) {
 }
 
 int main() {
+    {
+        ZigbeeDevice d;
+        d.ieee = 0x44;
+        d.model = "ZG-302Z1";
+        d.manufacturer = "HOBEIAN";
+        d.category = "switch";
+        MqttConfig cfg;
+        cfg.enabled = cfg.discovery = true;
+        cfg.base_topic = "test";
+        const auto suffix = "/openstation_zb_" + ieee_to_hex(d.ieee) + "/config";
+        const auto topics = make_topics(cfg, {d}, false);
+        assert(!topics.at("homeassistant/switch" + suffix).empty());
+        assert(topics.at("homeassistant/climate" + suffix).empty());
+        d.manufacturer = "other";
+        assert(!make_topics(cfg, {d}, false).count("homeassistant/climate" + suffix));
+    }
     MqttConfig cfg;
     cfg.base_topic = "room";
     cfg.enabled = true;

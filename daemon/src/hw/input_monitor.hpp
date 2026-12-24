@@ -62,7 +62,7 @@ public:
     void seed_headphone_state(bool plugged) { hp_plugged_.store(plugged); }
 
 private:
-    enum class DevRole { Keypad, Rotary, HeadphoneJack, RemoteControl };
+    enum class DevRole { Keypad, Rotary, HeadphoneJack, RemoteControl, MuteSwitch };
     struct WatchedFd {
         int fd = -1;
         DevRole role = DevRole::RemoteControl;

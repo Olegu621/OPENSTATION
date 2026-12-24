@@ -5,7 +5,9 @@
 #include "utils/logger.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +28,15 @@ bool write_sysfs(const char* path, const char* val) {
     ssize_t n = write(fd, val, strlen(val));
     close(fd);
     return n > 0;
+}
+
+bool contains_ci(const std::string& s, const char* needle) {
+    if (!needle || !*needle) return false;
+    std::string low = s;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string n = needle;
+    for (char& c : n) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return low.find(n) != std::string::npos;
 }
 
 int read_hardware_revision() {
@@ -127,10 +138,31 @@ bool AlsaMixer::init(int card) {
     } else if (controls_.count("Tweeters DSP Playback Volume") || controls_.count("Woofer DSP Playback Volume") ||
                controls_.count("Headphone HPA Volume")) {
         codec_family_ = "ti_tas5825";
+    } else if (contains_ci(found_id, "AMLAUGESOUND") || contains_ci(found_id, "AUGESOUND") ||
+               contains_ci(found_id, "MESON")) {
+        // Station Midi (Amlogic A5 / AMLAUGESOUND): dual Fourier Semi FS2105.
+        // Exposes generic PCM Playback Volume / DAC Mute Switch controls instead of
+        // the Max TAS5825M/SY6045S control set.
+        codec_family_ = "fs2105";
     }
-    LOGI("AlsaMixer", "Opened %s (id=%s, %zu controls, codec=%s, cards=%s, hw_revision=%d)",
+    LOGI("AlsaMixer", "Opened %s (id=%s, %zu controls, codec=%s, cards=%s, hw_revision=%d, i2c tas=%d/%d sy=%d/%d)",
          dev, found_id.empty() ? "?" : found_id.c_str(), controls_.size(),
-         codec_family_.c_str(), cards_summary_.c_str(), hw_revision_);
+         codec_family_.c_str(), cards_summary_.c_str(), hw_revision_,
+         amps.tas_online, amps.tas_total, amps.sy_bound, amps.sy_total);
+    for (const auto& m : control_list_) {
+        std::string enum_tail;
+        if (!m.enum_names.empty()) {
+            enum_tail = " items=[";
+            for (size_t i = 0; i < m.enum_names.size() && i < 8; ++i) {
+                if (i) enum_tail += ",";
+                enum_tail += m.enum_names[i];
+            }
+            if (m.enum_names.size() > 8) enum_tail += ",...";
+            enum_tail += "]";
+        }
+        LOGI("AlsaMixer", "  ctl numid=%u '%s' type=%d count=%u range=%ld..%ld%s",
+             m.numid, m.name.c_str(), m.type, m.count, m.min_val, m.max_val, enum_tail.c_str());
+    }
     return true;
 }
 
@@ -171,6 +203,7 @@ std::string AlsaMixer::codec_family() const {
 
 bool AlsaMixer::refresh_controls() {
     controls_.clear();
+    control_list_.clear();
     struct snd_ctl_elem_list elist {};
     if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_LIST, &elist) < 0) {
         return false;
@@ -213,9 +246,152 @@ bool AlsaMixer::refresh_controls() {
                 }
             }
         }
+        control_list_.push_back(meta);
         controls_[meta.name] = std::move(meta);
     }
     return true;
+}
+
+bool AlsaMixer::control_name_contains(const std::string& name, const char* needle) const {
+    if (!needle || !*needle) return false;
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    std::string n = needle;
+    std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return low.find(n) != std::string::npos;
+}
+
+std::vector<AlsaMixer::WriteTarget> AlsaMixer::find_controls_ci(const std::string& needle,
+                                                                bool playback_volume_only) const {
+    std::vector<WriteTarget> out;
+    std::string n = needle;
+    std::transform(n.begin(), n.end(), n.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    for (const auto& m : control_list_) {
+        std::string low = m.name;
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (!n.empty() && low.find(n) == std::string::npos) continue;
+        if (playback_volume_only) {
+            if (low.find("playback volume") == std::string::npos) continue;
+            if (low.find("capture") != std::string::npos) continue;
+            if (low.find("headphone") != std::string::npos) continue;
+            if (low.find("hdmi") != std::string::npos) continue;
+            if (low.find("loopback") != std::string::npos) continue;
+        }
+        WriteTarget w;
+        w.numid = m.numid;
+        w.count = m.count;
+        w.type = m.type;
+        w.min_val = m.min_val;
+        w.max_val = m.max_val;
+        w.name = m.name;
+        out.push_back(std::move(w));
+    }
+    return out;
+}
+
+std::vector<AlsaMixer::WriteTarget> AlsaMixer::find_controls(const char* needle,
+                                                             bool playback_volume_only) const {
+    return find_controls_ci(needle ? needle : "", playback_volume_only);
+}
+
+bool AlsaMixer::set_control_raw(const WriteTarget& ctl, long value, int idx) {
+    long lo = std::min(ctl.min_val, ctl.max_val);
+    long hi = std::max(ctl.min_val, ctl.max_val);
+    if (value < lo) value = lo;
+    if (value > hi) value = hi;
+    struct snd_ctl_elem_value val {};
+    val.id.numid = ctl.numid;
+    if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_READ, &val) < 0) return false;
+    if (idx < 0) {
+        for (unsigned int i = 0; i < ctl.count && i < 128; ++i) val.value.integer.value[i] = value;
+    } else {
+        if (static_cast<unsigned int>(idx) >= ctl.count || idx >= 128) return false;
+        val.value.integer.value[idx] = value;
+    }
+    if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_WRITE, &val) < 0) {
+        LOGW("AlsaMixer", "Failed to set %s=%ld: %s", ctl.name.c_str(), value, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> AlsaMixer::control_names() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::string> out;
+    out.reserve(control_list_.size());
+    for (const auto& m : control_list_) out.push_back(m.name);
+    return out;
+}
+
+bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (fd_ < 0) return false;
+    percent = std::clamp(percent, 0, 100);
+    const bool want_mute = muted || percent <= 0;
+
+    // FS210x TLV: 0.19 dB per step, 0 dB at max_val. Map 100% -> 0 dB and
+    // 1% -> -49.5 dB, so the lower end of the UI range is actually audible.
+    const double target_db = want_mute ? -100.0 : -0.5 * static_cast<double>(100 - percent);
+    bool wrote_volume = false;
+    int first_old = -1, first_new = -1;
+    std::string first_name;
+    for (const auto& m : control_list_) {
+        std::string low = m.name;
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (low.find("playback volume") == std::string::npos) continue;
+        if (low.find("capture") != std::string::npos || low.find("headphone") != std::string::npos ||
+            low.find("hdmi") != std::string::npos || low.find("loopback") != std::string::npos) continue;
+        long maxv = std::max(m.min_val, m.max_val);
+        long minv = std::min(m.min_val, m.max_val);
+        long raw = 0;
+        if (!want_mute && maxv > 0) {
+            const double steps = (target_db + 0.19 * static_cast<double>(maxv)) / 0.19;
+            raw = static_cast<long>(std::llround(steps));
+            raw = std::clamp(raw, minv, maxv);
+        }
+        WriteTarget w;
+        w.numid = m.numid; w.count = m.count; w.type = m.type;
+        w.min_val = m.min_val; w.max_val = m.max_val; w.name = m.name;
+        if (first_old < 0) {
+            struct snd_ctl_elem_value v {};
+            v.id.numid = m.numid;
+            if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_READ, &v) == 0 && m.count > 0) first_old = static_cast<int>(v.value.integer.value[0]);
+            first_name = m.name;
+        }
+        if (set_control_raw(w, raw, -1)) {
+            if (first_new < 0) first_new = static_cast<int>(raw);
+            wrote_volume = true;
+        }
+    }
+    // DAC mute bits: 1 = muted, 0 = unmuted on FS210x.
+    for (const auto& m : control_list_) {
+        std::string low = m.name;
+        std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        if (low.find("dac mute") == std::string::npos && low.find("dacmute") == std::string::npos) continue;
+        if (low.find("hdmi") != std::string::npos || low.find("headphone") != std::string::npos) continue;
+        WriteTarget w;
+        w.numid = m.numid; w.count = m.count; w.type = m.type;
+        w.min_val = m.min_val; w.max_val = m.max_val; w.name = m.name;
+        if (set_control_raw(w, want_mute ? 1 : 0, -1)) wrote_volume = true;
+    }
+    if (wrote_volume && (first_new != first_old)) {
+        LOGI("AlsaMixer", "Midi volume %d%% (%s): %s %d -> %d (codec=%s)",
+             percent, want_mute ? "muted" : "live", first_name.c_str(), first_old, first_new,
+             codec_family_.c_str());
+    }
+    return wrote_volume;
 }
 
 bool AlsaMixer::get_int(const std::string& name, long& out, int idx) {
@@ -358,9 +534,34 @@ bool AlsaMixer::apply_output_route(const std::string& route, bool hp_plugged, bo
         ok &= set_bool("Audio hdmi-out mute", !hdmi_on || muted);
     }
     const char* lb_src = loopback_source_for_revision(route == "hdmi", hw_revision());
-    if (!set_enum("Loopback tmdin lb source", lb_src)) {
+    const bool has_lb_control = controls_.count("Loopback tmdin lb source") > 0;
+    if (has_lb_control) {
+        if (!set_enum("Loopback tmdin lb source", lb_src)) {
+            LOGW("AlsaMixer", "Unable to select %s loopback reference", lb_src);
+            ok = false;
+        }
+    } else if (codec_family_ != "fs2105") {
+        // Station Max boards expose this selector; absence elsewhere is not a routing failure.
         LOGW("AlsaMixer", "Unable to select %s loopback reference", lb_src);
         ok = false;
+    }
+
+    if (codec_family_ == "fs2105") {
+        // FS210x DAC mute bits live in DAC Mute Switch (1 = muted). Unmute when speakers
+        // are routed and not volume-muted; keep the amp unmuted for future playback otherwise.
+        for (const auto& m : control_list_) {
+            std::string low = m.name;
+            std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (low.find("dac mute") == std::string::npos) continue;
+            if (low.find("hdmi") != std::string::npos || low.find("headphone") != std::string::npos) continue;
+            WriteTarget w;
+            w.numid = m.numid; w.count = m.count; w.type = m.type;
+            w.min_val = m.min_val; w.max_val = m.max_val; w.name = m.name;
+            const bool amp_muted = muted || !spk_on;
+            if (set_control_raw(w, amp_muted ? 1 : 0, -1)) ok = true;
+        }
     }
 
     LOGI("AlsaMixer", "Applied route '%s' (hp_plugged=%d, muted=%d -> spk=%d hp=%d hdmi=%d lb=%s ok=%d)",
@@ -413,6 +614,55 @@ json::Value AlsaMixer::get_status_json() {
     obj["cardsSummary"] = Value::make_str(cards_summary());
     obj["codecFamily"] = Value::make_str(codec_family());
     obj["hwRevision"] = Value::make_int(hw_revision());
+    const bool is_midi_status = (codec_family() == "fs2105");
+    if (is_midi_status) {
+        Value vols = Value::make_arr();
+        std::string first_name, second_name;
+        long first_val = -1, second_val = -1;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (fd_ >= 0) {
+                for (const auto& m : control_list_) {
+                    std::string low = m.name;
+                    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    if (low.find("playback volume") == std::string::npos) continue;
+                    if (low.find("capture") != std::string::npos || low.find("headphone") != std::string::npos ||
+                        low.find("hdmi") != std::string::npos || low.find("loopback") != std::string::npos) continue;
+                    struct snd_ctl_elem_value val {};
+                    val.id.numid = m.numid;
+                    if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_READ, &val) != 0) continue;
+                    long v = m.count > 0 ? val.value.integer.value[0] : 0;
+                    Value item = Value::make_obj();
+                    item["name"] = Value::make_str(m.name);
+                    item["value"] = Value::make_int(v);
+                    item["min"] = Value::make_int(m.min_val);
+                    item["max"] = Value::make_int(m.max_val);
+                    vols.push(std::move(item));
+                    if (first_name.empty()) { first_name = m.name; first_val = v; }
+                    else if (second_name.empty()) { second_name = m.name; second_val = v; }
+                }
+                for (const auto& m : control_list_) {
+                    std::string low = m.name;
+                    std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    if (low.find("dac mute") == std::string::npos) continue;
+                    struct snd_ctl_elem_value val {};
+                    val.id.numid = m.numid;
+                    if (ioctl(fd_, SNDRV_CTL_IOCTL_ELEM_READ, &val) == 0) {
+                        obj["dacMuted"] = Value::make_bool(val.value.integer.value[0] != 0);
+                    }
+                    break;
+                }
+            }
+            obj["controlCount"] = Value::make_int(static_cast<int64_t>(control_list_.size()));
+        }
+        obj["volumeControls"] = std::move(vols);
+        if (first_val >= 0) obj["wooferVolume"] = Value::make_int(first_val);
+        if (second_val >= 0) obj["tweetersVolume"] = Value::make_int(second_val);
+    }
     const bool is_ti_status = (codec_family() == "ti_tas5825");
     if (is_ti_status) {
         if (get_int("Woofer Digital Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);

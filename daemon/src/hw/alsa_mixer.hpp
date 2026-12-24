@@ -53,10 +53,21 @@ public:
     // Returns true if the board exposes independent Ch1/Ch2 switches.
     bool apply_stereo_pair_channel(const std::string& channel);
     bool reload_amp_defaults();
+    // Generic playback-volume control for boards without the Max TAS5825M/SY6045S
+    // control set (Station Midi: dual FS2105 on AMLAUGESOUND). Maps percent onto
+    // every Playback Volume control (0..max) using the FS210x 0.19 dB/step TLV and
+    // toggles DAC Mute Switch when present. Safe no-op on Max codecs.
+    bool apply_midi_volume(int percent, bool muted);
+    std::vector<std::string> control_names() const;
     json::Value get_status_json();
 
 private:
     bool refresh_controls();
+    bool control_name_contains(const std::string& name, const char* needle) const;
+    struct WriteTarget { unsigned int numid = 0; unsigned int count = 0; int type = 0; long min_val = 0; long max_val = 0; std::string name; };
+    bool set_control_raw(const WriteTarget& ctl, long value, int idx);
+    std::vector<WriteTarget> find_controls(const char* needle, bool playback_volume_only = false) const;
+    std::vector<WriteTarget> find_controls_ci(const std::string& needle, bool playback_volume_only = false) const;
     int fd_ = -1;
     int card_index_ = -1;
     int hw_revision_ = 0;
@@ -66,6 +77,7 @@ private:
     std::string codec_family_ = "unknown";
     mutable std::mutex mu_;
     std::unordered_map<std::string, MixerControlMeta> controls_;
+    std::vector<MixerControlMeta> control_list_;
 };
 
 } // namespace openstation

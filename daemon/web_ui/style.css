@@ -370,12 +370,15 @@ input { accent-color: var(--accent); }
 }
 
 .player__controls__play {
-  display: grid;
-  place-items: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
   width: 52px;
   height: 52px;
+  aspect-ratio: 1;
   padding: 0;
-  flex: none;
+  flex: 0 0 52px;
   border-radius: 50%;
   background: var(--primary);
   color: var(--primary-ink);
@@ -383,7 +386,7 @@ input { accent-color: var(--accent); }
   cursor: pointer;
   transition: background 0.18s ease, transform 0.18s ease;
 }
-.player__controls__play svg { fill: currentColor; }
+.player__controls__play svg { fill: currentColor; display: block; flex: none; }
 .player__controls__play:hover { background: #8358f4; }
 
 .player__controls__ff {
@@ -522,6 +525,23 @@ input { accent-color: var(--accent); }
 #tab-music.spotify-selected #musicYandexGrid,
 #tab-music.soundcloud-selected #musicYandexGrid,
 #tab-music.radio-selected #musicYandexGrid { grid-template-columns: minmax(0, 1fr); }
+
+/* Station Midi: no Android runtime / stock Yandex cloud — hide Max-only surfaces */
+body.platform-midi .midi-hide { display: none !important; }
+body.platform-midi .tab[data-tab="remote"],
+body.platform-midi #tab-remote,
+body.platform-midi #wizardModal,
+body.platform-midi .dash-tv,
+body.platform-midi [data-widget="screen"],
+body.platform-midi [data-fire="btnQuickBt"],
+body.platform-midi [data-fire="btnMusicLike"],
+body.platform-midi [data-fire="btnMusicShuffle"],
+body.platform-midi .mini-side [data-mini="like"],
+body.platform-midi .mini-side [data-mini="shuffle"],
+body.platform-midi .mini-side [data-mini-cmd="btnMusicLike"],
+body.platform-midi .mini-side [data-mini-cmd="btnMusicShuffle"] { display: none !important; }
+body.platform-midi #musicYandexGrid { grid-template-columns: minmax(0, 1fr) !important; }
+body.platform-midi #radioStatusBanner { overflow-wrap: anywhere; }
 .radio-card { margin: 14px 0; }
 .radio-hero-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 12px; }
 .radio-now-title { font-size: 1.12rem; font-weight: 700; color: var(--text); margin: 0 0 2px; }
@@ -2041,9 +2061,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   }
   .mini-bottom .mini-cover { width: 42px; height: 42px; }
   .mini-bottom .mini-ctrls { display: flex; gap: 2px; flex-shrink: 0; }
-  .mini-bottom .mini-ctrls .icon-btn { width: clamp(29px, 8.7vw, 40px); height: clamp(29px, 8.7vw, 40px); padding: 0; }
-  .mini-bottom .mini-ctrls .icon-btn svg { width: 14px; height: 14px; }
-  .mini-bottom .mini-play { background: var(--primary); color: var(--primary-ink); }
+  .mini-bottom .mini-ctrls .icon-btn { width: clamp(29px, 8.7vw, 40px); height: clamp(29px, 8.7vw, 40px); aspect-ratio: 1; flex: 0 0 auto; padding: 0; display: inline-flex; align-items: center; justify-content: center; line-height: 0; }
+  .mini-bottom .mini-ctrls .icon-btn svg { width: 14px; height: 14px; display: block; flex: none; }
+  .mini-bottom .mini-ctrls .mini-play { background: var(--primary); color: var(--primary-ink); width: clamp(34px, 9.8vw, 42px); height: clamp(34px, 9.8vw, 42px); }
   body.tab-music .mini-bottom, body.no-track .mini-bottom { display: none !important; }
   body.tab-music .main, body.no-track .main, body.tab-overview .main { padding-bottom: calc(72px + env(safe-area-inset-bottom)); }
   .toast { bottom: calc(148px + env(safe-area-inset-bottom)); }

@@ -791,7 +791,9 @@ void ZigbeeManager::worker_loop() {
                         }
                     }
                     for (auto& kv : devices_) {
-                        const int64_t timeout_s = kv.second.rx_on_when_idle ? 900 : 14400;
+                        // Reporting maxInterval is up to 900-1800s; allow 3900s before marking mains
+                        // routers (e.g. TS0505B) offline so idle bulbs don't flap to "Офлайн".
+                        const int64_t timeout_s = kv.second.rx_on_when_idle ? 3900 : 14400;
                         if (kv.second.online && kv.second.last_seen_epoch > 0 &&
                             (now_ep - kv.second.last_seen_epoch) > timeout_s) {
                             kv.second.online = false;
@@ -1839,6 +1841,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
     } else for (const auto& u : updates) {
+        if (dev.hobeian_switch() && cluster_id == 0xEF00 && u.key != "on") continue;
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
             if (cluster_id == 6 && dev.is_ts0013() && src_ep != 1) {
@@ -1862,9 +1865,9 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             auto& pending = level ? dev.level_reporting_pending : dev.on_reporting_pending;
             if (pending) {
                 pending = false;
-                // Configure Reporting, min 1s, max 1800s. Only CurrentLevel
-                // (uint8) has a change threshold. OnOff is discrete.
-                std::vector<uint8_t> setup{0, 0, 0, uint8_t(level ? 0x20 : 0x10), 1, 0, 8, 7};
+                // Configure Reporting, min 1s, max 900s (0x0384) so mains routers stay comfortably
+                // inside the 3900s offline timeout. Only CurrentLevel (uint8) has a change threshold.
+                std::vector<uint8_t> setup{0, 0, 0, uint8_t(level ? 0x20 : 0x10), 1, 0, 0x84, 0x03};
                 if (level) setup.push_back(1);
                 send_zcl_frame(dev, ep, cluster_id, 0, 6, setup);
             }
@@ -1982,7 +1985,10 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
-    if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
+    if (d.hobeian_switch()) {
+        d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
+        d.category = "switch";
+    } else if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
     else if (zigbee::is_tuya_soil_sensor_npj9bug3(d.model, d.manufacturer)) d.category = "sensor";
     else if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) d.category = "light";
     else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
@@ -2468,6 +2474,11 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
+        if (d->hobeian_switch() && (cmd == "target_temp" || cmd == "setpoint" ||
+            cmd == "temperature" || cmd == "hvac_mode")) {
+            if (error_out) *error_out = "unsupported_command";
+            return false;
+        }
         if (d->is_ts0013() && transport_.load() == TransportMode::Spinel) {
             if (cmd != "refresh") {
                 uint8_t op;
@@ -3068,6 +3079,7 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+            if (d.hobeian_switch()) update_device_category_locked(d);
             if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
                 d.has_on = false;
                 d.on_state = false;

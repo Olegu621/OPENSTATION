@@ -79,6 +79,9 @@ int main() {
     assert(alias("Джарвиса") == "jarvis");
     assert(alias("СТЕНДАП") == "standup");
     assert(alias("Симбиота") == "symbiote");
+    assert(alias("Веном") == "symbiote");
+    assert(alias("венома") == "symbiote");
+    assert(alias("Venom") == "symbiote");
 
     // Persona text is cut on character boundaries (Gemini rejects invalid UTF-8 with 1007).
     {

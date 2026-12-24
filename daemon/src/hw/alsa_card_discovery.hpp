@@ -231,6 +231,7 @@ inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
                                   std::to_string(force_device) + "c", "forced-fallback");
     }
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D1c", "fallback-pdm");
+    push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D2c", "fallback-loopback");
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D0c", "fallback-tdm");
     return out;
 }
@@ -253,6 +254,7 @@ inline std::vector<AlsaPcmOpenCandidate> select_playback_pcm_candidates(
         const bool is_spk = (contains_ci(e.name, "tdm") || contains_ci(e.name, "i2s") ||
                              contains_ci(e.name, "sy6045") || contains_ci(e.name, "tas58") ||
                              contains_ci(e.name, "pcm1774") || contains_ci(e.name, "es8156") ||
+                             contains_ci(e.name, "fs2105") || contains_ci(e.name, "fs210x") ||
                              contains_ci(e.name, "multicodec")) &&
                             !is_hdmi && !is_spdif;
         int rank = 4;
@@ -304,7 +306,8 @@ inline std::string extract_amlogic_dt_id_from_blob(const std::string& blob) {
 inline std::string parse_i2c_audio_codec_tag(const std::string& modalias) {
     const std::string low = ascii_lower(modalias);
     static const char* kCodecs[] = {
-        "sy6045s", "tas5825m", "tas5805m", "es8156", "pcm1774", "es7210", "tlv320adc3101"
+        "sy6045s", "tas5825m", "tas5805m", "es8156", "pcm1774", "es7210", "tlv320adc3101",
+        "fs2105", "fs210x", "fs2104"
     };
     for (const char* c : kCodecs) {
         if (low.find(c) != std::string::npos) return c;

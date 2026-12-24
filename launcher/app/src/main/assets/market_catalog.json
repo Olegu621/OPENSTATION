@@ -1332,6 +1332,22 @@
       "accentColor": "#0077FF"
     },
     {
+      "id": "aptoide_tv",
+      "name": "Aptoide TV",
+      "package": "cm.aptoidetv.pt",
+      "versionName": "5.1.3",
+      "versionCode": 542,
+      "category": "Утилиты",
+      "description": "Альтернативный магазин приложений для Android TV с удобным интерфейсом под пульт ДУ.",
+      "changelog": "Официальная сборка Aptoide TV v5.1.3 (542).",
+      "iconUrl": "https://pool.img.aptoide.com/carolyne-silva/7a9e4088c254fb14c41d104a0a3efbc6_icon.png",
+      "downloadUrl": "https://pool.apk.aptoide.com/carolyne-silva/cm-aptoidetv-pt-542-72049303-6212d8ef0991eaf05b32f8f0141dadb8.apk",
+      "sha256": "9118ef8d92dec8629ce8e3440b536c2975dcfdc068ae220b504304ad9da2c74d",
+      "sizeBytes": 12055830,
+      "minSdk": 17,
+      "accentColor": "#FE6B35"
+    },
+    {
       "id": "freezeyou",
       "name": "FreezeYou!",
       "package": "cf.playhi.freezeyou",

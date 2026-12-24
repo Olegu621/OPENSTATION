@@ -52,6 +52,9 @@ struct ZigbeeDevice {
         bool known = false, on = false, pending = false;
     };
     std::array<Gang, 4> gangs{};
+    bool hobeian_switch() const {
+        return model == "ZG-302Z1" && manufacturer == "HOBEIAN";
+    }
     bool is_ts0013() const {
         return model == "TS0013" && manufacturer == "_TZ3000_teuxbx4c";
     }

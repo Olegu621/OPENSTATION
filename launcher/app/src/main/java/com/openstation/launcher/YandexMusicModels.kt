@@ -3,6 +3,8 @@ package com.openstation.launcher
 import org.json.JSONArray
 import org.json.JSONObject
 
+data class YmArtist(val name:String,val id:String="")
+
 data class YmTrack(
     val id: String,
     val realId: String,
@@ -17,7 +19,8 @@ data class YmTrack(
     val liked: Boolean = false,
     val permalinkUrl: String = "",
     internal val localPath: String? = null, // never serialized to the TV/web status
-    val restored: Boolean = false
+    val restored: Boolean = false,
+    val credits: List<YmArtist> = emptyList()
 ) {
     val displayTitle: String get() = if (restored) "↺ $title" else title
     val stableId: String
@@ -42,6 +45,12 @@ data class YmTrack(
         .put("realId", realId)
         .put("title", title)
         .put("artists", artists)
+        .apply {
+            if(credits.isNotEmpty()){
+                put("artistNames",JSONArray(credits.map{it.name}))
+                put("artistIds",JSONArray(credits.map{it.id}))
+            }
+        }
         .put("album", album)
         .put("albumId", albumId)
         .put("coverUri", coverUri)
@@ -64,15 +73,15 @@ data class YmTrack(
             val fullTitle = if (version.isNotEmpty() && !title.contains(version)) "$title ($version)" else title
 
             val artistsArr = obj.optJSONArray("artists")
-            val artistNames = ArrayList<String>()
+            val credits = ArrayList<YmArtist>()
             if (artistsArr != null) {
                 for (i in 0 until artistsArr.length()) {
                     val a = artistsArr.optJSONObject(i) ?: continue
                     val nm = a.optString("name", "").trim()
-                    if (nm.isNotEmpty()) artistNames.add(nm)
+                    if (nm.isNotEmpty()) credits.add(YmArtist(nm,a.optString("id","").takeIf{it.toLongOrNull()?.let{v->v>0}==true}.orEmpty()))
                 }
             }
-            val artistsStr = if (artistNames.isNotEmpty()) artistNames.joinToString(", ") else "Неизвестный исполнитель"
+            val artistsStr = if (credits.isNotEmpty()) credits.joinToString(", ") { it.name } else "Неизвестный исполнитель"
 
             var albumName = ""
             var albumId = ""
@@ -98,6 +107,7 @@ data class YmTrack(
                 realId = realId,
                 title = fullTitle,
                 artists = artistsStr,
+                credits = credits.toList(),
                 album = albumName,
                 albumId = albumId,
                 coverUri = cover,
@@ -117,6 +127,10 @@ data class YmTrack(
                 realId = obj.optString("realId", id),
                 title = obj.optString("title", ""),
                 artists = obj.optString("artists", ""),
+                credits = obj.optJSONArray("artistNames")?.let { names ->
+                    val ids=obj.optJSONArray("artistIds")
+                    List(names.length()) { YmArtist(names.optString(it),ids?.optString(it,"").orEmpty()) }
+                }.orEmpty(),
                 album = obj.optString("album", ""),
                 albumId = obj.optString("albumId", ""),
                 coverUri = obj.optString("coverUri", ""),
