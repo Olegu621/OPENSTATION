@@ -112,6 +112,30 @@ class YandexMusicPlayer(private val context: Context) {
     private var rotorSessionId = ""
     private var radioStartedSent = false
     private var refillSession: String? = null
+    private val waveHistory = WaveHistory()
+    private val musicPrefs by lazy { context.getSharedPreferences("music_tv", Context.MODE_PRIVATE) }
+    internal var repeatWindow: Int
+        get() = musicPrefs.getInt(WaveRepeatFilter.KEY, WaveRepeatFilter.DEFAULT)
+            .takeIf { it in WaveRepeatFilter.windows } ?: WaveRepeatFilter.DEFAULT
+        set(value) {
+            require(value in WaveRepeatFilter.windows)
+            musicPrefs.edit().putInt(WaveRepeatFilter.KEY, value).apply()
+        }
+
+    private fun waveCandidates(batch: YmRotorBatch, tail: List<YmTrack>, starting: Boolean): List<YmTrack> {
+        val window = repeatWindow
+        if (window == 0) return if (starting) batch.tracks else newWaveTracks(tail, 0, batch.tracks)
+        val filter = synchronized(lock) { waveHistory.snapshot(window) }
+        return filter.select(tail, batch.tracks) { excluded ->
+            if (released || yieldedToExternal) return@select emptyList()
+            try {
+                api.nextWaveTracks(batch.sessionId, excluded).tracks
+            } catch (e: Exception) {
+                Log.w(TAG, "Wave retry failed: " + e.javaClass.simpleName)
+                emptyList()
+            }
+        }
+    }
     private var consecutivePlaybackErrors = 0
     private val pendingFeedbacks = ArrayList<JSONObject>()
 
@@ -458,7 +482,7 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true) {
+    fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true, refill: Boolean = false) {
         activatePlayer()
         submitWorker {
             val mood = YmWaveMood.fromKey(moodKey)
@@ -469,6 +493,10 @@ class YandexMusicPlayer(private val context: Context) {
 
             val recentPlayed = synchronized(lock) {
                 lastError = ""
+                if (!refill) {
+                    waveHistory.reset()
+                    if (sourceType == "recent_then_wave") currentTrack?.let(waveHistory::visit)
+                }
                 sourceType = "my_wave"
                 waveMood = mood.key
                 waveSeeds = seeds
@@ -493,11 +521,12 @@ class YandexMusicPlayer(private val context: Context) {
                 if (batch.tracks.isEmpty()) {
                     throw Exception("Моя волна вернула пустую очередь")
                 }
+                val initial = waveCandidates(batch, emptyList(), starting = true)
                 synchronized(lock) {
                     rotorSessionId = batch.sessionId
                     radioStartedSent = false
                     pendingFeedbacks.clear()
-                    setFiniteQueueLocked(batch.tracks, 0)
+                    setFiniteQueueLocked(initial, 0)
                     lastError = ""
                 }
                 // Send radioStarted feedback async
@@ -505,6 +534,7 @@ class YandexMusicPlayer(private val context: Context) {
                 submitNet { api.sendFeedback(batch.sessionId, startFb) }
                 synchronized(lock) { radioStartedSent = true }
 
+                if (!refill) tvStarts.incrementAndGet()
                 startTrackAtLocked(0)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
@@ -561,6 +591,7 @@ class YandexMusicPlayer(private val context: Context) {
                     lastError = ""
                     setFiniteQueueLocked(tracks, 0)
                 }
+                tvStarts.incrementAndGet()
                 startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
@@ -576,10 +607,24 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun playQueueIndex(index: Int) {
+    internal val tvStarts = AtomicLong()
+    internal fun insertTvTrack(track: YmTrack, next: Boolean) {
+        submitWorker {
+            synchronized(lock) {
+                val at = TvNavigation.insertionIndex(currentIndex,queue.size,next) ?: return@submitWorker
+                queue.add(at,track)
+                if (unshuffledQueue.isNotEmpty()) unshuffledQueue.add(track)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    internal fun tvQueue() = synchronized(lock) { queue.toList() }
+
+    fun playQueueIndex(index: Int, expectedId: String? = null) {
         activatePlayer()
         submitWorker {
-            val valid = synchronized(lock) { index in queue.indices }
+            val valid = synchronized(lock) { index in queue.indices && (expectedId == null || queue[index].stableId == expectedId) }
             if (valid) startTrackAtLocked(index)
         }
     }
@@ -608,6 +653,22 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    internal fun playRecent(track:YmTrack) {
+        playTrackList(listOf(track),0,"recent_then_wave",track.title)
+    }
+
+    private fun recordRecent(track:YmTrack) {
+        if(track.id.isBlank() || !track.id.all{it.isDigit()})return
+        val uid=currentAccount.uid.ifBlank{api.getCachedAccount().uid}
+        if(uid.isBlank())return
+        val prefs=context.getSharedPreferences("music_tv",Context.MODE_PRIVATE)
+        val key="recent"+uid
+        val arr=runCatching{org.json.JSONArray(prefs.getString(key,"[]"))}.getOrNull()
+        val old=List(arr?.length() ?: 0){arr!!.optString(it)}
+        val ids=TvNavigation.recentIds(track.id,old)
+        prefs.edit().putString(key,org.json.JSONArray(ids).toString()).apply()
+    }
+
     fun playTrackList(tracks: List<YmTrack>, startIndex: Int, srcType: String, srcLabel: String) {
         if (tracks.isEmpty()) return
         activatePlayer()
@@ -620,6 +681,7 @@ class YandexMusicPlayer(private val context: Context) {
                 rotorSessionId = if (srcType == "my_wave") rotorSessionId else ""
                 setFiniteQueueLocked(tracks, idx)
             }
+            tvStarts.incrementAndGet()
             startTrackAtLocked(startIdx)
         }
     }
@@ -681,6 +743,7 @@ class YandexMusicPlayer(private val context: Context) {
                     sourceLabel = label.ifBlank { defaultLabel }
                     setFiniteQueueLocked(tracks, resolvedIdx, forceSequential = forceSequential)
                 }
+                tvStarts.incrementAndGet()
                 startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
@@ -720,6 +783,7 @@ class YandexMusicPlayer(private val context: Context) {
                     lastError = ""
                     setFiniteQueueLocked(tracks, 0)
                 }
+                tvStarts.incrementAndGet()
                 startTrackAtLocked(startIdx)
             } catch (ae: YandexMusicApi.AuthException) {
                 handleAuthFailure(ae.message ?: "Нужна авторизация в Яндекс Музыке", openUiOnAuthNeeded)
@@ -752,6 +816,7 @@ class YandexMusicPlayer(private val context: Context) {
                     lastError = ""
                     setFiniteQueueLocked(tracks, 0)
                 }
+                tvStarts.incrementAndGet()
                 startTrackAtLocked(startIdx)
             } catch (t: Throwable) {
                 synchronized(lock) {
@@ -798,6 +863,7 @@ class YandexMusicPlayer(private val context: Context) {
             api.clearAuth()
             synchronized(lock) {
                 currentAccount = YmAccount(loggedIn = false)
+                waveHistory.reset()
                 unshuffledQueue.clear()
                 queue.clear()
                 currentTrack = null
@@ -1017,9 +1083,11 @@ class YandexMusicPlayer(private val context: Context) {
             }
             if (nextIdx >= 0) {
                 startTrackAtLocked(nextIdx)
+            } else if (synchronized(lock) { sourceType == "recent_then_wave" && queue.isNotEmpty() }) {
+                playMyWave()
             } else if (synchronized(lock) { sourceType == "my_wave" }) {
                 // Force refill or restart wave
-                playMyWave(synchronized(lock) { waveMood }, "", openUiOnAuthNeeded = true)
+                playMyWave(synchronized(lock) { waveMood }, "", openUiOnAuthNeeded = true, refill = true)
             } else if (synchronized(lock) { queue.isNotEmpty() }) {
                 startTrackAtLocked(0)
             }
@@ -1270,7 +1338,9 @@ class YandexMusicPlayer(private val context: Context) {
             isPaused = false
             releaseMediaPlayerLocked()
             sid = rotorSessionId
-            needMore = (sourceType == "my_wave" && sid.isNotEmpty() && (queue.size - 1 - index) <= 2 && refillSession != sid)
+            if (sourceType == "my_wave") waveHistory.visit(track)
+            needMore = (sourceType == "my_wave" && sid.isNotEmpty() &&
+                queue.size - 1 - index <= WaveRepeatFilter.threshold(repeatWindow) && refillSession != sid)
             if (needMore) refillSession = sid
             queueTailIds = queue.drop(index).map { it.rotorTrackKey }
             updateMediaSessionLocked()
@@ -1413,6 +1483,7 @@ class YandexMusicPlayer(private val context: Context) {
                             consecutivePlaybackErrors = 0
                             updateMediaSessionLocked()
                         }
+                        runCatching { recordRecent(track) }
                         startProgressTicker()
                         emitSnapshot(forceDaemon = true)
                         lastTickerTrackId = track.id
@@ -1542,9 +1613,18 @@ class YandexMusicPlayer(private val context: Context) {
                 copy
             }
             val batch = api.nextWaveTracks(sessionId, currentTailIds, fbs)
+            val tail = synchronized(lock) {
+                if (rotorSessionId != sessionId) {
+                    if (refillSession == sessionId) refillSession = null
+                    return
+                }
+                queue.drop(currentIndex.coerceAtLeast(0))
+            }
+            val candidates = waveCandidates(batch, tail, starting = false)
             synchronized(lock) {
-                if (rotorSessionId == sessionId && batch.tracks.isNotEmpty()) {
-                    val additions = newWaveTracks(queue, currentIndex, batch.tracks)
+                if (rotorSessionId == sessionId && candidates.isNotEmpty()) {
+                    // Manual inserts and skips can change the tail during a network call.
+                    val additions = newWaveTracks(queue, currentIndex, candidates)
                     if (shuffleEnabled) unshuffledQueue.addAll(additions)
                     queue.addAll(if (shuffleEnabled) additions.shuffled() else additions)
                 }

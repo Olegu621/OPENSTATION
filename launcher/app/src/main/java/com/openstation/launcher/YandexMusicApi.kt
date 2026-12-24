@@ -570,6 +570,68 @@ class YandexMusicApi(private val context: Context) {
         return Triple(typ, metaType, genre)
     }
 
+    internal data class TvAlbumInfo(val id:String,val title:String,val image:String)
+    internal data class ArtistPage(
+        val tracks:List<YmTrack>,val albums:List<TvAlbumInfo>,val hasMore:Boolean,
+        val albumHeading:String="Альбомы",val portrait:String=""
+    )
+
+    internal fun resolveArtistId(name:String):String? {
+        val result=searchCatalogForAgent(name,"artist",15)
+        if(!result.optBoolean("ok"))throw IOException("Artist lookup failed")
+        val artists=result.optJSONArray("artists") ?: return null
+        return (0 until artists.length()).mapNotNull{artists.optJSONObject(it)}
+            .filter{it.optString("name").trim().equals(name,true)}
+            .map{it.optString("id")}.filter{it.toLongOrNull()!=null}.distinct().singleOrNull()
+    }
+
+    internal fun artistPage(id:String,section:String,page:Int=0):ArtistPage {
+        require(id.matches(Regex("[0-9]+")) && page>=0)
+        fun fetch(path:String):JSONObject {
+            val r=request("/artists/"+id+"/"+path)
+            if(r.code !in 200..299)throw IOException("Artist HTTP "+r.code)
+            return unwrapObject(r.body) ?: throw IOException("Artist data unavailable")
+        }
+        fun tracks(arr:JSONArray?)=List(arr?.length() ?: 0){i->
+            arr?.optJSONObject(i)?.let{parseMusicTrack(it)}
+        }.filterNotNull().filter{it.available}.distinctBy{it.id}
+        fun albums(arr:JSONArray?)=List(arr?.length() ?: 0){i->
+            arr?.optJSONObject(i)?.let{a->
+                TvAlbumInfo(a.optString("id"),a.optString("title"),extractAnyCoverUrl(a,300))
+            }
+        }.filterNotNull().filter{it.id.isNotBlank()}.distinctBy{it.id}
+        if(section=="overview"){
+            val info=runCatching{fetch("brief-info")}.getOrNull()
+            val top=tracks(info?.optJSONArray("popularTracks"))
+            val releases=albums(info?.optJSONArray("popularAlbums"))
+            val songs=top.ifEmpty{runCatching{artistPage(id,"tracks").tracks}.getOrDefault(emptyList())}
+            val fromTracks=songs.filter{it.albumId.isNotBlank() && it.album.isNotBlank()}
+                .distinctBy{it.albumId}.map{TvAlbumInfo(it.albumId,it.album,it.coverUri)}
+            val discs=releases.ifEmpty{fromTracks}.ifEmpty{
+                runCatching{artistPage(id,"albums").albums}.getOrDefault(emptyList())
+            }
+            if(songs.isEmpty() && discs.isEmpty())throw IOException("Empty artist")
+            return ArtistPage(songs,discs,false,when{
+                releases.isNotEmpty()->"Популярные альбомы"
+                fromTracks.isNotEmpty()->"Альбомы популярных треков"
+                else->"Альбомы"
+            },info?.optJSONObject("artist")?.let{extractAnyCoverUrl(it,300)}.orEmpty())
+        }
+        val isTracks=section=="tracks"
+        val size=if(isTracks)40 else 12
+        val data=fetch((if(isTracks)"tracks" else "direct-albums")+"?page="+page+"&pageSize="+size)
+        val arr=data.optJSONArray(section) ?: throw IOException("Missing artist section")
+        val total=data.optJSONObject("pager")?.optInt("total",-1) ?: -1
+        val more=if(total>=0)(page+1)*size<total else arr.length()>=size
+        return ArtistPage(if(isTracks)tracks(arr) else emptyList(),
+            if(isTracks)emptyList() else albums(arr),more)
+    }
+
+    internal fun tvAlbum(id: String): List<YmTrack> {
+        require(id.matches(Regex("[0-9]+")))
+        return fetchAlbumWithTracksFull(id).second.map { it.first }
+    }
+
     private fun fetchAlbumWithTracksFull(albumId: String): Pair<JSONObject?, List<Pair<YmTrack, String>>> {
         if (albumId.isBlank()) return null to emptyList()
         val r = request("/albums/$albumId/with-tracks", "GET")
@@ -1174,7 +1236,7 @@ class YandexMusicApi(private val context: Context) {
      * Returns compact JSON across tracks, podcasts, podcast episodes, audiobooks/albums, playlists, and artists
      * with exact IDs, content types, metaTypes, genres, durations, and likesCount.
      */
-    fun searchCatalogForAgent(query: String, type: String = "all", limit: Int = 8): JSONObject {
+    fun searchCatalogForAgent(query: String, type: String = "all", limit: Int = 8, tvImages: Boolean = false): JSONObject {
         val cleanQ = query.trim()
         if (cleanQ.isEmpty()) {
             return JSONObject().put("ok", false).put("error", "Пустой поисковый запрос")
@@ -1208,6 +1270,7 @@ class YandexMusicApi(private val context: Context) {
                 .put("title", aObj.optString("title", "").take(120))
                 .put("artist", extractArtistsLine(aObj).take(90))
                 .put("trackCount", aObj.optInt("trackCount", 0))
+                .apply { if (tvImages) put("art", extractAnyCoverUrl(aObj, 300)) }
             if (forcedKind.isNotEmpty()) o.put("kind", forcedKind)
             if (typ.isNotEmpty()) o.put("type", typ)
             if (metaType.isNotEmpty()) o.put("metaType", metaType)
@@ -1230,6 +1293,7 @@ class YandexMusicApi(private val context: Context) {
                 .put("title", tr.displayTitle.take(120))
                 .put("restored", tr.restored)
                 .put("artist", tr.artists.take(90))
+                .apply { if (tvImages) put("art", extractAnyCoverUrl(tObj, 300) .ifBlank { tr.coverUri }) }
                 .put("durationSec", (tr.durationMs / 1000L).coerceAtLeast(0L))
             if (tr.album.isNotEmpty()) o.put("album", tr.album.take(90))
             if (tr.albumId.isNotEmpty()) o.put("albumId", tr.albumId)
@@ -1259,6 +1323,7 @@ class YandexMusicApi(private val context: Context) {
                 .put("kind", kind)
                 .put("title", pObj.optString("title", "").take(120))
                 .put("owner", owner?.optString("name", "").orEmpty().ifBlank { owner?.optString("login", "").orEmpty() }.take(60))
+                .apply { if (tvImages) put("art", extractAnyCoverUrl(pObj, 300)) }
                 .put("trackCount", pObj.optInt("trackCount", 0))
         }
 
@@ -1268,6 +1333,7 @@ class YandexMusicApi(private val context: Context) {
             val o = JSONObject()
                 .put("id", id)
                 .put("name", arObj.optString("name", "").take(90))
+                .apply { if (tvImages) put("art", extractAnyCoverUrl(arObj, 300)) }
             val genres = arObj.optJSONArray("genres")
             if (genres != null && genres.length() > 0) {
                 val ga = JSONArray()

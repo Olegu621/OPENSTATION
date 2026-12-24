@@ -239,6 +239,7 @@ class YandexMusicActivity : Activity() {
         soundcloudView?.onPause()
         qobuzView?.onPause()
         tidalView?.onPause()
+        beforeSelection = null
         super.onPause()
     }
 
@@ -263,7 +264,11 @@ class YandexMusicActivity : Activity() {
         super.onDestroy()
     }
 
+    private var fromTv = false
+    private var beforeSelection: Long? = null
+
     private fun handleIntentExtras(intent: Intent?) {
+        fromTv = intent?.getBooleanExtra("from_tv", false) == true
         val tok = intent?.getStringExtra("oauth_token")
         if (!tok.isNullOrBlank()) {
             player()?.setOAuthToken(tok, autoResumeMyWave = false)
@@ -691,6 +696,13 @@ class YandexMusicActivity : Activity() {
             }
         }
         brandCol.addView(activeProviderBtn)
+        brandCol.addView(makeTextPill("ТВ") {
+            getSharedPreferences("music_tv", MODE_PRIVATE).edit().putBoolean("classic",false).apply()
+            if(player()?.api?.hasToken()==true) {
+                startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                finish()
+            } else switchTab("auth")
+        })
         brandCol.addView(tvAcctBadge)
 
         val tabsRow = LinearLayout(this).apply {
@@ -905,6 +917,13 @@ class YandexMusicActivity : Activity() {
             }
         }
         btnPrev = makeCtrlIconBtn(R.drawable.ic_prev, Color.WHITE) { doPlayerAction("PREV") }
+        ivCover.isFocusable = true
+        ivCover.contentDescription = "Открыть плеер на весь экран"
+        ivCover.setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 0.72f else 1f }
+        ivCover.setOnClickListener {
+            if (!getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) && player()?.getSnapshot()?.currentTrack != null)
+                startActivity(Intent(this, MusicTvActivity::class.java))
+        }
         btnPlayPause = makeCtrlIconBtn(R.drawable.ic_play, Color.parseColor("#E8C686")) { doPlayerAction("PLAY_PAUSE") }
         btnNext = makeCtrlIconBtn(R.drawable.ic_next, Color.WHITE) { doPlayerAction("NEXT") }
         btnLike = makeCtrlIconBtn(R.drawable.ic_heart_outline, null) { doPlayerAction("LIKE") }
@@ -1202,6 +1221,7 @@ class YandexMusicActivity : Activity() {
         btnColPlayAll = makeIconTextPill(R.drawable.ic_play, "Включить список", Color.parseColor("#E8C686")) {
             if (collectionTracks.isNotEmpty() && collectionMode != "playlists") {
                 val lbl = if (collectionMode == "chart") "Топ Чарт" else "Мне нравится"
+                beforeSelection = player()?.tvStarts?.get()
                 player()?.playTrackList(collectionTracks, 0, collectionMode, lbl)
                 switchTab("wave")
             }
@@ -1453,6 +1473,7 @@ class YandexMusicActivity : Activity() {
     private fun startMyWave(moodKey: String) {
         val p = player()
         if (p != null) {
+            beforeSelection = player()?.tvStarts?.get()
             p.playMyWave(moodKey, "", openUiOnAuthNeeded = false)
         } else {
             sendServiceCmd("play_my_wave") { putExtra("mood", moodKey) }
@@ -1494,6 +1515,7 @@ class YandexMusicActivity : Activity() {
                     renderTrackList(searchList, res, activeTrackId = lastSnapshot.currentTrack?.id) { idx ->
                         val p = player()
                         if (p != null) {
+                            beforeSelection = player()?.tvStarts?.get()
                             p.playTrackList(res, idx, "search", "Поиск: $q")
                         }
                     }
@@ -1588,6 +1610,7 @@ class YandexMusicActivity : Activity() {
                         }
                     }
                     collectionList.setOnItemClickListener { _, _, idx, _ ->
+                        beforeSelection = player()?.tvStarts?.get()
                         player()?.playTrackList(tracks, idx, requestedMode, srcLbl)
                     }
                 }
@@ -1654,6 +1677,7 @@ class YandexMusicActivity : Activity() {
                                 if (tracks.isEmpty()) {
                                     tvColStatus.text = "В плейлисте «${pl.title}» нет доступных треков"
                                 } else {
+                                    beforeSelection = player()?.tvStarts?.get()
                                     player()?.playTrackList(tracks, 0, "playlist", pl.title)
                                     switchTab("wave")
                                 }
@@ -1688,6 +1712,13 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun renderSnapshot(s: YmPlayerSnapshot) {
+        val before = beforeSelection
+        if (!getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false) && before != null && s.playing && !s.buffering && player()?.tvStarts?.get() != before && hasWindowFocus()) {
+            beforeSelection = null
+            if (!fromTv) startActivity(Intent(this, MusicTvActivity::class.java))
+            finish()
+            return
+        }
         val st = s.sourceType.lowercase()
         if (st == "radio" || st == "soundcloud" || st == "spotify" || st == "external" || st.startsWith("plugin:")) {
             return

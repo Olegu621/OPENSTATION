@@ -194,12 +194,41 @@ class MainActivity : Activity() {
     )
 
     private val handler = Handler(Looper.getMainLooper())
+    private var tvStart = 0L
+    private var hdmiKnown = false
+    private var reconnectTv = false
+
+    private fun maybeOpenMusicTv(s: YmPlayerSnapshot) {
+        if (!launcherResumed || !hdmiKnown || !hdmiRenderAllowed || !s.playing || s.buffering) return
+        val player = StationAudioService.instance?.musicPlayer ?: return
+        val serial = player.tvStarts.get()
+        if (!reconnectTv && serial == tvStart) return
+        val local = player.getSnapshot()
+        if (!local.playing || local.buffering || local.currentTrack == null ||
+            local.currentTrack.stableId != s.currentTrack?.stableId) return
+        val open = TvNavigation.mayOpen(
+            enabled = getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("auto", true),
+            home = hasWindowFocus() && currentPage == 0,
+            overlay = homeCustomOpen || appsDrawerOpen || appContextOpen || appInfoOpen ||
+                weatherOverlay.visibility == View.VISIBLE,
+            displayOn = window.decorView.display?.state == android.view.Display.STATE_ON,
+            hdmi = hdmiRenderAllowed, newSession = serial != tvStart, reconnect = reconnectTv
+        )
+        reconnectTv = false
+        tvStart = serial
+        if (!open || getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)) return
+        if (screensaverOverlay.isOpen) screensaverOverlay.close()
+        startActivity(Intent(this, MusicTvActivity::class.java))
+    }
+
     private var hdmiRenderAllowed = true
     private val hdmiRenderMonitor by lazy {
         HdmiRenderMonitor(this, handler, ::applyHdmiRendering)
     }
 
     private fun applyHdmiRendering(allowed: Boolean) {
+        hdmiKnown = true
+        reconnectTv = allowed && !hdmiRenderAllowed
         hdmiRenderAllowed = allowed
         rootFrame.visibility = if (allowed) View.VISIBLE else View.INVISIBLE
         AnimatedSpriteHelper.syncAll(windowActive = allowed)
@@ -229,7 +258,23 @@ class MainActivity : Activity() {
         }
     }
 
+    private val musicSaver = Runnable {
+        val prefs = getSharedPreferences("music_tv", MODE_PRIVATE)
+        val s = StationAudioService.instance?.musicPlayer?.getSnapshot()
+        if (launcherResumed && hdmiKnown && hdmiRenderAllowed && hasWindowFocus() &&
+            currentPage==0 && !homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
+            weatherOverlay.visibility!=View.VISIBLE && !screensaverOverlay.isOpen &&
+            window.decorView.display?.state==android.view.Display.STATE_ON &&
+            s?.playing==true && s.currentTrack!=null && s.currentTrack.stableId==latestMusicSnap.currentTrack?.stableId &&
+            !prefs.getBoolean("classic",false) && prefs.getBoolean("saver",true) &&
+            LiveOrbState.assistantState !in setOf("connecting","listening","thinking","speaking")) {
+            startActivity(Intent(this,MusicTvActivity::class.java).putExtra("saver",true))
+        }
+    }
+
     private fun scheduleScreensaver() {
+        handler.removeCallbacks(musicSaver)
+        if(launcherResumed && hdmiRenderAllowed) handler.postDelayed(musicSaver,60000L)
         handler.removeCallbacks(saverIdleRunnable)
         if (!hdmiRenderAllowed) return
         val minutes = getSharedPreferences("openstation_ui", MODE_PRIVATE).getInt("screensaver_idle_minutes", ScreensaverIdlePolicy.DEFAULT_MINUTES)
@@ -695,6 +740,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        tvStart = StationAudioService.instance?.musicPlayer?.tvStarts?.get() ?: 0L
+        hdmiKnown = false
         launcherResumed = true
         if (!wizardAutoOpenedThisRun && setupCompletedState == null) scheduleFreshInstallWizardFallback()
         scheduleScreensaver()
@@ -745,6 +792,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         launcherResumed = false
+        handler.removeCallbacks(musicSaver)
         hdmiRenderMonitor.stop()
         handler.removeCallbacks(saverIdleRunnable)
         handler.removeCallbacks(otaDialogPollRunnable)
@@ -3264,6 +3312,12 @@ class MainActivity : Activity() {
     }
 
     private fun setPage(targetIdx: Int, animate: Boolean) {
+        if (targetIdx == 1 && currentPage == 0 && animate && launcherResumed &&
+            !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
+            preferredMusicProvider == "yandex" && StationAudioService.instance?.musicPlayer?.api?.hasToken() == true) {
+            launchYandexMusic(provider="yandex")
+            return
+        }
         val clamped = targetIdx.coerceIn(0, 2)
         val prevPage = currentPage
         if (clamped != prevPage && reorderingPkg != null) {
@@ -4829,6 +4883,7 @@ class MainActivity : Activity() {
 
     private fun renderMusicSnapshot(snap: YmPlayerSnapshot, forceViews: Boolean = false) {
         latestMusicSnap = snap
+        maybeOpenMusicTv(snap)
         updateMusicArtwork(snap.currentTrack)
         if (::screensaverOverlay.isInitialized && screensaverOverlay.isOpen) {
             screensaverOverlay.updateMusic(snap, homeCoverBitmap?.takeIf { !it.isRecycled })
@@ -5062,6 +5117,12 @@ class MainActivity : Activity() {
     private fun launchYandexMusic(sourceView: View? = null, provider: String? = null) {
         launchWithGlassTransition(sourceView) {
             try {
+                if ((provider == "yandex" || provider == null && preferredMusicProvider == "yandex") &&
+                    !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
+                    StationAudioService.instance?.musicPlayer?.api?.hasToken() == true) {
+                    startActivity(Intent(this, MusicTvActivity::class.java))
+                    return@launchWithGlassTransition
+                }
                 val i = Intent(this, YandexMusicActivity::class.java).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     if (!provider.isNullOrBlank()) putExtra("provider", provider)
