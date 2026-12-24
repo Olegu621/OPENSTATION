@@ -1,0 +1,116 @@
+name: Sign OpenStationLauncher APK
+
+# Security: manual dispatch only (never pull_request / pull_request_target) so
+# untrusted PR code can never read the release signing secrets.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit) to build and sign"
+        required: false
+        default: "main"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sign-launcher-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sign-launcher:
+    name: Build & sign OpenStationLauncher.apk
+    runs-on: ubuntu-latest
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || 'main' }}
+
+      - name: Verify signing secrets are configured
+        env:
+          KS_B64: ${{ secrets.OPENSTATION_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.OPENSTATION_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.OPENSTATION_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.OPENSTATION_KEY_PASS }}
+        run: |
+          missing=""
+          [ -n "$KS_B64" ] || missing="$missing OPENSTATION_KEYSTORE_B64"
+          [ -n "$KS_PASS" ] || missing="$missing OPENSTATION_KEYSTORE_PASS"
+          [ -n "$KEY_ALIAS" ] || missing="$missing OPENSTATION_KEY_ALIAS"
+          [ -n "$KEY_PASS" ] || missing="$missing OPENSTATION_KEY_PASS"
+          if [ -n "$missing" ]; then
+            echo "Missing GitHub Actions secrets:$missing" >&2
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Ensure Android SDK platform 34 & build-tools 34.0.0
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMGR="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n1 || true)"
+          if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            [ -d "$SDK/platforms/android-34" ] || "$SDKMGR" "platforms;android-34" "build-tools;34.0.0"
+          fi
+
+      - name: Decode keystore to runner temp
+        env:
+          KS_B64: ${{ secrets.OPENSTATION_KEYSTORE_B64 }}
+        run: |
+          umask 077
+          printf '%s' "$KS_B64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/openstation.jks"
+          test -s "$RUNNER_TEMP/openstation.jks"
+
+      - name: Test, build and sign release APK
+        working-directory: launcher
+        env:
+          OPENSTATION_KEYSTORE_PATH: ${{ runner.temp }}/openstation.jks
+          OPENSTATION_KEYSTORE_PASS: ${{ secrets.OPENSTATION_KEYSTORE_PASS }}
+          OPENSTATION_KEY_ALIAS: ${{ secrets.OPENSTATION_KEY_ALIAS }}
+          OPENSTATION_KEY_PASS: ${{ secrets.OPENSTATION_KEY_PASS }}
+        run: |
+          gradle :app:testReleaseUnitTest :app:assembleRelease --no-daemon
+
+      - name: Verify APK signature and prepare artifact
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1)"
+          APK="launcher/app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          mkdir -p "$RUNNER_TEMP/signed-out"
+          cp "$APK" "$RUNNER_TEMP/signed-out/OpenStationLauncher.apk"
+          if [ -n "$APKSIGNER" ]; then
+            CERT_INFO="$("$APKSIGNER" verify --print-certs "$RUNNER_TEMP/signed-out/OpenStationLauncher.apk")"
+            echo "$CERT_INFO"
+            if echo "$CERT_INFO" | grep -qi "CN=Android Debug"; then
+              echo "ERROR: APK was signed with Android Debug key instead of release keystore!" >&2
+              exit 1
+            fi
+          fi
+          (cd "$RUNNER_TEMP/signed-out" && sha256sum OpenStationLauncher.apk > OpenStationLauncher.apk.sha256)
+          cat "$RUNNER_TEMP/signed-out/OpenStationLauncher.apk.sha256"
+
+      - name: Upload signed APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenStationLauncher-signed
+          path: |
+            ${{ runner.temp }}/signed-out/OpenStationLauncher.apk
+            ${{ runner.temp }}/signed-out/OpenStationLauncher.apk.sha256
+          retention-days: 14
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/openstation.jks"
