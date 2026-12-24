@@ -48,14 +48,6 @@
     <string name="last_seen_format">Последнее подключение: %1$s</string>
     <string name="searching_hint">Поиск станций по Bluetooth и в локальной сети…</string>
     <string name="search_finished_none">Станции не найдены. Включите Bluetooth или введите IP вручную.</string>
-    <string name="searching_station_short">Поиск станции по Bluetooth…</string>
-    <string name="wifi_button_label">Wi-Fi</string>
-    <string name="wifi_setup_needed_label">Настроить Wi-Fi</string>
-    <string name="wifi_setup_menu">Wi-Fi станции</string>
-    <string name="stations_button_label">Станции</string>
-    <string name="auto_connect_title">Подключение к станции</string>
-    <string name="auto_connect_hint">Ищем OpenStation Max по Bluetooth и Wi-Fi. Работает даже сразу после прошивки без настроенного интернета.</string>
-    <string name="retry_bluetooth_scan">Найти по Bluetooth</string>
     <string name="search_found">Найдено: %1$d</string>
     <string name="unknown_device">OpenStation</string>
     <string name="downloading">Загрузка: %1$s</string>
@@ -86,8 +78,60 @@
     <string name="action_next">Следующий трек</string>
     <string name="action_like">Нравится</string>
     <string name="action_unlike">Убрать отметку</string>
-    <string name="action_dislike">Не нравится</string>
     <string name="action_alice">Спросить Алису</string>
     <string name="action_stop_alice">Остановить Алису</string>
+
+    <!-- Пробный вариант C поверх B: быстрая панель, виджет и проверка WebView -->
+    <string name="quick_panel_title">Быстрая панель</string>
+    <string name="quick_panel_short">OpenStation Быстро</string>
+    <string name="trial_variant_label">Пробный вариант C поверх B · версия не менялась</string>
+    <string name="quick_status_connecting">Подключаемся к станции…</string>
+    <string name="quick_status_connected">На связи · прошивка %1$s</string>
+    <string name="quick_status_offline">Нет связи со станцией</string>
+    <string name="quick_now_playing">СЕЙЧАС ИГРАЕТ</string>
+    <string name="quick_cover">Обложка</string>
+    <string name="quick_nothing_playing">Ничего не играет</string>
+    <string name="quick_idle_source">Музыка станции</string>
+    <string name="quick_provider_radio">Интернет-радио</string>
+    <string name="quick_open_hint">Нажмите, чтобы открыть панель станции</string>
+    <string name="quick_time_zero">0:00</string>
+    <string name="quick_wave">Моя волна</string>
+    <string name="quick_volume">ГРОМКОСТЬ</string>
+    <string name="quick_volume_percent">%1$d%%</string>
+    <string name="quick_volume_down">Тише</string>
+    <string name="quick_volume_up">Громче</string>
+    <string name="quick_minus">−</string>
+    <string name="quick_plus">+</string>
+    <string name="quick_mic_toggle">Переключить микрофон</string>
+    <string name="quick_mic_mute">Выключить микрофон</string>
+    <string name="quick_mic_unmute">Включить микрофон</string>
+    <string name="quick_mic_hw_muted">Микрофон выключен кнопкой</string>
+    <string name="quick_open_remote">Пульт</string>
+    <string name="quick_find_setting">Найти настройку</string>
+    <string name="quick_open_station">Открыть станцию</string>
+    <string name="quick_on_air">Эфир</string>
+    <string name="quick_alice_active">Алиса активна…</string>
+    <string name="widget_title">OpenStation</string>
+    <string name="widget_nothing_playing">Ничего не играет</string>
+    <string name="widget_open_hint">Нажмите, чтобы открыть панель</string>
+    <string name="widget_idle_source">Готово</string>
+    <string name="webview_old_title">Обновите Android System WebView</string>
+    <string name="webview_old_message">Панели станции 2.0.27 нужен современный WebView. Ваш WebView основан на Chrome %1$d; рекомендуется Chrome %2$d или новее. Пока WebView не обновлён, дашборд, магазин и часть диалогов могут не работать.</string>
+
+    <string name="searching_station_short">Поиск станции по Bluetooth…</string>
+
+    <string name="wifi_button_label">Wi-Fi</string>
+
+    <string name="wifi_setup_needed_label">Настроить Wi-Fi</string>
+
+    <string name="wifi_setup_menu">Wi-Fi станции</string>
+
+    <string name="stations_button_label">Станции</string>
+
+    <string name="auto_connect_title">Подключение к станции</string>
+
+    <string name="auto_connect_hint">Ищем OpenStation Max по Bluetooth и Wi-Fi. Работает даже сразу после прошивки без настроенного интернета.</string>
+
+    <string name="retry_bluetooth_scan">Найти по Bluetooth</string>
 
 </resources>

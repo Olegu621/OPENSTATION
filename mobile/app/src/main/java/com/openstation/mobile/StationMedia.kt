@@ -4,7 +4,8 @@ import org.json.JSONObject
 
 /**
  * Music state reported by the station daemon in /api/status and in the
- * telemetry messages of /ws. Field names mirror daemon/src/system/station_helpers.cpp.
+ * telemetry messages of /ws. Field names mirror OpenStation 1.6/2.0
+ * (daemon/src/system/station_helpers.cpp and the web_ui app.js).
  */
 data class StationMusic(
     val playing: Boolean = false,
@@ -19,15 +20,29 @@ data class StationMusic(
     val liked: Boolean = false,
     val trackId: String = "",
     val updatedMs: Long = 0L,
+    val sourceType: String = "",
+    val sourceLabel: String = "",
+    val preferredProvider: String = "",
+    val externalPackage: String = "",
+    val shuffle: Boolean = false,
 ) {
     /** True while the station has an active player session (playing or paused). */
     val isActive: Boolean get() = playing || paused || buffering
 
     val displayTitle: String
-        get() = title.ifBlank { artist.ifBlank { "Яндекс Музыка" } }
+        get() = title.ifBlank {
+            artist.ifBlank {
+                sourceLabel.ifBlank { "Яндекс Музыка" }
+            }
+        }
 
     val displayArtist: String
-        get() = artist.ifBlank { album }
+        get() = when {
+            artist.isNotBlank() -> artist
+            album.isNotBlank() -> album
+            title.isNotBlank() && sourceLabel.isNotBlank() -> sourceLabel
+            else -> ""
+        }
 
     companion object {
         fun fromJson(json: JSONObject?): StationMusic? {
@@ -45,6 +60,11 @@ data class StationMusic(
                 liked = json.optBoolean("liked", false),
                 trackId = json.optString("trackId", ""),
                 updatedMs = json.optLong("updatedMs", 0L),
+                sourceType = json.optString("sourceType", ""),
+                sourceLabel = json.optString("sourceLabel", ""),
+                preferredProvider = json.optString("preferredProvider", ""),
+                externalPackage = json.optString("externalPackage", ""),
+                shuffle = json.optBoolean("shuffle", false),
             )
         }
     }

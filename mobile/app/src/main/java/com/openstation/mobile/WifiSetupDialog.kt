@@ -481,7 +481,7 @@ class WifiSetupDialog(
             .put("ssid", net.ssid)
             .put("networkId", net.networkId)
             .toString()
-        transport.executeApiAsync("POST", "/api/wifi/forget", "application/json", body) { res ->
+        transport.executeApiAsync("POST", "/api/wifi/forget", "application/json", body) { _ ->
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed || dialog?.isShowing != true) return@runOnUiThread
                 setBusyState(false, "")

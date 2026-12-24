@@ -30,7 +30,7 @@ ws://<IP>:8080/ws
 | `timers`, `alarms`, `ringingAlarm` | таймеры и будильники |
 | `bluetooth`, `wifiAdb`, `wyoming`, `mqtt` | интерфейсы |
 | `ota`, `bootanim` | обновления и заставка |
-| `plugins` | плагины |
+| `plugins`, `miscRepair` | плагины и диагностика |
 | `hardware` | температуры, fb4/fb5, кольцо |
 
 ## WebSocket
@@ -150,6 +150,9 @@ WebView просто повторяет поведение веб-пульта.
 
 - `GET /api/weather` → met.no, текущая погода и прогноз.
 - `GET /api/location/detect` → город по IP.
+- `GET /api/misc/status` → диагностика Wi-Fi/BT/misc.
+- `POST /api/misc/dismiss` → скрыть попап диагностики.
+- `POST /api/misc/flash` → прошивка misc (опасно!).
 - `POST /api/setup/complete` → завершение мастера.
 - `POST /api/setup/dismiss_ota_wizard` → скрыть OTA-мастер.
 - `GET /api/config` не поддерживается; конфиг читается из `/api/status`.

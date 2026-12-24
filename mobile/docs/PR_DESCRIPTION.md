@@ -1,63 +1,61 @@
-# feat(mobile): update OpenStation Mobile companion app to 0.2.5
+# feat(mobile): OpenStation Mobile 1.1.0 — zero-config BT/Wi-Fi, встроенный web_ui, новый UI
 
-## What
+## База
 
-Updates the `mobile/` companion app from 0.1.3 to **0.2.5**.
+Ветка построена от `Olegu621/OPENSTATION:main` (коммит `72355b7`, Release v2.0.29, `mobile/` 1.0.5, `versionCode 25`), поверх ранее смерженного PR #16 (0.1.3). Из `main` 1.0.5 сохранены и перенесены в новую архитектуру: мост `OpenStationNative.setTheme` для системных баров Android и custom action `LIKE` в `MediaSession` (Android 13+). Изменения только в папке `mobile/`; прошивка, `daemon/` и веб-интерфейс станции не меняются.
 
-The app is a native setup shell around the station's existing web UI:
+## Что меняется
 
-- first-run screen asks for the station IP/host and port;
-- checks `GET /api/status` before opening the panel, with a fallback to `/`;
-- remembers stations in a local list and supports mDNS discovery (`_http._tcp.`);
-- opens the full web panel in a WebView: all 7 sections, WebSocket, APK upload,
-  downloads, JS dialogs;
-- provides an error screen with retry/change-station actions;
-- adapts to phone screens: scrollable top/bottom bars, responsive full/mini player,
-  marquee for long track titles, swipe between sections while keeping the icons
-  tappable;
-- **media card in the Android notification shade**: cover, title, artist,
-  progress, prev/play/next, like and Alice, with lockscreen/Bluetooth-headset
-  support. The phone does not play audio; it is a remote for the station;
-- player layout fix: long track titles scroll instead of pushing the controls
-  outside the card at 320–360 px;
-- launcher icon: transparent background and logo moved down so it is not clipped.
+Обновляет `mobile/` с 1.0.5 до **1.1.0** (`versionCode 13`, `versionName 1.1.0`).
 
-## Why
+### 1. Zero-config транспорт: Bluetooth + Wi-Fi
 
-The web panel is already the canonical UI (~180 KB JS + WebSocket). A native
-rewrite would duplicate all sections and break on every firmware update. The
-companion app keeps 100% parity with the station UI, works on different station
-revisions and SoCs, and adds only a thin native shell for connection/errors/files
-plus the media notification.
+- `StationTransportManager` — единый движок подключения: параллельный поиск по сохранённому Bluetooth MAC / BLE GATT / Classic BT (insecure RFCOMM), сохранённому IP и mDNS; LAN HTTP/WS как быстрый путь, Bluetooth как резерв и автоматический failover.
+- `BluetoothStationClient` + `BluetoothRpcFraming` — подключение к станции без PIN, JSON-RPC, GZIP-чанки; станция работает даже без Wi-Fi (требуется прошивка 2.0.22+).
+- `WifiSetupDialog` — нативная настройка Wi-Fi станции: скан 2.4/5 ГГц, RSSI, WPA2/WPA3/открытые сети, пароль, скрытая сеть, забыть сеть.
+- `PlaybackService` переведён на единый транспорт: телеметрия и команды работают по LAN, Bluetooth или через failover.
 
-## Scope / compatibility
+### 2. Встроенный web_ui и виртуальный origin
 
-- **App-only**: no firmware, daemon, web UI or station settings are changed.
-- Android 6+ (minSdk 23), targetSdk 34, universal APK (no native libs).
-- Station side: any OpenStation build exposing `/` and optionally `/api/status`.
-- Supported station revisions: 0008/00052 (Intel), 00053 (Realtek/Unisoc);
-  app is hardware-agnostic.
-- Web UI additions are injected at runtime into the WebView, so the station's
-  current 1.6.x UI works without reflashing.
-- The experimental Bluetooth remote from the 0.3.x line was removed; this PR
-  contains only Wi-Fi/WebView and music notification functionality.
+- В `app/src/main/assets/web_ui/` добавлен снимок веб-интерфейса станции 2.0.27 (96 файлов); по LAN интерфейс берётся с живой станции и обновляется вместе с прошивкой, без LAN используется встроенный снимок.
+- `MainActivity` + `WebBridgeJs`: виртуальный origin `http://openstation.local/`, JS-мост `OpenStationNative` перехватывает `fetch("/api/...")` и `WebSocket("/ws")` и проксирует их через транспорт; работают загрузки, file chooser, загрузка APK, JS-диалоги.
+- Нативная верхняя панель статуса подключения видна на стартовом экране и в режиме только Bluetooth; после подключения по Wi-Fi скрывается.
+- `SetupActivity` ищет станции по Bluetooth; `WebBridgeJs` получил карточку Wi-Fi в актуальном разделе «Система» и HTTP-fallback для WS-команд (`mute_toggle`, key/mouse) при чистом Bluetooth.
 
-## Testing
+### 3. Музыка, уведомление, быстрая панель и виджет
 
-- `gradlew.bat clean :app:testDebugUnitTest :app:assembleDebug :app:assembleRelease :app:lintDebug` — success.
-- `testDebugUnitTest` — 17/17 tests:
-  - 11 address parsing (IPv4, hostname, IPv6, full URL, ports, invalid input);
-  - 6 music/assistant state parsing and time formatting.
-- `lintDebug` — 0 errors.
-- APK: `versionCode 12`, `versionName 0.2.5`, signed with the project release key.
-- Live station 1.6.70: `/api/status` and `/ws` return the expected `music` fields;
-  cover URL downloads successfully.
-- Responsive player check with the station's real DOM/CSS at 320/360/800 px:
-  title scrolls, controls stay inside the card, no page overflow.
-- APK is not committed; attach it to the GitHub Release.
+- `MusicActionRouter`: провайдерно-зависимые команды для Яндекс Музыки, радио, SoundCloud, Spotify/плагинов и внешнего плеера.
+- `PlaybackService`: медиа-карточка в шторке (обложка, прогресс, prev/play-pause/next, лайк, «Алиса»), `StationStateBus` как общий источник состояния.
+- `QuickPanelActivity` («OpenStation Quick»): обложка, трек, прогресс/перемотка, громкость, микрофон, лайк, управление, Алиса, «Моя волна», быстрые переходы.
+- `StationWidgetProvider`: виджет домашнего экрана на той же шине состояния.
+- Кнопка **дизлайка намеренно не включена** в 1.1.0 (перенесена в следующий релиз); web-кнопка дизлайка из тестовых сборок удалена.
 
-## Notes
+### 4. UI внутри WebView (инъекция `mobile-enhancements.js`)
 
-- The station panel has no password; the app is intended for a trusted LAN/VPN.
-- HTTP cleartext is allowed for the station; self-signed HTTPS is rejected.
-- Please confirm the project license before merging.
+- Тёмная/светлая тема с переключателем; `OpenStationNative.setTheme` синхронизирует системные бары и фон WebView.
+- Нижний выпуклый кольцевой док: все 8 разделов в горизонтально перетаскиваемой ленте, свайпы, центрирование активной вкладки.
+- Верхняя лента быстрых действий скрыта по умолчанию, раскрывается перетаскиванием дока наверху страницы и прячется через 3 секунды; таймер паузится/сбрасывается при взаимодействии с лентой.
+- Шапка страницы скрывается и возвращается **со скоростью прокрутки** (смещение привязано к `scrollY`).
+- Плагины: карточки на всю ширину в одну колонку; выключенные плагины свёрнуты до заголовка/описания/переключателя, включённые разворачиваются; недостающие описания подтягиваются из `/api/plugins`.
+- Marquee для длинных названий/исполнителей, закрытие открытых диалогов кнопкой «Назад», предупреждение при WebView Chrome < 105.
+- Сохранены тёмная тема, прозрачная адаптивная иконка и layout'ы быстрой панели/виджета.
+
+## Зачем
+
+Веб-пульт станции — канонический UI (~180 КБ JS + WebSocket), поэтому приложение остаётся гибридным: 100% паритета с панелью станции без переписывания всех разделов и без изменений прошивки, плюс нативные возможности, которых нет в WebView (zero-config Bluetooth, настройка Wi-Fi, медиа-уведомление, быстрая панель, виджет). Встроенный `web_ui` обеспечивает работу, когда станция ещё не в Wi-Fi, а живой LAN-UI подхватывает OTA-обновления.
+
+## Проверки
+
+- `gradlew.bat --offline testDebugUnitTest lintDebug assembleRelease --console=plain` — успешно.
+- `testDebugUnitTest`: **31/31** (StationAddress 11, StationMedia 9, MusicActionRouter 9, BluetoothRpcFraming 2).
+- `lintDebug`: **0 errors**, 51 warnings (в основном deprecation в `SetupActivity`/API и неиспользуемые ресурсы).
+- `node --check` для `mobile-enhancements.js` — OK.
+- Release-APK: `com.openstation.mobile`, `versionCode 13`, `versionName 1.1.0`, подписан release-ключом проекта, universal (без native-библиотек); APK не коммитится в git.
+- Живая станция 2.0.27 (read-only HTTP): `/api/status`, `/api/wifi/status` и встроенный `index.html` сверены; `/api/bt/hello` по HTTP ожидаемо 404 (BT RPC только по Bluetooth).
+- Ограничение: на реальном телефоне/эмуляторе сборка не запускалась (устройство не подключено). BLE/RFCOMM, Wi-Fi provisioning, виджет и быстрая панель требуют ручной проверки на устройстве; статическая проверка, unit-тесты и lint пройдены.
+
+## Примечания
+
+- Панель станции не имеет пароля; приложение рассчитано на доверенную LAN/VPN, HTTP cleartext разрешён, самоподписанные HTTPS-сертификаты не обходятся.
+- В лаунчере две иконки: основная и «OpenStation Quick».
+- Пожалуйста, подтвердите лицензию проекта перед мержем.

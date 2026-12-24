@@ -253,7 +253,7 @@ object WebBridgeJs {
           // Inject convenient "Wi-Fi станции" button inside the Web Panel's System tab as well
           function injectWifiCardIfMissing() {
             if (!nativeBridge || document.getElementById('osmWifiSetupCard')) return;
-            var sysSec = document.getElementById('sec-system');
+            var sysSec = document.getElementById('tab-system') || document.getElementById('sec-system');
             if (!sysSec) return;
             var card = document.createElement('div');
             card.id = 'osmWifiSetupCard';
@@ -265,7 +265,7 @@ object WebBridgeJs {
                   '<h2 style="margin:0 0 4px 0;font-size:1.05rem">Wi-Fi сети станции</h2>' +
                   '<p class="hint" style="margin:0">Поиск сетей 2.4 / 5 ГГц и ввод пароля напрямую со смартфона по Bluetooth или Wi-Fi.</p>' +
                 '</div>' +
-                '<button type="button" class="btn primary" id="osmOpenWifiBtn">Настроить Wi-Fi</button>' +
+                '<button type="button" class="btn btn-accent" id="osmOpenWifiBtn">Настроить Wi-Fi</button>' +
               '</div>';
             sysSec.insertBefore(card, sysSec.firstChild);
             var btn = document.getElementById('osmOpenWifiBtn');

@@ -20,6 +20,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
 import okhttp3.Call
 import okhttp3.Callback
@@ -31,38 +32,35 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * Keeps the station player visible in the Android notification shade.
+ * Keeps the station player visible in the Android notification shade and
+ * publishes the shared state snapshot used by the quick panel and widget.
  *
- * This is a native MediaSession, not AndroidX Media3: the project keeps
- * android.useAndroidX=false and only needs the platform media APIs (API 21+).
- * The session is a remote control for the station, so no audio is played here.
+ * Transport goes through StationTransportManager so commands and telemetry
+ * work over LAN Wi-Fi, Bluetooth, or the automatic LAN/BT failover.
  */
-class PlaybackService : Service(), StationMediaClient.Listener, StationTransportManager.Listener {
+class PlaybackService : Service(), StationTransportManager.Listener {
 
     private lateinit var session: MediaSession
     private lateinit var notifications: NotificationManager
-    private lateinit var client: StationMediaClient
     private lateinit var transport: StationTransportManager
     private lateinit var handler: Handler
-    private val baseHttpClient = OkHttpClient.Builder()
+    private val imageClient = OkHttpClient.Builder()
         .connectTimeout(5, TimeUnit.SECONDS)
-        .build()
-    private val imageClient = baseHttpClient.newBuilder()
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private var baseUrl: String = ""
     private var music = StationMusic()
     private var assistant = StationAssistant()
+    private var meta = StationMeta()
     private var connected = false
     private var foregroundStarted = false
     private var stopScheduled = false
     private var lastStateAt = SystemClock.elapsedRealtime()
     private var coverUrl: String = ""
     private var cover: Bitmap? = null
-    private var coverCall: Call? = null
     private var lastMetadataKey = ""
     private var lastNotificationKey = ""
+    private var lastWidgetKey = ""
     private var hint: String? = null
     @Volatile private var destroyed = false
 
@@ -89,50 +87,60 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() = ensurePlaying()
             override fun onPause() {
-                if (music.playing) dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
+                if (music.playing) performMusicAction("PLAY_PAUSE")
             }
-            override fun onSkipToNext() = dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "NEXT"))
-            override fun onSkipToPrevious() = dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PREV"))
+            override fun onSkipToNext() = performMusicAction("NEXT")
+            override fun onSkipToPrevious() = performMusicAction("PREV")
             override fun onStop() {
-                if (music.playing) dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
+                if (music.playing) performMusicAction("PLAY_PAUSE")
             }
             override fun onCustomAction(action: String, extras: Bundle?) {
                 when (action) {
-                    ACTION_LIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "LIKE"))
-                    ACTION_DISLIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "DISLIKE"))
+                    ACTION_LIKE -> performMusicAction("LIKE")
                 }
             }
         })
         session.isActive = false
-        client = StationMediaClient(this, baseHttpClient)
         transport = StationTransportManager.get(this)
         transport.addListener(this)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val extraUrl = intent?.getStringExtra(EXTRA_BASE_URL).orEmpty().trim().trimEnd('/')
-        val requestedUrl = when {
-            extraUrl.isNotBlank() -> extraUrl
-            baseUrl.isBlank() -> StationStore(this).current()?.baseUrl.orEmpty().trim().trimEnd('/')
-            else -> ""
+        val store = StationStore(this)
+        val stored = store.current()
+        val explicitUrl = intent?.getStringExtra(EXTRA_BASE_URL).orEmpty().trim().trimEnd('/')
+        val requestedUrl = explicitUrl.ifBlank { stored?.baseUrl.orEmpty().trim().trimEnd('/') }
+        val snap = transport.snapshot()
+        if (!snap.isConnected && snap.mode != StationTransportManager.TransportMode.SEARCHING) {
+            if (requestedUrl.isNotBlank() || stored != null) {
+                transport.startAutoConnect(
+                    explicitBaseUrl = requestedUrl.ifBlank { null },
+                    explicitBtAddress = stored?.btAddress?.takeIf { it.isNotBlank() },
+                )
+            }
         }
-        if (requestedUrl.isNotBlank() && requestedUrl != baseUrl) {
-            baseUrl = requestedUrl
-            lastNotificationKey = ""
-            client.connect(baseUrl)
-        }
+
         // The activity calls start() on resume: keep the bridge alive while the
         // app is open even if playback is currently idle.
         stopScheduled = false
         handler.removeCallbacks(stopRunnable)
 
         when (intent?.action) {
-            ACTION_PLAY_PAUSE -> togglePlayPause()
-            ACTION_PREV -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PREV"))
-            ACTION_NEXT -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "NEXT"))
-            ACTION_LIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "LIKE"))
-            ACTION_DISLIKE -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "DISLIKE"))
+            ACTION_PLAY_PAUSE -> ensurePlaying()
+            ACTION_PREV -> performMusicAction("PREV")
+            ACTION_NEXT -> performMusicAction("NEXT")
+            ACTION_LIKE -> performMusicAction("LIKE")
             ACTION_ALICE -> toggleAssistant()
+            ACTION_MY_WAVE -> playMyWave()
+            ACTION_TOGGLE_MIC -> toggleMicrophone()
+            ACTION_VOLUME_SET -> {
+                val percent = intent.getIntExtra(EXTRA_VOLUME_PERCENT, -1)
+                if (percent in 0..100) setVolume(percent)
+            }
+            ACTION_SEEK_TO -> {
+                val ms = intent.getLongExtra(EXTRA_SEEK_POSITION_MS, -1L)
+                if (ms >= 0L) seekTo(ms)
+            }
         }
         return START_STICKY
     }
@@ -141,28 +149,73 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
 
     override fun onDestroy() {
         destroyed = true
-        transport.removeListener(this)
+        if (this::transport.isInitialized) transport.removeListener(this)
         handler.removeCallbacksAndMessages(null)
-        coverCall?.cancel()
-        coverCall = null
-        client.shutdown()
-        baseHttpClient.dispatcher.cancelAll()
-        baseHttpClient.connectionPool.evictAll()
-        baseHttpClient.dispatcher.executorService.shutdown()
         session.isActive = false
         session.release()
         super.onDestroy()
     }
 
-    // --- StationMediaClient.Listener -------------------------------------
+    // --- StationTransportManager.Listener ---------------------------------
 
-    override fun onStationState(music: StationMusic, assistant: StationAssistant?) {
+    override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
         if (destroyed) return
-        val activeBefore = this.music.isActive
-        this.music = music
+        val wasConnected = connected
+        connected = snapshot.isConnected
+        var metaChanged = false
+        if (snapshot.firmware.isNotBlank() && snapshot.firmware != meta.firmwareVersion) {
+            meta = meta.copy(firmwareVersion = snapshot.firmware)
+            metaChanged = true
+        }
+        if (snapshot.stationName.isNotBlank() && snapshot.stationName != meta.stationName) {
+            meta = meta.copy(stationName = snapshot.stationName)
+            metaChanged = true
+        }
+        if (wasConnected != connected || metaChanged) {
+            publishBus()
+            if (foregroundStarted) rebuildNotification()
+        }
+    }
+
+    override fun onTelemetryMessage(rawWsJson: String) {
+        if (destroyed) return
+        handler.post { handleTransportMessage(rawWsJson) }
+    }
+
+    private fun handleTransportMessage(rawWsJson: String) {
+        if (destroyed) return
+        try {
+            val msg = JSONObject(rawWsJson)
+            when (msg.optString("type")) {
+                "telemetry" -> {
+                    val data = msg.optJSONObject("data") ?: return
+                    val newMeta = parseStationMeta(data, meta)
+                    if (newMeta != meta) {
+                        meta = newMeta
+                        publishBus()
+                    }
+                    val parsedMusic = StationMusic.fromJson(data.optJSONObject("music")) ?: return
+                    val parsedAssistant = StationAssistant.fromJson(data.optJSONObject("assistant"))
+                    applyStationState(parsedMusic, parsedAssistant)
+                }
+                "assistant_event" -> {
+                    val state = msg.optString("state", "idle")
+                    val active = state != "idle" && state != "error"
+                    applyAssistantEvent(state, msg.optString("text", "").ifBlank { null }, active)
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot parse transport message", e)
+        }
+    }
+
+    private fun applyStationState(newMusic: StationMusic, newAssistant: StationAssistant?) {
+        val activeBefore = music.isActive
+        music = newMusic
         lastStateAt = SystemClock.elapsedRealtime()
-        if (assistant != null) this.assistant = assistant
+        if (newAssistant != null) assistant = newAssistant
         if (music.coverUrl != coverUrl) loadCover(music.coverUrl)
+        publishBus()
 
         if (music.isActive) {
             stopScheduled = false
@@ -181,27 +234,20 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         }
     }
 
-    override fun onConnectionChanged(connected: Boolean) {
-        if (destroyed || this.connected == connected) return
-        this.connected = connected
-        if (foregroundStarted) rebuildNotification()
-    }
-
-    override fun onAssistantEvent(state: String, text: String?) {
-        if (destroyed) return
-        assistant = StationAssistant(state, state != "idle" && state != "error")
+    private fun applyAssistantEvent(state: String, text: String?, active: Boolean) {
+        assistant = StationAssistant(state, active)
         if (state == "error" && !text.isNullOrBlank()) {
             hint = text
             handler.postDelayed({
-                if (destroyed) return@postDelayed
                 hint = null
                 if (foregroundStarted) rebuildNotification()
             }, 4_000)
         }
+        publishBus()
         if (foregroundStarted) rebuildNotification()
     }
 
-    override fun onCommandResult(command: String, ok: Boolean) {
+    private fun onCommandResult(command: String, ok: Boolean) {
         if (destroyed || ok) return
         hint = if (command == "assistant") {
             getString(R.string.notif_assistant_unavailable)
@@ -210,83 +256,151 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         }
         if (foregroundStarted) rebuildNotification()
         handler.postDelayed({
-            if (destroyed) return@postDelayed
             hint = null
             if (foregroundStarted) rebuildNotification()
         }, 4_000)
     }
 
-    // --- StationTransportManager.Listener (Bluetooth + Hybrid support) ---
-
-    override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
-        if (destroyed) return
-        if (snapshot.lanBaseUrl.isNotBlank() && snapshot.lanBaseUrl != baseUrl) {
-            baseUrl = snapshot.lanBaseUrl
-            client.connect(baseUrl)
-        }
-        onConnectionChanged(snapshot.isConnected)
-    }
-
-    override fun onTelemetryMessage(rawWsJson: String) {
-        if (destroyed || baseUrl.isNotBlank()) return
-        // When operating purely over Bluetooth (no LAN baseUrl), drive MediaSession directly!
-        try {
-            val msg = JSONObject(rawWsJson)
-            if (msg.optString("type") == "telemetry") {
-                val data = msg.optJSONObject("data") ?: return
-                val m = StationMusic.fromJson(data.optJSONObject("music")) ?: return
-                val a = StationAssistant.fromJson(data.optJSONObject("assistant"))
-                handler.post { onStationState(m, a) }
-            }
-        } catch (_: Throwable) {}
-    }
-
-    private fun dispatchMusicCmd(cmdObj: JSONObject) {
-        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
-            transport.executeApiAsync("POST", "/api/music/command", "application/json", cmdObj.toString()) { res ->
-                handler.post { onCommandResult("music", res.status in 200..299) }
-            }
-            return
-        }
-        when (cmdObj.optString("cmd")) {
-            "play_my_wave" -> client.playMyWave(cmdObj.optString("mood", "any"))
-            else -> client.sendMusicAction(cmdObj.optString("action", "PLAY_PAUSE"))
-        }
-    }
-
     // --- Actions ---------------------------------------------------------
+
+    private fun executeTransport(
+        method: String,
+        path: String,
+        body: String,
+        command: String? = null,
+        onDone: ((Boolean) -> Unit)? = null,
+    ) {
+        transport.executeApiAsync(method, path, "application/json", body) { res ->
+            val ok = res.status in 200..299
+            handler.post {
+                if (destroyed) return@post
+                if (command != null) onCommandResult(command, ok)
+                onDone?.invoke(ok)
+            }
+        }
+    }
+
+    private fun performMusicAction(action: String) {
+        when (val plan = MusicActionRouter.plan(action, music)) {
+            is MusicActionPlan.Post -> executeTransport(
+                "POST",
+                plan.path,
+                plan.body.toString(),
+                plan.command,
+            )
+            is MusicActionPlan.ToggleRadioFavorite ->
+                toggleRadioFavoriteViaTransport(plan.trackId)
+            null -> Unit
+        }
+    }
+
+    private fun toggleRadioFavoriteViaTransport(trackId: String) {
+        transport.executeApiAsync("GET", "/api/radio/state") { res ->
+            if (res.status !in 200..299) {
+                handler.post { onCommandResult("music", false) }
+                return@executeApiAsync
+            }
+            try {
+                val root = JSONObject(res.body)
+                val activeId = if (trackId.startsWith("radio:")) {
+                    trackId.substring("radio:".length)
+                } else {
+                    root.optString("lastStationId", "")
+                }
+                if (activeId.isBlank()) {
+                    handler.post { onCommandResult("music", false) }
+                    return@executeApiAsync
+                }
+                var favorite = false
+                val stations = root.optJSONArray("stations")
+                if (stations != null) {
+                    for (i in 0 until stations.length()) {
+                        val st = stations.optJSONObject(i) ?: continue
+                        if (st.optString("id") == activeId) {
+                            favorite = st.optBoolean("favorite", false)
+                            break
+                        }
+                    }
+                }
+                val body = JSONObject()
+                    .put("action", "favorite")
+                    .put("id", activeId)
+                    .put("favorite", !favorite)
+                executeTransport("POST", "/api/radio/stations", body.toString(), "music")
+            } catch (_: Throwable) {
+                handler.post { onCommandResult("music", false) }
+            }
+        }
+    }
+
+    private fun playMyWave() {
+        val body = JSONObject()
+            .put("cmd", "play_my_wave")
+            .put("mood", "any")
+            .put("openUi", false)
+        executeTransport("POST", "/api/music/command", body.toString(), "music")
+    }
+
+    private fun setVolume(percent: Int) {
+        val body = JSONObject().put("percent", percent.coerceIn(0, 100))
+        executeTransport("POST", "/api/audio/volume", body.toString(), "volume")
+    }
+
+    private fun seekTo(positionMs: Long) {
+        val body = JSONObject()
+            .put("cmd", "music_action")
+            .put("action", "SEEK_TO")
+            .put("positionMs", positionMs.coerceAtLeast(0L))
+        executeTransport("POST", "/api/music/command", body.toString(), "music")
+    }
+
+    private fun toggleMicrophone() {
+        val body = JSONObject().put(
+            "audio",
+            JSONObject().put("micMuted", !meta.micMuted),
+        )
+        executeTransport("POST", "/api/config", body.toString(), "mic")
+    }
 
     private fun ensurePlaying() {
         when {
             music.playing -> Unit
-            music.paused -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
-            else -> dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
-        }
-    }
-
-    private fun togglePlayPause() {
-        when {
-            music.playing || music.paused || music.buffering ->
-                dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
-            else ->
-                dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
+            music.paused -> performMusicAction("PLAY_PAUSE")
+            else -> playMyWave()
         }
     }
 
     private fun toggleAssistant() {
-        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
-            val path = if (assistant.isBusy) "/api/assistant/stop" else "/api/assistant/trigger"
-            val body = if (assistant.isBusy) "{}" else """{"reason":"mobile"}"""
-            transport.executeApiAsync("POST", path, "application/json", body) { res ->
-                handler.post { onCommandResult("assistant", res.status in 200..299) }
-            }
-            return
-        }
-        if (assistant.isBusy) {
-            client.stopAssistant()
-        } else {
-            client.startAssistant()
-        }
+        val busy = assistant.isBusy
+        val path = if (busy) "/api/assistant/stop" else "/api/assistant/trigger"
+        val body = if (busy) "{}" else JSONObject().put("reason", "mobile").toString()
+        executeTransport("POST", path, body, "assistant")
+    }
+
+    // --- State bus / widget ----------------------------------------------
+
+    private fun publishBus() {
+        val snapshot = StationSnapshot(
+            music = music,
+            assistant = assistant,
+            meta = meta,
+            connected = connected,
+            baseUrl = transport.snapshot().lanBaseUrl,
+            updatedAtElapsedMs = lastStateAt,
+        )
+        StationStateBus.updateSnapshot(snapshot)
+        updateWidgetIfNeeded(snapshot)
+    }
+
+    private fun updateWidgetIfNeeded(snapshot: StationSnapshot) {
+        val m = snapshot.music
+        val key = "${m.trackId}|${m.title}|${m.artist}|${m.album}|${m.sourceLabel}|" +
+            "${m.sourceType}|${m.playing}|${m.paused}|${m.buffering}|${m.liked}|" +
+            "${snapshot.assistant.isBusy}|${snapshot.assistant.state}|${snapshot.connected}|" +
+            "${System.identityHashCode(StationStateBus.cover)}"
+        if (key == lastWidgetKey) return
+        lastWidgetKey = key
+        StationWidgetProvider.updateAll(this)
     }
 
     // --- Publishing state ------------------------------------------------
@@ -295,7 +409,8 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         if (!music.isActive) return
         session.isActive = true
         val metadataKey = "${music.trackId}|${music.title}|${music.artist}|" +
-            "${music.album}|${music.durationMs}|$coverUrl|${cover != null}"
+            "${music.album}|${music.sourceLabel}|${music.sourceType}|" +
+            "${music.durationMs}|${cover != null}"
         if (metadataKey != lastMetadataKey) {
             session.setMetadata(buildMetadata())
             lastMetadataKey = metadataKey
@@ -310,7 +425,10 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         val builder = MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, music.displayTitle)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, music.displayArtist)
-            .putString(MediaMetadata.METADATA_KEY_ALBUM, music.album)
+            .putString(
+                MediaMetadata.METADATA_KEY_ALBUM,
+                music.album.ifBlank { music.sourceLabel },
+            )
             .putLong(MediaMetadata.METADATA_KEY_DURATION, music.durationMs)
             .putString(MediaMetadata.METADATA_KEY_MEDIA_ID, music.trackId)
         cover?.let { builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, it) }
@@ -340,20 +458,12 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         return PlaybackState.Builder()
             .setActions(actions)
             .addCustomAction(PlaybackState.CustomAction.Builder(ACTION_LIKE, likeLabel, likeIcon).build())
-            .addCustomAction(
-                PlaybackState.CustomAction.Builder(
-                    ACTION_DISLIKE,
-                    getString(R.string.action_dislike),
-                    R.drawable.ic_dislike,
-                ).build()
-            )
             .setState(state, position, if (music.playing) 1f else 0f)
             .build()
     }
 
     private fun startForegroundSafely() {
         if (foregroundStarted) return
-        val key = notificationKey()
         val notification = buildNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -366,41 +476,19 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
                 startForeground(NOTIFICATION_ID, notification)
             }
             foregroundStarted = true
-            lastNotificationKey = key
         } catch (e: Exception) {
-            // Android 12+ can refuse a foreground start from the background.
-            // The media card still works while the process is alive; the next
-            // user interaction (opening the app) promotes the service again.
             Log.w(TAG, "startForeground refused", e)
             notifications.notify(NOTIFICATION_ID, notification)
-            // Remember that a notification is visible so the next telemetry
-            // tick does not retry startForeground in a loop.
             foregroundStarted = true
-            lastNotificationKey = key
         }
     }
 
-    private fun notificationKey(): String = listOf(
-        baseUrl,
-        music.trackId,
-        music.title,
-        music.artist,
-        music.album,
-        music.playing,
-        music.paused,
-        music.buffering,
-        music.liked,
-        assistant.state,
-        assistant.isBusy,
-        connected,
-        hint.orEmpty(),
-        coverUrl,
-        cover != null,
-    ).joinToString("|")
-
     private fun rebuildNotification() {
         if (!foregroundStarted) return
-        val key = notificationKey()
+        val key = "${music.trackId}|${music.title}|${music.artist}|" +
+            "${music.sourceLabel}|${music.sourceType}|${music.playing}|${music.paused}|" +
+            "${music.buffering}|${music.liked}|${music.shuffle}|${assistant.isBusy}|" +
+            "$connected|${hint.orEmpty()}|${cover != null}"
         if (key == lastNotificationKey) return
         lastNotificationKey = key
         notifications.notify(NOTIFICATION_ID, buildNotification())
@@ -429,7 +517,6 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             this,
             REQUEST_CONTENT,
             Intent(this, MainActivity::class.java).apply {
-                putExtra(IntentKeys.EXTRA_BASE_URL, baseUrl)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             pendingFlags(),
@@ -456,9 +543,8 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             .setStyle(
                 Notification.MediaStyle()
                     .setMediaSession(session.sessionToken)
-                    // Compact view: prev / play-pause / next, as in the
-                    // reference media card. Like and Alice stay in the
-                    // expanded view.
+                    // Compact view: prev / play-pause / next; like and Alice
+                    // remain in the expanded notification.
                     .setShowActionsInCompactView(1, 2, 3)
             )
 
@@ -489,10 +575,10 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             REQUEST_NEXT,
         ))
         builder.addAction(action(
-            R.drawable.ic_dislike,
-            getString(R.string.action_dislike),
-            ACTION_DISLIKE,
-            REQUEST_DISLIKE,
+            if (assistant.isBusy) R.drawable.ic_stop else R.drawable.ic_mic,
+            getString(if (assistant.isBusy) R.string.action_stop_alice else R.string.action_alice),
+            ACTION_ALICE,
+            REQUEST_ALICE,
         ))
         return builder.build()
     }
@@ -510,15 +596,11 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         "thinking" -> getString(R.string.notif_alice_thinking)
         "speaking" -> getString(R.string.notif_alice_speaking)
         "connecting" -> getString(R.string.notif_alice_connecting)
-        else -> null
+        else -> music.sourceLabel.ifBlank { null }
     }
 
     private fun action(icon: Int, title: String, action: String, request: Int): Notification.Action {
-        val intent = Intent(this, PlaybackService::class.java)
-            .setAction(action)
-            .apply {
-                if (baseUrl.isNotBlank()) putExtra(EXTRA_BASE_URL, baseUrl)
-            }
+        val intent = Intent(this, PlaybackService::class.java).setAction(action)
         val pending = PendingIntent.getService(this, request, intent, pendingFlags())
         return Notification.Action.Builder(
             Icon.createWithResource(this, icon),
@@ -547,45 +629,70 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
     }
 
     private fun loadCover(url: String) {
-        coverCall?.cancel()
-        coverCall = null
         coverUrl = url
         cover = null
         lastMetadataKey = ""
+        StationStateBus.updateCover(null)
         if (url.isBlank()) {
             if (foregroundStarted) rebuildNotification()
+            publishBus()
             return
         }
-        val resolved = when {
-            url.startsWith("//") -> "https:$url"
-            url.startsWith("/") -> baseUrl + url
-            else -> url
+        // Relative cover URLs: use LAN directly when known, otherwise route
+        // through transport (works over Bluetooth as well).
+        if (url.startsWith("/")) {
+            val lan = transport.snapshot().lanBaseUrl.trimEnd('/')
+            if (lan.isNotEmpty()) {
+                loadCoverHttp(lan + url, url)
+            } else {
+                transport.executeApiAsync("GET", url) { res ->
+                    if (res.status !in 200..299) return@executeApiAsync
+                    val bytes = if (res.isBase64) {
+                        Base64.decode(res.body, Base64.DEFAULT)
+                    } else {
+                        res.body.toByteArray(Charsets.UTF_8)
+                    }
+                    val bitmap = decodeCover(bytes) ?: return@executeApiAsync
+                    handler.post {
+                        if (coverUrl == url) {
+                            cover = bitmap
+                            lastMetadataKey = ""
+                            StationStateBus.updateCover(bitmap)
+                            publishBus()
+                            if (music.isActive) publish()
+                        }
+                    }
+                }
+            }
+            return
         }
+        val resolved = if (url.startsWith("//")) "https:$url" else url
+        if (!resolved.startsWith("http://") && !resolved.startsWith("https://")) return
+        loadCoverHttp(resolved, url)
+    }
+
+    private fun loadCoverHttp(resolved: String, originalUrl: String) {
         val request = try {
             Request.Builder().url(resolved).build()
         } catch (_: Exception) {
             return
         }
-        val call = imageClient.newCall(request)
-        coverCall = call
-        call.enqueue(object : Callback {
+        imageClient.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                if (destroyed || call.isCanceled()) return
                 Log.d(TAG, "Cover failed: ${e.message}")
             }
 
             override fun onResponse(call: Call, response: Response) {
                 response.use {
-                    if (destroyed || call.isCanceled() || !it.isSuccessful) return
+                    if (!it.isSuccessful) return
                     val bytes = it.body?.bytes() ?: return
-                    if (destroyed || call.isCanceled()) return
                     val bitmap = decodeCover(bytes) ?: return
                     handler.post {
-                        if (destroyed) return@post
-                        if (coverCall === call) coverCall = null
-                        if (coverUrl == url) {
+                        if (coverUrl == originalUrl) {
                             cover = bitmap
                             lastMetadataKey = ""
+                            StationStateBus.updateCover(bitmap)
+                            publishBus()
                             if (music.isActive) publish()
                         }
                     }
@@ -624,20 +731,62 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
 
         private const val EXTRA_BASE_URL = "base_url"
 
-        private const val ACTION_PLAY_PAUSE = "com.openstation.mobile.PLAY_PAUSE"
-        private const val ACTION_PREV = "com.openstation.mobile.PREV"
-        private const val ACTION_NEXT = "com.openstation.mobile.NEXT"
-        private const val ACTION_LIKE = "com.openstation.mobile.LIKE"
-        private const val ACTION_DISLIKE = "com.openstation.mobile.DISLIKE"
-        private const val ACTION_ALICE = "com.openstation.mobile.ALICE"
+        const val ACTION_PLAY_PAUSE = "com.openstation.mobile.PLAY_PAUSE"
+        const val ACTION_PREV = "com.openstation.mobile.PREV"
+        const val ACTION_NEXT = "com.openstation.mobile.NEXT"
+        const val ACTION_LIKE = "com.openstation.mobile.LIKE"
+        const val ACTION_ALICE = "com.openstation.mobile.ALICE"
+        const val ACTION_MY_WAVE = "com.openstation.mobile.MY_WAVE"
+        const val ACTION_TOGGLE_MIC = "com.openstation.mobile.TOGGLE_MIC"
+        const val ACTION_VOLUME_SET = "com.openstation.mobile.VOLUME_SET"
+        const val ACTION_SEEK_TO = "com.openstation.mobile.SEEK_TO"
+        const val EXTRA_VOLUME_PERCENT = "percent"
+        const val EXTRA_SEEK_POSITION_MS = "position_ms"
 
-        private const val REQUEST_CONTENT = 100
-        private const val REQUEST_LIKE = 101
-        private const val REQUEST_PREV = 102
-        private const val REQUEST_PLAY = 103
-        private const val REQUEST_NEXT = 104
-        private const val REQUEST_ALICE = 105
-        private const val REQUEST_DISLIKE = 106
+        const val REQUEST_CONTENT = 100
+        const val REQUEST_LIKE = 101
+        const val REQUEST_PREV = 102
+        const val REQUEST_PLAY = 103
+        const val REQUEST_NEXT = 104
+        const val REQUEST_ALICE = 105
+        const val REQUEST_WAVE = 106
+        const val REQUEST_MIC = 107
+
+        fun commandIntent(context: Context, action: String): Intent =
+            Intent(context, PlaybackService::class.java).setAction(action)
+
+        fun volumeIntent(context: Context, percent: Int): Intent =
+            Intent(context, PlaybackService::class.java)
+                .setAction(ACTION_VOLUME_SET)
+                .putExtra(EXTRA_VOLUME_PERCENT, percent.coerceIn(0, 100))
+
+        fun seek(context: Context, positionMs: Long) {
+            try {
+                context.startService(
+                    Intent(context, PlaybackService::class.java)
+                        .setAction(ACTION_SEEK_TO)
+                        .putExtra(EXTRA_SEEK_POSITION_MS, positionMs.coerceAtLeast(0L))
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot seek", e)
+            }
+        }
+
+        fun dispatch(context: Context, action: String) {
+            try {
+                context.startService(commandIntent(context, action))
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot dispatch action $action", e)
+            }
+        }
+
+        fun setVolume(context: Context, percent: Int) {
+            try {
+                context.startService(volumeIntent(context, percent))
+            } catch (e: Exception) {
+                Log.w(TAG, "Cannot set volume", e)
+            }
+        }
 
         fun start(context: Context, baseUrl: String) {
             try {

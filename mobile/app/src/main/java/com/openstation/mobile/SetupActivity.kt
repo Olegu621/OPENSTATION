@@ -1,5 +1,6 @@
 package com.openstation.mobile
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
@@ -251,6 +252,7 @@ class SetupActivity : Activity() {
         }
     }
 
+    @SuppressLint("MissingPermission")
     private fun discover() {
         if (discovering || probing) return
         if (!BluetoothStationClient.hasPermissions(this)) {

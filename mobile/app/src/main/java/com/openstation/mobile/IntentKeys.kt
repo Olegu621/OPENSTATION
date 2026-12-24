@@ -8,4 +8,6 @@ object IntentKeys {
     const val EXTRA_FROM_MAIN = "from_main"
     const val EXTRA_PREFILL_HOST = "prefill_host"
     const val EXTRA_PREFILL_PORT = "prefill_port"
+    const val EXTRA_OPEN_TAB = "open_tab"
+    const val EXTRA_OPEN_SEARCH = "open_search"
 }

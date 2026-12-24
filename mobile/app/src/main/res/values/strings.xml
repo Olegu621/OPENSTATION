@@ -48,14 +48,6 @@
     <string name="last_seen_format">Last connected: %1$s</string>
     <string name="searching_hint">Searching for stations via Bluetooth and local network…</string>
     <string name="search_finished_none">No stations found. Enable Bluetooth or enter IP manually.</string>
-    <string name="searching_station_short">Searching via Bluetooth…</string>
-    <string name="wifi_button_label">Wi-Fi</string>
-    <string name="wifi_setup_needed_label">Set up Wi-Fi</string>
-    <string name="wifi_setup_menu">Station Wi-Fi</string>
-    <string name="stations_button_label">Stations</string>
-    <string name="auto_connect_title">Connecting to station</string>
-    <string name="auto_connect_hint">Searching for OpenStation Max over Bluetooth and Wi-Fi. Works right after flashing even without Wi-Fi.</string>
-    <string name="retry_bluetooth_scan">Scan via Bluetooth</string>
     <string name="search_found">Found: %1$d</string>
     <string name="unknown_device">OpenStation</string>
     <string name="downloading">Downloading: %1$s</string>
@@ -86,8 +78,60 @@
     <string name="action_next">Next track</string>
     <string name="action_like">Like</string>
     <string name="action_unlike">Remove like</string>
-    <string name="action_dislike">Dislike</string>
     <string name="action_alice">Ask Alice</string>
     <string name="action_stop_alice">Stop Alice</string>
+
+    <!-- Trial variant C over B: quick panel, widget and WebView check -->
+    <string name="quick_panel_title">Quick panel</string>
+    <string name="quick_panel_short">OpenStation Quick</string>
+    <string name="trial_variant_label">Trial variant C over B · version unchanged</string>
+    <string name="quick_status_connecting">Connecting to station…</string>
+    <string name="quick_status_connected">Online · firmware %1$s</string>
+    <string name="quick_status_offline">No connection to station</string>
+    <string name="quick_now_playing">NOW PLAYING</string>
+    <string name="quick_cover">Cover</string>
+    <string name="quick_nothing_playing">Nothing is playing</string>
+    <string name="quick_idle_source">Station music</string>
+    <string name="quick_provider_radio">Internet radio</string>
+    <string name="quick_open_hint">Tap to open the station panel</string>
+    <string name="quick_time_zero">0:00</string>
+    <string name="quick_wave">My Wave</string>
+    <string name="quick_volume">VOLUME</string>
+    <string name="quick_volume_percent">%1$d%%</string>
+    <string name="quick_volume_down">Volume down</string>
+    <string name="quick_volume_up">Volume up</string>
+    <string name="quick_minus">−</string>
+    <string name="quick_plus">+</string>
+    <string name="quick_mic_toggle">Toggle microphone</string>
+    <string name="quick_mic_mute">Mute microphone</string>
+    <string name="quick_mic_unmute">Unmute microphone</string>
+    <string name="quick_mic_hw_muted">Microphone is muted by the hardware button</string>
+    <string name="quick_open_remote">Remote</string>
+    <string name="quick_find_setting">Find setting</string>
+    <string name="quick_open_station">Open station</string>
+    <string name="quick_on_air">On air</string>
+    <string name="quick_alice_active">Alice is active…</string>
+    <string name="widget_title">OpenStation</string>
+    <string name="widget_nothing_playing">Nothing is playing</string>
+    <string name="widget_open_hint">Tap to open quick panel</string>
+    <string name="widget_idle_source">Ready</string>
+    <string name="webview_old_title">Update Android System WebView</string>
+    <string name="webview_old_message">The station panel 2.0.27 needs a modern WebView. Your WebView is based on Chrome %1$d; Chrome %2$d or newer is recommended. Widgets, the dashboard and some dialogs may not work until WebView is updated.</string>
+
+    <string name="searching_station_short">Searching via Bluetooth…</string>
+
+    <string name="wifi_button_label">Wi-Fi</string>
+
+    <string name="wifi_setup_needed_label">Set up Wi-Fi</string>
+
+    <string name="wifi_setup_menu">Station Wi-Fi</string>
+
+    <string name="stations_button_label">Stations</string>
+
+    <string name="auto_connect_title">Connecting to station</string>
+
+    <string name="auto_connect_hint">Searching for OpenStation Max over Bluetooth and Wi-Fi. Works right after flashing even without Wi-Fi.</string>
+
+    <string name="retry_bluetooth_scan">Scan via Bluetooth</string>
 
 </resources>

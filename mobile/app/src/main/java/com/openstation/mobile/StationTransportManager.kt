@@ -120,6 +120,7 @@ class StationTransportManager private constructor(context: Context) {
     @Volatile private var wifiSsid = ""
     @Volatile private var wifiIp = ""
     @Volatile private var statusHint = "Ищем станцию по Bluetooth и Wi-Fi…"
+    @Volatile private var lastMicMuted = false
 
     init {
         btClient.listener = object : BluetoothStationClient.Listener {
@@ -654,8 +655,49 @@ class StationTransportManager private constructor(context: Context) {
     }
 
     fun sendWsText(text: String) {
-        synchronized(this) {
-            lanWebSocket?.send(text)
+        val sent = synchronized(this) {
+            lanWebSocket?.send(text) == true
+        }
+        if (sent) return
+        // Pure Bluetooth mode has no WebSocket to the station: handle the
+        // commands the web UI sends over /ws that have an HTTP equivalent.
+        if (btConnected) {
+            try {
+                val obj = JSONObject(text)
+                when (obj.optString("cmd")) {
+                    "mute_toggle" -> {
+                        val body = JSONObject().put(
+                            "audio",
+                            JSONObject().put("micMuted", !lastMicMuted),
+                        )
+                        executeApiAsync("POST", "/api/config", "application/json", body.toString()) { }
+                    }
+                    "key" -> {
+                        val action = obj.optString("action")
+                        if (action.isNotBlank()) {
+                            val body = JSONObject().put("action", action)
+                            executeApiAsync("POST", "/api/remote/key", "application/json", body.toString()) { }
+                        }
+                    }
+                    "mouse_move" -> {
+                        val body = JSONObject()
+                            .put("dx", obj.optInt("dx", 0))
+                            .put("dy", obj.optInt("dy", 0))
+                        executeApiAsync("POST", "/api/remote/mouse", "application/json", body.toString()) { }
+                    }
+                    "mouse_click" -> {
+                        val body = JSONObject()
+                            .put("click", true)
+                            .put("button", obj.optInt("button", 0))
+                            .put("count", obj.optInt("count", 1))
+                        executeApiAsync("POST", "/api/remote/mouse", "application/json", body.toString()) { }
+                    }
+                    "mouse_scroll" -> {
+                        val body = JSONObject().put("scroll", obj.optInt("dy", 0))
+                        executeApiAsync("POST", "/api/remote/mouse", "application/json", body.toString()) { }
+                    }
+                }
+            } catch (_: Throwable) {}
         }
     }
 
@@ -670,6 +712,13 @@ class StationTransportManager private constructor(context: Context) {
 
     private fun updateMetadataFromStatus(statusObj: JSONObject) {
         var changed = false
+        try {
+            statusObj.optJSONObject("config")?.optJSONObject("audio")?.let { audioCfg ->
+                if (audioCfg.has("micMuted")) {
+                    lastMicMuted = audioCfg.optBoolean("micMuted", false)
+                }
+            }
+        } catch (_: Throwable) {}
         val fw = statusObj.optString("firmwareVersion").trim()
         if (fw.isNotEmpty() && fw != firmware) {
             firmware = fw

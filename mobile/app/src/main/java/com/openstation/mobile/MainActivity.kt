@@ -17,7 +17,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.util.Base64
 import android.util.Log
-import android.view.KeyEvent
 import android.view.View
 import android.view.WindowInsetsController
 import android.webkit.JavascriptInterface
@@ -41,6 +40,8 @@ import java.util.concurrent.ConcurrentLinkedQueue
 
 class MainActivity : Activity(), StationTransportManager.Listener {
 
+    private lateinit var topStatusBar: View
+    private lateinit var topStatusDivider: View
     private lateinit var transportDot: View
     private lateinit var transportTitle: TextView
     private lateinit var wifiQuickBtn: TextView
@@ -63,6 +64,10 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     private var panelLoadedOnce = false
     private var promptedWifiOnce = false
     private var promptedBtEnableOnce = false
+    private var pageLoaded = false
+    private var pendingTab: String? = null
+    private var pendingSearch = false
+    private var enhancementsScript: String? = null
 
     private val completedApiResponses = ConcurrentHashMap<Int, String>()
     private val wsIncomingQueue = ConcurrentLinkedQueue<String>()
@@ -94,12 +99,16 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
         ensurePermissionsAndStartConnect(explicitUrl, explicitBt, explicitName)
         PlaybackService.start(this, explicitUrl.orEmpty())
+        handleLaunchIntent(intent)
+        checkWebViewVersion()
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         if (intent == null) return
         setIntent(intent)
+        handleLaunchIntent(intent)
+        applyPendingUiAction()
         val explicitUrl = intent.getStringExtra(IntentKeys.EXTRA_BASE_URL)?.takeIf { it.isNotBlank() }
         val explicitBt = intent.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)?.takeIf { it.isNotBlank() }
         val explicitName = intent.getStringExtra(IntentKeys.EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
@@ -109,7 +118,57 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
     }
 
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val tab = intent.getStringExtra(IntentKeys.EXTRA_OPEN_TAB)
+        if (!tab.isNullOrBlank()) {
+            pendingTab = tab.filter { it.isLetterOrDigit() || it == '_' || it == '-' }
+        }
+        if (intent.getBooleanExtra(IntentKeys.EXTRA_OPEN_SEARCH, false)) {
+            pendingSearch = true
+        }
+    }
+
+    private fun applyPendingUiAction() {
+        if (!pageLoaded || !this::webView.isInitialized || !panelLoadedOnce) return
+        if (pendingSearch) {
+            pendingSearch = false
+            pendingTab = null
+            webView.evaluateJavascript(
+                "(function(){try{return !!(window.__osmOpenSearch&&window.__osmOpenSearch());}catch(e){return false;}})()",
+                null
+            )
+            return
+        }
+        val tab = pendingTab ?: return
+        pendingTab = null
+        webView.evaluateJavascript(
+            "(function(){try{return !!(window.__osmOpenTab&&window.__osmOpenTab('$tab'));}catch(e){return false;}})()",
+            null
+        )
+    }
+
+    private fun checkWebViewVersion() {
+        val prefs = getSharedPreferences("openstation_mobile", MODE_PRIVATE)
+        val ua = try {
+            WebSettings.getDefaultUserAgent(this)
+        } catch (_: Exception) {
+            return
+        }
+        val major = Regex("Chrome/(\\d+)").find(ua)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: return
+        if (major >= MIN_WEBVIEW_MAJOR) return
+        if (prefs.getInt(KEY_WARNED_WEBVIEW_MAJOR, -1) == major) return
+        prefs.edit().putInt(KEY_WARNED_WEBVIEW_MAJOR, major).apply()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.webview_old_title)
+            .setMessage(getString(R.string.webview_old_message, major, MIN_WEBVIEW_MAJOR))
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
     private fun bindViews() {
+        topStatusBar = findViewById(R.id.topStatusBar)
+        topStatusDivider = findViewById(R.id.topStatusDivider)
         transportDot = findViewById(R.id.transportDot)
         transportTitle = findViewById(R.id.transportTitle)
         wifiQuickBtn = findViewById(R.id.wifiQuickBtn)
@@ -240,6 +299,18 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         } else {
             wifiQuickBtn.text = getString(R.string.wifi_button_label)
             wifiQuickBtn.setTextColor(getColor(R.color.accent))
+        }
+
+        // Keep the compact connection header only on the initial/search screen
+        // (and while Bluetooth-only still needs Wi-Fi setup). Once Wi-Fi is
+        // connected it would only steal vertical space from the WebView.
+        val hideHeader = snapshot.isConnected &&
+            (snapshot.mode == StationTransportManager.TransportMode.WIFI ||
+                snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH_AND_WIFI)
+        val headerVisibility = if (hideHeader) View.GONE else View.VISIBLE
+        if (topStatusBar.visibility != headerVisibility) {
+            topStatusBar.visibility = headerVisibility
+            topStatusDivider.visibility = headerVisibility
         }
 
         if (snapshot.isConnected) {
@@ -460,13 +531,16 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                pageLoaded = false
                 progress.visibility = View.VISIBLE
                 progress.progress = 0
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 progress.visibility = View.GONE
+                pageLoaded = true
                 injectEnhancements(view)
+                applyPendingUiAction()
             }
 
             override fun shouldOverrideUrlLoading(
@@ -631,14 +705,22 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
     }
 
-    private fun injectEnhancements(view: WebView?) {
+    private fun loadEnhancementsScript(): String {
+        enhancementsScript?.let { return it }
         val raw = try {
             assets.open("mobile-enhancements.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } catch (e: Throwable) {
-            Log.w("OpenStationMobile", "mobile-enhancements.js missing", e)
-            return
+        } catch (e: Exception) {
+            Log.w("OpenStationWeb", "Cannot read mobile-enhancements.js", e)
+            return ""
         }
-        val js = raw.replace("__OPENSTATION_MOBILE_VERSION__", BuildConfig.VERSION_NAME)
+        val script = raw.replace("__OPENSTATION_MOBILE_VERSION__", BuildConfig.VERSION_NAME)
+        enhancementsScript = script
+        return script
+    }
+
+    private fun injectEnhancements(view: WebView?) {
+        val js = loadEnhancementsScript()
+        if (js.isBlank()) return
         view?.evaluateJavascript(js, null)
     }
 
@@ -783,18 +865,20 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if ((keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) &&
-            transport.snapshot().isConnected
-        ) {
-            val action = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) "vol_up" else "vol_down"
-            transport.sendWsText(JSONObject().put("cmd", "key").put("action", action).toString())
-            return true
+    override fun onBackPressed() {
+        if (this::webView.isInitialized && pageLoaded) {
+            webView.evaluateJavascript(
+                "(function(){try{return !!(window.__osmCloseTopLayer&&window.__osmCloseTopLayer());}catch(e){return false;}})()"
+            ) { result ->
+                if (result == "true") return@evaluateJavascript
+                handleBackFallback()
+            }
+            return
         }
-        return super.onKeyDown(keyCode, event)
+        handleBackFallback()
     }
 
-    override fun onBackPressed() {
+    private fun handleBackFallback() {
         if (this::webView.isInitialized && webView.canGoBack()) {
             webView.goBack()
             return
@@ -853,5 +937,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         private const val REQUEST_STORAGE = 1003
         private const val REQUEST_BT_PERMISSIONS = 1005
         private const val REQUEST_ENABLE_BT = 1006
+        private const val MIN_WEBVIEW_MAJOR = 105
+        private const val KEY_WARNED_WEBVIEW_MAJOR = "warned_webview_major"
     }
 }

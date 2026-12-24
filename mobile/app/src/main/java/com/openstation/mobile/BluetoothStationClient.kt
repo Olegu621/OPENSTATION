@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -603,7 +604,7 @@ class BluetoothStationClient(context: Context) {
                         gatt.writeDescriptor(
                             cccd,
                             BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        ) == BluetoothGatt.GATT_SUCCESS
+                        ) == BluetoothStatusCodes.SUCCESS
                     } else {
                         @Suppress("DEPRECATION")
                         run {
@@ -703,7 +704,7 @@ class BluetoothStationClient(context: Context) {
                                 ch,
                                 chunk,
                                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                            ) == BluetoothGatt.GATT_SUCCESS
+                            ) == BluetoothStatusCodes.SUCCESS
                         } else {
                             @Suppress("DEPRECATION")
                             run {

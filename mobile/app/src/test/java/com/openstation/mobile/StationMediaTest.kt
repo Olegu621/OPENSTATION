@@ -42,6 +42,55 @@ class StationMediaTest {
     }
 
     @Test
+    fun parsesProviderFieldsAndRadioDisplayFallback() {
+        val radio = StationMusic.fromJson(
+            JSONObject(
+                """
+                {
+                  "playing": true,
+                  "title": "",
+                  "artist": "",
+                  "sourceType": "radio",
+                  "sourceLabel": "Радио Ваня",
+                  "preferredProvider": "radio",
+                  "trackId": "radio:ru_vanya",
+                  "shuffle": false
+                }
+                """.trimIndent()
+            )
+        )!!
+        assertEquals("radio", radio.sourceType)
+        assertEquals("Радио Ваня", radio.sourceLabel)
+        assertEquals("radio", radio.preferredProvider)
+        assertEquals("Радио Ваня", radio.displayTitle)
+        assertEquals("", radio.displayArtist)
+    }
+
+    @Test
+    fun radioWithTrackShowsStationAsArtistSubtitle() {
+        val radio = StationMusic.fromJson(
+            JSONObject(
+                """{"playing":true,"title":"Город, которого нет","artist":"","sourceLabel":"Моя волна","sourceType":"radio"}"""
+            )
+        )!!
+        assertEquals("Город, которого нет", radio.displayTitle)
+        assertEquals("Моя волна", radio.displayArtist)
+    }
+
+    @Test
+    fun parsesExternalPackageAndShuffle() {
+        val external = StationMusic.fromJson(
+            JSONObject(
+                """{"playing":true,"sourceType":"external","sourceLabel":"HDMI","externalPackage":"com.example.player","preferredProvider":"external","shuffle":true}"""
+            )
+        )!!
+        assertEquals("com.example.player", external.externalPackage)
+        assertEquals("HDMI", external.displayTitle)
+        assertEquals("", external.displayArtist)
+        assertTrue(external.shuffle)
+    }
+
+    @Test
     fun missingMusicFieldsFallBackToIdle() {
         val music = StationMusic.fromJson(JSONObject("{}"))!!
         assertFalse(music.playing)
