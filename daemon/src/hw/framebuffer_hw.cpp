@@ -683,7 +683,11 @@ void FramebufferHw::trigger_calibration(int cal_mode, int duration_ms) {
 
 namespace {
 bool is_known_led_scene(const std::string& kind) {
-    if (kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear") return true;
+    if (kind == "bpla" || kind == "rocket" || kind == "wind" || kind == "sea_storm" || kind == "clear" ||
+        kind == "light_on" || kind == "light_off" || kind == "vacuum_on" || kind == "vacuum_off" ||
+        kind == "pc_on" || kind == "pc_off" || kind == "pc_reboot" || kind == "hourglass") {
+        return true;
+    }
     return kind.rfind("face_", 0) == 0 && is_known_face_style(kind.substr(5));
 }
 bool is_known_led_indicator(const std::string& kind) {
@@ -2533,6 +2537,271 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
             flush();
             label("ОТБОЙ", Rgb{60, 230, 130});
+        } else if (kind == "light_on" || kind == "light_off" ||
+                   kind == "vacuum_on" || kind == "vacuum_off" ||
+                   kind == "pc_on" || kind == "pc_off" || kind == "pc_reboot" ||
+                   kind == "hourglass") {
+            // Smart-home & PC monochrome scenes for the 25x16 front matrix (grayscale).
+            constexpr float kPi = 3.14159265358979323846f;
+            auto gray = [](float v) { return Col{v, v, v}; };
+            auto luma = [](float r, float g, float b) {
+                const float y = 0.299f * r + 0.587f * g + 0.114f * b;
+                return Col{y, y, y};
+            };
+            auto mixf = [](float a, float b, float t) {
+                t = std::clamp(t, 0.0f, 1.0f);
+                return a + (b - a) * t;
+            };
+            auto fractf = [](float x) { return x - std::floor(x); };
+            auto disc_aa = [&](float cx, float cy, float rad, Col c, float alpha = 1.0f,
+                               bool outline = false, float thick = 0.5f) {
+                const float pad = rad + thick + 2.0f;
+                cv.fill(cx - pad, cy - pad, cx + pad, cy + pad, c,
+                        [&](float px, float py) {
+                            const float d = std::hypot(px - cx, py - cy);
+                            return outline ? std::fabs(d - rad) - thick : d - rad;
+                        },
+                        alpha);
+            };
+            auto arc_aa = [&](float cx, float cy, float rad, float ang_center, float ang_half,
+                              float thick, Col c, float alpha = 1.0f) {
+                const int ix0 = std::max(0, static_cast<int>(std::floor(cx - rad - thick - 1.0f)));
+                const int iy0 = std::max(0, static_cast<int>(std::floor(cy - rad - thick - 1.0f)));
+                const int ix1 = std::min(cv.w - 1, static_cast<int>(std::ceil(cx + rad + thick + 1.0f)));
+                const int iy1 = std::min(cv.h - 1, static_cast<int>(std::ceil(cy + rad + thick + 1.0f)));
+                for (int y = iy0; y <= iy1; ++y) {
+                    for (int x = ix0; x <= ix1; ++x) {
+                        const float dx = static_cast<float>(x) - cx;
+                        const float dy = static_cast<float>(y) - cy;
+                        float cov = face_detail::cover(std::fabs(std::hypot(dx, dy) - rad) - thick);
+                        if (cov <= 0.004f) continue;
+                        float da = std::atan2(dy, dx) - ang_center;
+                        while (da > kPi) da -= 2.0f * kPi;
+                        while (da < -kPi) da += 2.0f * kPi;
+                        if (std::fabs(da) > ang_half) continue;
+                        cov *= std::clamp((ang_half - std::fabs(da)) / 0.12f + 0.5f, 0.0f, 1.0f);
+                        cv.over(x, y, c, cov * alpha);
+                    }
+                }
+            };
+            auto halo = [&](float cx, float cy, float spread, Col c, float strength) {
+                const float inv_s2 = 1.0f / std::max(0.01f, spread * spread);
+                for (int y = 0; y < cv.h; ++y) {
+                    for (int x = 0; x < cv.w; ++x) {
+                        const float dx = static_cast<float>(x) - cx;
+                        const float dy = static_cast<float>(y) - cy;
+                        cv.add(x, y, c, std::exp(-(dx * dx + dy * dy) * inv_s2) * strength);
+                    }
+                }
+            };
+            auto draw_lamp_base = [&](Col c, float alpha) {
+                cv.line(9.6f, 10.55f, 14.4f, 10.55f, 1.0f, c, alpha);
+                cv.line(10.1f, 11.5f, 13.9f, 11.5f, 0.9f, c, alpha * 0.95f);
+                cv.line(10.7f, 12.35f, 13.3f, 12.35f, 0.8f, c, alpha * 0.85f);
+                disc_aa(12.0f, 13.15f, 0.75f, c, alpha * 0.6f);
+            };
+            auto draw_vacuum_icon = [&](float cx, float cy, bool brushes, float spin, float dir) {
+                const float vk = 6.0f / 3.5f;
+                const float R = 3.5f * vk;
+                disc_aa(cx, cy, R, gray(46.0f), 0.98f);
+                disc_aa(cx, cy, 2.6f * vk, gray(88.0f), 0.55f, true, 0.22f * vk);
+                disc_aa(cx, cy, R, gray(224.0f), 0.95f, true, 0.42f * vk);
+                arc_aa(cx, cy, R + 0.12f * vk, dir < 0.0f ? kPi : 0.0f, 0.5f, 0.30f * vk, gray(246.0f), 0.85f);
+                const float tx = cx + dir * (-0.65f * vk);
+                disc_aa(tx, cy, 1.18f * vk, gray(132.0f), 0.96f);
+                disc_aa(tx, cy, 1.18f * vk, gray(240.0f), 0.95f, true, 0.26f * vk);
+                disc_aa(tx, cy, 0.62f * vk, gray(28.0f), 0.95f);
+                disc_aa(tx, cy, 0.30f * vk, gray(228.0f), 0.95f);
+                disc_aa(cx + dir * 1.55f * vk, cy, 0.42f * vk, gray(205.0f), 0.9f);
+                disc_aa(cx + dir * 1.55f * vk, cy, 0.17f * vk, gray(35.0f), 0.9f);
+                if (brushes) {
+                    for (int s = -1; s <= 1; s += 2) {
+                        const float hx = cx + dir * 1.6f * vk;
+                        const float hy = cy + static_cast<float>(s) * 2.25f * vk;
+                        disc_aa(hx, hy, 0.28f * vk, gray(236.0f), 0.95f);
+                        for (int k = 0; k < 3; ++k) {
+                            const float a = spin + k * 2.0944f + (s > 0 ? 1.1f : 0.0f) + (dir < 0.0f ? kPi : 0.0f);
+                            cv.line(hx, hy, hx + std::cos(a) * 1.15f * vk, hy + std::sin(a) * 1.15f * vk,
+                                    0.34f * vk, gray(228.0f), 0.85f);
+                        }
+                    }
+                }
+            };
+            auto mask_vacuum_margins = [&](float cx) {
+                const int base = static_cast<int>(std::lround(cx - 2.5f));
+                for (int y = 0; y < cv.h; ++y) {
+                    if (y >= 2 && y <= 13) continue;
+                    for (int x = 0; x < cv.w; ++x) {
+                        const bool keep = (y == 1 || y == 14) && x >= base && x <= base + 5;
+                        if (keep) continue;
+                        const int i = y * cv.w + x;
+                        cv.r[i] = 0.0f;
+                        cv.g[i] = 0.0f;
+                        cv.b[i] = 0.0f;
+                    }
+                }
+            };
+
+            if (kind == "light_on") {
+                const float grow = smoothstep01(std::min(1.0f, tf / 0.5f));
+                const float breathe = 0.88f + 0.12f * std::sin(tf * 5.5f);
+                const float alive = grow * breathe;
+                const float cx = 12.0f, cy = 6.0f, R = 3.9f;
+                halo(cx, cy, 5.4f, luma(255, 190, 70), 0.4f * alive);
+                for (int k = 0; k < 3; ++k) {
+                    const float rr = 4.3f + std::fmod(tf * 3.8f + k * 2.6f, 7.8f);
+                    const float ra = (1.0f - (rr - 4.3f) / 7.8f) * 0.44f * alive;
+                    disc_aa(cx, cy, rr, k == 1 ? luma(255, 230, 160) : luma(255, 205, 110), ra, true, 0.38f);
+                }
+                disc_aa(cx, cy, R * (0.82f + 0.18f * grow), luma(255, 222, 135), 0.95f * alive, true, 0.5f);
+                disc_aa(cx, cy, R * (0.82f + 0.18f * grow) - 0.45f, luma(255, 228, 145), 0.9f * alive);
+                disc_aa(cx, cy, R * 0.5f, luma(255, 247, 215), 0.95f * alive);
+                draw_lamp_base(luma(180, 155, 110), 0.95f * alive);
+            } else if (kind == "light_off") {
+                const float dim = 1.0f - smoothstep01(std::min(1.0f, tf / 1.15f));
+                const float settle = smoothstep01(std::min(1.0f, tf / 0.35f));
+                const float cx = 12.0f, cy = 6.0f, R = 3.9f;
+                halo(cx, cy, 5.2f, luma(255, 170, 60), 0.34f * dim);
+                const float p = std::min(1.0f, tf / 1.05f);
+                if (p < 1.0f) {
+                    const float sp = smoothstep01(p);
+                    disc_aa(cx, cy, 7.6f - 3.4f * sp, luma(130, 170, 225), 0.5f * (1.0f - sp), true, 0.4f);
+                }
+                disc_aa(cx, cy, R, luma(92, 110, 140), 0.9f * settle, true, 0.5f);
+                disc_aa(cx, cy, R - 0.45f, luma(255, 186, 84), 0.88f * dim);
+                draw_lamp_base(luma(96, 108, 130), 0.95f * settle);
+            } else if (kind == "vacuum_on") {
+                const float dur = 2.8f;
+                const float cx = -6.5f + 38.0f * std::clamp(tf / dur, 0.0f, 1.0f);
+                const float cy = 7.5f;
+                halo(cx + 6.8f, cy, 2.8f, gray(170.0f), 0.10f + 0.02f * std::sin(tf * 9.0f));
+                for (int k = 0; k < 3; ++k) {
+                    const float u = fractf(tf * 1.25f + k / 3.0f);
+                    const float rr = 11.0f - 4.4f * u;
+                    const float ah = std::min(0.64f, 5.3f / rr);
+                    const float a = std::pow(std::sin(kPi * u), 0.8f) * 0.50f;
+                    arc_aa(cx, cy, rr, 0.0f, ah, 0.42f, gray(234.0f), a);
+                }
+                for (int k = 0; k < 5; ++k) {
+                    const float u = fractf(tf * 1.15f + k * 0.37f);
+                    const float dist = 10.8f - 4.3f * u;
+                    const float ang = (k - 2) * 0.17f;
+                    const float px = cx + std::cos(ang) * dist;
+                    const float py = cy + std::sin(ang) * dist * 0.92f;
+                    const float a = 0.25f + 0.7f * u;
+                    const float trail = 0.8f + 0.8f * u;
+                    cv.line(cx + std::cos(ang) * (dist + trail),
+                            cy + std::sin(ang) * (dist + trail) * 0.92f,
+                            px, py, 0.45f, gray(190.0f), 0.55f * a);
+                    disc_aa(px, py, 0.42f, gray(255.0f), a);
+                }
+                draw_vacuum_icon(cx, cy, true, tf * 15.0f, 1.0f);
+                mask_vacuum_margins(cx);
+            } else if (kind == "vacuum_off") {
+                // Return home: rotated 180 deg (dir = -1), moving right -> left nose-first.
+                const float dur = 2.8f;
+                const float cx = 31.5f - 38.0f * std::clamp(tf / dur, 0.0f, 1.0f);
+                draw_vacuum_icon(cx, 7.5f, false, 0.0f, -1.0f);
+                mask_vacuum_margins(cx);
+            } else if (kind == "pc_on") {
+                const float cx = 12.5f, cy = 8.2f, rad = 4.45f, thick = 0.95f, gap = 0.44f;
+                const float energy = smoothstep01(std::clamp(tf / 0.95f, 0.0f, 1.0f));
+                const float pulse = 0.88f + 0.12f * std::sin(tf * 6.5f);
+                halo(cx, cy, 6.0f, gray(185.0f), 0.24f * energy * pulse);
+                arc_aa(cx, cy, rad, kPi * 0.5f, kPi - gap, thick, gray(62.0f), 0.85f);
+                arc_aa(cx, cy, rad, kPi * 0.5f, std::max(0.01f, energy * (kPi - gap)), thick,
+                       gray(mixf(145.0f, 240.0f, pulse)), 0.95f);
+                cv.line(cx, 1.65f, cx, 7.55f, 1.05f, gray(mixf(118.0f, 248.0f, energy)), 0.4f + 0.55f * energy);
+                if (energy > 0.2f) {
+                    const float ph = fractf(tf * 0.8f);
+                    const float rr = rad + 0.6f + (1.0f - energy) * 0.25f + ph * 1.5f;
+                    const float ra = (1.0f - ph) * 0.30f * energy;
+                    arc_aa(cx, cy, rr, kPi * 0.5f, kPi - gap, 0.22f, gray(225.0f), ra);
+                }
+            } else if (kind == "pc_off") {
+                const float cx = 12.5f, cy = 8.2f, rad = 4.45f, thick = 0.95f, gap = 0.44f;
+                const float drain = smoothstep01(std::clamp(tf / 1.8f, 0.0f, 1.0f));
+                const float dim = 1.0f - drain;
+                halo(cx, cy, 6.0f, gray(165.0f), 0.18f * dim);
+                arc_aa(cx, cy, rad, kPi * 0.5f, kPi - gap, thick, gray(62.0f), 0.85f);
+                const float g = mixf(78.0f, 232.0f, dim);
+                const float half = std::max(0.001f, dim * (kPi - gap));
+                arc_aa(cx, cy, rad, kPi * 0.5f, half, thick, gray(g), 0.92f * (0.45f + 0.55f * dim));
+                cv.line(cx, 1.65f, cx, 7.55f, 1.05f, gray(g), 0.35f + 0.55f * dim);
+                const float rr = rad + 0.4f + drain * 2.0f;
+                const float ra = (1.0f - drain) * 0.30f * std::max(0.25f, dim);
+                if (ra > 0.01f) arc_aa(cx, cy, rr, kPi * 0.5f, kPi - gap, 0.22f, gray(200.0f), ra);
+            } else if (kind == "pc_reboot") {
+                // Two clockwise rotating arc arrows around a pulsing core; pure black background.
+                const float cx = 12.5f, cy = 8.0f, R = 4.75f, thick = 0.95f;
+                const float rot = tf * 2.3f;
+                for (int k = 0; k < 2; ++k) {
+                    const float a0 = rot + k * kPi + 0.35f;
+                    const float span = 1.95f;
+                    arc_aa(cx, cy, R, a0 + span * 0.5f, span * 0.5f, thick, gray(215.0f), 0.95f);
+                    const float a1 = a0 + span;
+                    const float px = cx + std::cos(a1) * R;
+                    const float py = cy + std::sin(a1) * R;
+                    const float tx = -std::sin(a1), ty = std::cos(a1);
+                    const float rx = std::cos(a1), ry = std::sin(a1);
+                    for (int sgn = -1; sgn <= 1; sgn += 2) {
+                        const float wx = px - tx * 1.25f + rx * sgn * 0.95f;
+                        const float wy = py - ty * 1.25f + ry * sgn * 0.95f;
+                        cv.line(px, py, wx, wy, 1.05f, gray(235.0f), 0.95f);
+                    }
+                }
+                const float pulse = 0.55f + 0.45f * std::sin(tf * 7.0f);
+                disc_aa(cx, cy, 1.35f, gray(36.0f), 0.98f);
+                disc_aa(cx, cy, 1.35f, gray(165.0f), 0.9f, true, 0.28f);
+                disc_aa(cx, cy, 0.55f, gray(120.0f + 110.0f * pulse), 0.95f);
+            } else if (kind == "hourglass") {
+                // Monochrome hourglass animation for delayed commands (25x16).
+                auto half_hg = [](float y) {
+                    return 0.55f + 3.5f * std::pow(std::fabs((y - 8.0f) / 4.7f), 0.8f);
+                };
+                const float cx = 12.5f;
+                const float cycle = std::fmod(tf, 3.0f);
+                const float p = std::clamp((cycle - 0.25f) / 2.15f, 0.0f, 1.0f);
+                const float top_fill = 1.0f - p;
+                const float bot_fill = p;
+                const float top_water = 3.8f + (1.0f - top_fill) * 3.5f;
+                const float bot_water = 12.3f - bot_fill * 3.3f;
+                for (int y = 4; y <= 12; ++y) {
+                    const float hw = half_hg(static_cast<float>(y)) - 0.55f;
+                    for (int x = 2; x <= 23; ++x) {
+                        const float inside = hw - std::fabs(static_cast<float>(x) - cx);
+                        if (inside <= -0.2f) continue;
+                        const float cov = std::clamp((inside + 0.5f) / 0.8f, 0.0f, 1.0f);
+                        bool sand = false;
+                        float shade = 200.0f;
+                        if (y < 8 && static_cast<float>(y) >= top_water) { sand = true; shade = 210.0f; }
+                        else if (y > 8 && static_cast<float>(y) >= bot_water) { sand = true; shade = 175.0f; }
+                        if (sand) cv.over(x, y, gray(shade), 0.9f * cov);
+                    }
+                }
+                cv.line(7.8f, 2.85f, 17.2f, 2.85f, 0.9f, gray(225.0f), 0.95f);
+                cv.line(7.8f, 13.15f, 17.2f, 13.15f, 0.9f, gray(225.0f), 0.95f);
+                for (int side = -1; side <= 1; side += 2) {
+                    float px = cx + side * half_hg(3.3f);
+                    float py = 3.3f;
+                    for (float y = 3.8f; y <= 12.71f; y += 0.5f) {
+                        const float x = cx + side * half_hg(y);
+                        cv.line(px, py, x, y, 0.55f, gray(205.0f), 0.9f);
+                        px = x;
+                        py = y;
+                    }
+                }
+                if (p > 0.04f && p < 0.98f) {
+                    const float fl = 0.55f + 0.45f * std::sin(tf * 18.0f);
+                    cv.line(cx, 8.15f, cx, 9.25f, 0.55f, gray(230.0f), 0.9f * fl);
+                    disc_aa(cx, 9.35f, 0.32f, gray(220.0f), 0.75f * fl);
+                }
+                const float done = smoothstep01(std::clamp((p - 0.92f) / 0.08f, 0.0f, 1.0f));
+                if (done > 0.02f) {
+                    halo(cx, 8.0f, 6.0f, gray(170.0f), 0.12f * done * (0.6f + 0.4f * std::sin(tf * 10.0f)));
+                }
+            }
+            flush();
         }
     };
 

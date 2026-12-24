@@ -12,6 +12,7 @@ const char* timer_mode_to_str(TimerMode mode) {
     switch (mode) {
         case TimerMode::StopMusic: return "stop_music";
         case TimerMode::Sleep: return "sleep";
+        case TimerMode::PluginAction: return "plugin_action";
         default: return "alert";
     }
 }
@@ -97,6 +98,29 @@ int TimerManager::set_timer(int seconds, const std::string& label, TimerMode mod
     return e.id;
 }
 
+int TimerManager::set_plugin_action(int seconds,
+                                    const std::string& label,
+                                    const std::string& plugin_id,
+                                    const std::string& action_id) {
+    int clamped = std::clamp(seconds, 1, 24 * 3600);
+    TimerEntry e;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        e.id = next_id_++;
+        e.mode = TimerMode::PluginAction;
+        e.plugin_id = plugin_id;
+        e.action_id = action_id;
+        e.label = label.empty() ? (plugin_id + ":" + action_id) : label;
+        e.total_sec = clamped;
+        e.fire_tp = std::chrono::steady_clock::now() + std::chrono::seconds(clamped);
+        timers_.push_back(e);
+    }
+    cv_.notify_all();
+    LOGI("Timer", "Scheduled plugin action #%d (%s -> %s:%s) for %ds",
+         e.id, e.label.c_str(), e.plugin_id.c_str(), e.action_id.c_str(), e.total_sec);
+    return e.id;
+}
+
 int TimerManager::cancel_timer(const std::string& id_or_label) {
     std::lock_guard<std::mutex> lk(mu_);
     if (timers_.empty()) return 0;
@@ -165,6 +189,10 @@ json::Value TimerManager::list_timers_json() {
         o["mode"] = Value::make_str(timer_mode_to_str(t.mode));
         o["totalSec"] = Value::make_int(t.total_sec);
         o["remainingSec"] = Value::make_int(std::max<int64_t>(0, rem));
+        if (t.mode == TimerMode::PluginAction) {
+            o["pluginId"] = Value::make_str(t.plugin_id);
+            o["actionId"] = Value::make_str(t.action_id);
+        }
         arr.push(std::move(o));
     }
     return arr;

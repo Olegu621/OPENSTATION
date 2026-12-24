@@ -38,6 +38,7 @@ struct PluginCallbacks {
     std::function<bool(const std::string& hex_color)> led_ring_color;
     std::function<json::Value()> location;
     std::function<void(const std::string& event, const json::Value& payload)> broadcast_event;
+    std::function<void(const std::string& plugin_id, const std::string& action_or_tool_id, bool ok)> on_action_done;
 };
 
 // Runtime interface implemented by built-in firmware plugins (e.g. Audio DSP).
@@ -108,6 +109,8 @@ public:
     static std::string sha256_hex(const uint8_t* data, size_t len);
     static std::string sha256_hex_str(const std::string& s);
 
+    static bool send_wol_packet(const std::string& mac_str, const std::string& bcast_ip, int port, std::string& out_err);
+
     // Local plugin lifecycle (optional custom local JSON extensions alongside built-ins).
     bool install_from_url(const std::string& manifest_url, std::string& out_error,
                           const std::atomic<bool>* abort_req = nullptr,
@@ -132,6 +135,8 @@ public:
     json::Value get_music_services() const;
     json::Value music_route_for_tool(const std::string& name) const;
     bool has_tool(const std::string& tool_name) const;
+    std::string tool_plugin_id(const std::string& tool_name) const;
+    bool get_bool_setting(const std::string& plugin_id, const std::string& key, bool def = true) const;
     json::Value get_assistant_tool_decls() const;
     std::string get_assistant_prompt_suffix() const;
     json::Value execute_tool(const std::string& tool_name,
@@ -204,6 +209,7 @@ private:
                                const json::Value& args,
                                const std::atomic<bool>* abort_req);
     void record_run_status(const std::string& plugin_id, bool ok, const std::string& detail);
+    void trigger_action_done(const std::string& plugin_id, const std::string& action_or_tool_id, bool ok) const;
     HttpClientResponse perform_http(const HttpClientRequest& req) const;
 
     PluginHost make_host(const std::string& plugin_id);

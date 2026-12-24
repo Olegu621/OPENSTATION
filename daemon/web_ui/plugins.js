@@ -984,6 +984,7 @@
   function buildGenericPluginCard(item) {
     const card = document.createElement("div");
     card.className = "pl-card" + (item.enabled ? " enabled" : "");
+    const cardActions = (Array.isArray(item.actions) ? item.actions : []).filter((a) => a && a.card);
     card.innerHTML = `
       <div class="pl-card-head">
         <div class="pl-card-id">
@@ -999,10 +1000,48 @@
         </label>
       </div>
       <p class="pl-desc">${esc(item.description || "")}</p>
+      ${cardActions.length ? `<div class="pl-quick-actions"></div><div class="pl-quick-result" hidden></div>` : ""}
       <div class="pl-card-foot">
         <button class="btn btn-sm js-pl-open" type="button">Настройки</button>
       </div>
     `;
+    const qaBox = card.querySelector(".pl-quick-actions");
+    const qaRes = card.querySelector(".pl-quick-result");
+    if (qaBox) {
+      cardActions.forEach((a) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm" + (a.primary ? " btn-accent" : "");
+        btn.textContent = a.label || a.id;
+        btn.disabled = !item.enabled;
+        btn.addEventListener("click", async () => {
+          if (a.confirm && !confirm(a.confirm)) return;
+          btn.disabled = true;
+          try {
+            const out = await reqJson("/api/plugins/action", "POST", { id: item.id, actionId: a.id, args: {} });
+            const msg = (out && typeof out.message === "string" && out.message)
+              ? out.message
+              : (out && out.ok === false ? ("Ошибка: " + (out.error || "сбой")) : "Готово");
+            if (qaRes) {
+              qaRes.hidden = false;
+              qaRes.textContent = msg;
+              qaRes.classList.toggle("is-err", out && out.ok === false);
+            }
+            if (out && out.ok === false) toast(msg, true);
+          } catch (err) {
+            if (qaRes) {
+              qaRes.hidden = false;
+              qaRes.textContent = "Ошибка: " + err.message;
+              qaRes.classList.add("is-err");
+            }
+            toast(err.message, true);
+          } finally {
+            btn.disabled = !item.enabled;
+          }
+        });
+        qaBox.appendChild(btn);
+      });
+    }
     card.querySelector(".js-pl-toggle")?.addEventListener("change", async (e) => {
       const next = Boolean(e.target.checked);
       e.target.disabled = true;
@@ -1989,10 +2028,13 @@
       btn.textContent = a.label || a.id;
       btn.style.marginRight = "6px";
       btn.addEventListener("click", async () => {
+        if (a.confirm && !confirm(a.confirm)) return;
         try {
           const out = await reqJson("/api/plugins/action", "POST", { id: pl.id, actionId: a.id, args: {} });
           $("plModalResult").style.display = "block";
-          $("plModalResult").textContent = JSON.stringify(out, null, 2);
+          $("plModalResult").textContent = (out && typeof out.message === "string" && out.message)
+            ? out.message
+            : JSON.stringify(out, null, 2);
         } catch (err) {
           $("plModalResult").style.display = "block";
           $("plModalResult").textContent = "Ошибка: " + err.message;

@@ -63,6 +63,7 @@
 #include "plugins/stereo_pair_plugin.hpp"
 #include "plugins/volume_display_plugin.hpp"
 #include "plugins/new_year_plugin.hpp"
+#include "plugins/pc_power_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
@@ -118,7 +119,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.31";
+constexpr const char* kFirmwareVersion = "2.0.32";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1108,6 +1109,28 @@ int main(int argc, char** argv) {
     ConnectRoom connect_room;
     HttpWsServer http;
     http.connect_room=&connect_room;
+
+    std::mutex yiot_types_mu;
+    std::map<std::string, std::string> yiot_device_types;
+    auto trigger_yiot_led_scene = [&](const std::string& device_id,
+                                      const std::string& instance,
+                                      const json::Value& value) -> bool {
+        if (instance != "on" || !value.is_bool()) return false;
+        std::string dtype;
+        {
+            std::lock_guard<std::mutex> lk(yiot_types_mu);
+            auto it = yiot_device_types.find(device_id);
+            if (it != yiot_device_types.end()) dtype = it->second;
+        }
+        const bool on = value.as_bool(false);
+        if (dtype.find("vacuum") != std::string::npos) {
+            return leds.led_animation(on ? "vacuum_on" : "vacuum_off", 3000);
+        }
+        if (dtype.find("light") != std::string::npos) {
+            return leds.led_animation(on ? "light_on" : "light_off", 3200);
+        }
+        return false;
+    };
 
     std::atomic<bool> bluetooth_enabled{false};          // A2DP speaker mode enabled/active
     std::atomic<bool> bluetooth_adapter_enabled{false};  // Physical BT/BLE radio state
@@ -3194,6 +3217,31 @@ int main(int argc, char** argv) {
     };
 
     timers.start([&](const TimerEntry& t) {
+        if (t.mode == openstation::TimerMode::PluginAction) {
+            LOGI("Timer", "Plugin action #%d (%s) fired -> %s:%s",
+                 t.id, t.label.c_str(), t.plugin_id.c_str(), t.action_id.c_str());
+            const std::string pid = t.plugin_id;
+            const std::string aid = t.action_id;
+            std::thread([&, pid, aid]() {
+                if (g_stop.load()) return;
+                auto res = plugins.run_action(pid, aid, json::Value::make_obj(), &g_stop);
+                const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
+                LOGI("Timer", "Scheduled plugin action %s:%s -> %s",
+                     pid.c_str(), aid.c_str(), ok ? "ok" : "error");
+            }).detach();
+            if (http.ws_client_count() > 0) {
+                json::Value evt = json::Value::make_obj();
+                evt["type"] = json::Value::make_str("timer_fired");
+                evt["id"] = json::Value::make_int(t.id);
+                evt["label"] = json::Value::make_str(t.label);
+                evt["mode"] = json::Value::make_str("plugin_action");
+                evt["pluginId"] = json::Value::make_str(pid);
+                evt["actionId"] = json::Value::make_str(aid);
+                evt["totalSec"] = json::Value::make_int(t.total_sec);
+                http.broadcast_ws_text(evt.dump(-1));
+            }
+            return;
+        }
         if (t.mode == openstation::TimerMode::StopMusic || t.mode == openstation::TimerMode::Sleep) {
             LOGI("Timer", "Sleep timer #%d (%s, mode=%s) fired -> silently stopping all playback",
                  t.id, t.label.c_str(), openstation::timer_mode_to_str(t.mode));
@@ -6733,13 +6781,59 @@ int main(int argc, char** argv) {
         if (name == "manage_timer") {
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             if (act == "set") {
-                int sec = args.get("seconds") ? args.get("seconds")->as_int(0) : 0;
-                if (sec < 1 || sec > 86400 || args.get("seconds")->as_double() != sec) {
+                int sec = 0;
+                if (const auto* sv = args.get("seconds"); sv && sv->is_num()) {
+                    const double sd = sv->as_double(0.0);
+                    sec = sv->as_int(0);
+                    if (sd != static_cast<double>(sec)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("seconds must be an integer");
+                        return res;
+                    }
+                } else if (const auto* mv = args.get("minutes"); mv && mv->is_num()) {
+                    sec = mv->as_int(0) * 60;
+                } else if (const auto* atv = args.get("at_time"); atv && atv->is_str()) {
+                    int hh = -1, mm = -1;
+                    if (std::sscanf(atv->as_str().c_str(), "%d:%d", &hh, &mm) == 2 &&
+                        hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+                        std::time_t now_t = std::time(nullptr);
+                        std::tm lt{};
+                        localtime_r(&now_t, &lt);
+                        const int cur_s = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec;
+                        const int tgt_s = hh * 3600 + mm * 60;
+                        sec = tgt_s - cur_s;
+                        if (sec <= 0) sec += 86400;
+                    }
+                }
+                if (sec < 1 || sec > 86400) {
                     res["ok"] = Value::make_bool(false);
                     res["error"] = Value::make_str("seconds must be 1..86400");
                     return res;
                 }
                 std::string label = args.get("label") ? args.get("label")->as_str() : "";
+                const std::string plugin_action = args.get("plugin_action") ? args.get("plugin_action")->as_str() : "";
+                if (!plugin_action.empty()) {
+                    const auto colon = plugin_action.find(':');
+                    const std::string pid = colon != std::string::npos ? plugin_action.substr(0, colon) : "";
+                    const std::string aid = colon != std::string::npos ? plugin_action.substr(colon + 1) : "";
+                    if (!openstation::PluginManager::is_valid_plugin_id(pid) || aid.empty()) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("plugin_action must be 'plugin_id:action_id'");
+                        return res;
+                    }
+                    int id = timers.set_plugin_action(sec, label, pid, aid);
+                    leds.led_animation("hourglass", 3200);
+                    res["ok"] = Value::make_bool(true);
+                    res["id"] = Value::make_int(id);
+                    res["seconds"] = Value::make_int(sec);
+                    res["mode"] = Value::make_str("plugin_action");
+                    res["pluginId"] = Value::make_str(pid);
+                    res["actionId"] = Value::make_str(aid);
+                    if (!label.empty()) res["label"] = Value::make_str(label);
+                    res["activeTimers"] = timers.list_timers_json();
+                    res["stopSession"] = Value::make_bool(true);
+                    return res;
+                }
                 std::string mode_s = args.get("mode") ? args.get("mode")->as_str() : "";
                 const openstation::TimerMode tmode = openstation::parse_timer_mode(mode_s, label);
                 int id = timers.set_timer(sec, label, tmode);
@@ -7435,7 +7529,16 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 yiot = cfg.yandex_iot;
             }
-            return openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop).body;
+            auto info = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
+            if (const auto* devs = info.body.get("devices"); devs && devs->is_arr()) {
+                std::lock_guard<std::mutex> lk(yiot_types_mu);
+                for (const auto& d : devs->arr_val) {
+                    const auto* did = d.get("id");
+                    const auto* dt = d.get("type");
+                    if (did && did->is_str() && dt && dt->is_str()) yiot_device_types[did->as_str()] = dt->as_str();
+                }
+            }
+            return info.body;
         }
 
         if (name == "yandex_iot_control") {
@@ -7477,7 +7580,9 @@ int main(int argc, char** argv) {
             auto r = openstation::yandex_iot_control_with(
                 yiot, openstation::http_perform, device_id, cap_type, instance, val, &g_stop);
             if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
-                leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+                if (!trigger_yiot_led_scene(device_id, instance, val)) {
+                    leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+                }
             }
             return r.body;
         }
@@ -7618,7 +7723,9 @@ int main(int argc, char** argv) {
                 routed["action"] = music::field(route, "action");
                 return music_router.execute(routed, abort);
             }
-            leds.trigger_task_icon("settings", 0, 212, 255, 3200);
+            if (plugins.tool_plugin_id(name) != "yandex-smart-home") {
+                leds.trigger_task_icon("settings", 0, 212, 255, 3200);
+            }
             return plugins.execute_tool(name, args, abort);
         }
 
@@ -7706,6 +7813,7 @@ int main(int argc, char** argv) {
             }
         });
     plugins.register_native_plugin(new_year_plugin);
+    plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
 
     // Host API v3 built-in plugins: live personas + 24/7 alerts.
     auto live_personas_plugin = std::make_shared<openstation::LivePersonasPlugin>();
@@ -7816,6 +7924,20 @@ int main(int argc, char** argv) {
         json::Value u = evt;
         u["cmd"] = json::Value::make_str("plugin_event");
         send_udp_json(8086, u.dump(-1));
+    };
+    pcb.on_action_done = [&](const std::string& pid, const std::string& act, bool ok) {
+        if (!ok) return;
+        if (!plugins.get_bool_setting(pid, "animations", true)) return;
+        if (pid == "yandex-smart-home") {
+            if (act == "light_on" || act == "smarthome_light_on") leds.led_animation("light_on", 3200);
+            else if (act == "light_off" || act == "smarthome_light_off") leds.led_animation("light_off", 3200);
+            else if (act == "vacuum_on" || act == "smarthome_vacuum_on") leds.led_animation("vacuum_on", 3000);
+            else if (act == "vacuum_off" || act == "smarthome_vacuum_off") leds.led_animation("vacuum_off", 3000);
+        } else if (pid == "pc-power") {
+            if (act == "wake_now" || act == "pc_power_on") leds.led_animation("pc_on", 3000);
+            else if (act == "shutdown_now" || act == "pc_power_off") leds.led_animation("pc_off", 3000);
+            else if (act == "reboot_now" || act == "pc_power_reboot") leds.led_animation("pc_reboot", 3000);
+        }
     };
 
     // voiceCommands: short exact phrases run plugin actions without an LLM round-trip.
@@ -12060,8 +12182,25 @@ fi
                         }
                         std::string label = (v.get("label") && v.get("label")->is_str()) ? v.get("label")->as_str() : "";
                         utf8_truncate(label, 64);
-                        int id = timers.set_timer(sec, label);
-                        leds.trigger_flash(255, 165, 0, 500);
+                        const std::string plugin_action =
+                            (v.get("pluginAction") && v.get("pluginAction")->is_str()) ? v.get("pluginAction")->as_str() : "";
+                        int id = 0;
+                        if (!plugin_action.empty()) {
+                            const auto colon = plugin_action.find(':');
+                            const std::string pid = colon != std::string::npos ? plugin_action.substr(0, colon) : "";
+                            const std::string aid = colon != std::string::npos ? plugin_action.substr(colon + 1) : "";
+                            if (!openstation::PluginManager::is_valid_plugin_id(pid) || aid.empty()) {
+                                return HttpResponse::json("{\"error\":\"pluginAction must be 'plugin_id:action_id'\"}", 400);
+                            }
+                            id = timers.set_plugin_action(sec, label, pid, aid);
+                            leds.led_animation("hourglass", 3200);
+                            out["mode"] = json::Value::make_str("plugin_action");
+                            out["pluginId"] = json::Value::make_str(pid);
+                            out["actionId"] = json::Value::make_str(aid);
+                        } else {
+                            id = timers.set_timer(sec, label);
+                            leds.trigger_flash(255, 165, 0, 500);
+                        }
                         out["id"] = json::Value::make_int(id);
                     } else {
                         const auto* t = v.get("id");
@@ -12243,6 +12382,14 @@ fi
                     return HttpResponse::json(out.dump(-1));
                 }
                 auto r = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
+                if (const auto* devs = r.body.get("devices"); devs && devs->is_arr()) {
+                    std::lock_guard<std::mutex> lk(yiot_types_mu);
+                    for (const auto& d : devs->arr_val) {
+                        const auto* did = d.get("id");
+                        const auto* dt = d.get("type");
+                        if (did && did->is_str() && dt && dt->is_str()) yiot_device_types[did->as_str()] = dt->as_str();
+                    }
+                }
                 r.body["enabled"] = json::Value::make_bool(yiot.enabled);
                 r.body["tokenSet"] = json::Value::make_bool(!yiot.token.empty());
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
@@ -12297,9 +12444,14 @@ fi
                 }
                 const auto* val = v.get("value");
                 if (!val) return HttpResponse::json("{\"ok\":false,\"error\":\"missing value\"}", 400);
+                const std::string dev_id = str_of("deviceId");
+                const std::string inst = str_of("instance");
                 auto r = openstation::yandex_iot_control_with(
                     yiot, openstation::http_perform,
-                    str_of("deviceId"), str_of("type"), str_of("instance"), *val, &g_stop);
+                    dev_id, str_of("type"), inst, *val, &g_stop);
+                if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                    trigger_yiot_led_scene(dev_id, inst, *val);
+                }
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
             }
             if (req.path == "/api/screensaver/background/status" && req.method == "GET") {

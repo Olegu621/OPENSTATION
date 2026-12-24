@@ -2598,3 +2598,6 @@ html.os-new-year a{color:#f6c36a}
 html.os-new-year .hint{color:#c9b99d!important}
 html.os-new-year *{scrollbar-color:rgba(246,195,106,.35) transparent}
 @media (prefers-reduced-motion: reduce){body.os-new-year::before,body.os-new-year::after,html.os-new-year-garland::before,html.os-new-year-garland .app::before,html.os-new-year-garland .app::after,html.os-new-year-garland .main::before{animation:none!important}}
+.pl-quick-actions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 4px}
+.pl-quick-result{margin:6px 0 4px;padding:7px 10px;border-radius:10px;font-size:.82rem;line-height:1.35;color:var(--text,#eaf1fb);background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.28)}
+.pl-quick-result.is-err{color:#fecaca;background:rgba(239,68,68,.12);border-color:rgba(239,68,68,.32)}

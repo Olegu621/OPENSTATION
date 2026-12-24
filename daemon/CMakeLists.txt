@@ -113,6 +113,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/plugins/stereo_pair_plugin.cpp
         src/plugins/volume_display_plugin.cpp
         src/plugins/new_year_plugin.cpp
+        src/plugins/pc_power_plugin.cpp
         src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp

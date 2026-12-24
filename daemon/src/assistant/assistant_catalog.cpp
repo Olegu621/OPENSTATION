@@ -565,7 +565,10 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         Value p = Value::make_obj();
         p["action"] = make_enum_prop("Timer action (stop silences a ringing timer or alarm)", {"set", "list", "cancel", "stop"});
         p["seconds"] = make_prop("INTEGER", "Duration in seconds when action='set' (1..86400)");
-        p["label"] = make_prop("STRING", "Optional timer label e.g. Пельмени, Чай, Таймер сна");
+        p["minutes"] = make_prop("INTEGER", "Optional duration in minutes when action='set' (1..1440), alternative to seconds");
+        p["at_time"] = make_prop("STRING", "Optional local clock time 'HH:MM' for the next occurrence within 24h when action='set'");
+        p["plugin_action"] = make_prop("STRING", "Optional delayed plugin command 'plugin_id:action_id' (e.g. 'pc-power:shutdown_now', 'pc-power:wake_now', 'pc-power:reboot_now') — executes silently without ringing");
+        p["label"] = make_prop("STRING", "Optional timer label e.g. Пельмени, Чай, Таймер сна, ПК: выключение");
         p["mode"] = make_enum_prop(
             "When action='set': 'alert' (default audible kitchen timer), 'stop_music' (silent sleep timer that stops all music/fairy tales/podcasts/radio with NO chime), 'sleep' (silent sleep timer that stops all music/audio AND puts the station + TV to sleep with NO chime)",
             {"alert", "stop_music", "sleep"});

@@ -1572,17 +1572,33 @@ json::Value PluginManager::execute_runner(const std::string& plugin_id,
             res["error"] = Value::make_str("Redirect to local network blocked");
             return res;
         }
-        res["ok"] = Value::make_bool(h.ok && h.status_code >= 200 && h.status_code < 400);
+        bool ok = h.ok && h.status_code >= 200 && h.status_code < 400;
+        const bool soft_fail = runner.get("softFail") && runner.get("softFail")->as_bool(false);
         res["statusCode"] = Value::make_int(h.status_code);
-        std::string preview = h.body;
-        preview = utf8_prefix(preview, 4096);
-        res["body"] = Value::make_str(preview);
         Value parsed;
-        if (!preview.empty() && json::Parser::parse(preview, parsed)) {
+        if (!h.body.empty() && json::Parser::parse(h.body, parsed)) {
+            if (parsed.is_obj()) {
+                if (const auto* msg = parsed.get("message"); msg && msg->is_str() && !msg->as_str().empty()) {
+                    res["message"] = *msg;
+                }
+            }
             res["json"] = std::move(parsed);
         }
-        if (!res["ok"].as_bool(false)) {
-            res["error"] = Value::make_str(!h.error.empty() ? h.error : ("HTTP " + std::to_string(h.status_code)));
+        res["body"] = Value::make_str(utf8_prefix(h.body, 4096));
+        if (!ok && soft_fail && !h.ok && h.status_code == 0) {
+            const std::string offline_msg =
+                (runner.get("offlineMessage") && runner.get("offlineMessage")->is_str() &&
+                 !runner.get("offlineMessage")->as_str().empty())
+                    ? runner.get("offlineMessage")->as_str()
+                    : "Устройство недоступно.";
+            res["ok"] = Value::make_bool(true);
+            res["offline"] = Value::make_bool(true);
+            res["message"] = Value::make_str(offline_msg);
+        } else {
+            res["ok"] = Value::make_bool(ok);
+            if (!ok) {
+                res["error"] = Value::make_str(!h.error.empty() ? h.error : ("HTTP " + std::to_string(h.status_code)));
+            }
         }
         return res;
     }
@@ -1769,16 +1785,19 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
         package_lock.unlock();
         res = native_ptr->on_action(action_id, args_obj, settings);
         const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& rec : installed_) {
-            if (rec.id != plugin_id) continue;
-            if (ok) rec.settings = settings;
-            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
-            rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
-            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
-            save_state_locked();
-            break;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& rec : installed_) {
+                if (rec.id != plugin_id) continue;
+                if (ok) rec.settings = settings;
+                rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+                rec.last_status = ok ? (rec.enabled ? "ok" : "bypass") : "error";
+                rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+                save_state_locked();
+                break;
+            }
         }
+        trigger_action_done(plugin_id, action_id, ok);
         return res;
     }
 
@@ -1791,6 +1810,7 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
     const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
     const std::string err_str = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
     record_run_status(plugin_id, ok, err_str);
+    trigger_action_done(plugin_id, action_id, ok);
     return res;
 }
 
@@ -1812,16 +1832,56 @@ json::Value PluginManager::music_route_for_tool(const std::string& name) const {
     return json::Value::make_null();
 }
 bool PluginManager::has_tool(const std::string& tool_name) const {
+    return !tool_plugin_id(tool_name).empty();
+}
+
+std::string PluginManager::tool_plugin_id(const std::string& tool_name) const {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& rec : installed_) {
         if (!rec.enabled) continue;
         const auto* tools = rec.manifest.get("tools");
         if (!tools || !tools->is_arr()) continue;
         for (const auto& t : tools->arr_val) {
-            if (t.is_obj() && t.get("name") && t.get("name")->as_str() == tool_name) return true;
+            if (t.is_obj() && t.get("name") && t.get("name")->as_str() == tool_name) return rec.id;
         }
     }
-    return false;
+    return "";
+}
+
+bool PluginManager::get_bool_setting(const std::string& plugin_id, const std::string& key, bool def) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& rec : installed_) {
+        if (rec.id != plugin_id) continue;
+        auto it = rec.settings.find(key);
+        if (it == rec.settings.end()) return def;
+        if (it->second.is_bool()) return it->second.as_bool(def);
+        if (it->second.is_num()) return it->second.as_int(def ? 1 : 0) != 0;
+        if (it->second.is_str()) {
+            const std::string s = lower_copy(trim_copy(it->second.as_str()));
+            if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
+            if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+        }
+        return def;
+    }
+    return def;
+}
+
+bool PluginManager::send_wol_packet(const std::string& mac_str,
+                                    const std::string& bcast_ip,
+                                    int port,
+                                    std::string& out_err) {
+    return send_wol_magic_packet(mac_str, bcast_ip, port, out_err);
+}
+
+void PluginManager::trigger_action_done(const std::string& plugin_id,
+                                        const std::string& action_or_tool_id,
+                                        bool ok) const {
+    std::function<void(const std::string&, const std::string&, bool)> cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        cb = cb_.on_action_done;
+    }
+    if (cb) cb(plugin_id, action_or_tool_id, ok);
 }
 
 json::Value PluginManager::get_assistant_tool_decls() const {
@@ -1939,16 +1999,19 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
         package_lock.unlock();
         Value res = native_ptr->on_tool(tool_name, args, settings);
         const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
-        std::lock_guard<std::mutex> lk(mu_);
-        for (auto& rec : installed_) {
-            if (rec.id != plugin_id) continue;
-            if (ok) rec.settings = settings;
-            rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
-            rec.last_status = ok ? "ok" : "error";
-            rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
-            save_state_locked();
-            break;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto& rec : installed_) {
+                if (rec.id != plugin_id) continue;
+                if (ok) rec.settings = settings;
+                rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+                rec.last_status = ok ? "ok" : "error";
+                rec.last_error = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
+                save_state_locked();
+                break;
+            }
         }
+        trigger_action_done(plugin_id, tool_name, ok);
         return res;
     }
 
@@ -1956,6 +2019,7 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
     const bool ok = res.get("ok") ? res.get("ok")->as_bool(true) : true;
     const std::string err_str = (!ok && res.get("error")) ? res.get("error")->as_str() : "";
     record_run_status(plugin_id, ok, err_str);
+    trigger_action_done(plugin_id, tool_name, ok);
     return res;
 }
 
@@ -2099,6 +2163,10 @@ json::Value PluginManager::serialize_record_locked(const InstalledPluginRecord& 
             Value ao = Value::make_obj();
             ao["id"] = Value::make_str(a.get("id")->as_str());
             ao["label"] = Value::make_str(a.get("label") ? a.get("label")->as_str() : ao["id"].as_str());
+            if (const auto* card = a.get("card"); card && card->is_bool()) ao["card"] = *card;
+            if (const auto* prim = a.get("primary"); prim && prim->is_bool()) ao["primary"] = *prim;
+            if (const auto* q = a.get("query"); q && q->is_bool()) ao["query"] = *q;
+            if (const auto* cfm = a.get("confirm"); cfm && cfm->is_str() && !cfm->as_str().empty()) ao["confirm"] = *cfm;
             if (const auto* inputs = a.get("inputs"); inputs && inputs->is_arr()) {
                 ao["inputs"] = *inputs;
             }

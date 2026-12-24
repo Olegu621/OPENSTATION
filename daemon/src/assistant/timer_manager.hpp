@@ -15,9 +15,10 @@
 namespace openstation {
 
 enum class TimerMode {
-    Alert,      // Standard countdown timer with sound chime + LED banner
-    StopMusic,  // Sleep timer: silently stops all music/audio playback, no chime
-    Sleep,      // Sleep timer: silently stops all music/audio playback AND puts station/TV to sleep
+    Alert,        // Standard countdown timer with sound chime + LED banner
+    StopMusic,    // Sleep timer: silently stops all music/audio playback, no chime
+    Sleep,        // Sleep timer: silently stops all music/audio playback AND puts station/TV to sleep
+    PluginAction, // Delayed plugin action (plugin_id:action_id), no chime
 };
 
 const char* timer_mode_to_str(TimerMode mode);
@@ -28,6 +29,8 @@ struct TimerEntry {
     std::string label;
     TimerMode mode = TimerMode::Alert;
     int total_sec = 0;
+    std::string plugin_id;
+    std::string action_id;
     std::chrono::steady_clock::time_point fire_tp{};
 };
 
@@ -42,6 +45,7 @@ public:
     void stop();
 
     int set_timer(int seconds, const std::string& label, TimerMode mode = TimerMode::Alert);
+    int set_plugin_action(int seconds, const std::string& label, const std::string& plugin_id, const std::string& action_id);
     int cancel_timer(const std::string& id_or_label);
     json::Value list_timers_json();
     size_t active_count();
