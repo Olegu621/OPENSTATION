@@ -137,6 +137,47 @@ struct ZigbeeColorTest {
         close(fds[0]);
     }
 
+    static void hobeian_restart() {
+        TestDirectory files("hobeian_restart");
+        ZigbeeManager mgr;
+        mgr.db_path_ = files.path() + "/network.json";
+        mgr.coord_ieee_ = 0x00124B0000000001ULL;
+        mgr.hw_present_ = mgr.ready_ = true;
+        auto& d = mgr.devices_[0x44];
+        d.ieee = 0x44;
+        d.short_addr = 0x2211;
+        d.model = "ZG-302Z1";
+        d.manufacturer = "HOBEIAN";
+        d.endpoints = {1};
+        d.in_clusters = {0, 6, 0xEF00};
+        d.category = "thermostat";
+        d.has_target_temp = d.has_hvac_mode = true;
+        assert(mgr.save_network_db(true));
+
+        ZigbeeManager next;
+        next.db_path_ = mgr.db_path_;
+        next.coord_ieee_ = mgr.coord_ieee_;
+        next.hw_present_ = next.ready_ = true;
+        assert(next.load_network_db());
+        auto& sw = next.devices_.at(d.ieee);
+        assert(sw.category == "switch");
+        for (uint8_t state : {1, 0}) {
+            // DP1 carries relay state. DP2 must not create a thermostat setpoint.
+            next.handle_zcl_message(sw, 0xEF00, 1,
+                {0x19, 1, 2, 0, 1, 1, 1, 0, 1, state, 2, 2, 0, 4, 0, 0, 0, 22});
+            assert(sw.has_on && sw.on_state == bool(state));
+            assert(sw.category == "switch" && !sw.has_target_temp && !sw.has_hvac_mode);
+            assert(!sw.tuya_setpoint_known);
+        }
+        std::string error;
+        assert(!next.control_device(zigbee::ieee_to_hex(sw.ieee), "hvac_mode", 1, &error));
+        assert(error == "unsupported_command");
+        sw.manufacturer = "other";
+        sw.has_hvac_mode = true;
+        next.update_device_category_locked(sw);
+        assert(sw.category == "thermostat");
+    }
+
     static void tuya_restart() {
         using namespace zigbee;
         TestDirectory files("tuya_restart");
@@ -349,6 +390,7 @@ struct ZigbeeColorTest {
 int main() {
     openstation::ZigbeeColorTest::ts0013();
     openstation::ZigbeeColorTest::channel_confirmation();
+    openstation::ZigbeeColorTest::hobeian_restart();
     openstation::ZigbeeColorTest::tuya_restart();
     openstation::ZigbeeColorTest::run();
     return 0;

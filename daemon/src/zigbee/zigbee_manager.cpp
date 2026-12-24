@@ -1839,6 +1839,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
     } else for (const auto& u : updates) {
+        if (dev.hobeian_switch() && cluster_id == 0xEF00 && u.key != "on") continue;
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
             if (cluster_id == 6 && dev.is_ts0013() && src_ep != 1) {
@@ -1982,7 +1983,10 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
-    if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
+    if (d.hobeian_switch()) {
+        d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
+        d.category = "switch";
+    } else if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
     else if (zigbee::is_tuya_soil_sensor_npj9bug3(d.model, d.manufacturer)) d.category = "sensor";
     else if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) d.category = "light";
     else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
@@ -2468,6 +2472,11 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
+        if (d->hobeian_switch() && (cmd == "target_temp" || cmd == "setpoint" ||
+            cmd == "temperature" || cmd == "hvac_mode")) {
+            if (error_out) *error_out = "unsupported_command";
+            return false;
+        }
         if (d->is_ts0013() && transport_.load() == TransportMode::Spinel) {
             if (cmd != "refresh") {
                 uint8_t op;
@@ -3068,6 +3077,7 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+            if (d.hobeian_switch()) update_device_category_locked(d);
             if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
                 d.has_on = false;
                 d.on_state = false;

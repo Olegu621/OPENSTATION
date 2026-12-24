@@ -416,6 +416,9 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                 }
             }
             cfg_j["avty_t"] = Value::make_str(base_topic + "/availability");
+            // Older builds retained a climate entity for this wall switch across restarts.
+            if (dev.hobeian_switch() && comp == "switch")
+                result["homeassistant/climate/openstation_zb_" + ieee_hex + "/config"] = "";
             result["homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config"] = cfg_j.dump(-1);
 
             const std::string dev_id = "openstation_zb_" + ieee_hex;
