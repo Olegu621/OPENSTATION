@@ -118,7 +118,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.30";
+constexpr const char* kFirmwareVersion = "2.0.31";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -8454,12 +8454,15 @@ fi
         for(const auto& key:dev.reported) {
             if(key=="temperature")sample(key,dev.temperature_c);
             else if(key=="humidity")sample(key,dev.humidity_pct);
+            else if(key=="soil_moisture")sample(key,dev.soil_moisture_pct);
             else if(key=="power")sample(key,dev.power_w);
             else if(key=="contact")sample("open",!dev.contact);
             else if(key=="occupancy")sample("motion",dev.occupancy);
             else if(key=="on")sample(key,dev.on_state);
             else if(key=="illuminance")sample("light",dev.illuminance_lux);
             else if(key=="battery")sample(key,dev.battery_pct);
+            else if(key=="action" && dev.category=="button" && !dev.last_action.empty())
+                house.on_button("zb:"+id,dev.last_action,now);
         }
     };
     zigbee.start(start_cfg.zigbee, zcb);

@@ -37,7 +37,12 @@ string domain(const string& id) {
     return id.substr(3,dot-3);
 }
 string metric(const string& key){return key.substr(key.rfind('/')+1);}
-bool numeric(const string& kind) {return one(kind,{"temperature","humidity","power","energy"});}
+bool numeric(const string& kind) {return one(kind,{"temperature","humidity","soil_moisture","power","energy"});}
+bool valid_button_event(const string& ev) {
+    if (one(ev,{"single","double","triple","quadruple","quintuple","many","hold","release"})) return true;
+    if (ev.size()<3 || ev[0]<'1' || ev[0]>'4' || ev[1]!='_') return false;
+    return one(ev.substr(2),{"single","double","hold"});
+}
 bool sensor_key(const string& s) {
     auto cut=s.find('/');
     if(cut==s.npos || cut!=s.rfind('/'))return false;
@@ -48,7 +53,7 @@ bool sensor_key(const string& s) {
 bool in_range(const string& m,double x) {
     if(!std::isfinite(x))return false;
     if(m=="temperature")return x>=-100 && x<=200;
-    if(m=="humidity"||m=="battery")return x>=0 && x<=100;
+    if(m=="humidity"||m=="soil_moisture"||m=="battery")return x>=0 && x<=100;
     if(m=="power")return x>=-100000 && x<=100000 && x!=-32768;
     if(m=="energy"||m=="light")return x>=0 && x<1e10;
     return x==0||x==1;
@@ -116,6 +121,8 @@ bool valid_rule(const V& r){
             t.find(':')!=2||t.rfind(':')!=2||t.substr(0,2)>"23"||t.substr(3)>"59")return false;
         int days=field(r,"days").as_int();
         if(days<1||days>127)return false;
+    }else if(type=="button"){
+        if(!zb_id(str(r,"source"))||!valid_button_event(str(r,"event")))return false;
     }else if(type!="manual"){
         const auto key=str(r,"source"), m=metric(key);
         if(!sensor_key(key))return false;
@@ -214,17 +221,30 @@ void Engine::record_locked(const string& name,const string& result,int64_t now){
     if(log_.size()>20)log_.pop_back();
 }
 
-bool Engine::enqueue_locked(const V& rule,int64_t now,bool manual){
+bool Engine::enqueue_locked(const V& rule,int64_t now,bool manual,bool is_button){
     if(!field(rule,"enabled").as_bool())return false;
     const auto id=str(rule,"id");
-    const auto prev=fired_.find(id);
-    const int64_t cooldown=manual?2:60;
-    if(prev!=fired_.end() && ((now>=prev->second && now-prev->second<cooldown) ||
-                               (now<prev->second && prev->second-now<cooldown)))return false;
+    if(!is_button){
+        const auto prev=fired_.find(id);
+        const int64_t cooldown=manual?2:60;
+        if(prev!=fired_.end() && ((now>=prev->second && now-prev->second<cooldown) ||
+                                   (now<prev->second && prev->second-now<cooldown)))return false;
+    }
     if(pending_.size()>=24){record_locked(str(rule,"name"),"Очередь занята",now);return false;}
     pending_.push_back({id,str(rule,"name"),field(rule,"actions"),now});
     fired_[id]=now;
     return true;
+}
+
+void Engine::on_button(const string& source,const string& event,int64_t now){
+    if(now<1609459200||!zb_id(source)||!valid_button_event(event))return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for(const auto& r:settings_["rules"].arr_val){
+        if(!field(r,"enabled").as_bool()||str(r,"trigger")!="button")continue;
+        if(str(r,"source")!=source||str(r,"event")!=event)continue;
+        // Radio layer already deduplicates Zigbee TSN retransmits; every physical press fires.
+        enqueue_locked(r,now,false,true);
+    }
 }
 
 void Engine::ingest(const Measurement& m) {

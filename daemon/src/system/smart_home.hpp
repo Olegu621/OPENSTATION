@@ -35,6 +35,7 @@ class Engine {
 public:
     explicit Engine(string dir);
     void ingest(const Measurement& m);
+    void on_button(const string& source, const string& event, int64_t now);
     void tick(int64_t now);
     bool next(Job& out, int64_t now);
     void finish(const Job& job, int failed, int64_t now);
@@ -66,7 +67,7 @@ private:
     int64_t written_=0, last_ha_=0, last_tick_=-1;
     string ha_status_="off";
     void record_locked(const string&,const string&,int64_t);
-    bool enqueue_locked(const Value&, int64_t, bool manual);
+    bool enqueue_locked(const Value&, int64_t, bool manual, bool is_button = false);
     void ingest_locked(const Measurement&);
     bool reading_locked(const string&,int64_t,string&);
     Value snapshot_locked(int64_t now);

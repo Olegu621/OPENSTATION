@@ -1,46 +1,46 @@
 {
   "name": "OpenStation Max",
   "device": "yandexstation_2",
-  "version": "2.0.30",
+  "version": "2.0.31",
   "autonomous": true,
-  "changelog": "OpenStation Max 2.0.30 — офлайн-распознавание русской речи Sber GigaAM v4 (включено по умолчанию при установленной модели, с авто-откатом в облако); встроенный плагин «Новый год» (тема «Уютный вечер», снег и гирлянда в веб-панели и нативном ТВ-лаунчере + подсветка станции); фикс голосового переключения музыкальных сервисов (явно названный плеер теперь всегда побеждает выбранный по умолчанию); фикс 16-полосного эквалайзера DSP на ПК и мобильном; фикс лайков (Qobuz, Tidal, SoundCloud, Яндекс Музыка) и подсветки сердца; фикс ±1 рассинхрона громкости с BLE-пульта и задержки в углу ТВ; фикс применения своих обоев на главный экран; PR #47: звуковой отклик при вызове для активных Wyoming/Pulsar-сессий; Issue #46: лимит JSON 8 МиБ для радара в «Оповещения 24/7»; Issue #48: поддержка Zigbee-датчика почвы TS0601 (_TZE200_npj9bug3: температура, влажность воздуха, влажность почвы, батарея + MQTT); Issue #49: поддержка 4-кнопочного пульта Zigbee TS0044 (_TZ3000_wkai4ga5: 12 событий + MQTT Event и device triggers); OpenStation Mobile 1.0.6 (автообновление прямо из приложения); OpenStationInstaller 2.0.30 (критический фикс проверки SHA-256 по manifest.json + preBuild-проверка verifyFirmwareAssets).",
-  "buildTimeUtc": "2026-12-24T06:53:57Z",
+  "changelog": "OpenStation Max 2.0.31 — второй этап Issue #49: мгновенные локальные триггеры событий Zigbee-кнопок (TS0044 1_single..4_hold и Aqara T1) во встроенных сценариях «Дом» без Home Assistant/MQTT и без минутной паузы; поддержка метрики soil_moisture (влажность почвы) в правилах умного дома (Issue #48); фикс теста ScreensaverScenesTest (165/165); OpenStationInstaller 2.0.31.",
+  "buildTimeUtc": "2026-12-24T07:07:00Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 15340192,
-      "sha256": "67b5afdf0a41e3d4b3138a0db5224946ae25042f25929b73a74ec54c79760d68",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/openstationd"
+      "size": 15345584,
+      "sha256": "a053ece5cecc0bcc729917db4b9d4ebea5481007b48a42590b4bc075cba2a1af",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
       "size": 30625740,
       "sha256": "02d3fedd622f17599a74fcb5aee9d6bf47121d49fa777e7bc3608258958d60d8",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/OpenStationLauncher.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 875975,
       "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.30/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.31/logo.img"
     }
   }
 }

@@ -1651,12 +1651,17 @@
                 <label>Когда запускать<select id="ruleTrigger">
                   <option value="manual">Кнопкой или голосом</option><option value="time">По времени</option>
                   <option value="sensor">По показанию датчика</option>
+                  <option value="button">Событие Zigbee-кнопки</option>
                 </select></label>
                 <div id="ruleSchedule" hidden><label>По часам станции<input id="ruleTime" type="time" value="21:00"></label><div id="weekdays"></div></div>
                 <div id="ruleCondition" hidden>
                   <label>Источник<select id="ruleSource"></select></label>
                   <div class="house-buttons"><select aria-label="Условие" id="ruleTest"></select><input id="ruleThreshold" aria-label="Порог" type="number" step="any" value="25"></div>
                   <p class="hint" id="ruleSensorHint"></p>
+                </div>
+                <div id="ruleButton" hidden>
+                  <label>Пульт / кнопка<select id="ruleButtonSource"></select></label>
+                  <label>Событие нажатия<select id="ruleButtonEvent"></select></label>
                 </div>
                 <p id="triggerHint" class="hint"></p>
                 <h3>Действия</h3><div id="ruleSteps"></div>

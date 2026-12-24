@@ -18,7 +18,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     ["night","Спокойной ночи","Спокойной ночи","face_classic"],
     ["cinema","Кино","Режим кино включён","face_robot"]
   ];
-  const metrics={temperature:["Температура","°C"],humidity:["Влажность","%"],power:["Мощность","Вт"],
+  const metrics={temperature:["Температура","°C"],humidity:["Влажность","%"],soil_moisture:["Влажность почвы","%"],power:["Мощность","Вт"],
     energy:["Счётчик энергии","кВт·ч"],open:["Контакт",""],on:["Питание",""],motion:["Движение",""],
     light:["Освещённость","лк"],battery:["Заряд","%"]};
   const binary={open:["Закрыто","Открыто"],motion:["Нет движения","Движение"],on:["Выключено","Включено"]};
@@ -200,9 +200,15 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     for(const r of home.rules){
       const row=el("article",null,"house-rule");
       const sensor=home.sensors.find(s=>s.key===r.source);
+      const btnEventLabel=ev=>{
+        const m=/^([1-4])_(single|double|hold)$/.exec(String(ev||""));
+        if(m)return `Кнопка ${m[1]} · ${({single:"одиночное",double:"двойное",hold:"удержание"})[m[2]]}`;
+        return ({single:"Одиночное",double:"Двойное",triple:"Тройное",quadruple:"Четверное",quintuple:"Пятикратное",many:"Несколько",hold:"Удержание",release:"Отпускание"})[ev]||ev;
+      };
       const what=({manual:"Кнопка или голос",time:r.time,above:"Выше "+r.threshold,below:"Ниже "+r.threshold,
-        rise:"Включение",fall:"Выключение"})[r.trigger];
-      const detail=sensor?title(sensor)+" · "+(binary[kind(sensor.key)]?.[r.trigger==="rise"?1:0]||what):what;
+        rise:"Включение",fall:"Выключение",
+        button:((devices.find(d=>"zb:"+d.ieee===r.source)?.name||r.source||"Кнопка")+" · "+btnEventLabel(r.event))})[r.trigger];
+      const detail=r.trigger==="button"?what:(sensor?title(sensor)+" · "+(binary[kind(sensor.key)]?.[r.trigger==="rise"?1:0]||what):what);
       const t=el("div",null,"row-between");
       const enabled=button(r.enabled?"Вкл":"Выкл",()=>change("toggle",{id:r.id}).catch(warn),r.enabled?"house-on":"");
       enabled.setAttribute("aria-pressed",r.enabled);enabled.setAttribute("aria-label",r.name+" • "+enabled.textContent);
@@ -434,14 +440,32 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     $("ruleThreshold").required=!$("ruleThreshold").disabled;
     $("ruleSensorHint").textContent=metrics[k]?(pair?"Условие проверяется при смене состояния.":"Единицы измерения — "+metrics[k][1]):"Нужен первый отчёт датчика.";
   }
+  function buttonEventOptions(src){
+    const d=devices.find(x=>"zb:"+x.ieee===src);
+    if(d&&d.model==="TS0044"){
+      const rows=[];
+      for(let b=1;b<=4;b++){
+        rows.push([`${b}_single`,`Кнопка ${b} · одиночное нажатие`]);
+        rows.push([`${b}_double`,`Кнопка ${b} · двойное нажатие`]);
+        rows.push([`${b}_hold`,`Кнопка ${b} · удержание`]);
+      }
+      return rows;
+    }
+    return [["single","Одиночное нажатие"],["double","Двойное нажатие"],["triple","Тройное нажатие"],["hold","Удержание"],["release","Отпускание"],["quadruple","Четверное"],["quintuple","Пятикратное"],["many","Несколько нажатий"]];
+  }
+  function refreshButtonEvents(value){
+    options($("ruleButtonEvent"),buttonEventOptions($("ruleButtonSource").value),value);
+  }
   function triggerUI(trigger){
     const t=$("ruleTrigger").value;
-    $("ruleSchedule").hidden=t!=="time";$("ruleCondition").hidden=t!=="sensor";
+    $("ruleSchedule").hidden=t!=="time";$("ruleCondition").hidden=t!=="sensor";$("ruleButton").hidden=t!=="button";
     $("ruleTime").disabled=t!=="time";$("ruleTime").required=t==="time";$("ruleSource").disabled=t!=="sensor";
+    $("ruleButtonSource").disabled=t!=="button";$("ruleButtonEvent").disabled=t!=="button";
     condition(trigger);
     $("triggerHint").textContent=({manual:"Скажите «Запусти сценарий» и название. Для трёх готовых сценариев достаточно названия в режиме местных команд.",
       time:"Задайте время и дни недели. Пропущенные запуски не повторяются.",
-      sensor:"Запуск при переходе через порог. Первое показание задаёт исходное состояние. Перерыв между запусками — минута."})[t];
+      sensor:"Запуск при переходе через порог. Первое показание задаёт исходное состояние. Перерыв между запусками — минута.",
+      button:"Мгновенный запуск по нажатию Zigbee-кнопки без Home Assistant и без минутной паузы."})[t];
   }
   let editId,editRev;
   function edit(r={}){
@@ -449,10 +473,13 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     editRev=home.rev;
     $("editorTitle").textContent=r.id?"Изменить правило":"Новое правило";
     $("ruleName").value=r.name||"";$("ruleEnabled").checked=r.enabled!==false;
-    $("ruleTrigger").value=!r.trigger?"manual":["manual","time"].includes(r.trigger)?r.trigger:"sensor";
+    $("ruleTrigger").value=!r.trigger?"manual":["manual","time","button"].includes(r.trigger)?r.trigger:"sensor";
     $("ruleTime").value=r.time||"21:00";
     $("weekdays").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",!!((r.days??127)&+b.dataset.day)));
     fillRequired($("ruleSource"),sensorOptions(),r.source,"Нет датчиков");
+    const btnRows=devices.filter(d=>d.category==="button").map(d=>["zb:"+d.ieee,(d.name||d.model||"Кнопка")+" · "+String(d.ieee).slice(-4)]);
+    fillRequired($("ruleButtonSource"),btnRows,r.source,"Нет Zigbee-кнопок");
+    refreshButtonEvents(r.event);
     $("ruleThreshold").value=r.threshold??25;
     triggerUI(r.trigger);
     $("ruleSteps").replaceChildren();
@@ -474,6 +501,11 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       r.source=$("ruleSource").value;r.trigger=$("ruleTest").value;
       if(!binary[kind(r.source)])r.threshold=+$("ruleThreshold").value;
     }
+    if(r.trigger==="button"){
+      r.source=$("ruleButtonSource").value;
+      r.event=$("ruleButtonEvent").value;
+      if(!r.source||!r.event){$("ruleError").textContent="Выберите кнопку и событие";return;}
+    }
     if(!r.actions.length){$("ruleError").textContent="Добавьте действие";return;}
     $("ruleSave").disabled=true;
     try{await change("save",{rule:r,rev:editRev});$("ruleDialog").close();showToast("Правило сохранено");}
@@ -484,6 +516,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   $("stepAdd").onclick=()=>addStep();
   $("ruleTrigger").onchange=()=>triggerUI();
   $("ruleSource").onchange=()=>condition();
+  $("ruleButtonSource").onchange=()=>refreshButtonEvents();
   $("ruleClose").onclick=()=>$("ruleDialog").close();
   $("sensorRule").onclick=()=>edit({trigger:"above",source:$("houseSensor").value,actions:[{op:"read",target:$("houseSensor").value}]});
   $("sensorDisplay").onclick=()=>post("show",{key:$("houseSensor").value}).then(()=>showToast("Отправлено на матрицу")).catch(warn);
