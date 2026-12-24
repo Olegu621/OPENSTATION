@@ -828,12 +828,13 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun setOAuthToken(rawToken: String, autoResumeMyWave: Boolean = false) {
+    fun setOAuthToken(rawToken: String, autoResumeMyWave: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
         submitWorker {
             val tok = YandexMusicApi.normalizeOAuthToken(rawToken)
             if (tok.isEmpty()) {
                 synchronized(lock) { lastError = "Пустой OAuth токен" }
                 emitSnapshot(forceDaemon = true)
+                onResult?.invoke(false)
                 return@submitWorker
             }
             api.saveToken(tok)
@@ -844,6 +845,7 @@ class YandexMusicPlayer(private val context: Context) {
                     lastError = ""
                 }
                 emitSnapshot(forceDaemon = true)
+                onResult?.invoke(acct.loggedIn)
                 if (autoResumeMyWave) {
                     playMyWave(waveMood, "", openUiOnAuthNeeded = false)
                 }
@@ -853,11 +855,12 @@ class YandexMusicPlayer(private val context: Context) {
                     lastError = t.message ?: "Токен не принят Яндексом"
                 }
                 emitSnapshot(forceDaemon = true)
+                onResult?.invoke(false)
             }
         }
     }
 
-    fun logout() {
+    fun logout(onComplete: (() -> Unit)? = null) {
         submitWorker {
             stopInternalLocked()
             api.clearAuth()
@@ -872,6 +875,7 @@ class YandexMusicPlayer(private val context: Context) {
                 lastError = ""
             }
             emitSnapshot(forceDaemon = true)
+            onComplete?.invoke()
         }
     }
 
@@ -1697,7 +1701,10 @@ class YandexMusicPlayer(private val context: Context) {
         emitSnapshot(forceDaemon = true)
         if (openUiOnAuthNeeded) {
             try {
-                val i = Intent(context, YandexMusicActivity::class.java).apply {
+                val classic = musicPrefs.getBoolean("classic",false)
+                val target = if(classic) YandexMusicActivity::class.java else MusicTvActivity::class.java
+                val i = Intent(context, target).apply {
+                    if(!classic) putExtra("tv_account",true)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                     putExtra("tab", "auth")
                 }

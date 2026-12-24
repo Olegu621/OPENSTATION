@@ -146,7 +146,21 @@ class MusicTvActivity : Activity() {
         setContentView(root)
         saver=intent.getBooleanExtra("saver",false)
         quiet=saver
-        if(!saver && player?.getSnapshot()?.playing!=true) openBrowser(1)
+        if(!routeAccount(intent) && !saver && player?.getSnapshot()?.playing!=true) openBrowser(1)
+    }
+
+    private fun routeAccount(request:Intent?):Boolean{
+        if(request?.getBooleanExtra("tv_account",false)!=true || player==null)return false
+        quiet=false
+        saver=false
+        openBrowser(TvMusicBrowser.ACCOUNT)
+        if(request.getBooleanExtra("open_login",false))browser?.startAccountQr()
+        return true
+    }
+
+    override fun onNewIntent(request:Intent?){
+        super.onNewIntent(request)
+        routeAccount(request)
     }
 
     override fun onResume() {
@@ -160,6 +174,7 @@ class MusicTvActivity : Activity() {
 
     override fun onPause() {
         active = false
+        browser?.pauseLogin()
         okPending=false
         main.removeCallbacks(longOk)
         main.removeCallbacks(tick)

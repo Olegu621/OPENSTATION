@@ -20,6 +20,7 @@ internal class TvMusicBrowser(
     private val p: YandexMusicPlayer,
     private val exit: (Int) -> Unit
 ) : FrameLayout(host) {
+    companion object { const val ACCOUNT=20 }
     private val prefs = host.getSharedPreferences("music_tv", Context.MODE_PRIVATE)
     private val api = p.api
     private val bg = Executors.newFixedThreadPool(2)
@@ -73,6 +74,7 @@ internal class TvMusicBrowser(
     }
     private fun line() = LinearLayout(host).also {body.addView(it,fill,px(76))}
     private fun cancel() {
+        qrVisible=false
         version++
         task?.cancel(true)
         ui.removeCallbacksAndMessages(null)
@@ -80,7 +82,7 @@ internal class TvMusicBrowser(
         wave=null
     }
     fun suspendPage(){ hideIme();cancel() }
-    fun dispose() { art.close();cancel(); bg.shutdownNow() }
+    fun dispose() { authDialog?.dismiss();art.close();cancel(); bg.shutdownNow() }
     private fun hideIme() {
         (host.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(windowToken,0)
@@ -93,6 +95,8 @@ internal class TvMusicBrowser(
         }
         when {
             rail.hasFocus()->returnToContent()
+            qrVisible->accountPage()
+            current==ACCOUNT && !api.hasToken()->host.finish()
             pages.isNotEmpty()->pages.removeAt(pages.lastIndex).invoke()
             current==1 -> host.finish()
             current==6 || current==2 -> exit(2)
@@ -155,6 +159,25 @@ internal class TvMusicBrowser(
             }
         }
     }
+    private var authDialog:android.app.AlertDialog?=null
+    private var qrVisible=false
+    private val avatar by lazy {
+        text("Я",21).apply{
+            setPadding(0,0,0,0)
+            gravity=Gravity.CENTER
+            isFocusable=true
+            fun style(f:Boolean){
+                background=shape(0xff8953b9.toInt()).apply{
+                    cornerRadius=px(24).toFloat()
+                    if(f)setStroke(px(3),Color.WHITE)
+                }
+            }
+            style(false)
+            setOnFocusChangeListener{_,focused->style(focused)}
+            setOnClickListener{open(ACCOUNT)}
+        }
+    }
+
     init {
         clipChildren=false
         background=GradientDrawable(GradientDrawable.Orientation.TR_BL,intArrayOf(0xff21172f.toInt(),0xff0e0e16.toInt(),0xff0c0c13.toInt()))
@@ -169,9 +192,8 @@ internal class TvMusicBrowser(
         at(sun,36,23,48,48)
         at(text("Яндекс Музыка",28).apply{setTypeface(null,Typeface.BOLD)},81,12,510,70)
         at(TextClock(host).apply{format24Hour="HH:mm";format12Hour="HH:mm";gravity=Gravity.CENTER;setTextColor(Color.WHITE);setTextSize(TypedValue.COMPLEX_UNIT_PX,px(23).toFloat())},1224,12,100,70)
-        at(text(api.getCachedAccount().login.take(1).uppercase().ifEmpty{"Я"},21).apply{
-            setPadding(0,0,0,0);gravity=Gravity.CENTER;background=shape(0xff8953b9.toInt()).apply{cornerRadius=px(24).toFloat()}
-        },1340,25,43,43)
+        updateAvatar()
+        at(avatar,1340,25,43,43)
         at(shade,0,85,1440,725)
         rail.setPadding(px(29),px(24),px(27),0)
         at(rail,0,85,116,725)
@@ -219,6 +241,7 @@ internal class TvMusicBrowser(
             }
         }
         val v=findFocus()?:return false
+        if(v===avatar && event.keyCode==20 && event.action==KeyEvent.ACTION_DOWN){returnToContent();return true}
         if(rail.hasFocus()){
             if(event.keyCode in 19..23 || event.keyCode==66 || event.keyCode==160){
                 if(event.action==KeyEvent.ACTION_DOWN){
@@ -1140,6 +1163,169 @@ internal class TvMusicBrowser(
         list()
         show(YmWaveMood.values().map{m->Entry(m.label){p.playMyWave(m.key);exit(2)}})
     }
+    private fun updateAvatar(){
+        avatar.text=api.getCachedAccount().login.take(1).uppercase().ifEmpty{"Я"}
+    }
+
+    private fun accountPage(){
+        page("")
+        updateAvatar()
+        val user=api.getCachedAccount()
+        val signed=user.loggedIn
+        val panel=FrameLayout(host).apply{
+            background=GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(0xff39265a.toInt(),0xff1a1729.toInt(),0xff191821.toInt())).apply{
+                cornerRadius=px(34).toFloat()
+            }
+        }
+        body.addView(panel,fill,px(634))
+        val badge=text(if(signed)avatar.text.toString() else "Я",76).apply{
+            gravity=Gravity.CENTER
+            setTypeface(null,Typeface.BOLD)
+            background=shape(0xff8953b9.toInt()).apply{cornerRadius=px(96).toFloat()}
+        }
+        panel.at(badge,68,67,184,184)
+        panel.at(text(if(signed)"ВАШ АККАУНТ" else "ЯНДЕКС ID",20).apply{setTextColor(gold)},285,76,860,48)
+        val title=if(signed)user.fullName.ifBlank{user.login} else "Вход в Яндекс Музыку"
+        panel.at(text(title,43).apply{setTypeface(null,Typeface.BOLD)},285,123,878,74)
+        val subtitle=when{
+            !signed->"Выберите способ входа"
+            user.hasPlus->"Яндекс Плюс  ·  Стандартное качество MP3/AAC"
+            else->"Базовый аккаунт  ·  Стандартное качество MP3/AAC"
+        }
+        panel.at(text(subtitle,23).apply{setTextColor(0xffd3cde4.toInt())},285,197,882,50)
+        val actions=LinearLayout(host)
+        panel.at(actions,56,320,1148,84)
+        if(signed){
+            actions.cell(button("К музыке",true){open(1)})
+            actions.cell(button("Сервисы"){open(16)})
+            actions.cell(button("Выйти из аккаунта"){
+                authDialog=android.app.AlertDialog.Builder(host)
+                    .setTitle("Выйти из Яндекс Музыки?")
+                    .setMessage("Воспроизведение остановится. Для входа потребуется повторная авторизация.")
+                    .setNegativeButton("Отмена",null)
+                    .setPositiveButton("Выйти"){_,_->
+                        pages.clear()
+                        page("Выходим из аккаунта…")
+                        val token=version
+                        p.logout{ui.post{
+                            updateAvatar()
+                            if(version==token && isShown)open(ACCOUNT)
+                        }}
+                    }.show()
+            })
+        }else{
+            actions.cell(button("Войти по QR",true){qrPage()})
+            actions.cell(button("Браузер ТВ"){
+                authDialog=host.showMusicPassport{verifyAccount(it)}
+            })
+            actions.cell(button("OAuth-токен"){tokenDialog()})
+        }
+        if(!signed)panel.at(button("Другие сервисы"){open(16)},64,446,341,64)
+        else panel.at(text("Для смены аккаунта сначала выйдите из текущего.",22).apply{
+            setTextColor(0xffbbb6ce.toInt())
+        },49,448,1110,60)
+        actions.getChildAt(0).requestFocus()
+    }
+
+    private fun tokenDialog(){
+        val field=EditText(host).apply{
+            hint="OAuth-токен или ссылка после входа"
+            inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine()
+            isSaveEnabled=false
+            importantForAutofill=View.IMPORTANT_FOR_AUTOFILL_NO
+        }
+        authDialog=android.app.AlertDialog.Builder(host)
+            .setTitle("Вход в Яндекс Музыку").setView(field)
+            .setPositiveButton("Войти"){_,_->verifyAccount(field.text.toString())}
+            .setNegativeButton("Отмена",null).show()
+    }
+
+    private fun verifyAccount(raw:String){
+        val value=YandexMusicApi.normalizeOAuthToken(raw)
+        if(value.isBlank()){notice("Введите токен");return}
+        page("Проверяем вход…")
+        val token=version
+        p.setOAuthToken(value,onResult={ok->
+            ui.post{
+                if(token==version && isShown){
+                    updateAvatar()
+                    if(ok)open(1)
+                    else{
+                        notice("Войти не удалось. Проверьте подключение и повторите вход")
+                        accountPage()
+                    }
+                }
+            }
+        })
+    }
+
+    fun startAccountQr(){
+        if(current==ACCOUNT && !api.hasToken())qrPage()
+    }
+
+    fun pauseLogin(){
+        if(qrVisible)accountPage()
+    }
+
+    private fun qrPage(){
+        page("")
+        qrVisible=true
+        val token=version
+        val pane=FrameLayout(host).apply{background=shape(0xff1c1929.toInt())}
+        body.addView(pane,fill,px(640))
+        val qr=ImageView(host).apply{
+            setBackgroundColor(Color.WHITE)
+            setPadding(px(20),px(20),px(20),px(20))
+            visibility=INVISIBLE
+        }
+        pane.at(qr,55,98,440,440)
+        pane.at(text("Вход по QR-коду",39).apply{setTypeface(null,Typeface.BOLD)},536,86,675,80)
+        pane.at(text("Наведите камеру телефона на код или откройте ya.ru/device и введите код подтверждения.",25).apply{
+            isSingleLine=false
+            maxLines=4
+            setTextColor(0xffccc7dd.toInt())
+        },536,170,643,147)
+        val code=text("Получаем код…",34).apply{setTextColor(gold)}
+        pane.at(code,536,324,668,89)
+        val retry=button("Новый код"){qrPage()}
+        pane.at(retry,554,459,240,64)
+        pane.at(button("Назад"){accountPage()},810,459,185,64)
+        retry.requestFocus()
+        fun publish(block:()->Unit){
+            ui.post{if(version==token && isShown && qrVisible)block()}
+        }
+        task=bg.submit{
+            val session=api.requestDeviceCode().getOrNull()
+            if(session==null){publish{code.text="Не удалось получить код"};return@submit}
+            if(Thread.currentThread().isInterrupted)return@submit
+            val bitmap=QrGenerator.generateBitmap(session.verificationUrl,px(400))
+            publish{
+                if(bitmap!=null){qr.setImageBitmap(bitmap);qr.visibility=VISIBLE}
+                code.text=session.userCode
+            }
+            val end=SystemClock.elapsedRealtime()+session.expiresInSec*1000L
+            var interval=session.intervalSec.coerceAtLeast(3)
+            var failures=0
+            while(SystemClock.elapsedRealtime()<end){
+                try{Thread.sleep(interval*1000L)}catch(_:InterruptedException){return@submit}
+                if(SystemClock.elapsedRealtime()>=end)break
+                when(val answer=api.pollDeviceToken(session.deviceCode)){
+                    is YandexMusicApi.DevicePollResult.Pending->failures=0
+                    is YandexMusicApi.DevicePollResult.SlowDown->interval+=5
+                    is YandexMusicApi.DevicePollResult.Authorized->{
+                        publish{verifyAccount(answer.accessToken)}
+                        return@submit
+                    }
+                    is YandexMusicApi.DevicePollResult.Expired->break
+                    is YandexMusicApi.DevicePollResult.Error->if(++failures>=3)break
+                }
+            }
+            publish{qr.visibility=INVISIBLE;code.text="Запросите новый код"}
+        }
+    }
+
     private fun legacy(tab:String="",provider:String="yandex"){
         host.startActivity(Intent(host,YandexMusicActivity::class.java).putExtra("provider",provider)
             .putExtra("tab",tab).putExtra("from_tv",true))
@@ -1147,8 +1333,23 @@ internal class TvMusicBrowser(
     private fun providers(){
         page("Музыкальный сервис")
         list()
-        show(listOf(Entry("Яндекс Музыка"){open(1)},Entry("Spotify"){legacy(provider="spotify")},
-            Entry("SoundCloud"){legacy(provider="soundcloud")},Entry("Радио"){host.startActivity(Intent(host,RadioActivity::class.java))}))
+        show(TvNavigation.services.map{provider->
+            Entry(MusicHomeDisplayPolicy.sourceLabel(provider)){
+                if(provider=="yandex" || provider=="radio"){
+                    val token=version
+                    if(task?.isDone==false)return@Entry
+                    task=bg.submit{
+                        val ok=runCatching{providerRequest(provider)}.isSuccess
+                        ui.post{
+                            if(token!=version || !isShown)return@post
+                            if(!ok)notice("Не удалось сохранить выбор сервиса")
+                            if(provider=="yandex")open(1)
+                            else host.startActivity(Intent(host,RadioActivity::class.java))
+                        }
+                    }
+                }else legacy(provider=provider)
+            }
+        })
     }
     private fun options(index:Int=0){
         page("Настройки музыки")
@@ -1161,7 +1362,10 @@ internal class TvMusicBrowser(
         val idle=prefs.getInt("idle",15)
         show(listOf(
             Entry("Музыкальный сервис"){pages.add{options(0)};providers()},
-            Entry("Аккаунт и качество звука","Штатные настройки"){legacy("auth")},
+            Entry("Аккаунт Яндекса",api.getCachedAccount().login.ifBlank{"Войти"}){
+                open(ACCOUNT)
+                pages.add{open(11);result?.setSelection(1)}
+            },
             toggle("auto","Открывать при запуске музыки"),
             Entry("Режим прослушивания",if(idle==0)"Выкл" else "$idle с"){
                 prefs.edit().putInt("idle",when(idle){15->30;30->60;60->0;else->15}).apply();options(rowFocus)
@@ -1191,6 +1395,7 @@ internal class TvMusicBrowser(
         ),index)
     }
     fun open(id:Int,artist:YmArtist?=null){
+        if(TvNavigation.requiresLogin(id,api.hasToken())){open(ACCOUNT);return}
         pages.clear()
         fromPlayer=id==0
         current=id
@@ -1213,6 +1418,7 @@ internal class TvMusicBrowser(
                 rail.getChildAt(0).requestFocus()
                 updateRail()
             }
+            ACCOUNT->accountPage()
             1->home()
             2->artist?.let{directArtist(it)}
             6->p.getSnapshot().currentTrack?.let{openAlbum(it)}

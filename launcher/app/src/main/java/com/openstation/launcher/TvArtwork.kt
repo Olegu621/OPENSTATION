@@ -76,4 +76,3 @@ internal class WaveRibbon(context:Context,private val motion:Boolean):View(conte
         if(isShown && hasWindowFocus() && motion)postInvalidateDelayed(65)
     }
 }
-

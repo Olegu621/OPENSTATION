@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TvNavigationTest {
+    @Test fun loginGateLeavesServiceChooserAndSettingsAvailable() {
+        for(id in TvNavigation.drawerTargets){
+            assertEquals(id!=11 && id!=16,TvNavigation.requiresLogin(id,false))
+            assertFalse(TvNavigation.requiresLogin(id,true))
+        }
+        assertFalse(TvNavigation.requiresLogin(20,false))
+    }
+
+    @Test fun allStockServicesAreReachable(){
+        assertEquals(listOf("Яндекс Музыка","Spotify","SoundCloud","Qobuz","Tidal","Интернет-радио"),
+            TvNavigation.services.map{MusicHomeDisplayPolicy.sourceLabel(it)})
+    }
+
     @Test fun artistIdsFollowCreditsAcrossSnapshots() {
         val input=org.json.JSONObject("""{"id":11,"artists":[{"name":"A, B","id":13},{"name":""},{"name":"C"},{"name":"D","id":"17"}]}""")
         val track=YmTrack.fromApiJson(input)!!

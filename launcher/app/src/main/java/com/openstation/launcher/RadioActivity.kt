@@ -513,6 +513,19 @@ class RadioActivity : Activity() {
         }
 
     private fun openMusicProvider(provider: String) {
+        if(provider=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)){
+            submitIo {
+                val ok=runCatching{providerRequest(provider)}.isSuccess
+                runOnUiThread {
+                    if(!isFinishing && !isDestroyed){
+                        if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
+                        startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                        finish()
+                    }
+                }
+            }
+            return
+        }
         try {
             startActivity(Intent(this, YandexMusicActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)

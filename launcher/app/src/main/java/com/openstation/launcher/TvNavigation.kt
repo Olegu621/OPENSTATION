@@ -1,6 +1,9 @@
 package com.openstation.launcher
 
 internal object TvNavigation {
+    val services=listOf("yandex","spotify","soundcloud","qobuz","tidal","radio")
+    fun requiresLogin(page:Int,hasToken:Boolean)=!hasToken && page in listOf(1,2,6,7,8,9,10,17)
+
     val drawerTargets = listOf(1,8,10,9,17,7,16,11)
 
     fun recentIds(id:String,old:List<String>) =

@@ -1738,8 +1738,13 @@ class StationAudioService : Service() {
         openScLogin: Boolean = false
     ) {
         try {
-            val i = Intent(this, YandexMusicActivity::class.java).apply {
+            val accountScreen = (openLogin || tab=="auth") && !openScLogin &&
+                (provider.isBlank() || provider=="yandex") &&
+                !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)
+            val target = if(accountScreen) MusicTvActivity::class.java else YandexMusicActivity::class.java
+            val i = Intent(this, target).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                if(accountScreen) putExtra("tv_account",true)
                 if (tab.isNotBlank()) putExtra("tab", tab)
                 if (openLogin) putExtra("open_login", true)
                 if (provider.isNotBlank()) putExtra("provider", provider)

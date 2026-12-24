@@ -3314,7 +3314,7 @@ class MainActivity : Activity() {
     private fun setPage(targetIdx: Int, animate: Boolean) {
         if (targetIdx == 1 && currentPage == 0 && animate && launcherResumed &&
             !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
-            preferredMusicProvider == "yandex" && StationAudioService.instance?.musicPlayer?.api?.hasToken() == true) {
+            preferredMusicProvider == "yandex" && StationAudioService.instance?.musicPlayer != null) {
             launchYandexMusic(provider="yandex")
             return
         }
@@ -5119,7 +5119,7 @@ class MainActivity : Activity() {
             try {
                 if ((provider == "yandex" || provider == null && preferredMusicProvider == "yandex") &&
                     !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) &&
-                    StationAudioService.instance?.musicPlayer?.api?.hasToken() == true) {
+                    StationAudioService.instance?.musicPlayer != null) {
                     startActivity(Intent(this, MusicTvActivity::class.java))
                     return@launchWithGlassTransition
                 }
