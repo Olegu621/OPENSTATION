@@ -94,7 +94,7 @@ internal class TvMusicBrowser(
             if(currentTab?.requestFocus()==true)return
         }
         when {
-            rail.hasFocus()->returnToContent()
+            avatar.hasFocus() || rail.hasFocus()->returnToContent()
             qrVisible->accountPage()
             current==ACCOUNT && !api.hasToken()->host.finish()
             pages.isNotEmpty()->pages.removeAt(pages.lastIndex).invoke()
@@ -163,17 +163,22 @@ internal class TvMusicBrowser(
     private var qrVisible=false
     private val avatar by lazy {
         text("Я",21).apply{
+            contentDescription="Аккаунт Яндекса"
             setPadding(0,0,0,0)
             gravity=Gravity.CENTER
             isFocusable=true
             fun style(f:Boolean){
                 background=shape(0xff8953b9.toInt()).apply{
                     cornerRadius=px(24).toFloat()
-                    if(f)setStroke(px(3),Color.WHITE)
+                    if(f)setStroke(px(3),gold)
                 }
             }
             style(false)
-            setOnFocusChangeListener{_,focused->style(focused)}
+            setOnFocusChangeListener{v,focused->
+                style(focused)
+                val scale=if(focused)1.22f else 1f
+                v.animate().scaleX(scale).scaleY(scale).setDuration(140).start()
+            }
             setOnClickListener{open(ACCOUNT)}
         }
     }
@@ -247,6 +252,12 @@ internal class TvMusicBrowser(
                 if(event.action==KeyEvent.ACTION_DOWN){
                     railTouched=true
                     val i=rail.indexOfChild(rail.focusedChild)
+                    if(i==0 && event.keyCode==KeyEvent.KEYCODE_DPAD_UP && avatar.isShown){
+                        railTouched=false
+                        avatar.requestFocus()
+                        updateRail()
+                        return true
+                    }
                     when(event.keyCode){
                         19,20 -> rail.getChildAt((i+if(event.keyCode==19)-1 else 1).coerceIn(destinations.indices)).requestFocus()
                         22 -> returnToContent()
@@ -272,7 +283,11 @@ internal class TvMusicBrowser(
         }
         return false
     }
+    private var homeVisible=false
+    val canStartListening get() = homeVisible && !fromPlayer && !rail.hasFocus() && !avatar.hasFocus()
+
     private fun page(title:String){
+        homeVisible=false
         cancel()
         hideIme()
         railTouched=false
@@ -794,6 +809,7 @@ internal class TvMusicBrowser(
 
     private fun home(){
         page("")
+        homeVisible=true
         val stack=object:LinearLayout(host){
             override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
                 // Measure all shelves, including those outside the clipped viewport.
@@ -854,7 +870,10 @@ internal class TvMusicBrowser(
                 else {
                     val next=row+if(code==19)-1 else 1
                     val choices=rows.getOrNull(next)
-                    if(choices!=null){
+                    if(next<0){
+                        lastContent=view
+                        avatar.requestFocus()
+                    }else if(choices!=null){
                         if(next==0)reveal(0)
                         choices[column.coerceAtMost(choices.lastIndex)].requestFocus()
                     }else true
@@ -1197,7 +1216,8 @@ internal class TvMusicBrowser(
         val actions=LinearLayout(host)
         panel.at(actions,56,320,1148,84)
         if(signed){
-            actions.cell(button("К музыке",true){open(1)})
+            actions.cell(button("Настройки",true){open(11);pages.add{open(ACCOUNT)}})
+            actions.cell(button("К музыке"){open(1)})
             actions.cell(button("Сервисы"){open(16)})
             actions.cell(button("Выйти из аккаунта"){
                 authDialog=android.app.AlertDialog.Builder(host)

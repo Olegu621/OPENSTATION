@@ -119,12 +119,16 @@ class MusicTvActivity : Activity() {
                     }
                 }
                 val delay=settings.getInt("idle",15)
-                if (!quiet && TvNavigation.listening(s.playing, browser?.visibility==View.VISIBLE,
-                    delay,SystemClock.elapsedRealtime()-idleSince)) {
-                    quiet=true
-                    transition()
+                val browsing=browser?.visibility==View.VISIBLE
+                val busy=!hasWindowFocus() || (browsing && browser?.canStartListening!=true)
+                if (busy || !s.playing) idleSince=sampled
+                if (!quiet && s.currentTrack!=null && TvNavigation.listening(s.playing,busy,delay,sampled-idleSince)) {
+                    if (browsing) closeBrowser(12)
+                    else {
+                        quiet=true
+                        transition()
+                    }
                 }
-                if (!s.playing) idleSince = SystemClock.elapsedRealtime()
                 // Buffering, automatic track changes and pause preserve listening mode.
                 if (focus in 13..15 && s.queuePreview.size <= focus - 12) focus = 2
             }
@@ -243,7 +247,13 @@ class MusicTvActivity : Activity() {
         }
     }
 
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        idleSince=SystemClock.elapsedRealtime()
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if(event.action==KeyEvent.ACTION_DOWN) idleSince=SystemClock.elapsedRealtime()
         val key = event.keyCode
         if(browser?.visibility==View.VISIBLE && key !in setOf(85,87,88,126,127,86)){
             if(browser?.key(event)==true)return true
