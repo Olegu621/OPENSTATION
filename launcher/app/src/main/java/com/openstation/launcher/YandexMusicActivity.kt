@@ -345,39 +345,30 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun showSinglePlayerPickerDialog() {
-        val ids = arrayOf("yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio")
-        val labels = arrayOf("Яндекс Музыка", "SoundCloud", "Spotify", "Qobuz", "Tidal", "Интернет-радио")
-        val checked = ids.indexOf(selectedProvider).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("Единый плеер станции")
-            .setSingleChoiceItems(labels, checked) { dialog, which ->
-                dialog.dismiss()
-                val chosen = ids[which]
-                if (chosen == "radio") {
-                    selectProvider("radio", persist = true)
-                    try {
-                        startActivity(Intent(this, RadioActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        })
-                        finish()
-                    } catch (_: Throwable) {}
-                } else if (chosen=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)) {
-                    submitProviderIo {
-                        val ok=runCatching{providerRequest("yandex")}.isSuccess
-                        handler.post {
-                            if(!isFinishing && !isDestroyed){
-                                if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
-                                startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
-                                finish()
-                            }
+        showMusicProviderPicker(selectedProvider) { chosen ->
+            if (chosen == "radio") {
+                selectProvider("radio", persist = true)
+                try {
+                    startActivity(Intent(this, RadioActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    })
+                    finish()
+                } catch (_: Throwable) {}
+            } else if (chosen=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)) {
+                submitProviderIo {
+                    val ok=runCatching{providerRequest("yandex")}.isSuccess
+                    handler.post {
+                        if(!isFinishing && !isDestroyed){
+                            if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
+                            startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
+                            finish()
                         }
                     }
-                } else {
-                    selectProvider(chosen, persist = true)
                 }
+            } else {
+                selectProvider(chosen, persist = true)
             }
-            .setNegativeButton("Отмена", null)
-            .show()
+        }
     }
 
     private fun destroyWebView(v: WebView?) {

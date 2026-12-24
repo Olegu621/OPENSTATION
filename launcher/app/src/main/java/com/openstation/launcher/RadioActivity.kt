@@ -195,10 +195,11 @@ class RadioActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
-        brandRow.addView(makeNavPill("Яндекс Музыка", selected = false) { openMusicProvider("yandex") })
-        brandRow.addView(makeNavPill("SoundCloud", selected = false) { openMusicProvider("soundcloud") })
-        brandRow.addView(makeNavPill("Spotify", selected = false) { openMusicProvider("spotify") })
-        brandRow.addView(makeNavPill("Радио", selected = true) { loadRadioState() })
+        brandRow.addView(makeNavPill("${MusicHomeDisplayPolicy.sourceLabel("radio")} ▾", selected = true) {
+            showMusicProviderPicker("radio") { provider ->
+                if (provider == "radio") loadRadioState() else openMusicProvider(provider)
+            }
+        })
 
         val btnHome = makeNavPill("Домой", selected = false) { finish() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
@@ -436,7 +437,7 @@ class RadioActivity : Activity() {
             text = title
             textSize = 12.5f
             setTextColor(Color.parseColor("#F1F5F9"))
-            typeface = Typeface.create("sans-serif-medium", if (selected) Typeface.BOLD else Typeface.NORMAL)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             isFocusable = true
             isClickable = true
             isSelected = selected
