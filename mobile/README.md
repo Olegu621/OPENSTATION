@@ -1,8 +1,10 @@
-# OpenStation Mobile (`v1.0.1`)
+# OpenStation Mobile (`v1.0.6`)
 
 Мобильное Android-приложение (пульт и конфигуратор) для **OpenStation Max** (Яндекс Станция Макс с прошивкой OpenStation `v2.0.22+`).
 
-## Ключевые возможности `1.0.1`
+## Ключевые возможности `1.0.6`
+
+- **Обновление прямо из приложения:** проверка новых версий в GitHub Releases, скачивание с проверкой SHA-256 и установка поверх через системный установщик Android (`ContentProvider`).
 
 - **Автоматическое подключение по Bluetooth без настроек (Zero-Config):**
   - Работает **даже сразу после чистой прошивки станции**, когда у колонки ещё нет Wi-Fi, интернета, экрана ТВ или пульта!
@@ -27,4 +29,4 @@ $env:JAVA_HOME = "C:\Users\admin\AppData\Local\Programs\jdk-17-openstation"
 .\gradlew.bat testDebugUnitTest assembleRelease
 ```
 
-Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (и `OpenStationMobile-1.0.1.apk` в релизе GitHub).
+Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (актуальный релиз GitHub: `OpenStationMobile-1.0.6.apk`).
