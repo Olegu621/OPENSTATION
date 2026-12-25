@@ -411,21 +411,25 @@ class DirectStreamPlayer(private val context: Context) {
                 }
                 mp.setOnCompletionListener {
                     if (gen != playGen.get()) return@setOnCompletionListener
-                    val (rep, cur, hasNext) = synchronized(lock) {
-                        Triple(repeatMode, currentTrack, currentIndex + 1 < queue.size)
-                    }
-                    when {
-                        rep == "track" && cur != null -> startTrack(cur)
-                        hasNext || rep == "all" -> skip(1)
-                        else -> {
-                            synchronized(lock) {
-                                isPlaying = false
-                                isPaused = false
-                                isBuffering = false
-                                releasePlayerLocked()
-                                abandonFocusLocked()
+                    // Never release the completing MediaPlayer synchronously on its own callback thread.
+                    mainHandler.post {
+                        if (released || gen != playGen.get()) return@post
+                        val (rep, cur, hasNext) = synchronized(lock) {
+                            Triple(repeatMode, currentTrack, currentIndex + 1 < queue.size)
+                        }
+                        when {
+                            rep == "track" && cur != null -> startTrack(cur)
+                            hasNext || rep == "all" -> skip(1)
+                            else -> {
+                                synchronized(lock) {
+                                    isPlaying = false
+                                    isPaused = false
+                                    isBuffering = false
+                                    releasePlayerLocked()
+                                    abandonFocusLocked()
+                                }
+                                emitSnapshot(forceDaemon = true)
                             }
-                            emitSnapshot(forceDaemon = true)
                         }
                     }
                 }

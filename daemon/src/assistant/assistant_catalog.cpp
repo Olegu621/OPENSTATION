@@ -1194,16 +1194,11 @@ json::Value build_gemini_setup(const AssistantConfig& c,
         gs["googleSearch"] = Value::make_obj();
         tools.push(std::move(gs));
     }
-    if (c.gemini_url_context && (is_live4 || is_live38)) {
-        Value uc = Value::make_obj();
-        uc["urlContext"] = Value::make_obj();
-        tools.push(std::move(uc));
-    }
-    if (c.gemini_code_execution && (is_live4 || is_live38)) {
-        Value ce = Value::make_obj();
-        ce["codeExecution"] = Value::make_obj();
-        tools.push(std::move(ce));
-    }
+    // Official Gemini Live docs and live v1beta/v1alpha probes confirm urlContext and
+    // codeExecution are not supported on BidiGenerateContent, and enableAffectiveDialog
+    // is Gemini 2.5 Live only. Never emit urlContext/codeExecution here even if an older
+    // config.json still has them enabled.
+    (void)is_live4;
     {
         Value fns = Value::make_obj();
         fns["functionDeclarations"] = std::move(decls);
@@ -1227,7 +1222,8 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     setup_obj["systemInstruction"] = std::move(sys_inst);
     if (!announcement) setup_obj["tools"] = std::move(tools);
     setup_obj["realtimeInputConfig"] = std::move(ric);
-    if (c.gemini_affective_dialog && (is_live4 || is_live38)) {
+    if (c.gemini_affective_dialog && !is_live4 && !is_live38 &&
+        model.find("gemini-2.5-flash-native-audio") != std::string::npos) {
         setup_obj["enableAffectiveDialog"] = Value::make_bool(true);
     }
     if (c.gemini_proactive_audio && !announcement && (is_live4 || is_live38)) {

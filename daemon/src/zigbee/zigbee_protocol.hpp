@@ -1177,6 +1177,22 @@ inline bool is_tuya_soil_sensor_npj9bug3(const std::string& model, const std::st
     return model == "TS0601" && manufacturer == "_TZE200_npj9bug3";
 }
 
+// Tuya/Moes BRT-100-TRV / MoesHY368 thermostatic radiator valve TS0601 (_TZE200_b6wax7g0).
+// System mode is always heat; DP1 is preset (0=programming, 1=manual, 2=temporary_manual, 3=holiday).
+inline bool is_tuya_brt100_trv(const std::string& model, const std::string& manufacturer) {
+    return model == "TS0601" && manufacturer == "_TZE200_b6wax7g0";
+}
+
+inline const char* tuya_brt100_preset_name(uint8_t v) {
+    switch (v) {
+        case 0: return "programming";
+        case 1: return "manual";
+        case 2: return "temporary_manual";
+        case 3: return "holiday";
+        default: return nullptr;
+    }
+}
+
 // Tuya 4-button wireless switch TS0044 (_TZ3000_wkai4ga5):
 // cluster 0x0006 cluster-specific command 0xFD, payload 0=single, 1=double, 2=hold, ep 1..4.
 inline bool is_tuya_ts0044_button(const std::string& model, const std::string& manufacturer) {
@@ -1211,7 +1227,8 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                                                    bool aqara_t1 = false,
                                                    bool tuya_dimmer = false,
                                                    bool tuya_soil_sensor = false,
-                                                   bool tuya_ts0044 = false) {
+                                                   bool tuya_ts0044 = false,
+                                                   bool tuya_brt100 = false) {
     std::vector<ZclAttrUpdate> updates;
     if (payload.size() < 3) return updates;
     const uint8_t fc = payload[0];
@@ -1280,6 +1297,47 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
                         if (raw >= 50 || raw <= -50) return static_cast<double>(raw) / 10.0;
                         return static_cast<double>(raw);
                     };
+                    if (tuya_brt100) {
+                        if (dp_type == 1 && dp_len >= 1) {
+                            const bool b = (dp_val[0] != 0);
+                            if (dp_id == 4) updates.push_back({cluster_id, src_ep, "boost_heating", true, false, false, b, 0.0, "", dp_id, 1});
+                            else if (dp_id == 7) updates.push_back({cluster_id, src_ep, "valve_closed", true, false, false, b, 0.0, "", dp_id, 1});
+                            else if (dp_id == 8) updates.push_back({cluster_id, src_ep, "window_detection", true, false, false, b, 0.0, "", dp_id, 1});
+                            else if (dp_id == 9) updates.push_back({cluster_id, src_ep, "window_closed", true, false, false, b, 0.0, "", dp_id, 1});
+                            else if (dp_id == 13) updates.push_back({cluster_id, src_ep, "child_lock", true, false, false, b, 0.0, "", dp_id, 1});
+                            else if (dp_id == 106) updates.push_back({cluster_id, src_ep, "eco_mode", true, false, false, b, 0.0, "", dp_id, 1});
+                        } else if (dp_type == 2) {
+                            int raw = 0;
+                            if (parse_be32(raw)) {
+                                if (dp_id == 2 && raw >= 5 && raw <= 45)
+                                    updates.push_back({cluster_id, src_ep, "target_temp", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 3)
+                                    updates.push_back({cluster_id, src_ep, "temperature", false, true, false, false, static_cast<double>(raw) / 10.0, "", dp_id, 10});
+                                else if (dp_id == 5 && raw >= 0 && raw <= 1440)
+                                    updates.push_back({cluster_id, src_ep, "boost_heating_countdown", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 14 && raw >= 0 && raw <= 100)
+                                    updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 103 && raw >= 0 && raw <= 900)
+                                    updates.push_back({cluster_id, src_ep, "boost_heating_countdown_time_set", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 104 && raw >= 0 && raw <= 100)
+                                    updates.push_back({cluster_id, src_ep, "position", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 105 && raw >= -20 && raw <= 20)
+                                    updates.push_back({cluster_id, src_ep, "local_temperature_calibration", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 107 && raw >= 5 && raw <= 45)
+                                    updates.push_back({cluster_id, src_ep, "eco_temperature", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 108 && raw >= 5 && raw <= 45)
+                                    updates.push_back({cluster_id, src_ep, "max_temperature", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                                else if (dp_id == 109 && raw >= 5 && raw <= 45)
+                                    updates.push_back({cluster_id, src_ep, "min_temperature", false, true, false, false, static_cast<double>(raw), "", dp_id, 1});
+                            }
+                        } else if (dp_type == 4 && dp_len >= 1 && dp_id == 1) {
+                            if (const char* preset = tuya_brt100_preset_name(dp_val[0])) {
+                                updates.push_back({cluster_id, src_ep, "preset", false, false, true, false, 0.0, preset, dp_id, 1});
+                                updates.push_back({cluster_id, src_ep, "hvac_mode", false, false, true, false, 0.0, "heat", dp_id, 1});
+                            }
+                        }
+                        continue;
+                    }
                     if (dp_type == 1 && dp_len >= 1) { // Bool
                         const bool b = (dp_val[0] != 0);
                         if (dp_id == 1) {

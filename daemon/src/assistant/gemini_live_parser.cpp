@@ -62,6 +62,7 @@ static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
         ev.kind = Kind::SessionResumption;
         if (const auto* h = sr->get("newHandle"); h && h->is_str()) ev.text = h->as_str();
         if (const auto* r = sr->get("resumable"); r && r->is_bool()) ev.resumable = r->as_bool(false);
+        else ev.resumable = !ev.text.empty();
         out.push_back(std::move(ev));
     }
 

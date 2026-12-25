@@ -2789,11 +2789,17 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             int cand_fd = open_alsa_pcm(cand.dev_path.c_str(), false, att.rate, att_ch, att.fmt,
                                         out_period_req, 4, &try_per, &stage_err);
             if (cand_fd >= 0) {
+                const unsigned int actual_period = (att_ch == 4) ? (try_per / 2u) : try_per;
+                if (actual_period == 0 || (att_ch == 4 && (try_per & 1u))) {
+                    ::close(cand_fd);
+                    first_stage_err = "unexpected_alsa_period";
+                    continue;
+                }
                 fd = cand_fd;
                 pcm_fmt = att.fmt;
                 out_rate = att.rate;
                 out_ch = att_ch;
-                period = att.period;
+                period = actual_period;
                 opened_dev = cand.dev_path;
                 break;
             }

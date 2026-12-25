@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1711,8 +1712,9 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     const bool was_ts0013 = dev.is_ts0013();
     const bool tuya_dimmer = zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer);
     const bool tuya_soil = zigbee::is_tuya_soil_sensor_npj9bug3(dev.model, dev.manufacturer);
+    const bool tuya_brt100 = zigbee::is_tuya_brt100_trv(dev.model, dev.manufacturer);
     auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec,
-                                           button, tuya_dimmer, tuya_soil, ts0044);
+                                           button, tuya_dimmer, tuya_soil, ts0044, tuya_brt100);
 
     if (!src_ep || src_ep > 240) return;
     if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end()) {
@@ -1899,6 +1901,65 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             dev.set_target(u.num_val, u.tuya_dp, u.tuya_scale);
         } else if (u.key == "hvac_mode") {
             dev.update_hvac(u.str_val, false);
+        } else if (u.key == "preset") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.trv_preset = u.str_val;
+            dev.has_hvac_mode = true;
+            dev.hvac_mode = "heat";
+            dev.has_on = true;
+            dev.on_state = true;
+        } else if (u.key == "position") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_position = true;
+            dev.trv_position_pct = std::clamp(static_cast<int>(u.num_val + 0.5), 0, 100);
+        } else if (u.key == "boost_heating") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_boost = true;
+            dev.trv_boost = u.bool_val;
+        } else if (u.key == "boost_heating_countdown") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_boost_countdown = true;
+            dev.trv_boost_countdown_min = static_cast<int>(u.num_val + 0.5);
+        } else if (u.key == "boost_heating_countdown_time_set") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_boost_time_set = true;
+            dev.trv_boost_time_set_sec = std::clamp(static_cast<int>(u.num_val + 0.5), 0, 900);
+        } else if (u.key == "valve_closed") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_valve_closed = true;
+            dev.trv_valve_closed = u.bool_val;
+        } else if (u.key == "window_detection") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_window_detection = true;
+            dev.trv_window_detection = u.bool_val;
+        } else if (u.key == "window_closed") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_window_closed = true;
+            dev.trv_window_closed = u.bool_val;
+        } else if (u.key == "child_lock") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_child_lock = true;
+            dev.trv_child_lock = u.bool_val;
+        } else if (u.key == "local_temperature_calibration") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_calibration = true;
+            dev.trv_calibration_c = static_cast<int>(u.num_val + (u.num_val >= 0 ? 0.5 : -0.5));
+        } else if (u.key == "eco_mode") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_eco_mode = true;
+            dev.trv_eco_mode = u.bool_val;
+        } else if (u.key == "eco_temperature") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_eco_temp = true;
+            dev.trv_eco_temp_c = static_cast<int>(u.num_val + 0.5);
+        } else if (u.key == "max_temperature") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_max_temp = true;
+            dev.trv_max_temp_c = static_cast<int>(u.num_val + 0.5);
+        } else if (u.key == "min_temperature") {
+            if (u.tuya_dp) dev.tuya_ep = src_ep;
+            dev.has_trv_min_temp = true;
+            dev.trv_min_temp_c = static_cast<int>(u.num_val + 0.5);
         } else if (u.key == "humidity") {
             dev.has_humidity = true;
             dev.humidity_pct = u.num_val;
@@ -1991,6 +2052,13 @@ void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
     } else if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) d.category = "button";
     else if (zigbee::is_tuya_soil_sensor_npj9bug3(d.model, d.manufacturer)) d.category = "sensor";
     else if (zigbee::is_tuya_dimmer_nero8pii(d.model, d.manufacturer)) d.category = "light";
+    else if (zigbee::is_tuya_brt100_trv(d.model, d.manufacturer)) {
+        d.category = "thermostat";
+        if (!d.has_hvac_mode) {
+            d.has_hvac_mode = true;
+            d.hvac_mode = "heat";
+        }
+    }
     else if (d.has_cluster(0x0201) || d.has_target_temp || d.has_hvac_mode) d.category = "thermostat";
     else if (d.has_cluster(0x0300) || d.has_cluster(0x0008)) d.category = "light";
     else if (d.has_cluster(0x0B04) || d.has_cluster(0x0702)) d.category = "plug";
@@ -2690,9 +2758,17 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 send_zcl_frame(*d, ep, 0x0201, 0x00, 0x02,
                                zigbee::build_zcl_write_thermostat_setpoint_payload(temp_c), kind);
             } else if (d->has_cluster(0xEF00)) {
-                const int32_t raw = static_cast<int32_t>(temp_c * d->tuya_setpoint_scale + 0.5);
-                temp_c = static_cast<double>(raw) / d->tuya_setpoint_scale;
-                std::vector<uint8_t> pl{0x00, zcl_tsn_, d->tuya_setpoint_dp, 0x02, 0x00, 0x04,
+                const bool is_brt = zigbee::is_tuya_brt100_trv(d->model, d->manufacturer);
+                const uint8_t dp = is_brt ? 2 : d->tuya_setpoint_dp;
+                const uint8_t scale = is_brt ? 1 : d->tuya_setpoint_scale;
+                if (is_brt) {
+                    const double lo = d->has_trv_min_temp ? d->trv_min_temp_c : 5.0;
+                    const double hi = d->has_trv_max_temp ? d->trv_max_temp_c : 35.0;
+                    temp_c = std::clamp(std::round(temp_c), lo, hi);
+                }
+                const int32_t raw = static_cast<int32_t>(temp_c * scale + (temp_c >= 0 ? 0.5 : -0.5));
+                temp_c = static_cast<double>(raw) / scale;
+                std::vector<uint8_t> pl{0x00, zcl_tsn_, dp, 0x02, 0x00, 0x04,
                     static_cast<uint8_t>((raw >> 24) & 0xFF),
                     static_cast<uint8_t>((raw >> 16) & 0xFF),
                     static_cast<uint8_t>((raw >> 8) & 0xFF),
@@ -2702,13 +2778,66 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 if (error_out) *error_out = "unsupported_command";
                 return false;
             }
-            d->set_target(temp_c);
+            if (zigbee::is_tuya_brt100_trv(d->model, d->manufacturer)) d->set_target(temp_c, 2, 1);
+            else d->set_target(temp_c);
+        } else if (cmd == "preset" && zigbee::is_tuya_brt100_trv(d->model, d->manufacturer)) {
+            if (value < 0 || value > 3) {
+                if (error_out) *error_out = "invalid_preset";
+                return false;
+            }
+            const uint8_t pv = static_cast<uint8_t>(value);
+            send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, 0x01, 0x04, 0x00, 0x01, pv});
+            if (const char* pn = zigbee::tuya_brt100_preset_name(pv)) d->trv_preset = pn;
+            d->has_hvac_mode = true;
+            d->hvac_mode = "heat";
+        } else if ((cmd == "boost_heating" || cmd == "window_detection" || cmd == "child_lock" || cmd == "eco_mode") &&
+                   zigbee::is_tuya_brt100_trv(d->model, d->manufacturer)) {
+            const uint8_t dp = (cmd == "boost_heating") ? 4 : (cmd == "window_detection") ? 8 : (cmd == "child_lock") ? 13 : 106;
+            const bool b = (value != 0);
+            send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, {0x00, zcl_tsn_, dp, 0x01, 0x00, 0x01, static_cast<uint8_t>(b ? 1 : 0)});
+            if (cmd == "boost_heating") { d->has_trv_boost = true; d->trv_boost = b; }
+            else if (cmd == "window_detection") { d->has_trv_window_detection = true; d->trv_window_detection = b; }
+            else if (cmd == "child_lock") { d->has_trv_child_lock = true; d->trv_child_lock = b; }
+            else { d->has_trv_eco_mode = true; d->trv_eco_mode = b; }
+        } else if ((cmd == "boost_heating_countdown_time_set" || cmd == "local_temperature_calibration" ||
+                    cmd == "eco_temperature" || cmd == "max_temperature" || cmd == "min_temperature") &&
+                   zigbee::is_tuya_brt100_trv(d->model, d->manufacturer)) {
+            uint8_t dp = 103;
+            int32_t raw = value;
+            if (cmd == "boost_heating_countdown_time_set") { dp = 103; if (raw < 0 || raw > 900) { if (error_out) *error_out = "invalid_value"; return false; } }
+            else if (cmd == "local_temperature_calibration") { dp = 105; if (raw < -9 || raw > 9) { if (error_out) *error_out = "invalid_value"; return false; } }
+            else if (cmd == "eco_temperature") { dp = 107; if (raw < 5 || raw > 35) { if (error_out) *error_out = "invalid_value"; return false; } }
+            else if (cmd == "max_temperature") { dp = 108; if (raw < 5 || raw > 45) { if (error_out) *error_out = "invalid_value"; return false; } }
+            else { dp = 109; if (raw < 5 || raw > 35) { if (error_out) *error_out = "invalid_value"; return false; } }
+            const uint32_t u = static_cast<uint32_t>(raw);
+            std::vector<uint8_t> pl{0x00, zcl_tsn_, dp, 0x02, 0x00, 0x04,
+                static_cast<uint8_t>((u >> 24) & 0xFF),
+                static_cast<uint8_t>((u >> 16) & 0xFF),
+                static_cast<uint8_t>((u >> 8) & 0xFF),
+                static_cast<uint8_t>(u & 0xFF)};
+            send_zcl_frame(*d, d->tuya_endpoint(), 0xEF00, 0x01, 0x00, pl);
+            if (cmd == "boost_heating_countdown_time_set") { d->has_trv_boost_time_set = true; d->trv_boost_time_set_sec = raw; }
+            else if (cmd == "local_temperature_calibration") { d->has_trv_calibration = true; d->trv_calibration_c = raw; }
+            else if (cmd == "eco_temperature") { d->has_trv_eco_temp = true; d->trv_eco_temp_c = raw; }
+            else if (cmd == "max_temperature") { d->has_trv_max_temp = true; d->trv_max_temp_c = raw; }
+            else { d->has_trv_min_temp = true; d->trv_min_temp_c = raw; }
         } else if (cmd == "hvac_mode") {
             if (!zigbee::valid_hvac_mode(value)) {
                 if (error_out) *error_out = "invalid_hvac_mode";
                 return false;
             }
             const auto mode_val = static_cast<uint8_t>(value);
+            if (zigbee::is_tuya_brt100_trv(d->model, d->manufacturer)) {
+                // BRT-100-TRV system mode is always heat; DP1 is preset, not on/off.
+                if (mode_val != 4) {
+                    if (error_out) *error_out = "unsupported_hvac_mode";
+                    return false;
+                }
+                d->has_hvac_mode = true;
+                d->hvac_mode = "heat";
+                d->has_on = true;
+                d->on_state = true;
+            } else {
             const bool yndx = zigbee::is_yndx_00518_device(d->model, d->manufacturer, d->name);
             if (yndx && value == 3) {
                 if (error_out) *error_out = "unsupported_hvac_mode";
@@ -2731,6 +2860,7 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             }
             d->update_hvac(mode_val == 0 ? "off" : mode_val == 1 ? "auto" :
                            mode_val == 3 ? "cool" : "heat", true);
+            }
         } else if (cmd == "refresh") {
             if (d->has_cluster(0x0300)) read_color_locked(*d, ep);
             if (d->has_cluster(0x0006)) read_light_locked(*d, 0x0006, false);
@@ -2931,6 +3061,23 @@ json::Value ZigbeeManager::get_status_json() const {
         if (d.has_temp) st["temperature"] = Value::make_num(d.temperature_c);
         if (d.has_target_temp) st["targetTemperature"] = Value::make_num(d.target_temp_c);
         if (d.has_hvac_mode) st["hvacMode"] = Value::make_str(d.hvac_mode);
+        if (!d.trv_preset.empty()) st["preset"] = Value::make_str(d.trv_preset);
+        if (d.has_trv_position) st["position"] = Value::make_int(d.trv_position_pct);
+        if (d.has_trv_boost) st["boost_heating"] = Value::make_bool(d.trv_boost);
+        if (d.has_trv_boost_countdown) st["boost_heating_countdown"] = Value::make_int(d.trv_boost_countdown_min);
+        if (d.has_trv_boost_time_set) st["boost_heating_countdown_time_set"] = Value::make_int(d.trv_boost_time_set_sec);
+        if (d.has_trv_valve_closed) {
+            st["valve_state"] = Value::make_str(d.trv_valve_closed ? "CLOSED" : "OPEN");
+            st["running_state"] = Value::make_str(d.trv_valve_closed ? "idle" : "heat");
+        }
+        if (d.has_trv_window_detection) st["window_detection"] = Value::make_bool(d.trv_window_detection);
+        if (d.has_trv_window_closed) st["window"] = Value::make_str(d.trv_window_closed ? "CLOSED" : "OPEN");
+        if (d.has_trv_child_lock) st["child_lock"] = Value::make_bool(d.trv_child_lock);
+        if (d.has_trv_calibration) st["local_temperature_calibration"] = Value::make_int(d.trv_calibration_c);
+        if (d.has_trv_eco_mode) st["eco_mode"] = Value::make_bool(d.trv_eco_mode);
+        if (d.has_trv_eco_temp) st["eco_temperature"] = Value::make_int(d.trv_eco_temp_c);
+        if (d.has_trv_max_temp) st["max_temperature"] = Value::make_int(d.trv_max_temp_c);
+        if (d.has_trv_min_temp) st["min_temperature"] = Value::make_int(d.trv_min_temp_c);
         if (d.has_humidity) st["humidity"] = Value::make_num(d.humidity_pct);
         if (d.has_soil_moisture) st["soilMoisture"] = Value::make_num(d.soil_moisture_pct);
         if (d.has_pressure) st["pressure"] = Value::make_num(d.pressure_hpa);
@@ -2978,6 +3125,9 @@ std::string ZigbeeManager::get_assistant_summary() const {
             if (d.has_color_temp && d.color_mode == 2) out += " " + std::to_string(d.color_temp_mireds) + " mired";
         }
         if (d.has_temp) out += " " + std::to_string(d.temperature_c).substr(0, 5) + "°C";
+        if (d.has_target_temp) out += " (цель " + std::to_string(d.target_temp_c).substr(0, 4) + "°C)";
+        if (!d.trv_preset.empty()) out += " [" + d.trv_preset + "]";
+        if (d.has_trv_position) out += " клапан " + std::to_string(d.trv_position_pct) + "%";
         if (d.has_humidity) out += " " + std::to_string(static_cast<int>(d.humidity_pct)) + "%";
         if (d.has_soil_moisture) out += " почва " + std::to_string(static_cast<int>(d.soil_moisture_pct)) + "%";
         if (d.has_contact) out += d.contact ? " закрыто" : " ОТКРЫТО";

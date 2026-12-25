@@ -608,41 +608,49 @@ void MqttBrokerPlugin::worker_loop(uint64_t gen, Settings cfg) {
             const size_t idx = i - 1;
             const short rev = (idx + 1 < pfds.size()) ? pfds[idx + 1].revents : 0;
             bool alive = true;
-            if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+            if (rev & (POLLERR | POLLNVAL)) {
                 alive = false;
             }
             if (alive && (rev & POLLIN)) {
                 uint8_t buf[4096];
-                ssize_t n = ::recv(clients[idx].fd, buf, sizeof(buf), 0);
-                if (n <= 0) {
-                    if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+                while (alive) {
+                    ssize_t n = ::recv(clients[idx].fd, buf, sizeof(buf), 0);
+                    if (n > 0) {
+                        clients[idx].last_seen_ms = now_ms;
+                        clients[idx].rx.insert(clients[idx].rx.end(), buf, buf + n);
+                        if (clients[idx].rx.size() > kMaxPacketBytes * 2) { alive = false; break; }
+                        while (alive && clients[idx].rx.size() >= 2) {
+                            size_t pos = 1;
+                            uint32_t rlen = 0;
+                            if (!decode_varint(clients[idx].rx.data(), clients[idx].rx.size(), pos, rlen)) {
+                                if (clients[idx].rx.size() >= 5) alive = false;
+                                break;
+                            }
+                            if (rlen > kMaxPacketBytes) { alive = false; break; }
+                            if (clients[idx].rx.size() < pos + rlen) break;
+                            const uint8_t hdr = clients[idx].rx[0];
+                            std::vector<uint8_t> pkt(clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos),
+                                                     clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos + rlen));
+                            clients[idx].rx.erase(clients[idx].rx.begin(),
+                                                  clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos + rlen));
+                            if (!handle_packet(clients[idx], hdr, pkt.data(), pkt.size())) {
+                                alive = false;
+                            }
+                        }
+                    } else if (n == 0) {
                         alive = false;
-                    }
-                } else {
-                    clients[idx].last_seen_ms = now_ms;
-                    clients[idx].rx.insert(clients[idx].rx.end(), buf, buf + n);
-                    if (clients[idx].rx.size() > kMaxPacketBytes * 2) alive = false;
-                    while (alive && clients[idx].rx.size() >= 2) {
-                        size_t pos = 1;
-                        uint32_t rlen = 0;
-                        if (!decode_varint(clients[idx].rx.data(), clients[idx].rx.size(), pos, rlen)) {
-                            if (clients[idx].rx.size() >= 5) alive = false;
-                            break;
-                        }
-                        if (rlen > kMaxPacketBytes) { alive = false; break; }
-                        if (clients[idx].rx.size() < pos + rlen) break;
-                        const uint8_t hdr = clients[idx].rx[0];
-                        std::vector<uint8_t> pkt(clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos),
-                                                 clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos + rlen));
-                        clients[idx].rx.erase(clients[idx].rx.begin(),
-                                              clients[idx].rx.begin() + static_cast<std::ptrdiff_t>(pos + rlen));
-                        if (!handle_packet(clients[idx], hdr, pkt.data(), pkt.size())) {
-                            alive = false;
-                        }
+                        break;
+                    } else {
+                        if (errno == EINTR) continue;
+                        if (errno != EAGAIN && errno != EWOULDBLOCK) alive = false;
+                        break;
                     }
                 }
             }
-            if (!clients[idx].tx.empty()) {
+            if (alive && (rev & POLLHUP)) {
+                alive = false;
+            }
+            if (alive && !clients[idx].tx.empty()) {
                 ssize_t n = ::send(clients[idx].fd, clients[idx].tx.data(), clients[idx].tx.size(), MSG_NOSIGNAL);
                 if (n > 0) {
                     clients[idx].tx.erase(clients[idx].tx.begin(),

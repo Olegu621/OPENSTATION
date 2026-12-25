@@ -90,7 +90,7 @@ public:
             turns_.pop_front();
             ++removed;
         }
-        if (removed == 0 && summary_.empty()) return false;
+        if (removed == 0) return false;
         summary_ = std::move(new_summary);
         if (!summary_.empty() && summary_.back() != '\n') summary_.push_back('\n');
         compacted_turns_ += (removed > 0 ? removed : covered_turns);

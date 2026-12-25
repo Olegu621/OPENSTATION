@@ -2871,10 +2871,10 @@
         syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
         if ($("astGeminiThinking")) $("astGeminiThinking").value = ["minimal", "low", "medium", "high"].includes(cfgAst.geminiThinkingLevel) ? cfgAst.geminiThinkingLevel : "minimal";
-        if ($("astGeminiAffective")) $("astGeminiAffective").checked = cfgAst.geminiAffectiveDialog !== false;
+        if ($("astGeminiAffective")) $("astGeminiAffective").checked = cfgAst.geminiAffectiveDialog === true;
         if ($("astGeminiProactive")) $("astGeminiProactive").checked = cfgAst.geminiProactiveAudio !== false;
-        if ($("astGeminiUrlContext")) $("astGeminiUrlContext").checked = cfgAst.geminiUrlContext !== false;
-        if ($("astGeminiCodeExec")) $("astGeminiCodeExec").checked = cfgAst.geminiCodeExecution !== false;
+        if ($("astGeminiUrlContext")) $("astGeminiUrlContext").checked = cfgAst.geminiUrlContext === true;
+        if ($("astGeminiCodeExec")) $("astGeminiCodeExec").checked = cfgAst.geminiCodeExecution === true;
         if ($("astSearch")) $("astSearch").checked = cfgAst.googleSearch === true;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfgAst.echoGuard !== false;
         if ($("astVoiceBargeIn")) {

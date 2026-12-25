@@ -193,12 +193,13 @@ struct AssistantConfig {
     int kws_threads = 2;
     bool chime_enabled = true;
     bool google_search = false;
-    // Gemini 4 Live free-tier capabilities (auto-stripped on pre-setup 1007/1011 if unsupported).
+    // Gemini 4 Live capabilities (auto-stripped on pre-setup 1007/1011 if unsupported).
+    // Affective Dialog is Gemini 2.5 Live only; urlContext/codeExecution are unsupported in BidiGenerateContent.
     std::string gemini_thinking_level = "minimal"; // minimal | low | medium | high
-    bool gemini_affective_dialog = true;           // setup.enableAffectiveDialog
+    bool gemini_affective_dialog = false;          // setup.enableAffectiveDialog (2.5 Live only)
     bool gemini_proactive_audio = true;            // setup.proactivity.proactiveAudio
-    bool gemini_url_context = true;                // tools: { urlContext: {} }
-    bool gemini_code_execution = true;             // tools: { codeExecution: {} }
+    bool gemini_url_context = false;               // tools: { urlContext: {} } (unsupported in Live API)
+    bool gemini_code_execution = false;            // tools: { codeExecution: {} } (unsupported in Live API)
     bool agent_mode = true;
     bool echo_guard = true;
     // Commands is the safe default; full additionally enables speech-level interruption.

@@ -86,18 +86,41 @@ std::shared_ptr<const CachedCaBundle> get_cached_ca_bundle(const std::string& ca
     return cached;
 }
 
-bool is_non_transport_gemini_error(const std::string& err) {
-    // Do not blacklist an IP when Gemini itself responded with API-key/model/quota errors
-    // (geo-block 1007 "location is not supported" SHOULD still blacklist the IP).
+bool is_local_offline_error(const std::string& err) {
+    if (err.empty()) return false;
     std::string low = err;
     for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (low.find("location") != std::string::npos || low.find("region") != std::string::npos) return false;
+    return low.find("network is unreachable") != std::string::npos ||
+           low.find("no route to host") != std::string::npos ||
+           low.find("enetunreach") != std::string::npos ||
+           low.find("ehostunreach") != std::string::npos ||
+           low.find("aborted") != std::string::npos;
+}
+
+bool is_non_transport_gemini_error(const std::string& err) {
+    // Do not blacklist a proxy IP when Gemini itself responded with API-key/model/feature/quota errors
+    // or when the local Wi-Fi link isn't up yet (ENETUNREACH at boot).
+    // Geo-block 1007 "location is not supported" SHOULD still blacklist the IP.
+    std::string low = err;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (is_local_offline_error(low)) return true;
+    if (low.find("location") != std::string::npos || low.find("region") != std::string::npos ||
+        low.find("country") != std::string::npos) return false;
     return low.find("api key") != std::string::npos ||
            low.find("api_key") != std::string::npos ||
            low.find("quota") != std::string::npos ||
            low.find("resource_exhausted") != std::string::npos ||
            low.find("not found for api version") != std::string::npos ||
            low.find("invalid argument") != std::string::npos ||
+           low.find("invalid json payload") != std::string::npos ||
+           low.find("unknown name") != std::string::npos ||
+           low.find("cannot find field") != std::string::npos ||
+           low.find("not supported for this model") != std::string::npos ||
+           low.find("emotion awareness") != std::string::npos ||
+           low.find("url context") != std::string::npos ||
+           low.find("code execution") != std::string::npos ||
+           low.find("blocking function") != std::string::npos ||
+           low.find("code=1008") != std::string::npos ||
            low.find("permission_denied") != std::string::npos;
 }
 
@@ -112,13 +135,13 @@ std::string json_escape_str(const std::string& s) {
     return out;
 }
 
-void mark_ip_failed(const std::string& ip, int base_ttl_sec = 180) {
+void mark_ip_failed(const std::string& ip, int base_ttl_sec = 90) {
     if (ip.empty()) return;
     std::lock_guard<std::mutex> lock(cache_mu);
     const auto now = std::chrono::steady_clock::now();
-    const int strikes = std::min(failed_ip_strikes[ip] + 1, 6);
+    const int strikes = std::min(failed_ip_strikes[ip] + 1, 4);
     failed_ip_strikes[ip] = strikes;
-    const int ttl_sec = std::min(3600, std::max(base_ttl_sec, base_ttl_sec * (1 << (strikes - 1))));
+    const int ttl_sec = std::min(600, std::max(base_ttl_sec, base_ttl_sec * (1 << (strikes - 1))));
     failed_ips[ip] = now + std::chrono::seconds(ttl_sec);
     if (cache_address == ip) {
         cache_address.clear();
@@ -529,12 +552,6 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
     const std::vector<unsigned char> pkt = build_dns_query_packet(id, question);
 
     std::vector<std::string> candidates;
-    if (spec.is_smart_dns) {
-        for (const char* ip : spec.resolver_ips) {
-            if (ip && *ip) append_unique_ip(candidates, ip);
-        }
-    }
-
     std::vector<std::string> resolved_resolvers;
     for (const char* ip : spec.resolver_ips) {
         if (ip && *ip) append_unique_ip(resolved_resolvers, ip);
@@ -570,7 +587,15 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
     if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
         dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, 1100, abort_req);
     }
+    // Actual Smart DNS A-record answers MUST come FIRST! Putting raw resolver IPs first caused
+    // probe_ranked_tls_candidates() resize(12) and probe_all_dns_for_gemini() try_count=3 to skip
+    // the real Gemini proxy IPs (e.g. 172.217.112..119.4).
     for (const auto& ip : dns_answers) append_unique_ip(candidates, ip);
+    if (spec.is_smart_dns) {
+        for (const char* ip : spec.resolver_ips) {
+            if (ip && *ip) append_unique_ip(candidates, ip);
+        }
+    }
     return candidates;
 }
 
@@ -589,9 +614,14 @@ std::vector<std::string> query_smart_dns(const std::string& ca_path) {
     }
     for (auto& w : workers) w.join();
 
+    // Round-robin across Smart DNS providers so no single provider fills the probe cap.
     std::vector<std::string> out;
-    for (const auto& list : per_spec) {
-        for (const auto& ip : list) append_unique_ip(out, ip);
+    size_t max_len = 0;
+    for (const auto& list : per_spec) max_len = std::max(max_len, list.size());
+    for (size_t k = 0; k < max_len; ++k) {
+        for (const auto& list : per_spec) {
+            if (k < list.size()) append_unique_ip(out, list[k]);
+        }
     }
     return out;
 }
@@ -675,13 +705,22 @@ bool probe_gemini_endpoint(const std::string& ip_override,
                 out_err = (msgp && msgp->is_str()) ? msgp->as_str() : "Gemini API error";
                 return false;
             }
+            if (!j.get("setupComplete")) {
+                out_err = "Unexpected pre-setup frame";
+                return false;
+            }
+        } else {
+            out_err = "Invalid pre-setup JSON";
+            return false;
         }
         out_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count());
         return true;
     }
     if (st == WsRecvStatus::Closed) {
-        std::string reason = fr.payload.size() > 2 ? fr.payload.substr(2) : rerr;
+        const std::string reason = !fr.close_reason.empty()
+            ? fr.close_reason
+            : (fr.payload.size() > 2 ? fr.payload.substr(2) : rerr);
         out_err = "code=" + std::to_string(fr.close_code) + (reason.empty() ? "" : (": " + reason));
         return false;
     }
@@ -710,13 +749,23 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
         addresses = resolve_host_ips(host.c_str(), 8);
     }
 
+    std::vector<std::string> all_non_excluded;
+    for (const auto& ip : addresses) {
+        if (!ip.empty() && ip != exclude) append_unique_ip(all_non_excluded, ip);
+    }
     addresses.erase(std::remove_if(addresses.begin(), addresses.end(), [&](const std::string& ip) {
         return ip.empty() || ip == exclude || is_ip_recently_failed(ip);
     }), addresses.end());
-    if (addresses.size() > 12) addresses.resize(12);
+    // Never brick smart-auto when every candidate was transiently blacklisted (e.g. boot ENETUNREACH):
+    // retry the non-excluded candidates immediately so recovery happens as soon as Wi-Fi comes up.
+    if (addresses.empty()) {
+        addresses = all_non_excluded;
+    }
+    if (addresses.size() > 16) addresses.resize(16);
     if (addresses.empty()) return {};
 
     std::vector<long long> latency(addresses.size(), -1);
+    std::vector<std::string> errors(addresses.size());
     std::vector<std::thread> threads;
     for (size_t i = 0; i < addresses.size(); ++i) {
         threads.emplace_back([&, i]() {
@@ -726,6 +775,8 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
             if (probe.connect(kGeminiHost, 443, "", ca_path, error, 2600, addresses[i], true)) {
                 latency[i] = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - start).count();
+            } else {
+                errors[i] = std::move(error);
             }
         });
     }
@@ -736,8 +787,8 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
         if (latency[i] >= 0) {
             clear_ip_failed(addresses[i]);
             ranked.emplace_back(addresses[i], static_cast<int>(latency[i]));
-        } else {
-            mark_ip_failed(addresses[i], 300);
+        } else if (!is_local_offline_error(errors[i])) {
+            mark_ip_failed(addresses[i], 90);
         }
     }
     std::sort(ranked.begin(), ranked.end(),
@@ -831,7 +882,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
         if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms, cached)) {
             return true;
         }
-        mark_ip_failed(cached, 180);
+        if (!is_local_offline_error(error)) mark_ip_failed(cached, 90);
         if (error == "aborted") return false;
     }
 
@@ -849,7 +900,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
     // For smart-auto when no verified cache exists yet and an API key is present,
     // verify WebSocket setupComplete in parallel before returning a geo-blocked IP
     // (e.g. a Smart DNS returning a direct edge IP that accepts TLS then closes 1007).
-    if (host == "smart-auto" && limit > 1) {
+    if (host == "smart-auto" && limit >= 1) {
         std::string api_key;
         const size_t kpos = path.find("key=");
         if (kpos != std::string::npos) {
@@ -903,7 +954,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
             cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(5);
             return true;
         }
-        mark_ip_failed(ip, 180);
+        if (!is_local_offline_error(error)) mark_ip_failed(ip, 90);
         if (error == "aborted") return false;
     }
     return false;
@@ -1061,7 +1112,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                 active_candidates.push_back(candidates.front());
             }
 
-            const size_t try_count = std::min<size_t>(active_candidates.size(), 3);
+            const size_t try_count = std::min<size_t>(active_candidates.size(), 5);
             for (size_t k = 0; k < try_count; ++k) {
                 if (abort_req && abort_req->load()) break;
                 const std::string& ip = active_candidates[k];

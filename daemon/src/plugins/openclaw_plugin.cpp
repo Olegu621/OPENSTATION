@@ -551,6 +551,10 @@ void OpenClawPlugin::stop_worker() {
     stop_worker_.store(true);
     gen_.fetch_add(1);
     pending_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> alk(abort_mu_);
+        if (abort_target_) abort_target_->request_abort();
+    }
     std::thread j;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -567,6 +571,11 @@ void OpenClawPlugin::stop_worker() {
 void OpenClawPlugin::restart_worker_locked() {
     stop_worker_.store(true);
     const uint64_t next_gen = gen_.fetch_add(1) + 1;
+    pending_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> alk(abort_mu_);
+        if (abort_target_) abort_target_->request_abort();
+    }
     std::thread old = std::move(worker_);
     if (old.joinable()) {
         // Release mu_ while joining? Caller holds mu_, so we detach join safely via local swap.
@@ -642,8 +651,15 @@ json::Value OpenClawPlugin::send_request_and_wait(const std::string& method,
     frame["method"] = Value::make_str(method);
     frame["params"] = std::move(params);
     {
+        std::lock_guard<std::mutex> plk(pending_mu_);
+        pending_ids_[rid] = true;
+    }
+    {
         std::lock_guard<std::mutex> slk(send_mu_);
         if (!send_raw_locked(frame.dump(-1))) {
+            std::lock_guard<std::mutex> plk(pending_mu_);
+            pending_ids_.erase(rid);
+            pending_replies_.erase(rid);
             Value err = Value::make_obj();
             err["ok"] = Value::make_bool(false);
             err["error"] = Value::make_str("OpenClaw Gateway не подключён.");
@@ -654,7 +670,9 @@ json::Value OpenClawPlugin::send_request_and_wait(const std::string& method,
     const bool got = pending_cv_.wait_for(
         plk, std::chrono::milliseconds(timeout_ms),
         [&]() { return pending_replies_.count(rid) > 0 || stop_worker_.load(); });
+    pending_ids_.erase(rid);
     if (!got || pending_replies_.count(rid) == 0) {
+        pending_replies_.erase(rid);
         Value err = Value::make_obj();
         err["ok"] = Value::make_bool(false);
         err["error"] = Value::make_str("Таймаут ответа от OpenClaw Gateway.");
@@ -766,7 +784,15 @@ void OpenClawPlugin::worker_loop(uint64_t gen) {
         std::string err;
         bool connected = false;
         if (use_tls) {
+            {
+                std::lock_guard<std::mutex> alk(abort_mu_);
+                abort_target_ = &tls_ws;
+            }
             connected = tls_ws.connect(host, port, path, kCaBundlePath, err, 8000);
+            {
+                std::lock_guard<std::mutex> alk(abort_mu_);
+                if (abort_target_ == &tls_ws) abort_target_ = nullptr;
+            }
         } else {
             connected = plain_ws.connect(host, port, path, err, stop_worker_, 8000);
         }
@@ -862,7 +888,9 @@ void OpenClawPlugin::worker_loop(uint64_t gen) {
                 }
                 {
                     std::lock_guard<std::mutex> plk(pending_mu_);
-                    pending_replies_[id] = std::move(msg);
+                    if (pending_ids_.count(id) > 0) {
+                        pending_replies_[id] = std::move(msg);
+                    }
                 }
                 pending_cv_.notify_all();
                 continue;

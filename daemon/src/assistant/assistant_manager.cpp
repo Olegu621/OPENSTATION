@@ -627,7 +627,14 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
             thinking_config_disabled_.store(false);
         }
         if (cfg.voice_name != cfg_.voice_name || cfg.system_prompt != cfg_.system_prompt ||
-            cfg.gemini_thinking_level != cfg_.gemini_thinking_level) {
+            cfg.gemini_thinking_level != cfg_.gemini_thinking_level ||
+            cfg.gemini_affective_dialog != cfg_.gemini_affective_dialog ||
+            cfg.gemini_proactive_audio != cfg_.gemini_proactive_audio ||
+            cfg.gemini_url_context != cfg_.gemini_url_context ||
+            cfg.gemini_code_execution != cfg_.gemini_code_execution ||
+            cfg.google_search != cfg_.google_search ||
+            cfg.agent_mode != cfg_.agent_mode ||
+            cfg.agent_orchestrator != cfg_.agent_orchestrator) {
             std::lock_guard<std::mutex> rlk(resumption_mu_);
             resume_handle_.clear();
             resume_handle_ms_ = 0;
@@ -2868,17 +2875,27 @@ void AssistantManager::warm_gemini_loop() {
         eff.google_search = google_search;
         const std::string baked_dt = now_dt_minute();
         const std::string baked_ctx = cb_.get_runtime_context ? cb_.get_runtime_context() : std::string();
-        const json::Value setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
-        bool affective_in_setup = false;
-        if (const auto* setup = setup_msg.get("setup"); setup && setup->is_obj()) {
-            const auto* ad = setup->get("enableAffectiveDialog");
-            affective_in_setup = ad && ad->as_bool(false);
-        }
-        const std::string setup_json_str = setup_msg.dump(-1);
+        json::Value setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
+        auto setup_has_affective = [](const json::Value& m) -> bool {
+            if (const auto* setup = m.get("setup"); setup && setup->is_obj()) {
+                const auto* ad = setup->get("enableAffectiveDialog");
+                return ad && ad->as_bool(false);
+            }
+            return false;
+        };
+        bool affective_in_setup = setup_has_affective(setup_msg);
+        std::string setup_json_str = setup_msg.dump(-1);
         const std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(c.gemini_api_key);
+        auto warm_effective_model = [&]() -> std::string {
+            if (gemini_live4_fallback_.load() &&
+                (c.gemini_model.empty() || c.gemini_model == "gemini-4-live" || c.gemini_model == "models/gemini-4-live")) {
+                return "gemini-3.8-live";
+            }
+            return c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
+        };
         std::string err;
         bool connected = use_proxy
-            ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000)
+            ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000, warm_effective_model())
             : ws->connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
 
         bool setup_ok = false;
@@ -2895,16 +2912,30 @@ void AssistantManager::warm_gemini_loop() {
                 const WsRecvStatus rst = ws->recv_frame(frame, 100, rerr);
                 if (rst == WsRecvStatus::Timeout) continue;
                 if (rst != WsRecvStatus::Frame) {
-                    err = rerr.empty() ? ("close_" + std::to_string(frame.close_code)) : rerr;
+                    const std::string creason = !frame.close_reason.empty()
+                        ? frame.close_reason
+                        : (frame.payload.size() > 2 ? frame.payload.substr(2) : std::string());
+                    err = !rerr.empty()
+                        ? rerr
+                        : ("close_" + std::to_string(frame.close_code) + (creason.empty() ? "" : (": " + creason)));
                     if (warm_pool && warm_pick.index >= 0 &&
                         (frame.close_code == 1011 || frame.close_code == 1013 ||
                          GeminiKeyPool::is_quota_error(0, err))) {
                         warm_pool->report_quota_error(warm_pick.index, GeminiKeyPool::is_daily_quota_error(err));
                     }
-                    if (frame.close_code == 1008 && !gemini_live4_fallback_.load() &&
+                    const bool feature_or_geo =
+                        contains_ci(err, "location") || contains_ci(err, "region") || contains_ci(err, "country") ||
+                        contains_ci(err, "affective") || contains_ci(err, "proactiv") ||
+                        contains_ci(err, "urlcontext") || contains_ci(err, "url context") ||
+                        contains_ci(err, "codeexecution") || contains_ci(err, "code execution") ||
+                        contains_ci(err, "thinking") || contains_ci(err, "sessionresumption");
+                    if (frame.close_code == 1008 && !feature_or_geo && !gemini_live4_fallback_.load() &&
                         (c.gemini_model.empty() || c.gemini_model == "gemini-4-live" || c.gemini_model == "models/gemini-4-live")) {
-                        LOGW("Assistant", "Gemini Live pre-warm model rejected (close 1008); falling back to gemini-3.8-live");
+                        LOGW("Assistant", "Gemini Live pre-warm model rejected (close 1008, %s); falling back to gemini-3.8-live", err.c_str());
                         gemini_live4_fallback_.store(true);
+                        std::lock_guard<std::mutex> rlk(resumption_mu_);
+                        resume_handle_.clear();
+                        resume_handle_ms_ = 0;
                     }
                     return false;
                 }
@@ -2928,8 +2959,12 @@ void AssistantManager::warm_gemini_loop() {
             ws->close();
             use_proxy = !use_proxy;
             err.clear();
+            // Rebuild setup payload so any fallback toggle flipped during attempt 1 matches final_key.
+            setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
+            affective_in_setup = setup_has_affective(setup_msg);
+            setup_json_str = setup_msg.dump(-1);
             connected = use_proxy
-                ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000)
+                ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000, warm_effective_model())
                 : ws->connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
             setup_ok = attempt_setup();
         }
@@ -3486,8 +3521,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             connected = ws.connect(openai_rt::kHost, openai_rt::kPort, ws_path, kCaBundlePath, err, 8000,
                                    "", false, extra_headers, &upgrade_info, /*fetch_error_body=*/true);
         } else {
+            std::string probe_model = eff_cfg.gemini_model.empty() ? "gemini-4-live" : eff_cfg.gemini_model;
+            if (gemini_live4_fallback_.load() &&
+                (probe_model == "gemini-4-live" || probe_model == "models/gemini-4-live")) {
+                probe_model = "gemini-3.8-live";
+            }
             connected = cur_use_proxy
-                ? connect_best_proxy(ws, connect_host, ws_path, kCaBundlePath, err, 8000)
+                ? connect_best_proxy(ws, connect_host, ws_path, kCaBundlePath, err, 8000, probe_model)
                 : ws.connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
         }
         if (!connected) {
@@ -3740,14 +3780,12 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 return true;
             }
             case live::LiveEvent::Kind::SessionResumption: {
+                // Transient {resumable:false} frames arrive mid-turn; keep the last valid handle
+                // until a fresh resumable handle replaces it or a 1007 reconnect rejects it.
                 if (ev.resumable && !ev.text.empty()) {
                     std::lock_guard<std::mutex> rlk(resumption_mu_);
                     resume_handle_ = ev.text;
                     resume_handle_ms_ = steady_now_ms();
-                } else if (!ev.resumable) {
-                    std::lock_guard<std::mutex> rlk(resumption_mu_);
-                    resume_handle_.clear();
-                    resume_handle_ms_ = 0;
                 }
                 return true;
             }
@@ -4479,7 +4517,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     if (!openai && session_key_pool && gemini_pick.index >= 0) {
                         session_key_pool->report_success(gemini_pick.index);
                     }
-                    if (!announcement && !command_error_mode && !replay_context.empty()) {
+                    if (!announcement && !command_error_mode && !replay_context.empty() &&
+                        (openai || used_resume_handle.empty())) {
                         if (openai) {
                             std::vector<std::string> tx;
                             proto->restore_context(replay_context, tx);
@@ -4786,8 +4825,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         const bool mentions_extra_tools =
                             contains_ci(close_reason, "urlcontext") ||
                             contains_ci(close_reason, "url_context") ||
+                            contains_ci(close_reason, "url context") ||
                             contains_ci(close_reason, "codeexecution") ||
-                            contains_ci(close_reason, "code_execution");
+                            contains_ci(close_reason, "code_execution") ||
+                            contains_ci(close_reason, "code execution");
                         const bool mentions_thinking =
                             contains_ci(close_reason, "thinking") ||
                             contains_ci(close_reason, "non_blocking");
@@ -4836,8 +4877,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     const std::string req_gmodel = eff_cfg.gemini_model.empty() ? "gemini-4-live" : eff_cfg.gemini_model;
                     const bool is_live4_req = (req_gmodel == "gemini-4-live" || req_gmodel == "models/gemini-4-live") &&
                                               !gemini_live4_fallback_.load();
+                    const bool feature_reason =
+                        contains_ci(close_reason, "affective") || contains_ci(close_reason, "proactiv") ||
+                        contains_ci(close_reason, "urlcontext") || contains_ci(close_reason, "url context") ||
+                        contains_ci(close_reason, "codeexecution") || contains_ci(close_reason, "code execution") ||
+                        contains_ci(close_reason, "thinking") || contains_ci(close_reason, "sessionresumption");
                     const bool can_fallback_model =
-                        !setup_complete && !retried_live_model && is_live4_req && !is_geo_block &&
+                        !setup_complete && !retried_live_model && is_live4_req && !is_geo_block && !feature_reason &&
                         !session_abort_.load() && running_.load() &&
                         (frame.close_code == 1008 ||
                          contains_ci(close_reason, "not found") ||
@@ -4849,6 +4895,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         LOGW("Assistant", "Gemini model '%s' rejected pre-setup (code=%u, reason=%s); falling back to gemini-3.8-live",
                              req_gmodel.c_str(), frame.close_code, close_reason.c_str());
                         gemini_live4_fallback_.store(true);
+                        {
+                            std::lock_guard<std::mutex> rlk(resumption_mu_);
+                            resume_handle_.clear();
+                            resume_handle_ms_ = 0;
+                        }
                         retried_live_model = true;
                         retry_fallback_model = true;
                         break;

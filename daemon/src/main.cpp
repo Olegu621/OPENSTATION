@@ -127,7 +127,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.34";
+constexpr const char* kFirmwareVersion = "2.0.35";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2025,29 +2025,47 @@ int main(int argc, char** argv) {
         if (hw_w != exp_woo || hw_t != exp_twe || hw_h != exp_hw_hp ||
             sw_w != want_spk || sw_t != want_spk || sw_h != want_hp || route_drift || ch_drift) {
             static auto last_drift_log = std::chrono::steady_clock::time_point::min();
+            static auto last_drift_write = std::chrono::steady_clock::time_point::min();
+            static int consecutive_drift_writes = 0;
+            static int prev_sig_woo = -1, prev_sig_twe = -1, prev_sig_hp = -1;
             const auto log_now = std::chrono::steady_clock::now();
-            if (log_now - last_drift_log >= std::chrono::seconds(5)) {
-                last_drift_log = log_now;
-                LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d, ch_drift=%d)",
-                     hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hw_hp,
-                     sw_w ? 1 : 0, sw_t ? 1 : 0, sw_h ? 1 : 0,
-                     want_spk ? 1 : 0, want_spk ? 1 : 0, want_hp ? 1 : 0,
-                     route_drift ? 1 : 0, ch_drift ? 1 : 0);
+            if (prev_sig_woo != exp_woo || prev_sig_twe != exp_twe || prev_sig_hp != exp_hw_hp) {
+                consecutive_drift_writes = 0;
+                prev_sig_woo = exp_woo;
+                prev_sig_twe = exp_twe;
+                prev_sig_hp = exp_hw_hp;
             }
-            if (!ti_codec) {
-                mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
-                mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
-                mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
-                mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
-            } else {
-                mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
-                mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
-                mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+            // Back off repeated writes when hardware clamps/mismatches a register so I2C
+            // isn't hammered every poll cycle during audio playback (Station Max 0008).
+            const auto write_cooldown = (consecutive_drift_writes >= 2)
+                ? std::chrono::seconds(10)
+                : std::chrono::seconds(0);
+            if (write_cooldown.count() == 0 || (log_now - last_drift_write) >= write_cooldown) {
+                last_drift_write = log_now;
+                ++consecutive_drift_writes;
+                if (log_now - last_drift_log >= std::chrono::seconds(5)) {
+                    last_drift_log = log_now;
+                    LOGW("Audio", "Reconciling external ALSA drift (vol %ld/%ld/%ld -> %d/%d/%d, sw %d/%d/%d -> %d/%d/%d, route_drift=%d, ch_drift=%d)",
+                         hw_w, hw_t, hw_h, exp_woo, exp_twe, exp_hw_hp,
+                         sw_w ? 1 : 0, sw_t ? 1 : 0, sw_h ? 1 : 0,
+                         want_spk ? 1 : 0, want_spk ? 1 : 0, want_hp ? 1 : 0,
+                         route_drift ? 1 : 0, ch_drift ? 1 : 0);
+                }
+                if (!ti_codec) {
+                    mixer.set_int("Woofer Ch1 Playback Volume", sy_ch, -1);
+                    mixer.set_int("Woofer Ch2 Playback Volume", sy_ch, -1);
+                    mixer.set_int("Tweeters Ch1 Playback Volume", sy_ch, -1);
+                    mixer.set_int("Tweeters Ch2 Playback Volume", sy_ch, -1);
+                } else {
+                    mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Tweeters Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
+                    mixer.set_int("Tweeters Digital Playback Volume", kTas5825mDigitalUnityReg, -1);
+                }
+                mixer.set_int(kWooVolCtrl, exp_woo, -1);
+                mixer.set_int(kTweVolCtrl, exp_twe, -1);
+                mixer.set_int(kHpVolCtrl, exp_hw_hp, -1);
+                mixer.apply_output_route(route_snap, hp_plugged, want_muted);
             }
-            mixer.set_int(kWooVolCtrl, exp_woo, -1);
-            mixer.set_int(kTweVolCtrl, exp_twe, -1);
-            mixer.set_int(kHpVolCtrl, exp_hw_hp, -1);
-            mixer.apply_output_route(route_snap, hp_plugged, want_muted);
         }
         last_applied_woo = exp_woo;
         last_applied_twe = exp_twe;
@@ -14887,8 +14905,11 @@ fi
         static auto last_fast_reconcile_tp = now;
         const bool in_boot_audio_window =
             std::chrono::duration_cast<std::chrono::seconds>(now - start_tp).count() < 20;
+        const auto reconcile_interval = in_boot_audio_window
+            ? std::chrono::milliseconds(150)
+            : std::chrono::milliseconds(1000);
         if ((in_boot_audio_window || audio.is_playing()) &&
-            (now - last_fast_reconcile_tp) >= std::chrono::milliseconds(150)) {
+            (now - last_fast_reconcile_tp) >= reconcile_interval) {
             last_fast_reconcile_tp = now;
             reconcile_volume_if_drifted();
         }

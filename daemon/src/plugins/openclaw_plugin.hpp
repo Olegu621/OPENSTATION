@@ -110,9 +110,13 @@ private:
     std::mutex send_mu_;
     std::function<bool(const std::string&)> active_sender_;
 
+    std::mutex abort_mu_;
+    class TlsWsClient* abort_target_ = nullptr;
+
     std::mutex pending_mu_;
     std::condition_variable pending_cv_;
     std::map<std::string, json::Value> pending_replies_;
+    std::map<std::string, bool> pending_ids_;
     std::atomic<uint64_t> req_seq_{1};
 };
 
