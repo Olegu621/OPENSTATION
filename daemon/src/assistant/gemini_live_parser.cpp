@@ -57,6 +57,25 @@ static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
         out.push_back(std::move(ev));
     }
 
+    if (const auto* sr = msg.get("sessionResumptionUpdate"); sr && sr->is_obj()) {
+        live::LiveEvent ev;
+        ev.kind = Kind::SessionResumption;
+        if (const auto* h = sr->get("newHandle"); h && h->is_str()) ev.text = h->as_str();
+        if (const auto* r = sr->get("resumable"); r && r->is_bool()) ev.resumable = r->as_bool(false);
+        out.push_back(std::move(ev));
+    }
+
+    if (const auto* um = msg.get("usageMetadata"); um && um->is_obj()) {
+        live::LiveEvent ev;
+        ev.kind = Kind::Usage;
+        if (const auto* t = um->get("totalTokenCount"); t && t->is_num()) ev.usage_total = t->as_int(0);
+        if (const auto* c = um->get("cachedContentTokenCount"); c && c->is_num()) ev.usage_cached = c->as_int(0);
+        if (const auto* th = um->get("thoughtsTokenCount"); th && th->is_num()) ev.usage_thoughts = th->as_int(0);
+        if (ev.usage_total > 0 || ev.usage_cached > 0 || ev.usage_thoughts > 0) {
+            out.push_back(std::move(ev));
+        }
+    }
+
     if (const auto* cancel = msg.get("toolCallCancellation"); cancelled && cancel && cancel->is_obj()) {
         if (const auto* ids = cancel->get("ids"); ids && ids->is_arr()) {
             for (const auto& id : ids->arr_val) {
@@ -150,6 +169,20 @@ static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
                     out.push_back(std::move(ev));
                 }
             }
+        }
+
+        if (const auto* ist = sc->get("interactionStatus"); ist && ist->is_str() && !ist->as_str().empty()) {
+            live::LiveEvent ev;
+            ev.kind = Kind::InteractionStatus;
+            ev.text = ist->as_str();
+            out.push_back(std::move(ev));
+        }
+
+        if (const auto* gm = sc->get("groundingMetadata"); gm && gm->is_obj()) {
+            live::LiveEvent ev;
+            ev.kind = Kind::Grounding;
+            ev.payload = *gm;
+            out.push_back(std::move(ev));
         }
 
         bool turn_done_now = false;

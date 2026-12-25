@@ -173,10 +173,12 @@ sp += "Системный контекст OpenStation Max:\n"
       "- Музыка: общие команды выполняй через music_control, не выбирай Яндекс автоматически. "
       "Явно названный сервис передавай в service точным ID из музыкального контекста. Без явного сервиса оставляй service пустым: "
       "обычный запуск направит выбранному сервису диспетчер, а паузу/дальше/назад — текущему проигрывателю. "
-      "Включи музыку/мою волну -> play_my_wave; запрос песни/исполнителя -> play_query с query; дальше -> next; назад -> prev. "
+      "Включи музыку/мою волну -> play_my_wave; жанр без конкретной песни («джаз», «джазовая музыка», «в джазовом стиле», «рок», «классика») -> play_my_wave с seed='genre:jazz'|'genre:rock'|'genre:pop'|'genre:classical'|'genre:blues'|'genre:electronics'|'genre:lofi'|'genre:rap'|'genre:indie'|'genre:folk'|'genre:shanson'|'genre:reggae'|'genre:ambient'|'genre:metal'|'genre:funk'|'genre:soul'|'genre:disco'|'genre:rnb'|'genre:lounge'; "
+      "запрос конкретной песни/исполнителя -> play_query с query и обязательно отдельными полями artist и trackTitle (если названа песня); дальше -> next; назад -> prev. "
       "Указывай оригинальное написание треков и артистов, русские имена и группы пиши кириллицей. "
       "Избранное, любимые треки или «мне нравится» как название подборки -> play_liked. "
       "Для перемотки используй seek с относительным seconds (назад со знаком минус) или абсолютным position_sec, в начало -> position_sec=0. "
+      "Для повтора трека/очереди используй music_control с action='repeat' (переключить), 'repeat_track' (один трек), 'repeat_all' (очередь) или 'repeat_off' (выключить). "
       "Если звенит таймер или будильник и пользователь просит остановить звонок, используй manage_timer(action=\"stop\"). "
       "При неоднозначной цели уточняй. При ошибке не меняй сервис и не повторяй изменяющую команду вслепую. "
       "Специальные инструменты плагинов используй для дополнительных функций. Перед музыкальными командами не произноси вступления.\n"
@@ -192,7 +194,12 @@ sp += "Системный контекст OpenStation Max:\n"
       "Если пользователь спрашивает погоду без указания города — вызывай get_weather с пустым city, чтобы автоматически определить местоположение колонки.\n"
       "- Ты — полноценный ИИ-агент колонки: можешь менять свой голос (set_assistant_voice — СТРОГО ТОЛЬКО по прямой однозначной просьбе пользователя сменить/поменять голос или говорить другим голосом; НИКОГДА не меняй голос самостоятельно, при вопросах о голосе или просьбах говорить громче/тише), "
       "менять своё имя и слово активации (set_assistant_name — СТРОГО ТОЛЬКО по прямой просьбе вроде «тебя теперь зовут Джарвис», «поменяй имя на Пятница»), "
-      "менять стили часов и визуализатора (set_styles), настраивать 10-полосный эквалайзер (set_eq_preset), запоминать факты и предпочтения пользователя навсегда (manage_memory) и задавать город (set_location). "
+      "менять стили часов и визуализатора (set_styles), настраивать 10-полосный эквалайзер (set_eq_preset), вести собственную долговременную память-заметки (manage_memory) и задавать город (set_location). "
+      "- АВТОНОМНАЯ ПАМЯТЬ И ЗАМЕТКИ (manage_memory): ты имеешь право и обязан сам вести полезные заметки в своей памяти БЕЗ ожидания отдельной просьбы! "
+      "Если узнаёшь устойчивый факт о пользователе, его предпочтениях, семье, комнатах/устройствах, привычках, проектах, важных особенностях станции/кода или поправках к прошлым данным — тихо сохрани это через manage_memory(action='add', note='...'). "
+      "Если старая заметка устарела, стала неточной, противоречит новым словам пользователя или потеряла актуальность — сам обнови её (action='update', index=... или old_note=..., note='...') или удали (action='delete', index=... или note='...'). "
+      "При накоплении дубликатов или бардака вызови manage_memory(action='compact'). "
+      "Не записывай случайный шум, одноразовые мелкие вопросы, пароли, токены или секреты; не объявляй вслух каждую служебную запись, если пользователь сам не просил запомнить/забыть. "
       "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
       "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
       "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. "
@@ -201,20 +208,27 @@ sp += "Системный контекст OpenStation Max:\n"
       "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
       "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
 if (c.agent_orchestrator) {
-    sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (субагенты на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
-          "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, таймер, будильник, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
+    sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (15 субагентов на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
+          "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, одиночный таймер, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
           "Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, goal, background):\n"
-          "  * agent='yandex_music' — ВСЕ запросы найти и включить конкретный контент в Яндекс Музыке (или когда Яндекс Музыка — выбранный плеер по умолчанию): особенно сказки («Машкины страшилки», аудиосказки), аудиокниги, подкасты, конкретные выпуски/главы, альбомы, плейлисты, саундтреки, редкие треки или поиск песни по описанию! Агент видит весь каталог (треки, подкасты, сказки, аудиокниги, альбомы, плейлисты) и запускает ТОЧНЫЙ ID, не путая сказку с рэпом! Передавай background=false;\n"
-         "  * agent='timers' — постановка, проверка и отмена таймеров, таймеров сна и будильников (если таймер один, агент отменяет его сразу, не переспрашивая «Какой?»). Передавай background=false;\n"
-          "  * agent='news' — свежие новости, сводки дня/недели, новости России/мира/технологий/спорта/финансов или новости по конкретной теме: агент проверяет несколько актуальных источников, отсеивает старое и даёт сжатую живую сводку. Передавай background=false;\n"
-          "  * agent='adb' — многошаговая диагностика, логи, установка/настройка APK и системы через ADB/shell (только при Режиме Агента);\n"
-          "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншоту + UI (найти фильм/серию, переключить озвучку/субтитры, настройки на экране ТВ);\n"
-          "  * agent='web' — глубокий веб-ресерч по нескольким источникам (сравнение товаров/цен/отзывов, документация, сложные факты);\n"
-          "  * agent='home' — составные сценарии умного дома на несколько устройств/датчиков с проверкой состояния;\n"
-          "  * agent='media' — сложный кросс-сервисный подбор музыки/видео/кино (Spotify/SoundCloud/YouTube/радио) с проверкой запуска.\n"
-          "Для задач на 2-6 шагов (yandex_music/news/screen/home/media) передавай background=false и сразу озвучь итог. "
-          "Если run_agent вернул fallbackToLive=true (модель агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами (music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device, ha_call_service, shell_exec и т.д.), не говоря пользователю об ошибке агента. "
-          "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи пользователю «Запустила агента, сообщу когда будет готово» и продолжай обычный диалог. "
+          "  * agent='yandex_music' — поиск и точный запуск в Яндекс Музыке: треки, сказки, аудиокниги, подкасты, выпуски, альбомы, плейлисты и «Плейлист дня»;\n"
+          "  * agent='calendar' — Google Календарь: события на сегодня/завтра/неделю, создание, перенос и удаление встреч + напоминания;\n"
+          "  * agent='accessibility' — спецвозможности и зрение: статус/восстановление/отключение TalkBack и FocusReader, плюс голосовое описание экрана ТВ с ориентирами для пульта;\n"
+          "  * agent='planner' — утренняя/дневная сводка (параллельно собирает календарь, погоду, дом, таймеры и будильники);\n"
+          "  * agent='timers' — таймеры, таймеры сна, будильники и отложенные команды плагинов (если активен 1 таймер — отменяет сразу без уточнения);\n"
+          "  * agent='news' — свежий дайджест новостей с проверкой дат и первоисточников (вкл. RSS);\n"
+          "  * agent='spotify' — Spotify, SoundCloud, Qobuz, Tidal, интернет-радио и управление/перемотка Bluetooth;\n"
+          "  * agent='pc' — включение ПК (WOL), проверка статуса, выключение и перезагрузка сейчас или по таймеру;\n"
+          "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, истории/статистики Home Assistant, ПК и служб (без Режима Агента);\n"
+          "  * agent='home' — составные сценарии умного дома (HA, история/статистика, Zigbee, Яндекс Умный дом, ПК, MQTT, отложенные действия);\n"
+          "  * agent='media' — кросс-сервисный подбор музыки, видео, кино, радио и Bluetooth-управления;\n"
+          "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншотам;\n"
+          "  * agent='web' — глубокий веб-ресерч по нескольким источникам (цены, характеристики, документация);\n"
+          "  * agent='adb' — многошаговая диагностика, логи и настройка Android/Linux через ADB/shell (только при Режиме Агента);\n"
+          "  * agent='coder' — написание, запуск и отладка своего кода (sh/bash/awk, а при наличии Termux — Python/Node/C/C++) в песочнице agent_workspace (только при Режиме Агента).\n"
+          "Для большинства задач передавай background=false и сразу озвучь итог. "
+          "Если run_agent вернул fallbackToLive=true (модель агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами, не говоря пользователю об ошибке агента. "
+          "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи «Запустила агента, сообщу когда будет готово» и продолжай диалог. "
           "Статус/отмена: agent_status и agent_stop.\n";
 }
 if (c.agent_mode) {
@@ -231,9 +245,39 @@ sp += "- Не отказывайся от задач, если их можно �
         sp += "\n\n" + plugin_instr;
     }
 if (!c.memory_notes.empty()) {
-    sp += "\n\nПамять о пользователе и колонке:\n";
-    for (size_t i = 0; i < c.memory_notes.size(); ++i) {
-        sp += std::to_string(i + 1) + ") " + c.memory_notes[i] + "\n";
+    sp += "\n\nПамять и заметки (можно обновлять/удалять через manage_memory):\n";
+    constexpr size_t kMaxInlineMemoryBytes = 48000;
+    size_t total_mem = 0;
+    for (const auto& m : c.memory_notes) total_mem += m.size() + 8;
+    if (total_mem <= kMaxInlineMemoryBytes) {
+        for (size_t i = 0; i < c.memory_notes.size(); ++i) {
+            sp += std::to_string(i + 1) + ") " + c.memory_notes[i] + "\n";
+        }
+    } else {
+        // Keep newest notes verbatim; auto-compact older notes into condensed entries so nothing vanishes silently.
+        size_t keep_bytes = 0;
+        size_t split = c.memory_notes.size();
+        while (split > 0 && keep_bytes + c.memory_notes[split - 1].size() + 8 <= kMaxInlineMemoryBytes * 2 / 3) {
+            --split;
+            keep_bytes += c.memory_notes[split].size() + 8;
+        }
+        sp += "[Автосжато старых заметок: " + std::to_string(split) + " шт.]\n";
+        size_t comp_used = 0;
+        for (size_t i = 0; i < split && comp_used < kMaxInlineMemoryBytes / 3; ++i) {
+            std::string short_n = c.memory_notes[i];
+            if (short_n.size() > 120) {
+                size_t cut = 120;
+                while (cut && (static_cast<unsigned char>(short_n[cut]) & 0xC0) == 0x80) --cut;
+                short_n.resize(cut);
+                short_n += "...";
+            }
+            const std::string line = std::to_string(i + 1) + ") " + short_n + "\n";
+            sp += line;
+            comp_used += line.size();
+        }
+        for (size_t i = split; i < c.memory_notes.size(); ++i) {
+            sp += std::to_string(i + 1) + ") " + c.memory_notes[i] + "\n";
+        }
     }
 }
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
@@ -429,7 +473,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
 
     {
         Value p = Value::make_obj();
-        p["clock_style"] = make_enum_prop("Clock display style on LED matrix and TV", {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"});
+        p["clock_style"] = make_enum_prop("Clock display style on LED matrix and TV", {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"});
         p["visualizer_style"] = make_enum_prop(
             "Music visualizer style (TV orb morph + front LED matrix)",
             {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
@@ -457,12 +501,13 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
 
     {
         Value p = Value::make_obj();
-        p["action"] = make_enum_prop("Memory action", {"add", "list", "delete", "clear"});
-        p["note"] = make_prop("STRING", "Fact or preference to save (or substring to delete)");
-        p["index"] = make_prop("INTEGER", "1-based index to delete when action='delete'");
+        p["action"] = make_enum_prop("Memory action", {"add", "update", "list", "delete", "compact", "clear"});
+        p["note"] = make_prop("STRING", "Self-note, fact or preference to save (or substring to match when deleting)");
+        p["old_note"] = make_prop("STRING", "Substring of existing note to replace when action='update' (if index omitted)");
+        p["index"] = make_prop("INTEGER", "1-based index when action='delete' or 'update'");
         decls.push(make_func_decl(
             "manage_memory",
-            "Save, list, or remove persistent facts/preferences remembered about the user and home.",
+            "Autonomous persistent memory notebook: save new useful facts/preferences/notes for yourself, update outdated ones, delete irrelevant/contradicted ones, list, or compact/deduplicate. Use proactively without asking permission (never store passwords/tokens/secrets).",
             std::move(p),
             {"action"},
             nb));
@@ -654,7 +699,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["action"] = make_enum_prop(
             "Music dispatcher action: 'play_my_wave' starts the selected service default, "
             "'play_query' with 'query' for specific artist/track, or transport/feedback commands.",
-            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off"});
+            {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause", "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off", "repeat", "repeat_off", "repeat_track", "repeat_all"});
         p["kind"] = make_enum_prop("Spotify play_query: use playlist for collections, genres, eras, activities and moods "
                                    "(e.g. «сборник русских песен»), omitting trackTitle and artist. "
                                    "Use album for a specific album and track for a song or artist. Omit kind if unsure.", {"track", "album", "playlist"});
@@ -670,6 +715,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["trackTitle"] = make_prop("STRING", "Exact requested track title in its original spelling, e.g. Get Lucky; omit for artist-only requests");
         p["artist"] = make_prop("STRING", "Artist or band in its original spelling, e.g. Daft Punk");
         p["mood"] = make_enum_prop("Optional My Wave mood when action='play_my_wave'", {"any", "energetic", "fun", "calm", "sad"});
+        p["seed"] = make_prop("STRING", "Optional Yandex Rotor station seed for action='play_my_wave', e.g. 'genre:jazz', 'genre:rock', 'genre:classical', 'genre:blues', 'genre:electronics', 'genre:lofi', 'genre:rap', 'genre:pop', 'genre:indie', 'genre:ambient'. Use for pure genre requests like «джазовая музыка» or «в джазовом стиле».");
         p["open_ui"] = make_prop("BOOLEAN", "Open service UI when supported (default false)");
         p["service"] = make_prop("STRING", "Only when user explicitly names a service: exact service ID from runtime context. Omit otherwise; dispatcher selects default/current player.");
         p["seconds"] = make_prop("INTEGER", "Relative seek offset in seconds (-600..600) unless mode=absolute. Omit for position_sec.");
@@ -758,17 +804,26 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         {
             Value p = Value::make_obj();
             p["agent"] = make_enum_prop(
-                "Specialist agent ID: 'yandex_music' (exact Yandex Music search & playback for songs, fairy tales, audiobooks, podcasts, episodes, albums, playlists), "
-                "'timers' (timers, sleep timers, alarms, unambiguous single-timer cancellation), "
-                "'news' (live multi-source news digest & fact-checked current events), "
-                "'adb' (system/ADB/logs/APK), 'screen' (TV Vision + UI navigation), "
-                "'web' (multi-source web research), 'home' (multi-device smart home & sensors), 'media' (cross-service music/video curation)",
-                {"yandex_music", "timers", "news", "adb", "screen", "web", "home", "media"});
+                "Specialist agent ID (15 total): 'yandex_music' (exact YM tracks, fairy tales, audiobooks, podcasts, playlist of the day), "
+                "'calendar' (Google Calendar events list/create/move/delete + reminders), "
+                "'accessibility' (TalkBack/FocusReader guard & blind-friendly TV screen narration), "
+                "'planner' (morning/daily briefing: calendar, weather, home, timers in parallel), "
+                "'timers' (timers, sleep timers, alarms, delayed plugin actions), "
+                "'news' (live multi-source news digest + RSS), "
+                "'spotify' (Spotify, SoundCloud, Qobuz, Tidal, radio, Bluetooth playback/seek), "
+                "'pc' (PC WOL, shutdown, reboot, status, scheduled PC power), "
+                "'diagnostics' (safe read-only diagnostics of station, Zigbee, HA history/stats, PC, a11y), "
+                "'home' (multi-device HA/Zigbee/Yandex IoT/PC/MQTT smart home), "
+                "'media' (cross-service music/video/TV curation), "
+                "'screen' (TV Vision + UI navigation), 'web' (multi-source web research), 'adb' (system/ADB/logs/APK), "
+                "'coder' (write, run & debug code in sandboxed agent_workspace: sh/bash/awk + Termux python3/node/c/cpp)",
+                {"yandex_music", "calendar", "accessibility", "planner", "timers", "news", "spotify",
+                 "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder"});
             p["goal"] = make_prop("STRING", "Clear Russian or English goal describing what the specialist agent must accomplish and verify");
-            p["background"] = make_prop("BOOLEAN", "Set true for long tasks (deep web research, multi-step ADB debugging) so voice dialogue continues uninterrupted; false (default) waits up to 42s and returns summary inline");
+            p["background"] = make_prop("BOOLEAN", "Set true for long tasks (deep web research, multi-step ADB debugging, iterative coding) so voice dialogue continues uninterrupted; false (default) waits up to 42s and returns summary inline");
             decls.push(make_func_decl(
                 "run_agent",
-                "Delegate a specialized or multi-step task to a subagent (yandex_music, timers, news, adb, screen, web, home, media) powered by Gemini 3.6 Flash. Use yandex_music for finding & playing specific Yandex Music tracks, fairy tales, audiobooks, podcasts, albums or playlists; use timers for setting/listing/cancelling timers and alarms; use news for live news digests.",
+                "Delegate a specialized or multi-step task to one of 15 subagents (yandex_music, calendar, accessibility, planner, timers, news, spotify, pc, diagnostics, home, media, screen, web, adb, coder) powered by Gemini 3.6 Flash.",
                 std::move(p),
                 {"agent", "goal"},
                 nb));
@@ -803,6 +858,22 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
                 "Execute any root Linux/Android shell command on the speaker and return exitCode + stdout/stderr (available only in Agent Mode).",
                 std::move(p),
                 {"command"},
+                nb));
+        }
+        {
+            Value p = Value::make_obj();
+            p["action"] = make_enum_prop("Workspace action", {"runtimes", "list", "read", "write", "run", "delete"});
+            p["path"] = make_prop("STRING", "Relative file path inside /data/local/openstation/agent_workspace (e.g. 'calc.sh', 'fib.py', 'src/app.js')");
+            p["content"] = make_prop("STRING", "UTF-8 source code to write (for action='write') or inline code to save & execute (optional for action='run')");
+            p["runtime"] = make_enum_prop("Execution runtime (default 'auto' by file extension)",
+                                          {"auto", "sh", "bash", "awk", "python3", "node", "c", "cpp"});
+            p["args"] = make_prop("STRING", "Optional space-separated CLI arguments passed to the program (action='run')");
+            p["timeout_sec"] = make_prop("INTEGER", "Execution timeout in seconds (1..30, default 12)");
+            decls.push(make_func_decl(
+                "code_workspace",
+                "Sandboxed coding workspace in /data/local/openstation/agent_workspace: check installed runtimes, write/read/list/delete files, compile (C/C++ via Termux clang if installed) and run code with exitCode + stdout/stderr (available only in Agent Mode).",
+                std::move(p),
+                {"action"},
                 nb));
         }
         {
@@ -1068,9 +1139,20 @@ json::Value build_gemini_setup(const AssistantConfig& c,
                                bool announcement,
                                bool manual_activity,
                                const std::string& sys_text,
-                               const json::Value& tool_decls) {
+                               const json::Value& tool_decls,
+                               const std::string& resume_handle) {
     using json::Value;
-    const bool ext_thinking = false; // gemini-4-live / 3.8-live keep fast low-latency Live audio
+    std::string model = c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
+    if (model.rfind("models/", 0) != 0) model = "models/" + model;
+    const bool is_live4 = model.find("gemini-4-live") != std::string::npos;
+    const bool is_live38 = model.find("gemini-3.8-live") != std::string::npos;
+    std::string think_lvl = trim_str(c.gemini_thinking_level);
+    std::transform(think_lvl.begin(), think_lvl.end(), think_lvl.begin(), [](unsigned char ch) {
+        return static_cast<char>(std::tolower(ch));
+    });
+    const bool use_deep_thinking = is_live4 &&
+        (think_lvl == "low" || think_lvl == "medium" || think_lvl == "high");
+
     Value gen_cfg = Value::make_obj();
     Value mods = Value::make_arr();
     mods.push(Value::make_str("AUDIO"));
@@ -1085,9 +1167,10 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     sc["languageCode"] = Value::make_str("ru-RU");
     gen_cfg["speechConfig"] = std::move(sc);
 
-    if (ext_thinking) {
+    if (use_deep_thinking) {
         Value tc = Value::make_obj();
-        tc["thinkingLevel"] = Value::make_str("low");
+        std::string api_lvl = (think_lvl == "high") ? "HIGH" : ((think_lvl == "medium") ? "MEDIUM" : "LOW");
+        tc["thinkingLevel"] = Value::make_str(api_lvl);
         gen_cfg["thinkingConfig"] = std::move(tc);
     }
 
@@ -1099,11 +1182,27 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     sys_inst["parts"] = std::move(sys_parts);
 
     Value decls = tool_decls;
+    // Gemini 4 Live rejects BLOCKING function declarations when thinkingLevel is LOW/MEDIUM/HIGH.
+    if (use_deep_thinking && decls.is_arr()) {
+        for (auto& fn : decls.arr_val) {
+            if (fn.is_obj()) fn["behavior"] = Value::make_str("NON_BLOCKING");
+        }
+    }
     Value tools = Value::make_arr();
     if (c.google_search) {
         Value gs = Value::make_obj();
         gs["googleSearch"] = Value::make_obj();
         tools.push(std::move(gs));
+    }
+    if (c.gemini_url_context && (is_live4 || is_live38)) {
+        Value uc = Value::make_obj();
+        uc["urlContext"] = Value::make_obj();
+        tools.push(std::move(uc));
+    }
+    if (c.gemini_code_execution && (is_live4 || is_live38)) {
+        Value ce = Value::make_obj();
+        ce["codeExecution"] = Value::make_obj();
+        tools.push(std::move(ce));
     }
     {
         Value fns = Value::make_obj();
@@ -1123,13 +1222,24 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     ric["activityHandling"] = Value::make_str("START_OF_ACTIVITY_INTERRUPTS");
 
     Value setup_obj = Value::make_obj();
-    std::string model = c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
-    if (model.rfind("models/", 0) != 0) model = "models/" + model;
     setup_obj["model"] = Value::make_str(model);
     setup_obj["generationConfig"] = std::move(gen_cfg);
     setup_obj["systemInstruction"] = std::move(sys_inst);
     if (!announcement) setup_obj["tools"] = std::move(tools);
     setup_obj["realtimeInputConfig"] = std::move(ric);
+    if (c.gemini_affective_dialog && (is_live4 || is_live38)) {
+        setup_obj["enableAffectiveDialog"] = Value::make_bool(true);
+    }
+    if (c.gemini_proactive_audio && !announcement && (is_live4 || is_live38)) {
+        Value pro = Value::make_obj();
+        pro["proactiveAudio"] = Value::make_bool(true);
+        setup_obj["proactivity"] = std::move(pro);
+    }
+    {
+        Value sr = Value::make_obj();
+        if (!resume_handle.empty()) sr["handle"] = Value::make_str(resume_handle);
+        setup_obj["sessionResumption"] = std::move(sr);
+    }
     Value iat = Value::make_obj();
     Value lcodes = Value::make_arr();
     lcodes.push(Value::make_str("ru-RU"));
@@ -1156,6 +1266,11 @@ json::Value build_gemini_setup(const AssistantConfig& c,
     iat["adaptationPhrases"] = std::move(voc);
     setup_obj["inputAudioTranscription"] = std::move(iat);
     setup_obj["outputAudioTranscription"] = Value::make_obj();
+    {
+        Value cwc = Value::make_obj();
+        cwc["slidingWindow"] = Value::make_obj();
+        setup_obj["contextWindowCompression"] = std::move(cwc);
+    }
 
     Value msg = Value::make_obj();
     msg["setup"] = std::move(setup_obj);

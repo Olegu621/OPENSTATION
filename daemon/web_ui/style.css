@@ -527,9 +527,9 @@ input { accent-color: var(--accent); }
 #tab-music.radio-selected #musicYandexGrid { grid-template-columns: minmax(0, 1fr); }
 
 /* Station Midi: no Android runtime / stock Yandex cloud — hide Max-only surfaces */
+.midi-only { display: none !important; }
+body.platform-midi .midi-only { display: block !important; }
 body.platform-midi .midi-hide { display: none !important; }
-body.platform-midi .tab[data-tab="remote"],
-body.platform-midi #tab-remote,
 body.platform-midi #wizardModal,
 body.platform-midi .dash-tv,
 body.platform-midi [data-widget="screen"],
@@ -1709,6 +1709,8 @@ textarea { resize: vertical; line-height: 1.45; }
 .content { padding-top: 22px; padding-bottom: 42px; }
 .tab-overview .content { padding-top: 8px; }
 .appbar {
+  position: relative;
+  z-index: 40;
   display: flex;
   gap: 10px;
   align-items: center;
@@ -1761,6 +1763,7 @@ textarea { resize: vertical; line-height: 1.45; }
   position: absolute;
   right: 0;
   top: calc(100% + 8px);
+  z-index: 45;
   width: min(335px, 100vw - 28px);
   max-height: calc(100vh - 106px - var(--alert-height, 0px));
   max-height: calc(100dvh - 106px - var(--alert-height, 0px));
@@ -2351,7 +2354,7 @@ body.os-alert-visible :is(.sidebar, .appbar), body.os-alert-visible .wizard-back
 }
 @media (max-height: 420px) {
   .os-alert-banner { gap: 8px; padding: 8px 12px; }
-  body.os-alert-visible .appbar { position: static; }
+  body.os-alert-visible .appbar { position: relative; z-index: 40; }
 }
 .os-alert-banner.acked { opacity: 0.72; animation: none; }
 .os-alert-ico { font-size: 1.5rem; line-height: 1; }
@@ -2590,7 +2593,8 @@ html.os-new-year-garland .app::after{--d:1.33s;background:radial-gradient(circle
 html.os-new-year-garland .main::before{--d:1.9s;background:radial-gradient(circle closest-side at 50% 50%,#fff3e6 0 12%,#ff9d7a 28%,#d55d4a 60%,#7a2b26 88%,rgba(122,43,38,0) 97%) calc(73.69% - 8px) 2px/16px 16px no-repeat,radial-gradient(circle closest-side at 50% 50%,#f5ffe8 0 12%,#b9e58f 28%,#6ba35c 60%,#34552f 88%,rgba(52,85,47,0) 97%) calc(80.46% - 8px) 3px/16px 16px no-repeat,radial-gradient(circle closest-side at 50% 50%,#fff7d6 0 12%,#ffd27d 28%,#e59a3a 60%,#8e4e19 88%,rgba(142,78,25,0) 97%) calc(87.23% - 8px) 2px/16px 16px no-repeat,radial-gradient(circle closest-side at 50% 50%,#fff8e8 0 12%,#ffb65c 28%,#d97b2f 60%,#7f3d17 88%,rgba(127,61,23,0) 97%) calc(94% - 8px) 3px/16px 16px no-repeat}
 @keyframes cozyBulb{0%,100%{opacity:.72;filter:brightness(.78) drop-shadow(0 0 3px rgba(255,190,90,.45))}35%{opacity:1;filter:brightness(1.5) drop-shadow(0 0 8px rgba(255,205,110,.9))}56%{opacity:.94;filter:brightness(1.15) drop-shadow(0 0 5px rgba(255,200,105,.65))}78%{opacity:.84;filter:brightness(.95) drop-shadow(0 0 3px rgba(255,190,90,.5))}}
 @keyframes cozySway{0%{transform:rotate(-.4deg)}100%{transform:rotate(.4deg)}}
-html.os-new-year .appbar{background:rgba(14,10,8,.86)!important;border-bottom:1px solid rgba(246,195,106,.16)!important;backdrop-filter:blur(14px)}
+html.os-new-year .appbar{position:relative;z-index:40;background:rgba(14,10,8,.92)!important;border-bottom:1px solid rgba(246,195,106,.16)!important;-webkit-backdrop-filter:blur(14px);backdrop-filter:blur(14px)}
+html.os-new-year .quick-menu{background:linear-gradient(160deg,#2a2218,#16120d)!important;border:1px solid rgba(246,195,106,.28)!important}
 html.os-new-year .page-title,html.os-new-year .card h2,html.os-new-year .card h3{color:#fff7ec!important}
 html.os-new-year .card,html.os-new-year .glass-container{background:var(--card)!important;border:1px solid rgba(246,195,106,.2)!important;box-shadow:0 10px 30px rgba(0,0,0,.28),inset 0 0 0 1px rgba(246,195,106,.04)!important}
 html.os-new-year .btn{background:rgba(58,45,32,.9)!important;color:#fff7ec!important;border:1px solid rgba(246,195,106,.22)!important}

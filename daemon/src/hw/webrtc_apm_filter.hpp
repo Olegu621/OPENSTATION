@@ -28,7 +28,9 @@ public:
     WebRtcApmFilter& operator=(const WebRtcApmFilter&) = delete;
 
     // ns_level: 0 = kLow, 1 = kModerate, 2 = kHigh, 3 = OpenStation adaptive mono profile (kVeryHigh slot).
-    void configure(bool enable_aec3, bool enable_ns, int ns_level = 1, bool hpf = true);
+    // sync_hw_loopback: true when far-end reference is synchronous hardware TDM loopback (alsa_16ch_48k).
+    void configure(bool enable_aec3, bool enable_ns, int ns_level = 1, bool hpf = true,
+                   bool sync_hw_loopback = false);
     void reset();
 
     // Processes `count` 16 kHz samples in-place on `mic`.
@@ -57,6 +59,7 @@ private:
     bool ns_enabled_ = false;
     int ns_level_ = 1;
     bool hpf_enabled_ = true;
+    bool sync_hw_loopback_ = false;
     bool dirty_ = true;
     float last_erle_db_ = 0.0f;
 

@@ -60,9 +60,10 @@ class DirectStreamPlayer(private val context: Context) {
     private var assistantDucked = false
     private var focusDucked = false
 
-    private var provider = "" // "qobuz" or "tidal"
+    private var provider = "" // "qobuz", "tidal", or "navidrome"
     private var sourceLabel = ""
     private var formatLabel = ""
+    private var repeatMode = "off" // "off", "all", "track"
     private val queue = ArrayList<StreamTrack>()
     private var currentIndex = -1
     private var currentTrack: StreamTrack? = null
@@ -128,7 +129,7 @@ class DirectStreamPlayer(private val context: Context) {
 
     fun playTracks(prov: String, label: String, trackObj: JSONObject, queueArr: JSONArray?) {
         val cleanProv = prov.trim().lowercase()
-        if (cleanProv != "qobuz" && cleanProv != "tidal") return
+        if (cleanProv != "qobuz" && cleanProv != "tidal" && cleanProv != "navidrome") return
         val first = parseTrack(trackObj) ?: return
         val list = ArrayList<StreamTrack>()
         if (queueArr != null) {
@@ -144,7 +145,14 @@ class DirectStreamPlayer(private val context: Context) {
         onActivationRequested?.invoke()
         synchronized(lock) {
             provider = cleanProv
-            sourceLabel = label.ifBlank { if (cleanProv == "qobuz") "Qobuz" else "Tidal" }
+            sourceLabel = label.ifBlank {
+                when (cleanProv) {
+                    "qobuz" -> "Qobuz"
+                    "tidal" -> "Tidal"
+                    "navidrome" -> "Navidrome"
+                    else -> cleanProv
+                }
+            }
             queue.clear()
             queue.addAll(list)
             currentIndex = idx
@@ -172,7 +180,32 @@ class DirectStreamPlayer(private val context: Context) {
             "LIKE" -> updateLikedFlag(true)
             "UNLIKE", "DISLIKE" -> updateLikedFlag(false)
             "TOGGLE_LIKE" -> toggleLikeRemote()
+            "REPEAT", "REPEAT_CYCLE", "REPEAT_TOGGLE" -> cycleRepeatMode()
+            "REPEAT_OFF" -> setRepeatMode("off")
+            "REPEAT_TRACK", "REPEAT_ONE" -> setRepeatMode("track")
+            "REPEAT_ALL" -> setRepeatMode("all")
         }
+    }
+
+    fun cycleRepeatMode() {
+        synchronized(lock) {
+            repeatMode = when (repeatMode) {
+                "off" -> "all"
+                "all" -> "track"
+                else -> "off"
+            }
+        }
+        emitSnapshot(forceDaemon = true)
+    }
+
+    fun setRepeatMode(mode: String) {
+        val norm = when (mode.trim().lowercase()) {
+            "track", "one" -> "track"
+            "all", "context" -> "all"
+            else -> "off"
+        }
+        synchronized(lock) { repeatMode = norm }
+        emitSnapshot(forceDaemon = true)
     }
 
     fun pause() {
@@ -377,7 +410,24 @@ class DirectStreamPlayer(private val context: Context) {
                     emitSnapshot(forceDaemon = true)
                 }
                 mp.setOnCompletionListener {
-                    if (gen == playGen.get()) skip(1)
+                    if (gen != playGen.get()) return@setOnCompletionListener
+                    val (rep, cur, hasNext) = synchronized(lock) {
+                        Triple(repeatMode, currentTrack, currentIndex + 1 < queue.size)
+                    }
+                    when {
+                        rep == "track" && cur != null -> startTrack(cur)
+                        hasNext || rep == "all" -> skip(1)
+                        else -> {
+                            synchronized(lock) {
+                                isPlaying = false
+                                isPaused = false
+                                isBuffering = false
+                                releasePlayerLocked()
+                                abandonFocusLocked()
+                            }
+                            emitSnapshot(forceDaemon = true)
+                        }
+                    }
                 }
                 mp.setOnErrorListener { _, what, extra ->
                     if (gen == playGen.get()) {
@@ -506,13 +556,20 @@ class DirectStreamPlayer(private val context: Context) {
             paused = isPaused,
             buffering = isBuffering,
             sourceType = provider.ifBlank { "qobuz" },
-            sourceLabel = sourceLabel.ifBlank { if (provider == "tidal") "Tidal" else "Qobuz" },
+            sourceLabel = sourceLabel.ifBlank {
+                when (provider) {
+                    "tidal" -> "Tidal"
+                    "navidrome" -> "Navidrome"
+                    else -> "Qobuz"
+                }
+            },
             codecLabel = formatLabel,
             currentTrack = ymTrack,
             positionMs = pos,
             durationMs = dur,
             queueSize = queue.size,
             currentIndex = currentIndex,
+            repeatMode = repeatMode,
             account = YmAccount(loggedIn = true, login = "", fullName = ""),
             lastError = lastError,
             seq = snapshotSeq.get()

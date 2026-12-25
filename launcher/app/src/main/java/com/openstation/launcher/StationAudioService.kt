@@ -2057,7 +2057,7 @@ class StationAudioService : Service() {
         if (svcClean == "soundcloud") return
         val activeStreamProv = if (directStreamPlayer.isActiveOwner()) directStreamPlayer.activeProvider() else ""
         if (MusicActionRouting.shouldForwardToStream(act, service, activeStreamProv)) {
-            val targetProv = if (svcClean == "qobuz" || svcClean == "tidal") svcClean else activeStreamProv
+            val targetProv = if (svcClean == "qobuz" || svcClean == "tidal" || svcClean == "navidrome") svcClean else activeStreamProv
             if (!directStreamPlayer.isActiveOwner() || directStreamPlayer.activeProvider() != targetProv) {
                 val cmdAct = when {
                     MusicActionRouting.isIdleStartAction(act) -> "play_wave"
@@ -2067,7 +2067,11 @@ class StationAudioService : Service() {
                 }
                 if (cmdAct != null) {
                     thread(name = "StreamIdleCmd", isDaemon = true) {
-                        postJsonToDaemon("/api/music/$targetProv/command", JSONObject().put("action", cmdAct))
+                        if (targetProv == "navidrome") {
+                            postJsonToDaemon("/api/plugins/action", JSONObject().put("id", "navidrome").put("actionId", cmdAct))
+                        } else {
+                            postJsonToDaemon("/api/music/$targetProv/command", JSONObject().put("action", cmdAct))
+                        }
                     }
                 }
             } else {
@@ -2075,7 +2079,7 @@ class StationAudioService : Service() {
             }
             return
         }
-        if (svcClean == "qobuz" || svcClean == "tidal") return
+        if (svcClean == "qobuz" || svcClean == "tidal" || svcClean == "navidrome") return
         // When idle and no explicit service was forced, respect the user's preferred music provider
         // using a strict whitelist so STOP/DISLIKE/LIKE never inadvertently start playback.
         if (svcClean.isEmpty() && !localHasTrack) {
@@ -2166,6 +2170,10 @@ class StationAudioService : Service() {
             "SHUFFLE", "SHUFFLE_TOGGLE" -> musicPlayer.toggleShuffle()
             "SHUFFLE_ON" -> musicPlayer.setShuffle(true)
             "SHUFFLE_OFF" -> musicPlayer.setShuffle(false)
+            "REPEAT", "REPEAT_CYCLE", "REPEAT_TOGGLE" -> musicPlayer.cycleRepeatMode()
+            "REPEAT_OFF" -> musicPlayer.setRepeatMode("off")
+            "REPEAT_TRACK", "REPEAT_ONE" -> musicPlayer.setRepeatMode("track")
+            "REPEAT_ALL" -> musicPlayer.setRepeatMode("all")
             "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
             "PLAY_CHART", "CHART" -> musicPlayer.playChartTracks()
             "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)

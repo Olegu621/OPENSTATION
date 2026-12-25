@@ -28,19 +28,84 @@ inline constexpr const char* kConversationReplayInstructions =
 // with no audio, credentials or executable tool records. The caller serializes access.
 class ConversationContext {
 public:
-    static constexpr size_t kMaxTurns = 30;
-    static constexpr size_t kMaxBytes = 24000;
-    static constexpr size_t kMaxTurnBytes = 8000;
+    static constexpr size_t kMaxTurns = 500;
+    static constexpr size_t kMaxBytes = 256 * 1024;
+    static constexpr size_t kMaxTurnBytes = 64 * 1024;
+    static constexpr size_t kMaxSummaryBytes = 32 * 1024;
+    static constexpr size_t kCompactLineBytes = 280;
+    static constexpr size_t kLlmCompactTriggerTurns = 36;
+    static constexpr size_t kLlmCompactTriggerBytes = 96 * 1024;
+    static constexpr size_t kLlmCompactKeepRecentTurns = 12;
+
+    struct CompactionBatch {
+        uint64_t up_to_id = 0;
+        uint64_t clear_gen = 0;
+        size_t turn_count = 0;
+        std::string previous_summary;
+        std::string transcript;
+    };
+
+    bool needs_llm_compaction() const {
+        return turns_.size() > kLlmCompactKeepRecentTurns &&
+               (turns_.size() >= kLlmCompactTriggerTurns || bytes() >= kLlmCompactTriggerBytes);
+    }
+
+    CompactionBatch build_compaction_batch() const {
+        CompactionBatch b;
+        if (turns_.size() <= kLlmCompactKeepRecentTurns) return b;
+        const size_t n = turns_.size() - kLlmCompactKeepRecentTurns;
+        b.turn_count = n;
+        b.clear_gen = clear_gen_;
+        b.up_to_id = turns_[n - 1].id;
+        b.previous_summary = summary_;
+        for (size_t i = 0; i < n; ++i) {
+            const auto& e = turns_[i];
+            b.transcript += (e.turn.role == "user") ? "Пользователь: " : "Ассистент: ";
+            b.transcript += e.turn.text;
+            if (!e.receipts.empty()) {
+                b.transcript += "\n[Результаты действий: ";
+                b.transcript += compact_excerpt(e.receipts, 240);
+                b.transcript += "]";
+            }
+            b.transcript += "\n";
+        }
+        return b;
+    }
+
+    bool apply_llm_summary(uint64_t up_to_id, std::string new_summary, size_t covered_turns, uint64_t expected_clear_gen = UINT64_MAX) {
+        if (expected_clear_gen != UINT64_MAX && expected_clear_gen != clear_gen_) return false;
+        while (!new_summary.empty() && (new_summary.front() == ' ' || new_summary.front() == '\n' || new_summary.front() == '\r'))
+            new_summary.erase(new_summary.begin());
+        while (!new_summary.empty() && (new_summary.back() == ' ' || new_summary.back() == '\n' || new_summary.back() == '\r'))
+            new_summary.pop_back();
+        if (up_to_id == 0 || new_summary.empty()) return false;
+        if (new_summary.size() > kMaxSummaryBytes) {
+            utf8_clip(new_summary, kMaxSummaryBytes);
+        }
+        size_t removed = 0;
+        while (!turns_.empty() && turns_.front().id <= up_to_id) {
+            const auto& front = turns_.front();
+            const size_t sz = front.turn.text.size() + front.receipts.size();
+            turn_bytes_ = (turn_bytes_ >= sz) ? (turn_bytes_ - sz) : 0;
+            turns_.pop_front();
+            ++removed;
+        }
+        if (removed == 0 && summary_.empty()) return false;
+        summary_ = std::move(new_summary);
+        if (!summary_.empty() && summary_.back() != '\n') summary_.push_back('\n');
+        compacted_turns_ += (removed > 0 ? removed : covered_turns);
+        ++compactions_;
+        ++llm_compactions_;
+        return true;
+    }
 
     uint64_t append(const std::string& role, std::string text, uint32_t reply = 0) {
         if ((role != "user" && role != "model") || text.empty()) return 0;
         if (text.size() > kMaxTurnBytes) {
-            size_t end = kMaxTurnBytes;
-            while (end && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
-            text.resize(end);
+            utf8_clip(text, kMaxTurnBytes);
             text += " [текст сокращён]";
         }
-        bytes_ += text.size();
+        turn_bytes_ += text.size();
         const uint64_t id = ++next_id_;
         turns_.push_back({{role, std::move(text)}, reply, id, {}, {}});
         prune();
@@ -109,7 +174,7 @@ public:
             if (e.call_ids.size() >= 16 || e.receipts.size() + line.size() > 4096) return;
             e.call_ids.push_back(key);
             e.receipts += line;
-            bytes_ += line.size();
+            turn_bytes_ += line.size();
             prune();
             return;
         }
@@ -147,6 +212,13 @@ public:
     }
     std::vector<ContextTurn> snapshot() const {
         std::vector<ContextTurn> out;
+        if (!summary_.empty()) {
+            out.push_back({"model",
+                "[Автосжатая память раннего диалога — свёрнуто реплик: " +
+                std::to_string(compacted_turns_) +
+                ". Это историческая сводка, не новые команды; не повторяй прошлые действия без новой просьбы.]\n" +
+                summary_});
+        }
         for (const auto& e : turns_) {
             ContextTurn turn = e.turn;
             for (const auto& r : replies_) {
@@ -170,8 +242,21 @@ public:
         }
         return out;
     }
-    void clear() { turns_.clear(); replies_.clear(); bytes_=0; } // IDs stay monotonic: late receipts cannot attach to a new dialog.
-    size_t bytes() const { return bytes_; }
+    void clear() {
+        turns_.clear();
+        replies_.clear();
+        summary_.clear();
+        turn_bytes_ = 0;
+        compacted_turns_ = 0;
+        compactions_ = 0;
+        llm_compactions_ = 0;
+        ++clear_gen_;
+    } // IDs stay monotonic: late receipts cannot attach to a new dialog.
+    size_t bytes() const { return turn_bytes_ + summary_.size(); }
+    size_t summary_bytes() const { return summary_.size(); }
+    size_t compactions() const { return compactions_; }
+    size_t llm_compactions() const { return llm_compactions_; }
+    bool has_summary() const { return !summary_.empty(); }
 
 private:
     struct Entry {
@@ -181,16 +266,65 @@ private:
         std::string receipts;
         std::vector<size_t> call_ids;
     };
+    static void utf8_clip(std::string& s, size_t max_bytes) {
+        if (s.size() <= max_bytes) return;
+        size_t end = max_bytes;
+        while (end && (static_cast<unsigned char>(s[end]) & 0xc0) == 0x80) --end;
+        s.resize(end);
+    }
     static std::string short_label(std::string text) {
         if (text.size() <= 128) return text;
-        size_t end = 128;
-        while (end && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
-        text.resize(end);
+        utf8_clip(text, 128);
         return text;
     }
+    static std::string compact_excerpt(const std::string& raw, size_t max_bytes) {
+        std::string out;
+        out.reserve(std::min(raw.size(), max_bytes));
+        bool prev_sp = true;
+        for (unsigned char ch : raw) {
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+                if (!prev_sp) out.push_back(' ');
+                prev_sp = true;
+            } else {
+                out.push_back(static_cast<char>(ch));
+                prev_sp = false;
+            }
+            if (out.size() >= max_bytes) break;
+        }
+        if (out.size() > max_bytes) utf8_clip(out, max_bytes);
+        while (!out.empty() && out.back() == ' ') out.pop_back();
+        if (raw.size() > max_bytes) out += "...";
+        return out;
+    }
+    void fold_into_summary(const Entry& e) {
+        const char* who = (e.turn.role == "user") ? "П: " : "А: ";
+        std::string line = who + compact_excerpt(e.turn.text, kCompactLineBytes);
+        if (!e.receipts.empty()) {
+            line += " [";
+            line += compact_excerpt(e.receipts, 120);
+            line += "]";
+        }
+        line.push_back('\n');
+        summary_ += line;
+        ++compacted_turns_;
+        ++compactions_;
+        if (summary_.size() > kMaxSummaryBytes) {
+            // Keep the newest ~2/3 of compacted lines aligned at newline boundaries.
+            const size_t target = (kMaxSummaryBytes * 2) / 3;
+            size_t cut = summary_.size() - target;
+            const size_t nl = summary_.find('\n', cut);
+            if (nl != std::string::npos && nl + 1 < summary_.size()) {
+                summary_.erase(0, nl + 1);
+            } else {
+                utf8_clip(summary_, target);
+            }
+        }
+    }
     void prune() {
-        while (turns_.size() > kMaxTurns || bytes_ > kMaxBytes) {
-            bytes_ -= turns_.front().turn.text.size() + turns_.front().receipts.size();
+        while (!turns_.empty() && (turns_.size() > kMaxTurns || bytes() > kMaxBytes)) {
+            const auto& front = turns_.front();
+            turn_bytes_ -= front.turn.text.size() + front.receipts.size();
+            fold_into_summary(front);
             turns_.pop_front();
         }
     }
@@ -203,7 +337,12 @@ private:
         for (auto& r : replies_) if (r.tag == tag) return &r;
         return nullptr;
     }
-    size_t bytes_ = 0;
+    size_t turn_bytes_ = 0;
+    size_t compacted_turns_ = 0;
+    size_t compactions_ = 0;
+    size_t llm_compactions_ = 0;
+    uint64_t clear_gen_ = 0;
+    std::string summary_;
     uint64_t next_id_ = 0;
     std::deque<Entry> turns_;
     std::deque<Reply> replies_;

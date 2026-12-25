@@ -274,6 +274,17 @@ void InputMonitor::poll_loop() {
                     }
                     continue;
                 }
+                // Concise raw event trace for Station Midi hardware bring-up (awinic_sar top
+                // touch keys, vad_keypad, mute slider): lets one diagnostic log show exactly
+                // which codes reach the daemon and whether gestures are classified.
+                if (ev.type == EV_KEY && ev.value <= 2 &&
+                    (w.role == DevRole::RemoteControl || w.role == DevRole::Keypad ||
+                     w.role == DevRole::MuteSwitch || w.role == DevRole::Rotary)) {
+                    LOGI("InputMonitor", "EV_KEY %s code=%d value=%d", w.name.c_str(), ev.code, ev.value);
+                } else if (ev.type == EV_SW && ev.value <= 1 &&
+                           (w.role == DevRole::MuteSwitch || w.role == DevRole::HeadphoneJack)) {
+                    LOGI("InputMonitor", "EV_SW %s code=%d value=%d", w.name.c_str(), ev.code, ev.value);
+                }
                 // Some boards expose remote Power through gpio_keypad, not the BLE input node.
                 if (ev.type == EV_KEY && ev.value == 1 && is_remote_power_key(ev.code) &&
                     (fds_[i].role == DevRole::RemoteControl || fds_[i].role == DevRole::Keypad)) {

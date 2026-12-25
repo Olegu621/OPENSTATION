@@ -1279,6 +1279,7 @@ test("custom LLM provider configurator supports presets, custom base URL, per-pr
   assert.match(html, /id="astCloudPresetGrid"/);
   assert.match(html, /data-cprov="groq"/);
   assert.match(html, /data-cprov="openrouter"/);
+  assert.match(html, /data-cprov="kimi"/);
   assert.match(html, /data-cprov="ollama"/);
   assert.match(html, /id="astCloudBaseUrl"/);
   assert.match(html, /id="btnAstCloudModels"/);
@@ -1392,11 +1393,12 @@ test("mobile bottom navigation keeps 5-column unclipped grid for Alice orb and M
   assert.match(enh, /osm-dock-bg/);
 });
 
-test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 7 agents and Gemini key rotation", () => {
+test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 15 agents and Gemini key rotation", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
   assert.match(html, /id="astModel"[^>]*value="gemini-4-live"/);
   assert.match(html, /id="astAgentOrchestrator"/);
-  assert.match(html, /yandex_music.*news/);
+  assert.match(html, /yandex_music.*calendar.*accessibility.*planner.*pc.*diagnostics.*coder/);
+  assert.match(html, /id="agentProfilesList"/);
   assert.match(html, /id="astAgentModel"[^>]*value="gemini-3\.6-flash"/);
   assert.match(html, /id="btnStopAgent"/);
   assert.match(html, /id="astGeminiFallbackKeys"/);

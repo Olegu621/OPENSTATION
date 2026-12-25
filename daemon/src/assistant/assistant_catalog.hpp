@@ -53,7 +53,8 @@ json::Value build_gemini_setup(const AssistantConfig& c,
                                bool announcement,
                                bool manual_activity,
                                const std::string& sys_text,
-                               const json::Value& tool_decls);
+                               const json::Value& tool_decls,
+                               const std::string& resume_handle = "");
 
 // Grammatical gender of a voice id for the given provider ("gemini" keeps the
 // legacy assistant_personalization.hpp logic, "openai" uses the voice table).

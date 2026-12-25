@@ -62,6 +62,7 @@ struct AssistantCallbacks {
     std::function<void(const json::Value& evt)> broadcast_event;
     std::function<json::Value(const std::string& name, const json::Value& args,
                               const std::atomic<bool>* abort_req)> execute_tool;
+    std::function<void(const json::Value& grounding)> on_grounding_metadata;
     std::function<json::Value(const std::string& action, bool dialogue_context,
                               const std::atomic<bool>* abort_req)> short_music_command;
     std::function<std::string()> get_runtime_context;
@@ -235,6 +236,7 @@ private:
 
     void set_state(AssistantState st);
     uint64_t append_history(const std::string& role, const std::string& text, bool remember = true);
+    void maybe_start_llm_compaction();
     std::vector<ContextTurn> snapshot_context();
     void interrupt_context();
     void emit_event(const std::string& kind, const std::string& role = "", const std::string& text = "");
@@ -243,7 +245,8 @@ private:
     AssistantConfig apply_session_profile(AssistantConfig c, bool announcement, SessionStyle style) const;
     std::string build_session_prompt(const AssistantConfig& c, SessionStyle style) const;
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
-                                 SessionStyle style = SessionStyle::Normal) const;
+                                 SessionStyle style = SessionStyle::Normal,
+                                 const std::string& resume_handle = "") const;
     static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, bool wyoming_local_kws = false);
     bool is_native_spotter_active(const AssistantConfig& c) const;
     bool is_stock_wake_active(const AssistantConfig& c) const;
@@ -315,6 +318,10 @@ private:
     std::mutex hist_mu_;
     std::deque<DialogEntry> history_;
     ConversationContext conversation_;
+    std::atomic<bool> compacting_{false};
+    std::atomic<bool> compact_abort_{false};
+    std::mutex compact_mu_;
+    std::thread compact_thread_;
     std::atomic<bool> preserve_dialogue_on_exit_{false};
     std::string live_user_text_;
     std::string live_model_text_;
@@ -359,6 +366,13 @@ private:
     std::atomic<bool> use_proxy_host_{false};
     std::atomic<bool> search_quota_unsupported_{false};
     std::atomic<bool> gemini_live4_fallback_{false};
+    std::atomic<bool> proactivity_disabled_{false};
+    std::atomic<bool> extra_tools_disabled_{false};
+    std::atomic<bool> thinking_config_disabled_{false};
+    mutable std::mutex resumption_mu_;
+    std::string resume_handle_;
+    int64_t resume_handle_ms_ = 0;
+    std::string last_interaction_status_;
 
     // Guard to avoid self-retriggering right after a session ends
     std::atomic<int64_t> wake_suppress_until_ms_{0};

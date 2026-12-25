@@ -47,9 +47,12 @@ static void test_action_receipts() {
     assert(ConversationContext::tool_receipt("music_control", args, error).find("ошибка") != std::string::npos);
     assert(ConversationContext::tool_receipt("music_control", args, Value::make_obj()).find("результат не подтверждён") != std::string::npos);
 
-    for (int i=0; i<35; ++i) history.append("user", std::to_string(i));
+    for (int i=0; i<520; ++i) history.append("user", "fact_" + std::to_string(i));
     auto pruned = history.snapshot();
-    for (const auto& turn : pruned) assert(turn.role == "user"); // no detached receipts
+    assert(history.compactions() > 0 && history.has_summary());
+    assert(pruned.front().role == "model" && pruned.front().text.find("Автосжатая память") != std::string::npos);
+    assert(pruned.front().text.find("fact_0") != std::string::npos); // compacted, not silently dropped
+    for (size_t i = 1; i < pruned.size(); ++i) assert(pruned[i].role == "user"); // no detached receipts
     history.tool_result(first, "late_evicted", "music_control", args, ok);
     history.tool_result(0, "unattributed", "music_control", args, ok);
     assert(history.snapshot().size() == pruned.size());
@@ -106,14 +109,38 @@ int main() {
     assert(unheard.snapshot()[0].text.find("Воспроизведено 0 мс") != std::string::npos);
 
     ConversationContext bounded;
-    for (int i=0; i<100; ++i) bounded.append("user", std::to_string(i));
-    assert(bounded.snapshot().size() == 30 && bounded.snapshot().front().text == "70");
+    for (int i=0; i<600; ++i) bounded.append("user", std::to_string(i));
+    assert(bounded.has_summary() && bounded.compactions() == 100);
+    assert(bounded.snapshot().size() == 501); // 1 compacted summary + 500 verbatim turns
+    assert(bounded.snapshot()[1].text == "100");
     std::string long_ru;
-    for (int i=0; i<10000; ++i) long_ru += "я";
-    for (int i=0; i<20; ++i) bounded.append("model", long_ru);
+    for (int i=0; i<40000; ++i) long_ru += "я"; // 80 KB > kMaxTurnBytes (64 KB)
+    for (int i=0; i<10; ++i) bounded.append("model", long_ru);
     assert(bounded.bytes() <= ConversationContext::kMaxBytes);
     const auto text = bounded.snapshot().back().text;
-    assert(text.substr(7998, 2) == "я" && text.find("[текст сокращён]") != std::string::npos);
+    assert(text.substr(ConversationContext::kMaxTurnBytes - 2, 2) == "я" && text.find("[текст сокращён]") != std::string::npos);
+    bounded.clear();
+    assert(!bounded.has_summary() && bounded.compactions() == 0 && bounded.bytes() == 0);
+
+    // True LLM semantic auto-compaction batch + stale-clear race protection
+    ConversationContext llm_ctx;
+    for (int i = 0; i < 40; ++i) llm_ctx.append(i % 2 == 0 ? "user" : "model", "turn_" + std::to_string(i));
+    assert(llm_ctx.needs_llm_compaction());
+    auto batch = llm_ctx.build_compaction_batch();
+    assert(batch.turn_count == 28 && batch.transcript.find("turn_0") != std::string::npos);
+    // Simulate a new turn arriving while the LLM request is in-flight
+    llm_ctx.append("user", "concurrent_new_turn");
+    assert(llm_ctx.apply_llm_summary(batch.up_to_id, "Ключевые факты: turn_0..turn_27.", batch.turn_count, batch.clear_gen));
+    assert(llm_ctx.llm_compactions() == 1);
+    auto snap = llm_ctx.snapshot();
+    assert(snap.front().text.find("Ключевые факты: turn_0..turn_27.") != std::string::npos);
+    assert(snap.back().text == "concurrent_new_turn");
+    assert(snap.size() == 1 + 12 + 1); // summary + 12 recent + concurrent_new_turn
+    // Stale compaction finishing after clear() must be rejected!
+    auto batch2 = llm_ctx.build_compaction_batch();
+    llm_ctx.clear();
+    assert(!llm_ctx.apply_llm_summary(batch2.up_to_id, "stale", batch2.turn_count, batch2.clear_gen));
+    assert(!llm_ctx.has_summary() && llm_ctx.llm_compactions() == 0);
 
     // Gemini seed is historical content, not a new command/response request.
     json::Value seed;

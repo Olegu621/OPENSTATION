@@ -41,7 +41,7 @@ constexpr int kCancelWatchdogMs = 2000;
 // A response that never completes: cancel it and let the host recover.
 constexpr int kResponseWatchdogMs = 30000;
 constexpr int kMaxToolCallsPerSession = 24;
-constexpr size_t kMaxToolOutputBytes = 16 * 1024;
+constexpr size_t kMaxToolOutputBytes = 64 * 1024;
 // Barge-in turn: response.create waits for the server transcript of the committed item. When it
 // does not arrive in time (slow, disabled) the response is created anyway.
 constexpr int kTranscriptGateMs = 5000;

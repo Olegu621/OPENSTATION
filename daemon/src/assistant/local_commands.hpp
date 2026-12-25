@@ -290,7 +290,7 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         body["thinking"] = std::move(thinking);
     }
     const bool openai = hosted && cfg.cloud_provider == "openai";
-    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 1024 : 320);
+    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 8192 : 2048);
     auto messages=Value::make_arr();
     auto add=[&](const std::string& role,const std::string& content){
         auto m=Value::make_obj();

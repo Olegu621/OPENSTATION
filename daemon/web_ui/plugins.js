@@ -232,7 +232,7 @@
     const enabledCnt = plist.filter((p) => p.enabled).length;
     if ($("plStatsLine")) {
       $("plStatsLine").textContent =
-        `Активных модулей: ${enabledCnt} из ${plist.length} · Системная шина OpenStation v2`;
+        `Активных дополнений: ${enabledCnt} из ${plist.length}`;
     }
     const dsp = plist.find((p) => p.id === "dsp");
     const badge = $("plDspQuickBadge");
@@ -1482,14 +1482,20 @@
           </div>
           ${text("city", "Город", "например, Воронеж")}
           ${text("region", "Регион", "например, Воронежская область")}
-          ${num("pollSec", "Интервал опроса, сек", 20, 300, 5)}
-          ${num("windThresholdMs", "Порог ветра, м/с", 3, 60, 1)}
-          ${num("waveThresholdM", "Порог волны, м", 0.2, 15, 0.1)}
-          ${num("repeatMin", "Повтор оповещения, мин", 1, 60, 1)}
-          ${num("radiusKm", "Радиус поиска города, км", 5, 500, 5)}
-          ${text("mchsRssUrl", "RSS МЧС (необязательно)", "https://.../rss")}
-          <div class="form-row"><label>Токен webhook</label>
-            <input type="password" data-alert-key="webhookToken" value="" placeholder="${s.webhookToken ? "токен задан (скрыт)" : "не задан"}" /></div>
+          <details class="adv-details" style="margin-top:8px;">
+            <summary style="font-size:.86rem; cursor:pointer;">Пороги, RSS и webhook</summary>
+            <div class="adv-details-body" style="padding-top:8px; display:grid; gap:8px;">
+              ${num("pollSec", "Интервал опроса, сек", 20, 300, 5)}
+              ${num("windThresholdMs", "Порог ветра, м/с", 3, 60, 1)}
+              ${num("waveThresholdM", "Порог волны, м", 0.2, 15, 0.1)}
+              ${num("repeatMin", "Повтор оповещения, мин", 1, 60, 1)}
+              ${num("radiusKm", "Радиус поиска города, км", 5, 500, 5)}
+              ${text("mchsRssUrl", "RSS МЧС (необязательно)", "https://.../rss")}
+              <div class="form-row"><label>Токен webhook</label>
+                <input type="password" data-alert-key="webhookToken" value="" placeholder="${s.webhookToken ? "токен задан (скрыт)" : "не задан"}" /></div>
+              <div class="hint">Webhook: <code>${esc(location.origin)}/api/plugins/alerts/webhook</code> · JSON <code>{"type":"bpla","text":"...","place":"...","token":"..."}</code>${rt.webhook ? "" : " · маршрут не зарегистрирован"}${s.webhookToken ? "" : " · <strong>задайте токен</strong>: без него webhook отключён"}</div>
+            </div>
+          </details>
         </div>
       </div>
       <div class="btn-row alerts-actions">
@@ -1497,12 +1503,16 @@
         <button type="button" class="btn btn-sm js-alerts-act" data-act="check">Проверить сейчас</button>
         <button type="button" class="btn btn-sm js-alerts-act" data-act="ack">Подтвердить</button>
         <button type="button" class="btn btn-sm js-alerts-act" data-act="reset">Сбросить</button>
-        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_bpla">Тест БПЛА</button>
-        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_rocket">Тест ракеты</button>
-        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_wind">Тест ветра</button>
-        <button type="button" class="btn btn-sm js-alerts-act" data-act="test_storm">Тест шторма</button>
       </div>
-      <div class="hint">Webhook: <code>${esc(location.origin)}/api/plugins/alerts/webhook</code> · JSON <code>{"type":"bpla","text":"...","place":"...","token":"..."}</code>${rt.webhook ? "" : " · маршрут не зарегистрирован"}${s.webhookToken ? "" : " · <strong>задайте токен</strong>: без него webhook отключён"}</div>`;
+      <details class="adv-details" style="margin-top:8px;">
+        <summary style="font-size:.86rem; cursor:pointer;">Тестовые тревоги</summary>
+        <div class="btn-row alerts-actions" style="margin-top:8px;">
+          <button type="button" class="btn btn-sm js-alerts-act" data-act="test_bpla">Тест БПЛА</button>
+          <button type="button" class="btn btn-sm js-alerts-act" data-act="test_rocket">Тест ракеты</button>
+          <button type="button" class="btn btn-sm js-alerts-act" data-act="test_wind">Тест ветра</button>
+          <button type="button" class="btn btn-sm js-alerts-act" data-act="test_storm">Тест шторма</button>
+        </div>
+      </details>`;
 
     card.querySelector(".js-alerts-toggle")?.addEventListener("change", async (e) => {
       const next = Boolean(e.target.checked);
@@ -1688,7 +1698,7 @@
         <div class="alerts-status-title js-sp-status-title">Выключена</div>
         <div class="alerts-status-sub js-sp-status-sub"></div>
       </div>
-      <div class="dsp-f64-meters">
+      <div class="dsp-f64-meters advanced-only">
         <div class="dsp-meter-pill"><span>Роль сейчас</span><strong class="js-sp-role">—</strong></div>
         <div class="dsp-meter-pill"><span>Канал</span><strong class="js-sp-ch">—</strong></div>
         <div class="dsp-meter-pill"><span>RTT сети</span><strong class="js-sp-rtt">—</strong></div>
@@ -1725,16 +1735,21 @@
               <option value="stereo">Стерео-дубль (оба)</option>
             </select>
           </div>
-          <div class="form-row"><label>Задержка ведомой <output class="js-sp-delay-out">${Math.round(Number(s.delayMs || 0))} мс</output></label>
-            <input type="range" data-sp-key="delayMs" min="0" max="120" step="5" value="${esc(s.delayMs ?? 0)}" />
-          </div>
-          <div class="form-row"><label>IP второй станции (пусто = автопоиск)</label>
-            <input type="text" data-sp-key="peerIp" value="${esc(s.peerIp || "")}" placeholder="Автопоиск в Wi-Fi" />
-          </div>
-          <div class="form-row"><label>UDP-порт звука</label>
-            <input type="number" data-sp-key="port" min="1024" max="65534" step="1" value="${esc(s.port ?? 10710)}" />
-          </div>
           <label class="alerts-toggle"><input type="checkbox" data-sp-key="syncVolume" ${s.syncVolume !== false ? "checked" : ""} /><span>Синхронизировать громкость с ведущей</span></label>
+          <details class="adv-details" style="margin-top:8px;">
+            <summary style="font-size:.86rem; cursor:pointer;">Ручной IP, порт и задержка</summary>
+            <div class="adv-details-body" style="padding-top:8px; display:grid; gap:8px;">
+              <div class="form-row"><label>Задержка ведомой <output class="js-sp-delay-out">${Math.round(Number(s.delayMs || 0))} мс</output></label>
+                <input type="range" data-sp-key="delayMs" min="0" max="120" step="5" value="${esc(s.delayMs ?? 0)}" />
+              </div>
+              <div class="form-row"><label>IP второй станции (пусто = автопоиск)</label>
+                <input type="text" data-sp-key="peerIp" value="${esc(s.peerIp || "")}" placeholder="Автопоиск в Wi-Fi" />
+              </div>
+              <div class="form-row"><label>UDP-порт звука</label>
+                <input type="number" data-sp-key="port" min="1024" max="65534" step="1" value="${esc(s.port ?? 10710)}" />
+              </div>
+            </div>
+          </details>
           <div class="btn-row" style="margin-top:8px;">
             <button type="button" class="btn btn-sm btn-accent js-sp-save">Сохранить</button>
           </div>
@@ -1818,13 +1833,15 @@
         <legend style="font-size:.86rem; font-weight:600; padding:0 6px;">Установленные службы AccessibilityService</legend>
         <div class="stack js-a11y-list" style="gap:8px;"></div>
       </fieldset>
-      <div class="form-row">
-        <label for="plA11yManual">Добавить службу вручную (package/service)</label>
-        <div class="input-send-row">
-          <input type="text" id="plA11yManual" class="js-a11y-manual" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
-          <button type="button" class="btn btn-sm js-a11y-add">Добавить</button>
+      <details class="adv-details" style="margin:8px 0;">
+        <summary style="font-size:.86rem; cursor:pointer;">Добавить службу вручную (package/service)</summary>
+        <div class="form-row" style="margin-top:8px;">
+          <div class="input-send-row">
+            <input type="text" id="plA11yManual" class="js-a11y-manual" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
+            <button type="button" class="btn btn-sm js-a11y-add">Добавить</button>
+          </div>
         </div>
-      </div>
+      </details>
       <div class="btn-row">
         <button type="button" class="btn btn-sm btn-accent js-a11y-save">Сохранить и применить</button>
         <button type="button" class="btn btn-sm js-a11y-refresh">Обновить список</button>
@@ -1991,6 +2008,310 @@
     return card;
   }
 
+  function buildNavidromeCard(pl) {
+    const card = document.createElement("div");
+    card.className = "card pl-card pl-custom-card";
+    card.dataset.pluginId = pl.id;
+    const rt = pl.runtime || {};
+    const st = pl.settings || {};
+    card.innerHTML = `
+      <div class="card-head" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div>
+          <h3 style="margin:0;">${esc(pl.name || "Navidrome (Subsonic)")}</h3>
+          <span class="hint">Версия ${esc(pl.version || "1.0.0")} · Личная медиатека FLAC/MP3/Opus</span>
+        </div>
+        <label class="pl-switch" title="Включить или выключить Navidrome">
+          <input type="checkbox" class="js-nd-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="status-banner js-nd-status" role="status" style="margin:8px 0;">${rt.connected ? "Подключено " + esc(rt.serverVersion || "") : (rt.configured ? "Настроен · нажмите «Проверить»" : "Не настроен")}</div>
+      <div class="stack" style="gap:8px;">
+        <input type="text" class="js-nd-url" placeholder="http://192.168.1.50:4533" value="${esc(st.server_url || "")}" autocomplete="off" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <input type="text" class="js-nd-user" placeholder="Логин" value="${esc(st.username || "")}" autocomplete="off" />
+          <input type="password" class="js-nd-pass" placeholder="Пароль (оставьте пустым, если сохранён)" autocomplete="new-password" />
+        </div>
+        <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-accent js-nd-save">Сохранить</button>
+          <button type="button" class="btn btn-sm js-nd-ping">Проверить</button>
+          <button type="button" class="btn btn-sm js-nd-wave">Случайный микс</button>
+          <button type="button" class="btn btn-sm js-nd-starred">Избранное</button>
+          <button type="button" class="btn btn-sm js-nd-playlists">Плейлисты</button>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <input type="text" class="js-nd-q" placeholder="Поиск треков или альбомов…" style="flex:1;" />
+          <button type="button" class="btn btn-sm js-nd-search">Найти</button>
+        </div>
+        <div class="stack js-nd-results" style="gap:6px;max-height:220px;overflow:auto;"></div>
+      </div>
+    `;
+    const statusEl = card.querySelector(".js-nd-status");
+    const resEl = card.querySelector(".js-nd-results");
+    const showSongs = (songs) => {
+      resEl.replaceChildren();
+      if (!Array.isArray(songs) || !songs.length) {
+        resEl.textContent = "Пусто.";
+        return;
+      }
+      songs.forEach((s, idx) => {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "btn btn-sm";
+        row.style.cssText = "justify-content:space-between;text-align:left;";
+        const left = document.createElement("span");
+        left.textContent = `${s.title || "Трек"} — ${s.artist || ""}`;
+        const right = document.createElement("span");
+        right.className = "hint";
+        right.style.margin = "0";
+        right.textContent = s.badge || "▶";
+        row.append(left, right);
+        row.addEventListener("click", async () => {
+          try {
+            await reqJson("/api/plugins/action", "POST", {
+              id: "navidrome", actionId: "play_queue", args: { tracks: songs, index: idx }
+            });
+            toast("Запущен Navidrome: " + (s.title || "трек"));
+          } catch (e) { toast(e.message, true); }
+        });
+        resEl.appendChild(row);
+      });
+    };
+    card.querySelector(".js-nd-toggle")?.addEventListener("change", async (e) => {
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "navidrome", enabled: e.target.checked });
+        toast(e.target.checked ? "Navidrome включён" : "Navidrome выключен");
+        await refresh();
+      } catch (err) { e.target.checked = !e.target.checked; toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-save")?.addEventListener("click", async () => {
+      const settings = {
+        server_url: card.querySelector(".js-nd-url").value.trim(),
+        username: card.querySelector(".js-nd-user").value.trim(),
+      };
+      const pw = card.querySelector(".js-nd-pass").value;
+      if (pw) settings.password = pw;
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "navidrome", settings });
+        card.querySelector(".js-nd-pass").value = "";
+        toast("Настройки Navidrome сохранены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-ping")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "ping", args: {} });
+        statusEl.textContent = r.message || (r.ok ? "Подключено" : r.error || "Ошибка");
+        toast(statusEl.textContent, !r.ok);
+      } catch (err) { statusEl.textContent = err.message; toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-wave")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "play_wave", args: {} });
+        toast(r.ok ? `Случайный микс (${r.count || 0})` : (r.error || "Ошибка"), !r.ok);
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-starred")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "starred", args: {} });
+        showSongs(r.songs || []);
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-playlists")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "playlists", args: {} });
+        resEl.replaceChildren();
+        (r.playlists || []).forEach((p) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "btn btn-sm";
+          b.textContent = `${p.name} (${p.songCount || 0})`;
+          b.addEventListener("click", async () => {
+            const tr = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "playlist_tracks", args: { id: p.id } });
+            showSongs(tr.songs || []);
+          });
+          resEl.appendChild(b);
+        });
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-nd-search")?.addEventListener("click", async () => {
+      const q = card.querySelector(".js-nd-q").value.trim();
+      if (!q) return;
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "navidrome", actionId: "search", args: { query: q } });
+        showSongs(r.songs || []);
+      } catch (err) { toast(err.message, true); }
+    });
+    return card;
+  }
+
+  function buildOpenClawCard(pl) {
+    const card = document.createElement("div");
+    card.className = "card pl-card pl-custom-card";
+    card.dataset.pluginId = pl.id;
+    const rt = pl.runtime || {};
+    const st = pl.settings || {};
+    const labels = {
+      connected: "Подключено как нода",
+      connecting: "Подключение…",
+      awaiting_approval: "Ожидает подтверждения на шлюзе (openclaw devices approve)",
+      error: "Ошибка соединения",
+      disconnected: "Отключено"
+    };
+    card.innerHTML = `
+      <div class="card-head" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div>
+          <h3 style="margin:0;">${esc(pl.name || "OpenClaw Node")}</h3>
+          <span class="hint">Версия ${esc(pl.version || "1.0.0")} · WebSocket нода (role: node)</span>
+        </div>
+        <label class="pl-switch" title="Включить или выключить OpenClaw Node">
+          <input type="checkbox" class="js-oc-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="status-banner js-oc-status" role="status" style="margin:8px 0;">${esc(labels[rt.state] || rt.state || "Отключено")}${rt.lastError ? " · " + esc(rt.lastError) : ""}</div>
+      <div class="stack" style="gap:8px;">
+        <input type="text" class="js-oc-url" placeholder="ws://192.168.1.20:18789" value="${esc(st.gateway_url || "")}" autocomplete="off" />
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <input type="text" class="js-oc-name" placeholder="OpenStation Max" value="${esc(st.node_name || "OpenStation Max")}" />
+          <input type="password" class="js-oc-tok" placeholder="Auth Token (необязательно)" autocomplete="new-password" />
+        </div>
+        <div class="hint" style="margin:0;">Device ID: <code>${esc(rt.deviceId || "создастся при подключении")}</code>${rt.nodeId ? " · Node: <code>" + esc(rt.nodeId) + "</code>" : ""}</div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:.85rem;">
+          <label><input type="checkbox" class="js-oc-speak" ${st.allow_speak !== false ? "checked" : ""} /> Озвучка и уведомления</label>
+          <label><input type="checkbox" class="js-oc-ctrl" ${st.allow_control !== false ? "checked" : ""} /> Громкость и музыка</label>
+          <label><input type="checkbox" class="js-oc-ha" ${st.allow_ha === true ? "checked" : ""} /> Home Assistant</label>
+        </div>
+        <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-accent js-oc-save">Сохранить</button>
+          <button type="button" class="btn btn-sm js-oc-reconnect">Переподключить</button>
+          <button type="button" class="btn btn-sm js-oc-ping">Тест-событие</button>
+        </div>
+      </div>
+    `;
+    card.querySelector(".js-oc-toggle")?.addEventListener("change", async (e) => {
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "openclaw", enabled: e.target.checked });
+        toast(e.target.checked ? "OpenClaw Node включён" : "OpenClaw Node выключен");
+        await refresh();
+      } catch (err) { e.target.checked = !e.target.checked; toast(err.message, true); }
+    });
+    card.querySelector(".js-oc-save")?.addEventListener("click", async () => {
+      const settings = {
+        gateway_url: card.querySelector(".js-oc-url").value.trim(),
+        node_name: card.querySelector(".js-oc-name").value.trim() || "OpenStation Max",
+        allow_speak: card.querySelector(".js-oc-speak").checked,
+        allow_control: card.querySelector(".js-oc-ctrl").checked,
+        allow_ha: card.querySelector(".js-oc-ha").checked,
+      };
+      const tok = card.querySelector(".js-oc-tok").value;
+      if (tok) settings.auth_token = tok;
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "openclaw", settings });
+        card.querySelector(".js-oc-tok").value = "";
+        toast("Настройки OpenClaw сохранены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-oc-reconnect")?.addEventListener("click", async () => {
+      try {
+        await reqJson("/api/plugins/action", "POST", { id: "openclaw", actionId: "reconnect", args: {} });
+        toast("Переподключение к OpenClaw…");
+        setTimeout(refresh, 1200);
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-oc-ping")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "openclaw", actionId: "send_event", args: {} });
+        toast(r.ok ? "Событие отправлено в OpenClaw" : (r.error || "Нет соединения"), !r.ok);
+      } catch (err) { toast(err.message, true); }
+    });
+    return card;
+  }
+
+  function buildMqttBrokerCard(pl) {
+    const card = document.createElement("section");
+    card.className = "pl-card" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+    card.setAttribute("aria-label", pl.name || "MQTT Брокер");
+    const rt = pl.runtime || {};
+    const st = pl.settings || {};
+    const port = Number(rt.port || st.port || 1883);
+    const anon = st.allow_anonymous !== false;
+    const statusText = rt.lastError
+      ? `Ошибка: ${rt.lastError}`
+      : (rt.running
+          ? `Запущен на порту :${port} · клиентов: ${rt.clients || 0} · retained: ${rt.retained || 0} · сообщений: ${rt.messagesRouted || 0}`
+          : (pl.enabled ? "Запуск брокера…" : "Выключен (включите для работы Zigbee + Home Assistant)"));
+    card.innerHTML = `
+      <div class="card-head" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div>
+          <h3 style="margin:0;">${esc(pl.name || "MQTT Брокер (3.1.1 / 5.0)")}</h3>
+          <span class="hint">Версия ${esc(pl.version || "1.0.0")} · Встроенный TCP-брокер без сторонних APK</span>
+        </div>
+        <label class="pl-switch" title="Включить или выключить встроенный MQTT-брокер">
+          <input type="checkbox" class="js-mq-toggle" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider"></span>
+        </label>
+      </div>
+      <div class="status-banner js-mq-status" role="status" style="margin:8px 0;">${esc(statusText)}</div>
+      <div class="stack" style="gap:8px;">
+        <div style="display:grid;grid-template-columns:120px 1fr;gap:8px;align-items:center;">
+          <input type="number" class="js-mq-port" min="1024" max="65535" value="${esc(port)}" placeholder="1883" aria-label="TCP порт MQTT-брокера" />
+          <label style="font-size:.85rem;"><input type="checkbox" class="js-mq-anon" ${anon ? "checked" : ""} /> Разрешить анонимный вход в LAN</label>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <input type="text" class="js-mq-user" placeholder="Логин (если без анонимного)" value="${esc(st.username || "")}" autocomplete="off" />
+          <input type="password" class="js-mq-pass" placeholder="${st.password ? "Пароль сохранён" : "Пароль"}" autocomplete="new-password" />
+        </div>
+        <p class="hint" style="margin:0;">Для встроенного Zigbee и Home Assistant укажите адрес станции и порт <code>${esc(port)}</code> (на самой станции: <code>127.0.0.1:${esc(port)}</code>).</p>
+        <div class="btn-row" style="gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-accent js-mq-save">Сохранить</button>
+          <button type="button" class="btn btn-sm js-mq-restart">Перезапустить</button>
+          <button type="button" class="btn btn-sm js-mq-clear">Очистить retained</button>
+        </div>
+      </div>
+    `;
+    card.querySelector(".js-mq-toggle")?.addEventListener("change", async (e) => {
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "mqtt-broker", enabled: e.target.checked });
+        toast(e.target.checked ? "MQTT-брокер включён" : "MQTT-брокер выключен");
+        setTimeout(refresh, 400);
+      } catch (err) { e.target.checked = !e.target.checked; toast(err.message, true); }
+    });
+    card.querySelector(".js-mq-save")?.addEventListener("click", async () => {
+      const nextPort = Math.max(1024, Math.min(65535, Number(card.querySelector(".js-mq-port").value) || 1883));
+      const settings = {
+        port: nextPort,
+        allow_anonymous: card.querySelector(".js-mq-anon").checked,
+        username: card.querySelector(".js-mq-user").value.trim(),
+      };
+      const pass = card.querySelector(".js-mq-pass").value;
+      if (pass) settings.password = pass;
+      try {
+        await reqJson("/api/plugins/settings", "POST", { id: "mqtt-broker", settings });
+        card.querySelector(".js-mq-pass").value = "";
+        toast("Настройки MQTT-брокера сохранены");
+        setTimeout(refresh, 400);
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-mq-restart")?.addEventListener("click", async () => {
+      try {
+        await reqJson("/api/plugins/action", "POST", { id: "mqtt-broker", actionId: "restart", args: {} });
+        toast("MQTT-брокер перезапущен");
+        setTimeout(refresh, 400);
+      } catch (err) { toast(err.message, true); }
+    });
+    card.querySelector(".js-mq-clear")?.addEventListener("click", async () => {
+      try {
+        const r = await reqJson("/api/plugins/action", "POST", { id: "mqtt-broker", actionId: "clear_retained", args: {} });
+        toast(r.message || "Retained очищены");
+        await refresh();
+      } catch (err) { toast(err.message, true); }
+    });
+    return card;
+  }
+
   function buildGoogleCalendarCard(pl) {
     const rt = pl.runtime || {};
     const s = pl.settings || {};
@@ -2043,7 +2364,7 @@
         <button type="button" class="btn btn-sm js-cal-open-settings" style="margin-left:auto;">Настройки</button>
       </div>
       <div class="js-cal-events stack" style="gap:6px; margin-bottom:10px;"></div>
-      <details class="adv-details" ${mode === "oauth2" ? "" : ""}>
+      <details style="margin-top:6px;">
         <summary style="font-size:.88rem; cursor:pointer;">Новое событие</summary>
         <div class="adv-details-body" style="padding-top:10px; display:grid; gap:8px;">
           <input type="text" class="js-cal-new-title" placeholder="Название (например: Встреча с врачом)" />
@@ -2058,8 +2379,8 @@
           <button type="button" class="btn btn-sm btn-accent js-cal-create">Создать событие</button>
         </div>
       </details>
-      <details class="adv-details" style="margin-top:8px;">
-        <summary style="font-size:.88rem; cursor:pointer;">Подключение OAuth2 (помощник обмена кода)</summary>
+      <details style="margin-top:8px;">
+        <summary style="font-size:.88rem; cursor:pointer;">Подключение Google (OAuth2)</summary>
         <div class="adv-details-body" style="padding-top:10px; display:grid; gap:8px;">
           <p class="hint" style="margin:0;">Для создания и переноса событий укажите <code>client_id</code> и <code>client_secret</code> из Google Cloud Console (scope: <code>https://www.googleapis.com/auth/calendar.events</code>), откройте авторизацию с <code>access_type=offline&amp;prompt=consent</code> и вставьте полученный код ниже.</p>
           <input type="text" class="js-cal-cid" placeholder="OAuth2 Client ID" value="${esc(s.client_id || "")}" />
@@ -2299,50 +2620,73 @@
     const plist = Array.isArray(dataState.plugins) ? dataState.plugins : [];
     updateHeaderStats();
 
-    const mount = $("plRootMount");
-    if (mount) {
+    const dspMount = $("soundDspMount") || $("plRootMount");
+    if (dspMount) {
       const activeTag = document.activeElement?.dataset?.dspKey;
-      const existingDsp = mount.querySelector('[data-plugin-id="dsp"]');
+      const existingDsp = dspMount.querySelector('[data-plugin-id="dsp"]');
       const dspPlugin = plist.find((p) => p.uiMode === "dsp" || p.id === "dsp");
 
       if (dspPlugin && existingDsp) {
         syncDspDomValues(existingDsp, dspPlugin);
       } else {
-        mount.replaceChildren();
-        if (dspPlugin) mount.appendChild(buildDspStudioCard(dspPlugin));
-        if (activeTag) mount.querySelector(`[data-dsp-key="${activeTag}"]`)?.focus();
+        dspMount.replaceChildren();
+        if (dspPlugin) dspMount.appendChild(buildDspStudioCard(dspPlugin));
+        if (activeTag) dspMount.querySelector(`[data-dsp-key="${activeTag}"]`)?.focus();
       }
+      guardTouchScrollControls(dspMount);
     }
 
+    const extraMounts = [
+      $("musicExtrasMount"),
+      $("aliceExtrasMount"),
+      $("soundExtrasMount"),
+      $("screenExtrasMount"),
+      $("homeExtrasMount"),
+      $("systemExtrasMount")
+    ].filter(Boolean);
     const customSec = $("plCustomSection");
     const customGrid = $("plCustomGrid");
+    const targetForPlugin = (p) => {
+      if (p.uiMode === "navidrome" || p.id === "navidrome") return $("musicExtrasMount") || customGrid;
+      if (p.uiMode === "personas" || p.id === "live-personas") return $("aliceExtrasMount") || customGrid;
+      if (p.uiMode === "stereo_pair" || p.id === "stereo_pair" || p.id === "volume_curve") return $("soundExtrasMount") || customGrid;
+      if (p.id === "volume_display" || p.id === "new_year") return $("screenExtrasMount") || $("soundExtrasMount") || customGrid;
+      if (p.uiMode === "mqtt_broker" || p.id === "mqtt-broker") return $("homeExtrasMount") || customGrid;
+      if (p.uiMode === "accessibility" || p.id === "accessibility") return $("systemExtrasMount") || customGrid;
+      return customGrid;
+    };
+    const buildPluginCard = (p) => {
+      if (p.uiMode === "personas" || p.id === "live-personas") return buildPersonaCard(p);
+      if (p.uiMode === "alerts" || p.id === "alerts") return buildAlertsCard(p);
+      if (p.uiMode === "stereo_pair" || p.id === "stereo_pair") return buildStereoPairCard(p);
+      if (p.uiMode === "accessibility" || p.id === "accessibility") return buildAccessibilityCard(p);
+      if (p.uiMode === "google_calendar" || p.id === "google-calendar") return buildGoogleCalendarCard(p);
+      if (p.uiMode === "navidrome" || p.id === "navidrome") return buildNavidromeCard(p);
+      if (p.uiMode === "openclaw" || p.id === "openclaw") return buildOpenClawCard(p);
+      if (p.uiMode === "mqtt_broker" || p.id === "mqtt-broker") return buildMqttBrokerCard(p);
+      return buildGenericPluginCard(p);
+    };
     if (customSec && customGrid) {
       const customs = plist.filter((p) => p.id !== "dsp");
-      const existingSp = customGrid.querySelector('[data-plugin-id="stereo_pair"]');
       const spPlugin = customs.find((p) => p.uiMode === "stereo_pair" || p.id === "stereo_pair");
+      const spMount = spPlugin ? targetForPlugin(spPlugin) : null;
+      const existingSp = spMount ? spMount.querySelector('[data-plugin-id="stereo_pair"]') : null;
       const onlyUpdateSp = existingSp && spPlugin &&
-        customGrid.children.length === customs.length &&
         document.activeElement && existingSp.contains(document.activeElement);
       if (onlyUpdateSp) {
         syncStereoPairCard(existingSp, spPlugin);
       } else {
+        extraMounts.forEach((m) => m.replaceChildren());
         customGrid.replaceChildren();
-        customSec.style.display = customs.length ? "block" : "none";
+        let addonCount = 0;
         customs.forEach((p) => {
-          if (p.uiMode === "personas" || p.id === "live-personas") {
-            customGrid.appendChild(buildPersonaCard(p));
-          } else if (p.uiMode === "alerts" || p.id === "alerts") {
-            customGrid.appendChild(buildAlertsCard(p));
-          } else if (p.uiMode === "stereo_pair" || p.id === "stereo_pair") {
-            customGrid.appendChild(buildStereoPairCard(p));
-          } else if (p.uiMode === "accessibility" || p.id === "accessibility") {
-            customGrid.appendChild(buildAccessibilityCard(p));
-          } else if (p.uiMode === "google_calendar" || p.id === "google-calendar") {
-            customGrid.appendChild(buildGoogleCalendarCard(p));
-          } else {
-            customGrid.appendChild(buildGenericPluginCard(p));
-          }
+          const dest = targetForPlugin(p);
+          if (!dest) return;
+          if (dest === customGrid) addonCount++;
+          dest.appendChild(buildPluginCard(p));
         });
+        extraMounts.forEach((m) => guardTouchScrollControls(m));
+        customSec.style.display = addonCount ? "block" : "none";
       }
     }
 
@@ -2839,11 +3183,14 @@
   guardTouchScrollControls($("pluginDetailModal"));
 
   window.osPlugins = { refresh };
-  if (tabEl.classList.contains("active")) refresh();
-  else refreshAlertBannerOnly();
-  // Live status for alerts/personas; the alarm banner stays global on every tab.
+  const pluginHostTabs = [
+    tabEl, $("tab-music"), $("tab-alice"), $("tab-sound"), $("tab-home"), $("tab-system")
+  ].filter(Boolean);
+  const anyPluginTabActive = () => pluginHostTabs.some((el) => el.classList.contains("active"));
+  refresh();
+  // Live status for alerts/personas/stereo/moved plugin cards; the alarm banner stays global.
   // Re-rendering the cards wipes whatever is being typed, so a live refresh is skipped
-  // while the user edits a field on this tab or has the persona editor open.
+  // while the user edits a field inside any plugin card or has the persona editor open.
   function userIsEditing() {
     if (dspBusy || dspPushTimer || activeTouchRollback || document.querySelector(".pl-persona-modal")) return true;
     const detailModal = $("pluginDetailModal");
@@ -2851,15 +3198,18 @@
     const importModal = $("pluginImportModal");
     if (importModal && importModal.style.display === "flex") return true;
     const a = document.activeElement;
-    return Boolean(a && tabEl.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+    if (!a || !/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return false;
+    return Boolean(tabEl.contains(a) || a.closest("[data-plugin-id], #soundDspMount, #musicExtrasMount, #aliceExtrasMount, #soundExtrasMount, #screenExtrasMount, #homeExtrasMount, #systemExtrasMount"));
   }
   setInterval(() => {
     if (document.hidden) return;
-    if (tabEl.classList.contains("active") && !userIsEditing()) refresh(true);
+    if (anyPluginTabActive() && !userIsEditing()) refresh(true);
     else refreshAlertBannerOnly();
   }, 15000);
   setInterval(() => {
-    if (document.hidden || !tabEl.classList.contains("active") || userIsEditing()) return;
+    if (document.hidden || userIsEditing()) return;
+    const spActive = tabEl.classList.contains("active") || $("tab-sound")?.classList.contains("active");
+    if (!spActive) return;
     const sp = Array.isArray(dataState?.plugins) ? dataState.plugins.find((p) => p.id === "stereo_pair") : null;
     if (sp && sp.enabled) refresh(true);
   }, 3000);

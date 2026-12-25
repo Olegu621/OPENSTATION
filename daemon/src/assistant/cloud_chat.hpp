@@ -133,6 +133,7 @@ inline std::string qwen_workspace_base(const std::string& workspace) {
 inline std::string default_base_url(std::string_view provider, const std::string& workspace) {
     if (provider == "deepseek") return "https://api.deepseek.com";
     if (provider == "glm") return "https://api.z.ai/api/paas/v4";
+    if (provider == "kimi") return "https://api.moonshot.ai/v1";
     if (provider == "openai") return "https://api.openai.com/v1";
     if (provider == "openrouter") return "https://openrouter.ai/api/v1";
     if (provider == "groq") return "https://api.groq.com/openai/v1";

@@ -22,7 +22,7 @@ int main() {
         assert(request.headers.empty() && request.url.empty());
     }
     cfg.routing = "cloud";
-    for (auto provider : {"openai", "glm", "qwen"}) {
+    for (auto provider : {"openai", "glm", "kimi", "qwen"}) {
         cfg.cloud_provider = provider;
         assert(!deepseek_voice::prepare_request(cfg, request));
         assert(!local_voice::chat_body(cfg, "hello").get("thinking"));

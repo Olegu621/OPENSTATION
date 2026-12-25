@@ -263,17 +263,21 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
         screen_cfg_ = screen_cfg;
     }
     // Station Midi (cucumber / Amlogic A5) has no Android YNDX LED framebuffers:
-    // its ring/logo/clock are per-channel sysfs LEDs. Use the dedicated backend
-    // and never probe /dev/graphics/fb4/fb5 (which only spams "not YNDX LED").
+    // its ring/logo are /dev/fb0 (ring) + /dev/fb1 (logo) behind the ledfb-*
+    // triggers, and the clock is 45 sysfs segments (AW21036 GCR 0xB1). Use the
+    // dedicated backend and never probe /dev/graphics/fb4/fb5 (Max-only paths).
     if (platform::current_profile().kind == platform::DeviceKind::Midi) {
         midi_mode_ = true;
         const bool ok = midi_leds_.open(platform::current_profile().led_sysfs_base);
         fb4_present_.store(midi_leds_.ring_ready());
         fb5_present_.store(false);
         if (ok) {
-            LOGI("Framebuffer", "MIDI LED backend ready: ring=%d logo=%d clock=%d (sysfs %s)",
+            LOGI("Framebuffer",
+                 "MIDI LED backend ready: ring=%d logo=%d clock=%d fb0=%d fb1=%d gcr=%d (sysfs %s)",
                  midi_leds_.ring_ready() ? 1 : 0, midi_leds_.logo_ready() ? 1 : 0,
-                 midi_leds_.clock_ready() ? 1 : 0, platform::current_profile().led_sysfs_base);
+                 midi_leds_.clock_ready() ? 1 : 0, midi_leds_.ring_via_fb() ? 1 : 0,
+                 midi_leds_.logo_via_fb() ? 1 : 0, midi_leds_.clock_gcr_ok() ? 1 : 0,
+                 platform::current_profile().led_sysfs_base);
         } else {
             LOGW("Framebuffer", "MIDI LED backend found no cucumber:* LED nodes under %s",
                  platform::current_profile().led_sysfs_base);
@@ -1370,6 +1374,20 @@ constexpr uint8_t kFontDigits3x7[12][3] = {
     {0x4F, 0x49, 0x7F}, // 9
     {0x08, 0x1C, 0x08}, // + (idx 10)
     {0x08, 0x08, 0x08}, // - (idx 11)
+};
+
+// Wide 5x7 bold numerals for full-width 25x14 "matrix_wide" clock face
+constexpr uint8_t kFontDigits5x7[10][5] = {
+    {0x7F, 0x7F, 0x41, 0x7F, 0x7F}, // 0
+    {0x42, 0x42, 0x7F, 0x7F, 0x40}, // 1
+    {0x79, 0x79, 0x49, 0x4F, 0x4F}, // 2
+    {0x49, 0x49, 0x49, 0x7F, 0x7F}, // 3
+    {0x0F, 0x0F, 0x08, 0x7F, 0x7F}, // 4
+    {0x4F, 0x4F, 0x49, 0x79, 0x79}, // 5
+    {0x7F, 0x7F, 0x49, 0x79, 0x79}, // 6
+    {0x01, 0x01, 0x01, 0x7F, 0x7F}, // 7
+    {0x7F, 0x7F, 0x49, 0x7F, 0x7F}, // 8
+    {0x4F, 0x4F, 0x49, 0x7F, 0x7F}, // 9
 };
 
 // Micro 3x5 digits for ":SS" seconds line
@@ -3700,6 +3718,24 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             Rgb cc = scale_rgb(col, 0.38f + 0.62f * colon_k);
             pset(colon_x, y0 + colon_y1, cc);
             pset(colon_x, y0 + colon_y2, cc);
+        } else if (cs == "matrix_wide" && W >= 25 && H >= 14) {
+            const int sx = static_cast<int>((W - 25) / 2);
+            const int sy = static_cast<int>((H - 14) / 2);
+            auto digit = [&](int n, int x) {
+                for (int cx = 0; cx < 5; ++cx) {
+                    const uint8_t bits = kFontDigits5x7[n][cx];
+                    for (int cy = 0; cy < 7; ++cy) {
+                        if (bits & (1u << cy)) {
+                            pset(x + cx, sy + cy * 2, col);
+                            pset(x + cx, sy + cy * 2 + 1, col);
+                        }
+                    }
+                }
+            };
+            digit(h / 10, sx); digit(h % 10, sx + 6);
+            digit(m / 10, sx + 14); digit(m % 10, sx + 20);
+            Rgb mc = scale_rgb(col, 0.35f + 0.65f * colon_k);
+            for (int y : {sy + 4, sy + 5, sy + 9, sy + 10}) pset(sx + 12, y, mc);
         } else if (cs == "matrix" && W >= 19 && H >= 14) {
             const int sx = static_cast<int>((W - 19) / 2);
             const int sy = static_cast<int>((H - 14) / 2);
@@ -3998,11 +4034,10 @@ void FramebufferHw::render_midi_leds(double /*t_sec*/, const LedRingConfig& cfg,
         const time_t now_t = std::time(nullptr);
         struct tm lt {};
         localtime_r(&now_t, &lt);
-        midi_leds_.set_clock(lt.tm_hour, lt.tm_min, true, 170);
+        midi_leds_.set_clock(lt.tm_hour, lt.tm_min, true, hw::MidiLedBackend::kClockPwm);
     } else {
         midi_leds_.set_clock(0, 0, false);
     }
-    midi_leds_.set_ring_current(80);
 }
 
 void FramebufferHw::worker_loop() {

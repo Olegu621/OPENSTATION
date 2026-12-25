@@ -935,6 +935,11 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     } else if (action == "seek" && field(input, "positionMs").is_num()) {
         const auto position = std::clamp<int64_t>(field(input, "positionMs").as_i64(), 0, 86400000);
         path = "/seek?position_ms=" + std::to_string(position) + "&";
+    } else if (action == "repeat") {
+        const std::string rm = str(input, "mode");
+        const std::string st = (rm == "track" || rm == "one") ? "track"
+                             : (rm == "all" || rm == "context") ? "context" : "off";
+        path = "/repeat?state=" + st + "&";
     } else if (action == "queue" && track && spotify_id(id)) {
         path = "/queue?uri=" + url_encode("spotify:" + kind + ":" + id) + "&";
         method = "POST";
@@ -974,7 +979,7 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     // Some Spotify Web API endpoints reject an explicit device_id on an already-active
     // Connect session with 404; retry once against the active session without device_id.
     if (response == 404 && matched_is_active &&
-        (action == "next" || action == "previous" || action == "pause" || action == "resume")) {
+        (action == "next" || action == "previous" || action == "pause" || action == "resume" || action == "repeat")) {
         std::string bare_path = path;
         if (!bare_path.empty() && bare_path.back() == '?') bare_path.pop_back();
         response = api("/me/player" + bare_path, result, method, "", abort);
@@ -1264,6 +1269,10 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     if (action == "play" || action == "play_my_wave") command_action = "resume";
     if (action == "stop") command_action = "pause";
     if (action == "prev") command_action = "previous";
+    if (action == "repeat_off") { command_action = "repeat"; input["mode"] = Value::make_str("off"); }
+    else if (action == "repeat_track") { command_action = "repeat"; input["mode"] = Value::make_str("track"); }
+    else if (action == "repeat_all") { command_action = "repeat"; input["mode"] = Value::make_str("all"); }
+    else if (action == "repeat") { input["mode"] = Value::make_str("track"); }
     if (tv && (action == "like" || action == "dislike"))
         return error("Для этой команды выберите трек в каталоге Spotify.", 409);
     if (action == "play_pause" || action == "like" || action == "dislike" || action == "seek") {
@@ -1691,7 +1700,10 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
     const std::string prefix = (eff_pkg == kSpotifyTv) ? "spotify_tv:" : "spotify_app:";
     const std::string tv_tid = title.empty() ? (prefix + "active") : (prefix + title);
     const int64_t clean_pos = std::max<int64_t>(0, position_ms);
-    const bool track_changed = (live_.track_id != tv_tid);
+    const bool same_enriched_track = !title.empty() && !live_.title.empty() &&
+                                     iequals_ascii(live_.title, title) &&
+                                     !is_spotify_tv_track_id(live_.track_id);
+    const bool track_changed = !same_enriched_track && (live_.track_id != tv_tid);
     const bool changed = !live_.active || live_.playing != playing || live_.paused != paused ||
                          live_.tv_package != eff_pkg ||
                          track_changed || (!title.empty() && live_.title != title) ||
@@ -1712,12 +1724,14 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
     live_.playing = playing;
     live_.paused = paused;
     live_.tv_package = eff_pkg;
-    live_.track_id = tv_tid;
+    if (!same_enriched_track) live_.track_id = tv_tid;
     if (!title.empty()) live_.title = title;
     if (!artist.empty()) live_.artist = artist;
     if (!album.empty()) live_.album = album;
-    live_.position_ms = clean_pos;
-    live_.pos_updated_ms = now_ms;
+    if (!same_enriched_track || (now_ms - live_.pos_updated_ms) > 10000) {
+        live_.position_ms = clean_pos;
+        live_.pos_updated_ms = now_ms;
+    }
     if (changed) {
         live_.updated_ms = now_ms;
         ++live_.seq;
@@ -1779,9 +1793,10 @@ bool SpotifyMusic::live_snapshot_json(Value& out, int64_t now_ms, int64_t& out_u
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
     if (!live_.active && !live_.playing) return false;
     int64_t pos = live_.position_ms;
-    if (live_.playing && live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms && live_.duration_ms > 0) {
-        pos += (now_ms - live_.pos_updated_ms);
-        if (pos > live_.duration_ms) pos = live_.duration_ms;
+    if (live_.playing && live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms) {
+        const int64_t elapsed = std::min<int64_t>(now_ms - live_.pos_updated_ms, 3600000LL);
+        pos += elapsed;
+        if (live_.duration_ms > 0 && pos > live_.duration_ms) pos = live_.duration_ms;
     }
     out = Value::make_obj();
     out["playing"] = Value::make_bool(live_.playing);
@@ -1827,7 +1842,7 @@ bool SpotifyMusic::poll_live_playback_if_due(const std::atomic<bool>* abort, boo
             should_poll_tv = (now >= tv_poll_until_);
             if (should_poll_tv) tv_poll_until_ = now + std::chrono::seconds(live_.playing ? 4 : 6);
         }
-        if (!tv && linked && (live_.playing || live_.active || receiver_running || provider_ == "spotify")) {
+        if (linked && (live_.playing || live_.active || receiver_running || provider_ == "spotify")) {
             should_poll_api = (now >= status_until_);
         }
     }
@@ -1848,7 +1863,14 @@ bool SpotifyMusic::poll_live_playback_if_due(const std::atomic<bool>* abort, boo
                 if (clear_tv_session()) return true;
             }
         }
-        if (tv) return false;
+        if (tv) {
+            if (should_poll_api) {
+                status();
+                std::lock_guard<std::mutex> lock(mutex_);
+                return live_.seq != before_seq;
+            }
+            return false;
+        }
     }
 
     if (should_poll_api) {

@@ -717,7 +717,7 @@ json::Value DspPlugin::manifest_json() const {
     }
     add_field("proL2TruePeak", "True-Peak ISP защита", "bool", Value::make_bool(true));
     add_field("proL2Oversampling", "Оверсемплинг True-Peak (4x/8x)", "number", Value::make_int(4));
-    add_field("clarityVxEnabled", "Clarity Vx Pro f64 (микрофон)", "bool", Value::make_bool(true));
+    add_field("clarityVxEnabled", "Clarity Vx Pro f64 (доп. изоляция голоса, +32 мс)", "bool", Value::make_bool(false));
     add_field("clarityVxStrength", "Clarity Vx изоляция голоса (%)", "number", Value::make_int(55));
     add_field("clarityVxDereverb", "Clarity Vx дереверберация (%)", "number", Value::make_int(30));
     add_field("eq16Enabled", "16-полосный эквалайзер f64", "bool", Value::make_bool(false));

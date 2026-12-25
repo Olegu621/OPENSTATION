@@ -17,7 +17,7 @@ internal object YandexMusicSearchPolicy {
         "включи", "поставь", "запусти", "найди", "сыграй", "играй", "слушать",
         "трек", "песню", "песня", "песни", "композицию", "композиция", "музыку", "музыка",
         "альбом", "album", "плейлист", "playlist", "подборку", "подборка",
-        "группу", "группы", "исполнителя", "пожалуйста", "алиса", "мне"
+        "группу", "группы", "исполнителя", "пожалуйста", "алиса"
     )
 
     private val LIKED_PHRASES = setOf(
@@ -31,7 +31,7 @@ internal object YandexMusicSearchPolicy {
     private val COVER_MARKERS = listOf(
         "cover", "кавер", "tribute", "трибьют", "8-bit", "8 bit", "8bit",
         "lullaby", "колыбельная", "piano version", "на пианино", "acoustic version",
-        "parody", "пародия", "ai cover"
+        "parody", "пародия", "ai cover", "remake", "ремейк", "в стиле", "кавер версия"
     )
 
     private val KARAOKE_MARKERS = listOf(
@@ -187,6 +187,127 @@ internal object YandexMusicSearchPolicy {
             "детские песни", "детские песенки", "песни для детей", "песенки для детей",
             "детской музыки", "детских песен"
         )
+    }
+
+    /**
+     * Returns Yandex Rotor station seed (e.g. "genre:jazz") when the query is a pure
+     * generic genre request ("джаз", "джазовая музыка", "в джазовом стиле",
+     * "композиции в джазовом исполнении"). Returns empty string for songs/artists.
+     */
+    fun detectGenreSeed(rawQuery: String, hintTitle: String = "", hintArtist: String = ""): String {
+        if (hintTitle.isNotBlank() || hintArtist.isNotBlank()) return ""
+        if (rawQuery.contains(" - ")) return ""
+        val allToks = tokenize(rawQuery)
+        if (allToks.isEmpty()) return ""
+        val songWords = setOf(
+            "песню", "песня", "трек", "сингл", "альбом", "album",
+            "подкаст", "podcast", "аудиокнига", "сказка", "сказку"
+        )
+        if (allToks.any { it in songWords }) return ""
+        val filler = setOf(
+            "включи", "поставь", "запусти", "найди", "сыграй", "играй", "слушать",
+            "пожалуйста", "алиса", "мне", "что", "нибудь", "какую", "какие",
+            "музыка", "музыку", "музыки", "музыкой", "песни", "композиции", "композиций",
+            "треки", "треков", "в", "стиле", "жанре", "жанр", "исполнении", "направлении",
+            "подборку", "подборка", "волну", "поток", "радио", "music", "style", "genre",
+            "songs", "tracks", "playlist", "плейлист", "по", "типа", "из", "для"
+        )
+        val core = allToks.filterNot { it in filler }
+        if (core.isEmpty() || core.size > 2) return ""
+        if (core.size == 1) {
+            return when (core[0]) {
+                "джаз", "джаза", "джазу", "джазовый", "джазовая", "джазовую",
+                "джазовой", "джазовом", "джазовые", "джазовых", "jazz" -> "genre:jazz"
+                "рок", "рока", "роковый", "роковая", "роковую", "роковом", "роковые", "rock" -> "genre:rock"
+                "поп", "попса", "попсу", "поповый", "поповая", "pop" -> "genre:pop"
+                "рэп", "рэпа", "реп", "rap", "hiphop", "хипхоп" -> "genre:rap"
+                "классика", "классику", "классический", "классическая", "классическую",
+                "классической", "классическом", "classical", "classic" -> "genre:classical"
+                "электроника", "электронику", "электронный", "электронная", "электронную",
+                "электронной", "electronic", "electro", "edm" -> "genre:electronics"
+                "техно", "techno" -> "genre:techno"
+                "хаус", "house" -> "genre:house"
+                "транс", "trance" -> "genre:trance"
+                "эмбиент", "ambient" -> "genre:ambient"
+                "лоуфай", "лофай", "lofi" -> "genre:lofi"
+                "блюз", "блюза", "блюзовый", "блюзовая", "блюзовую", "блюзовом", "blues" -> "genre:blues"
+                "метал", "металл", "металлический", "metal" -> "genre:metal"
+                "панк", "панка", "punk" -> "genre:punk"
+                "инди", "indie" -> "genre:indie"
+                "фолк", "folk" -> "genre:folk"
+                "шансон", "шансона", "chanson" -> "genre:shanson"
+                "регги", "reggae" -> "genre:reggae"
+                "кантри", "country" -> "genre:country"
+                "соул", "soul" -> "genre:soul"
+                "фанк", "funk" -> "genre:funk"
+                "диско", "disco" -> "genre:disco"
+                "рнб", "арэнби", "rnb" -> "genre:rnb"
+                "лаунж", "lounge" -> "genre:lounge"
+                "инструментал", "инструментальная", "инструментальную", "инструментальный", "instrumental" -> "genre:instrumental"
+                "саундтрек", "саундтреки", "soundtrack" -> "genre:soundtrack"
+                else -> ""
+            }
+        }
+        return when (core.joinToString(" ")) {
+            "хип хоп", "hip hop" -> "genre:rap"
+            "ло фи", "ло фай", "lo fi" -> "genre:lofi"
+            "поп музыка", "поп музыку" -> "genre:pop"
+            "рок музыка", "рок музыку" -> "genre:rock"
+            "джаз музыка", "джаз музыку" -> "genre:jazz"
+            "панк рок", "punk rock" -> "genre:punk"
+            "тяжелый метал", "heavy metal" -> "genre:metal"
+            "r b" -> "genre:rnb"
+            else -> ""
+        }
+    }
+
+    fun genreSeedLabel(seed: String): String = when (seed.lowercase()) {
+        "genre:jazz" -> "Джаз"
+        "genre:rock" -> "Рок"
+        "genre:pop" -> "Поп"
+        "genre:rap" -> "Рэп и хип-хоп"
+        "genre:classical" -> "Классика"
+        "genre:electronics" -> "Электроника"
+        "genre:techno" -> "Техно"
+        "genre:house" -> "Хаус"
+        "genre:trance" -> "Транс"
+        "genre:ambient" -> "Эмбиент"
+        "genre:lofi" -> "Lo-Fi"
+        "genre:blues" -> "Блюз"
+        "genre:metal" -> "Метал"
+        "genre:punk" -> "Панк"
+        "genre:indie" -> "Инди"
+        "genre:folk" -> "Фолк"
+        "genre:shanson" -> "Шансон"
+        "genre:reggae" -> "Регги"
+        "genre:country" -> "Кантри"
+        "genre:soul" -> "Соул"
+        "genre:funk" -> "Фанк"
+        "genre:disco" -> "Диско"
+        "genre:rnb" -> "R&B"
+        "genre:lounge" -> "Лаунж"
+        "genre:instrumental" -> "Инструментал"
+        "genre:soundtrack" -> "Саундтреки"
+        else -> ""
+    }
+
+    fun isSingleSongResultSet(rawQuery: String, tracks: List<YmTrack>, hintTitle: String = "", hintArtist: String = ""): Boolean {
+        if (tracks.size <= 1) return tracks.size == 1
+        if (hintTitle.isNotBlank()) return true
+        val norm = normalize(rawQuery)
+        if (norm.contains("альбом") || norm.contains("album") || norm.contains("плейлист") ||
+            norm.contains("playlist") || norm.contains("подборк") || norm.contains("сказк") ||
+            norm.contains("подкаст") || norm.contains("аудиокниг")) return false
+        if (rawQuery.contains(" - ")) return true
+        if (Regex("""\b(трек|песню|песня|композицию|композиция|сингл)\b""").containsMatchIn(norm)) return true
+        val topNorm = normalize(stripVersionSuffix(tracks.first().title).first)
+        if (topNorm.isNotEmpty()) {
+            val sameTitleCount = tracks.take(6).count {
+                normalize(stripVersionSuffix(it.title).first) == topNorm
+            }
+            if (sameTitleCount >= 2) return true
+        }
+        return false
     }
 
     fun kidsPlaylistScore(title: String, editorial: Boolean): Int {
@@ -363,8 +484,8 @@ internal object YandexMusicSearchPolicy {
             if (c.isBestTrack && totalUniqueMatched > 0) score += 60
 
             // Penalize covers, karaoke, remixes, live versions unless explicitly requested
-            val combinedTitleAndTail = "${tr.title} ${tr.album} $suffixRaw"
-            if (!wantsCover && containsMarker(combinedTitleAndTail, COVER_MARKERS)) score -= 520
+            val combinedTitleAndTail = "${tr.title} ${tr.artists} ${tr.album} $suffixRaw"
+            if (!wantsCover && containsMarker(combinedTitleAndTail, COVER_MARKERS)) score -= 600
             if (!wantsKaraoke && containsMarker(combinedTitleAndTail, KARAOKE_MARKERS)) score -= 480
             if (!wantsRemix && containsMarker(combinedTitleAndTail, REMIX_MARKERS)) score -= 320
             if (!wantsLive && containsMarker(combinedTitleAndTail, LIVE_MARKERS)) score -= 90

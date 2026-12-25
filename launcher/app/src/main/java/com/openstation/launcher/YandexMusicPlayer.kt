@@ -142,6 +142,7 @@ class YandexMusicPlayer(private val context: Context) {
     private val queue = ArrayList<YmTrack>()
     private val unshuffledQueue = ArrayList<YmTrack>()
     private var shuffleEnabled = false
+    private var repeatMode = "off" // "off", "all", "track"
     private var currentIndex = -1
     private var currentTrack: YmTrack? = null
     private var currentTrackStartElapsed = 0L
@@ -307,6 +308,7 @@ class YandexMusicPlayer(private val context: Context) {
                 queueSize = queue.size,
                 currentIndex = currentIndex,
                 shuffle = shuffleEnabled,
+                repeatMode = repeatMode,
                 queuePreview = preview,
                 account = currentAccount,
                 lastError = lastError,
@@ -486,21 +488,32 @@ class YandexMusicPlayer(private val context: Context) {
         activatePlayer()
         submitWorker {
             val mood = YmWaveMood.fromKey(moodKey)
+            val pureSeed = extraSeed.startsWith("genre:") || extraSeed.startsWith("track:") ||
+                extraSeed.startsWith("artist:") || extraSeed.startsWith("album:")
             val seeds = ArrayList<String>()
-            seeds.add("user:onyourwave")
-            mood.seed?.let { seeds.add(it) }
+            if (!pureSeed) seeds.add("user:onyourwave")
             if (extraSeed.isNotBlank() && !seeds.contains(extraSeed)) seeds.add(extraSeed)
+            mood.seed?.let { if (!seeds.contains(it)) seeds.add(it) }
+            val genreLbl = if (extraSeed.startsWith("genre:")) {
+                YandexMusicSearchPolicy.genreSeedLabel(extraSeed).ifBlank { extraSeed.removePrefix("genre:") }
+            } else ""
 
             val recentPlayed = synchronized(lock) {
                 lastError = ""
                 if (!refill) {
+                    repeatMode = "off"
                     waveHistory.reset()
                     if (sourceType == "recent_then_wave") currentTrack?.let(waveHistory::visit)
                 }
                 sourceType = "my_wave"
                 waveMood = mood.key
                 waveSeeds = seeds
-                sourceLabel = if (mood == YmWaveMood.ANY) "Моя волна" else "Моя волна · ${mood.label}"
+                sourceLabel = when {
+                    genreLbl.isNotEmpty() -> "Жанр · $genreLbl"
+                    extraSeed.startsWith("track:") -> "Похожее"
+                    mood == YmWaveMood.ANY -> "Моя волна"
+                    else -> "Моя волна · ${mood.label}"
+                }
                 isBuffering = true
                 queue.take(maxOf(0, currentIndex + 1)).takeLast(12).map { it.rotorTrackKey }
             }
@@ -566,10 +579,16 @@ class YandexMusicPlayer(private val context: Context) {
             return
         }
         val kids = YandexMusicSearchPolicy.wantsKidsPlaylist(q, trackTitle, artist)
+        val genreSeed = if (!kids) YandexMusicSearchPolicy.detectGenreSeed(q, trackTitle, artist) else ""
+        if (genreSeed.isNotEmpty()) {
+            playMyWave("any", genreSeed, openUiOnAuthNeeded)
+            return
+        }
         activatePlayer()
         submitWorker {
             synchronized(lock) {
                 lastError = ""
+                repeatMode = "off"
                 isBuffering = true
                 sourceType = if (kids) "playlist" else "search"
                 sourceLabel = if (kids) "Детская музыка" else "Поиск: $q"
@@ -587,9 +606,12 @@ class YandexMusicPlayer(private val context: Context) {
                 if (tracks.isEmpty()) {
                     throw Exception("По запросу «$q» ничего не найдено")
                 }
+                val singleSong = !kids && YandexMusicSearchPolicy.isSingleSongResultSet(q, tracks, trackTitle, artist)
+                val queueTracks = if (singleSong) listOf(tracks.first()) else tracks
                 val startIdx = synchronized(lock) {
                     lastError = ""
-                    setFiniteQueueLocked(tracks, 0)
+                    if (singleSong) sourceType = "search_single"
+                    setFiniteQueueLocked(queueTracks, 0)
                 }
                 tvStarts.incrementAndGet()
                 startTrackAtLocked(startIdx)
@@ -676,6 +698,7 @@ class YandexMusicPlayer(private val context: Context) {
             val idx = startIndex.coerceIn(0, tracks.size - 1)
             val startIdx = synchronized(lock) {
                 lastError = ""
+                repeatMode = "off"
                 sourceType = srcType
                 sourceLabel = srcLabel
                 rotorSessionId = if (srcType == "my_wave") rotorSessionId else ""
@@ -715,6 +738,7 @@ class YandexMusicPlayer(private val context: Context) {
         submitWorker {
             synchronized(lock) {
                 lastError = ""
+                repeatMode = "off"
                 isBuffering = true
                 sourceType = normKind
                 sourceLabel = label.ifBlank { "Яндекс Музыка" }
@@ -764,6 +788,7 @@ class YandexMusicPlayer(private val context: Context) {
         submitWorker {
             synchronized(lock) {
                 lastError = ""
+                repeatMode = "off"
                 isBuffering = true
                 sourceType = "likes"
                 sourceLabel = "Мне нравится"
@@ -1087,13 +1112,30 @@ class YandexMusicPlayer(private val context: Context) {
             }
             if (nextIdx >= 0) {
                 startTrackAtLocked(nextIdx)
+            } else if (synchronized(lock) { sourceType == "search_single" && repeatMode == "off" } && prevTrack != null) {
+                playMyWave("any", "track:${prevTrack.id}", openUiOnAuthNeeded = false)
             } else if (synchronized(lock) { sourceType == "recent_then_wave" && queue.isNotEmpty() }) {
                 playMyWave()
             } else if (synchronized(lock) { sourceType == "my_wave" }) {
-                // Force refill or restart wave
-                playMyWave(synchronized(lock) { waveMood }, "", openUiOnAuthNeeded = true, refill = true)
-            } else if (synchronized(lock) { queue.isNotEmpty() }) {
+                // Force refill or restart wave while preserving active genre/track/artist seed
+                val (moodNow, seedNow) = synchronized(lock) {
+                    waveMood to (waveSeeds.firstOrNull {
+                        it.startsWith("genre:") || it.startsWith("track:") ||
+                            it.startsWith("artist:") || it.startsWith("album:")
+                    } ?: "")
+                }
+                playMyWave(moodNow, seedNow, openUiOnAuthNeeded = true, refill = true)
+            } else if (synchronized(lock) { queue.isNotEmpty() && repeatMode == "all" }) {
                 startTrackAtLocked(0)
+            } else {
+                synchronized(lock) {
+                    isPlaying = false
+                    isPaused = false
+                    isBuffering = false
+                    releaseMediaPlayerLocked()
+                    updateMediaSessionLocked()
+                }
+                emitSnapshot(forceDaemon = true)
             }
         }
     }
@@ -1146,6 +1188,33 @@ class YandexMusicPlayer(private val context: Context) {
         submitWorker {
             synchronized(lock) {
                 setShuffleLocked(enabled)
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    fun cycleRepeatMode() {
+        submitWorker {
+            synchronized(lock) {
+                repeatMode = when (repeatMode) {
+                    "off" -> "all"
+                    "all" -> "track"
+                    else -> "off"
+                }
+            }
+            emitSnapshot(forceDaemon = true)
+        }
+    }
+
+    fun setRepeatMode(mode: String) {
+        val norm = when (mode.trim().lowercase()) {
+            "track", "one" -> "track"
+            "all", "context" -> "all"
+            else -> "off"
+        }
+        submitWorker {
+            synchronized(lock) {
+                repeatMode = norm
             }
             emitSnapshot(forceDaemon = true)
         }
@@ -1504,6 +1573,17 @@ class YandexMusicPlayer(private val context: Context) {
                         val totalSec = track.durationMs / 1000.0
                         if (sid.isNotEmpty()) {
                             enqueueRotorFeedback(sid, "trackFinished", track, playedSec = playedSec, totalSec = totalSec)
+                        }
+                        val rep = synchronized(lock) { repeatMode }
+                        if (rep == "track") {
+                            submitWorker {
+                                synchronized(lock) {
+                                    if (playTokenGen.get() == tok && !released && !yieldedToExternal && currentIndex in queue.indices) {
+                                        startTrackAtLocked(currentIndex)
+                                    }
+                                }
+                            }
+                            return@setOnCompletionListener
                         }
                         advanceQueue(tok, skipped = false)
                     }

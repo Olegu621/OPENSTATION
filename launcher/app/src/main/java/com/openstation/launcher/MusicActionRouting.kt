@@ -14,7 +14,8 @@ internal object MusicActionRouting {
     private val soundCloudActions = setOf(
         "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
         "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS",
-        "LIKE", "DISLIKE", "UNLIKE", "TOGGLE_LIKE", "SEEK_TO", "SEEK_BY"
+        "LIKE", "DISLIKE", "UNLIKE", "TOGGLE_LIKE", "SEEK_TO", "SEEK_BY",
+        "REPEAT", "REPEAT_CYCLE", "REPEAT_TOGGLE", "REPEAT_OFF", "REPEAT_TRACK", "REPEAT_ONE", "REPEAT_ALL"
     )
 
     fun isIdleStartAction(action: String): Boolean =
@@ -39,6 +40,7 @@ internal object MusicActionRouting {
         val act = action.trim().uppercase(Locale.ROOT)
         if (act !in soundCloudActions) return false
         val active = activeStreamProvider.trim().lowercase(Locale.ROOT)
-        return svc == "qobuz" || svc == "tidal" || ((active == "qobuz" || active == "tidal") && svc.isEmpty())
+        val isStream = { p: String -> p == "qobuz" || p == "tidal" || p == "navidrome" }
+        return isStream(svc) || (isStream(active) && svc.isEmpty())
     }
 }

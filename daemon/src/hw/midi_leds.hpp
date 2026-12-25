@@ -9,7 +9,9 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#include <linux/fb.h>
 #include <string>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <vector>
 
@@ -122,73 +124,70 @@ inline int apply_midi_clock_brightness(const MidiLedLayout& layout, uint8_t brig
 }
 
 // ---------------------------------------------------------------------------
-// Runtime LED backend for Stock-like per-channel Midi sysfs layout:
-//   ring:  cucumber:{red,green,blue}:ring0..23
-//   logo:  cucumber:{red,green,blue}:logo0..5
-//   clock: cucumber:white:clock-{a..g}{1..4}
-// Keeps brightness fds open, writes only changed values, and also drives the
-// ring LED controller current + fb0 backlight so the ring is actually visible.
+// Runtime LED backend for Station Midi (cucumber):
+//   ring:  /dev/fb0 ("ring", 24x1, 24bpp B,G,R, 72 bytes), ledfb-ring trigger
+//   logo:  /dev/fb1 ("logo",  6x1, 24bpp B,G,R, 18 bytes), ledfb-logo trigger
+//          pwrite(frame, 0) + FBIOPAN_DISPLAY per frame; the ledfb-* trigger
+//          must be active on the red primary nodes cucumber:red:{ring,logo}N.
+//   clock: 45 white segments cucumber:white:clock-*; the aw21036 controller
+//          only lights in GCR 0xB1 (177) written to 3-0037/enable.
+// Per-channel ring/logo sysfs brightness is only a fallback when the
+// framebuffer cannot be opened; the clock always uses segment brightness.
 // ---------------------------------------------------------------------------
 class MidiLedBackend {
 public:
     static constexpr int kRingCount = 24;
     static constexpr int kLogoCount = 6;
     static constexpr int kClockDigits = 4;
+    static constexpr int kClockSegments = 45;
+    static constexpr uint8_t kClockPwm = 120;
+    static constexpr const char* kClockEnablePath = "/sys/bus/i2c/devices/3-0037/enable";
+    static constexpr const char* kClockLabelPrefix = "cucumber:white:clock-";
 
     MidiLedBackend() {
         for (auto& r : ring_fd_) for (int& fd : r) fd = -1;
         for (auto& l : logo_fd_) for (int& fd : l) fd = -1;
-        for (auto& d : clock_fd_) for (int& fd : d) fd = -1;
+        clock_fd_.fill(-1);
     }
+    ~MidiLedBackend() { close(); }
+
+    MidiLedBackend(const MidiLedBackend&) = delete;
+    MidiLedBackend& operator=(const MidiLedBackend&) = delete;
 
     bool open(const std::string& base = "/sys/class/leds") {
         close();
         base_ = base;
-        int ring_ok = 0, logo_ok = 0, clock_ok = 0;
-        for (int i = 0; i < kRingCount; ++i) {
-            ring_fd_[i][0] = open_brightness(base + "/cucumber:red:ring" + std::to_string(i));
-            ring_fd_[i][1] = open_brightness(base + "/cucumber:green:ring" + std::to_string(i));
-            ring_fd_[i][2] = open_brightness(base + "/cucumber:blue:ring" + std::to_string(i));
-            if (ring_fd_[i][0] >= 0 && ring_fd_[i][1] >= 0 && ring_fd_[i][2] >= 0) ++ring_ok;
-        }
-        for (int i = 0; i < kLogoCount; ++i) {
-            logo_fd_[i][0] = open_brightness(base + "/cucumber:red:logo" + std::to_string(i));
-            logo_fd_[i][1] = open_brightness(base + "/cucumber:green:logo" + std::to_string(i));
-            logo_fd_[i][2] = open_brightness(base + "/cucumber:blue:logo" + std::to_string(i));
-            if (logo_fd_[i][0] >= 0 && logo_fd_[i][1] >= 0 && logo_fd_[i][2] >= 0) ++logo_ok;
-        }
-        static const char* kSegs = "abcdefg";
-        for (int d = 0; d < kClockDigits; ++d) {
-            for (int s = 0; s < 7; ++s) {
-                std::string node = base + "/cucumber:white:clock-" + std::string(1, kSegs[s]) + std::to_string(d + 1);
-                clock_fd_[d][s] = open_brightness(node);
-                if (clock_fd_[d][s] >= 0) ++clock_ok;
-            }
-        }
-        ring_ready_ = ring_ok > 0;
-        logo_ready_ = logo_ok > 0;
-        clock_ready_ = clock_ok > 0;
-        // Ring LEDs are current-driven through AW210xx; fb0 backlight must stay on
-        // while the real brightness is controlled by the controller current.
-        write_sysfs_text("/sys/class/backlight/fb0/brightness", "255\n");
-        write_sysfs_text("/sys/bus/i2c/devices/1-0034/current", "80\n");
-        write_sysfs_text("/sys/bus/i2c/devices/1-0035/current", "80\n");
-        set_ring_current(80);
+
+        ring_fb_ = open_fb_strip("/dev/fb0", "ring", "ring", kRingCount, "ledfb-ring");
+        logo_fb_ = open_fb_strip("/dev/fb1", "logo", "logo", kLogoCount, "ledfb-logo");
+
+        int ring_sysfs_ok = 0, logo_sysfs_ok = 0;
+        if (!ring_fb_.present()) open_sysfs_strip("ring", ring_fd_, ring_sysfs_ok);
+        if (!logo_fb_.present()) open_sysfs_strip("logo", logo_fd_, logo_sysfs_ok);
+
+        ring_ready_ = ring_fb_.present() || ring_sysfs_ok > 0;
+        logo_ready_ = logo_fb_.present() || logo_sysfs_ok > 0;
+
+        open_clock();
         return ring_ready_ || logo_ready_ || clock_ready_;
     }
 
     void close() {
+        ring_fb_.close_dev();
+        logo_fb_.close_dev();
         for (auto& r : ring_fd_)
             for (int& fd : r) { if (fd >= 0) ::close(fd); fd = -1; }
         for (auto& l : logo_fd_)
             for (int& fd : l) { if (fd >= 0) ::close(fd); fd = -1; }
-        for (auto& d : clock_fd_)
-            for (int& fd : d) { if (fd >= 0) ::close(fd); fd = -1; }
+        for (int& fd : clock_fd_) { if (fd >= 0) ::close(fd); fd = -1; }
         ring_ready_ = logo_ready_ = clock_ready_ = false;
         ring_cache_ = {};
         logo_cache_ = {};
-        clock_cache_ = {};
+        clock_cache_.fill(0);
         clock_valid_ = false;
+        clock_on_ = false;
+        clock_gcr_ok_ = false;
+        clock_brightness_ = kClockPwm;
         ring_cache_valid_ = false;
         logo_cache_valid_ = false;
         last_hour_ = -1;
@@ -199,66 +198,85 @@ public:
     bool logo_ready() const { return logo_ready_; }
     bool clock_ready() const { return clock_ready_; }
     bool ready() const { return ring_ready_ || logo_ready_ || clock_ready_; }
+    bool ring_via_fb() const { return ring_fb_.present(); }
+    bool logo_via_fb() const { return logo_fb_.present(); }
+    // True when the AW21036 GCR go-ahead write (177) succeeded during open().
+    bool clock_gcr_ok() const { return clock_gcr_ok_; }
 
     void set_ring(const std::array<RgbColor, kRingCount>& pixels) {
         if (!ring_ready_) return;
-        for (int i = 0; i < kRingCount; ++i) {
-            const uint8_t vals[3] = {pixels[i].r, pixels[i].g, pixels[i].b};
-            for (int c = 0; c < 3; ++c) {
-                if (ring_cache_valid_ && ring_cache_[i][c] == vals[c]) continue;
-                write_fd(ring_fd_[i][c], vals[c]);
-                ring_cache_[i][c] = vals[c];
-            }
+        if (ring_cache_valid_ && pixels_equal(ring_cache_, pixels)) return;
+        if (ring_fb_.present()) {
+            if (!write_fb_pixels(ring_fb_, pixels)) return;  // cache stays invalid -> retried
+        } else {
+            write_sysfs_pixels(ring_fd_, ring_cache_, ring_cache_valid_, pixels);
         }
+        store_cache(ring_cache_, pixels);
         ring_cache_valid_ = true;
     }
 
     void set_logo(const std::array<RgbColor, kLogoCount>& pixels) {
         if (!logo_ready_) return;
-        for (int i = 0; i < kLogoCount; ++i) {
-            const uint8_t vals[3] = {pixels[i].r, pixels[i].g, pixels[i].b};
-            for (int c = 0; c < 3; ++c) {
-                if (logo_cache_valid_ && logo_cache_[i][c] == vals[c]) continue;
-                write_fd(logo_fd_[i][c], vals[c]);
-                logo_cache_[i][c] = vals[c];
-            }
+        if (logo_cache_valid_ && pixels_equal(logo_cache_, pixels)) return;
+        if (logo_fb_.present()) {
+            if (!write_fb_pixels(logo_fb_, pixels)) return;
+        } else {
+            write_sysfs_pixels(logo_fd_, logo_cache_, logo_cache_valid_, pixels);
         }
+        store_cache(logo_cache_, pixels);
         logo_cache_valid_ = true;
     }
 
-    void set_ring_current(int current) {
-        current = std::clamp(current, 0, 255);
-        if (current == last_current_ && last_current_ >= 0) return;
-        last_current_ = current;
-        write_sysfs_text("/sys/class/backlight/fb0/brightness", "255\n");
-        write_sysfs_text("/sys/bus/i2c/devices/1-0034/current", std::to_string(current) + "\n");
-        write_sysfs_text("/sys/bus/i2c/devices/1-0035/current", std::to_string(current) + "\n");
-    }
+    // Kept for API compatibility: Midi brightness is controlled through the
+    // fb/trigger path and per-segment PWM, there is no ring current sysfs knob.
+    void set_ring_current(int /*current*/) {}
 
-    // 7-segment map: bit0=a, bit1=b, bit2=c, bit3=d, bit4=e, bit5=f, bit6=g
-    void set_clock(int hour, int minute, bool enabled, uint8_t brightness = 170) {
+    // Deep-sleep / idle clock. Shows four digits with a leading zero and the
+    // p3+q3 colon ("09:41"), clearing all other 45 segments (dots, middle
+    // cell, degree). Default PWM 120. First frame (and any frame after a write
+    // error) is written whole, later frames only write changed segments.
+    void set_clock(int hour, int minute, bool enabled, uint8_t brightness = kClockPwm) {
         if (!clock_ready_) return;
         const int h = ((hour % 24) + 24) % 24;
         const int m = ((minute % 60) + 60) % 60;
-        if (enabled && clock_valid_ && h == last_hour_ && m == last_min_) return;
-        if (!enabled && clock_valid_ && clock_off_) return;
-        static const uint8_t kMask[10] = {
-            0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
-        };
-        const int digits[4] = {h / 10, h % 10, m / 10, m % 10};
-        for (int d = 0; d < kClockDigits; ++d) {
-            const uint8_t mask = enabled ? kMask[digits[d]] : 0;
-            for (int s = 0; s < 7; ++s) {
-                const uint8_t v = (enabled && (mask & (1u << s))) ? brightness : 0;
-                if (clock_cache_[d][s] == v) continue;
-                write_fd(clock_fd_[d][s], v);
-                clock_cache_[d][s] = v;
-            }
+        if (clock_valid_ && clock_on_ == enabled && clock_brightness_ == brightness &&
+            (!enabled || (h == last_hour_ && m == last_min_))) {
+            return;
         }
+        std::array<uint8_t, kClockSegments> frame{};
+        if (enabled && brightness > 0) {
+            static constexpr uint8_t kMask[10] = {
+                0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F
+            };
+            const int digits[4] = {h / 10, h % 10, m / 10, m % 10};
+            for (int d = 0; d < kClockDigits; ++d) {
+                const uint8_t mask = kMask[digits[d]];
+                for (int s = 0; s < 7; ++s) {
+                    if (mask & (1u << s)) frame[d * 7 + s] = brightness;
+                }
+            }
+            frame[kColonP3] = brightness;
+            frame[kColonQ3] = brightness;
+        }
+        bool write_err = false;
+        for (int i = 0; i < kClockSegments; ++i) {
+            if (clock_fd_[i] < 0) continue;
+            if (clock_valid_ && clock_cache_[i] == frame[i]) continue;
+            if (!write_led_fd(clock_fd_[i], frame[i])) write_err = true;
+        }
+        if (write_err) {
+            // The chip may have fallen back to the sleeping GCR 0xA1;
+            // invalidate so the next frame goes whole after re-enabling.
+            clock_valid_ = false;
+            clock_gcr_ok_ = enable_clock_controller();
+            return;
+        }
+        clock_cache_ = frame;
+        clock_valid_ = true;
+        clock_on_ = enabled;
+        clock_brightness_ = brightness;
         last_hour_ = h;
         last_min_ = m;
-        clock_off_ = !enabled;
-        clock_valid_ = true;
     }
 
     void clear() {
@@ -270,45 +288,242 @@ public:
     }
 
 private:
-    static int open_brightness(const std::string& path) {
-        return ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
-    }
+    struct FbDev {
+        int fd = -1;
+        fb_var_screeninfo var{};
 
-    static void write_sysfs_text(const char* path, const std::string& val) {
-        int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) return;
-        ssize_t n = ::write(fd, val.data(), val.size());
-        (void)n;
+        bool present() const { return fd >= 0; }
+        unsigned bpp() const { return var.bits_per_pixel ? var.bits_per_pixel : 24u; }
+
+        bool open_dev(const char* path) {
+            fd = ::open(path, O_RDWR | O_CLOEXEC);
+            if (fd < 0) return false;
+            std::memset(&var, 0, sizeof(var));
+            if (::ioctl(fd, FBIOGET_VSCREENINFO, &var) < 0) {
+                std::memset(&var, 0, sizeof(var));
+            }
+            return true;
+        }
+        void close_dev() {
+            if (fd >= 0) ::close(fd);
+            fd = -1;
+        }
+    };
+
+    // Clock segment labels in frame order. Digits 1..4 occupy a..g at
+    // [pos*7 + seg]; the rest are fixed indices below.
+    inline static constexpr std::array<const char*, kClockSegments> kClockLabels = {
+        "a1", "b1", "c1", "d1", "e1", "f1", "g1",
+        "a2", "b2", "c2", "d2", "e2", "f2", "g2",
+        "a3", "b3", "c3", "d3", "e3", "f3", "g3",
+        "a4", "b4", "c4", "d4", "e4", "f4", "g4",
+        "p3", "q3",
+        "h1", "h2", "m1", "m2", "l1", "l2",
+        "p1", "q1", "p2", "q2", "p4", "q4", "p5", "q5",
+        "deg",
+    };
+    static constexpr int kColonP3 = 28;
+    static constexpr int kColonQ3 = 29;
+
+    static bool read_file_trimmed(const std::string& path, std::string& out) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        char buf[512];
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
         ::close(fd);
+        if (n < 0) return false;
+        out.assign(buf, static_cast<size_t>(n));
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' ||
+                                out.back() == ' ' || out.back() == '\t')) {
+            out.pop_back();
+        }
+        return true;
     }
 
-    static bool write_fd(int fd, uint8_t value) {
+    static bool write_sysfs_text(const char* path, const std::string& val) {
+        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        const ssize_t n = ::write(fd, val.data(), val.size());
+        ::close(fd);
+        return n == static_cast<ssize_t>(val.size());
+    }
+
+    static bool write_led_fd(int fd, uint8_t value) {
         if (fd < 0) return false;
         char buf[8];
         const int n = snprintf(buf, sizeof(buf), "%u", static_cast<unsigned>(value));
         if (n <= 0) return false;
-        if (lseek(fd, 0, SEEK_SET) < 0) { /* sysfs usually allows lseek; ignore */ }
+        if (::lseek(fd, 0, SEEK_SET) < 0) { /* sysfs usually allows lseek; ignore */ }
         const ssize_t w = ::write(fd, buf, static_cast<size_t>(n));
         return w == n;
     }
 
+    static bool trigger_active(const std::string& node, const char* trig) {
+        std::string t;
+        if (!read_file_trimmed(node + "/trigger", t)) return false;
+        return t.find(std::string("[") + trig + "]") != std::string::npos;
+    }
+
+    // Makes sure every red primary node of a strip runs `trig`; re-enables the
+    // trigger if it was detached (e.g. by a prior brightness write). Also
+    // restores green/blue nodes when they advertise the trigger, best-effort.
+    bool ensure_strip_trigger(const char* kind, int count, const char* trig) {
+        const std::string tname(trig);
+        bool red0_ok = false;
+        for (int i = 0; i < count; ++i) {
+            const std::string node = base_ + "/cucumber:red:" + kind + std::to_string(i);
+            std::string t;
+            if (!read_file_trimmed(node + "/trigger", t)) continue;
+            bool active = t.find("[" + tname + "]") != std::string::npos;
+            if (!active && t.find(tname) != std::string::npos) {
+                write_sysfs_text((node + "/trigger").c_str(), tname + "\n");
+                active = trigger_active(node, trig);
+            }
+            if (i == 0) red0_ok = active;
+        }
+        if (!red0_ok) return false;
+        static const char* kOtherColors[2] = {"green", "blue"};
+        for (const char* color : kOtherColors) {
+            for (int i = 0; i < count; ++i) {
+                const std::string node = base_ + "/cucumber:" + color + ":" + kind + std::to_string(i);
+                std::string t;
+                if (!read_file_trimmed(node + "/trigger", t)) continue;
+                if (t.find("[" + tname + "]") != std::string::npos) continue;
+                if (t.find(tname) != std::string::npos) {
+                    write_sysfs_text((node + "/trigger").c_str(), tname + "\n");
+                }
+            }
+        }
+        return true;
+    }
+
+    FbDev open_fb_strip(const char* device, const char* expected_name,
+                        const char* kind, int count, const char* trig) {
+        FbDev fb;
+        const std::string dev = device;
+        const std::string short_name = dev.substr(dev.rfind('/') + 1);
+        std::string name;
+        if (!read_file_trimmed("/sys/class/graphics/" + short_name + "/name", name)) return fb;
+        if (name != expected_name) return fb;
+        if (!ensure_strip_trigger(kind, count, trig)) return fb;
+        if (!fb.open_dev(device)) return FbDev{};
+        return fb;
+    }
+
+    template <size_t N>
+    void open_sysfs_strip(const char* kind, std::array<std::array<int, 3>, N>& fds, int& ok_count) {
+        static const char* kColors[3] = {"red", "green", "blue"};
+        ok_count = 0;
+        for (size_t i = 0; i < N; ++i) {
+            bool all = true;
+            for (int c = 0; c < 3; ++c) {
+                const std::string path = base_ + "/cucumber:" + kColors[c] + ":" + kind +
+                                         std::to_string(i) + "/brightness";
+                fds[i][c] = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+                if (fds[i][c] < 0) all = false;
+            }
+            if (all) ++ok_count;
+        }
+    }
+
+    static bool enable_clock_controller() {
+        return write_sysfs_text(kClockEnablePath, "177\n");
+    }
+
+    void open_clock() {
+        clock_fd_.fill(-1);
+        int ok = 0;
+        for (int i = 0; i < kClockSegments; ++i) {
+            const std::string path = base_ + "/" + kClockLabelPrefix + kClockLabels[i] + "/brightness";
+            clock_fd_[i] = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
+            if (clock_fd_[i] >= 0) ++ok;
+        }
+        clock_ready_ = ok > 0;
+        clock_valid_ = false;
+        clock_on_ = false;
+        clock_brightness_ = kClockPwm;
+        last_hour_ = -1;
+        last_min_ = -1;
+        clock_gcr_ok_ = clock_ready_ && enable_clock_controller();
+    }
+
+    template <size_t N>
+    static bool pixels_equal(const std::array<std::array<uint8_t, 3>, N>& cache,
+                             const std::array<RgbColor, N>& px) {
+        for (size_t i = 0; i < N; ++i) {
+            if (cache[i][0] != px[i].r || cache[i][1] != px[i].g || cache[i][2] != px[i].b)
+                return false;
+        }
+        return true;
+    }
+
+    template <size_t N>
+    static void store_cache(std::array<std::array<uint8_t, 3>, N>& cache,
+                            const std::array<RgbColor, N>& px) {
+        for (size_t i = 0; i < N; ++i) cache[i] = {px[i].r, px[i].g, px[i].b};
+    }
+
+    template <size_t N>
+    static void write_sysfs_pixels(std::array<std::array<int, 3>, N>& fds,
+                                   const std::array<std::array<uint8_t, 3>, N>& cache,
+                                   bool cache_valid,
+                                   const std::array<RgbColor, N>& px) {
+        for (size_t i = 0; i < N; ++i) {
+            const uint8_t v[3] = {px[i].r, px[i].g, px[i].b};
+            for (int c = 0; c < 3; ++c) {
+                if (cache_valid && cache[i][c] == v[c]) continue;
+                write_led_fd(fds[i][c], v[c]);
+            }
+        }
+    }
+
+    // One pwrite(2) from offset 0, then FBIOPAN_DISPLAY: the ledfb driver
+    // pushes the framebuffer at the start of each write/pan, so a frame is
+    // never partially shown. 24bpp strips take B,G,R; 32bpp takes R,G,B,0.
+    template <size_t N>
+    static bool write_fb_pixels(FbDev& fb, const std::array<RgbColor, N>& px) {
+        static_assert(N <= 24, "framebuffer strip too long");
+        uint8_t buf[N * 4];
+        size_t len = 0;
+        if (fb.bpp() == 32) {
+            for (size_t i = 0; i < N; ++i) {
+                buf[len++] = px[i].r;
+                buf[len++] = px[i].g;
+                buf[len++] = px[i].b;
+                buf[len++] = 0;
+            }
+        } else {
+            for (size_t i = 0; i < N; ++i) {
+                buf[len++] = px[i].b;
+                buf[len++] = px[i].g;
+                buf[len++] = px[i].r;
+            }
+        }
+        const ssize_t w = ::pwrite(fb.fd, buf, len, 0);
+        ::ioctl(fb.fd, FBIOPAN_DISPLAY, &fb.var);
+        return w == static_cast<ssize_t>(len);
+    }
+
     std::string base_;
+    FbDev ring_fb_;
+    FbDev logo_fb_;
     std::array<std::array<int, 3>, kRingCount> ring_fd_{};
     std::array<std::array<int, 3>, kLogoCount> logo_fd_{};
-    std::array<std::array<int, 7>, kClockDigits> clock_fd_{};
+    std::array<int, kClockSegments> clock_fd_{};
     std::array<std::array<uint8_t, 3>, kRingCount> ring_cache_{};
     std::array<std::array<uint8_t, 3>, kLogoCount> logo_cache_{};
-    std::array<std::array<uint8_t, 7>, kClockDigits> clock_cache_{};
+    std::array<uint8_t, kClockSegments> clock_cache_{};
     bool ring_ready_ = false;
     bool logo_ready_ = false;
     bool clock_ready_ = false;
     bool ring_cache_valid_ = false;
     bool logo_cache_valid_ = false;
     bool clock_valid_ = false;
-    bool clock_off_ = true;
+    bool clock_on_ = false;
+    bool clock_gcr_ok_ = false;
+    uint8_t clock_brightness_ = kClockPwm;
     int last_hour_ = -1;
     int last_min_ = -1;
-    int last_current_ = -1;
 };
 
 } // namespace openstation::hw

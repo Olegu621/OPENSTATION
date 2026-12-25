@@ -85,7 +85,7 @@ struct DspSettings {
     std::string pro_l2_style = "transparent"; // transparent, punchy, dynamic, modern
     bool pro_l2_true_peak = true;
     int pro_l2_oversampling = 4;              // 4 or 8
-    bool clarity_vx_enabled = true;
+    bool clarity_vx_enabled = false; // Unified WebRTC AEC3 + NS2 avoids double-NS pumping & 32 ms delay
     int clarity_vx_strength = 55;             // 0 .. 100
     int clarity_vx_dereverb = 30;             // 0 .. 100
     bool eq16_enabled = false;

@@ -13,30 +13,96 @@
 using openstation::json::Value;
 
 int main() {
-    // 1. All 7 built-in specialist profiles exist and have clean tool allowlists
+    // 1. All 15 built-in specialist profiles exist, have aliases, and clean tool allowlists
     const auto profiles = openstation::all_agent_profiles();
-    assert(profiles.size() == 7);
-    assert(openstation::find_agent_profile("adb") != nullptr);
-    assert(openstation::find_agent_profile("screen") != nullptr);
-    assert(openstation::find_agent_profile("web") != nullptr);
-    assert(openstation::find_agent_profile("home") != nullptr);
-    assert(openstation::find_agent_profile("media") != nullptr);
-    assert(openstation::find_agent_profile("yandex_music") != nullptr);
-    assert(openstation::find_agent_profile("news") != nullptr);
+    assert(profiles.size() == 15);
+    for (const char* id : {"adb", "screen", "web", "home", "media", "yandex_music", "news", "timers",
+                           "calendar", "accessibility", "planner", "spotify", "diagnostics", "pc", "coder"}) {
+        assert(openstation::find_agent_profile(id) != nullptr);
+    }
+    assert(openstation::find_agent_profile("календарь")->id == "calendar");
+    assert(openstation::find_agent_profile("зрение")->id == "accessibility");
+    assert(openstation::find_agent_profile("talkback")->id == "accessibility");
+    assert(openstation::find_agent_profile("утро")->id == "planner");
+    assert(openstation::find_agent_profile("спотифай")->id == "spotify");
+    assert(openstation::find_agent_profile("диагностика")->id == "diagnostics");
+    assert(openstation::find_agent_profile("пк")->id == "pc");
+    assert(openstation::find_agent_profile("кодер")->id == "coder");
+    assert(openstation::find_agent_profile("программист")->id == "coder");
+    assert(openstation::find_agent_profile("python")->id == "coder");
+    assert(openstation::find_agent_profile("code")->id == "coder");
     assert(openstation::find_agent_profile("screen")->vision_enabled == true);
+    assert(openstation::find_agent_profile("accessibility")->vision_enabled == true);
     assert(openstation::find_agent_profile("adb")->requires_agent_mode == true);
+    assert(openstation::find_agent_profile("coder")->requires_agent_mode == true);
+    assert(openstation::find_agent_profile("coder")->max_output_tokens == 16384);
+    auto has_tool = [](const char* ag, const char* tl) {
+        const auto* p = openstation::find_agent_profile(ag);
+        if (!p) return false;
+        for (const auto& t : p->allowed_tools) if (t == tl) return true;
+        return false;
+    };
+    assert(has_tool("coder", "manage_memory"));
+    assert(has_tool("adb", "manage_memory"));
+    assert(has_tool("home", "manage_memory"));
+    assert(has_tool("calendar", "manage_memory"));
+    assert(has_tool("planner", "manage_memory"));
+    assert(!has_tool("diagnostics", "manage_memory")); // stays read-only
+    assert(openstation::find_agent_profile("diagnostics")->requires_agent_mode == false);
+    assert(openstation::find_agent_profile("calendar")->requires_agent_mode == false);
+    assert(openstation::find_agent_profile("accessibility")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("yandex_music")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("news")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("unknown") == nullptr);
 
-    // 2. Safety guard blocks destructive partition/odm/misc/self-kill commands while allowing normal ADB/shell
+    // Parallel-safe check & step detail masking
+    assert(openstation::is_parallel_safe_agent_tool("calendar_list_events"));
+    assert(openstation::is_parallel_safe_agent_tool("ha_get_history"));
+    assert(openstation::is_parallel_safe_agent_tool("a11y_status"));
+    assert(!openstation::is_parallel_safe_agent_tool("calendar_create_event"));
+    assert(!openstation::is_parallel_safe_agent_tool("shell_exec"));
+    {
+        Value sargs = Value::make_obj();
+        sargs["title"] = Value::make_str("Standup");
+        sargs["refresh_token"] = Value::make_str("SUPER_SECRET_TOKEN");
+        const std::string detail = openstation::format_agent_step_detail("calendar_create_event", sargs, true);
+        assert(detail.find("SUPER_SECRET_TOKEN") == std::string::npos);
+        assert(detail.find("***") != std::string::npos);
+        assert(detail.find("[ok]") != std::string::npos);
+    }
+
+    // Date context includes weekday and tomorrow
+    const std::string dt_ctx = openstation::build_agent_date_context();
+    assert(dt_ctx.find("Завтра:") != std::string::npos);
+
+    // 2. Safety guard blocks destructive partition/odm/misc/self-kill/uninstall commands while allowing normal ADB/shell
     std::string reason;
     assert(openstation::is_dangerous_agent_command("dd if=/dev/zero of=/dev/block/misc", reason));
     assert(openstation::is_dangerous_agent_command("rm -rf /odm/bin/os-boot", reason));
     assert(openstation::is_dangerous_agent_command("pkill -9 openstationd", reason));
     assert(openstation::is_dangerous_agent_command("rm -rf /data/local/openstation", reason));
+    assert(openstation::is_dangerous_agent_command("pm uninstall --user 0 com.openstation.launcher", reason));
     assert(!openstation::is_dangerous_agent_command("dumpsys wifi | head -n 30", reason));
     assert(!openstation::is_dangerous_agent_command("pm list packages -3", reason));
+
+    // Workspace path validation & runtime detection for coder agent
+    std::string perr;
+    assert(openstation::is_safe_workspace_rel_path("hello.sh", perr));
+    assert(openstation::is_safe_workspace_rel_path("src/fib_test.py", perr));
+    assert(!openstation::is_safe_workspace_rel_path("", perr));
+    assert(!openstation::is_safe_workspace_rel_path("/etc/passwd", perr));
+    assert(!openstation::is_safe_workspace_rel_path("../escape.sh", perr));
+    assert(!openstation::is_safe_workspace_rel_path("a/../b.sh", perr));
+    assert(!openstation::is_safe_workspace_rel_path("bad\\name.sh", perr));
+    assert(!openstation::is_safe_workspace_rel_path("a//b.sh", perr));
+    assert(!openstation::is_safe_workspace_rel_path("-rf.sh", perr));
+    assert(openstation::detect_code_runtime_from_path("fib.py") == "python3");
+    assert(openstation::detect_code_runtime_from_path("app.js") == "node");
+    assert(openstation::detect_code_runtime_from_path("sum.awk") == "awk");
+    assert(openstation::detect_code_runtime_from_path("main.cpp") == "cpp");
+    assert(openstation::detect_code_runtime_from_path("util.c") == "c");
+    assert(openstation::detect_code_runtime_from_path("run.bash") == "bash");
+    assert(openstation::detect_code_runtime_from_path("test.sh") == "sh");
 
     // 3. Tool declaration filtering keeps only the agent's subset and strips Live-only `behavior`
     openstation::AssistantConfig acfg;
@@ -130,16 +196,65 @@ int main() {
     assert(res.summary.find("Кинопоиск") != std::string::npos);
     assert(!event_kinds.empty() && event_kinds.front() == "start" && event_kinds.back() == "done");
 
-    // 5. ADB agent rejects when agent_mode == false
+    // 5. ADB and coder agents reject when agent_mode == false
     ecfg.assistant.agent_mode = false;
     const auto denied = orch.run_sync("adb", "Проверь логи", ecfg);
     assert(!denied.ok);
     assert(denied.error.find("Режим Агента") != std::string::npos);
+    const auto denied_coder = orch.run_sync("coder", "Напиши скрипт", ecfg);
+    assert(!denied_coder.ok);
+    assert(denied_coder.error.find("Режим Агента") != std::string::npos);
 
-    // 6. Status JSON includes all 7 profiles and recent history
+    // 6. Status JSON includes all 15 profiles and recent history
     const Value st = orch.status_json(true);
-    assert(st.get("profiles")->arr_val.size() == 7);
+    assert(st.get("profiles")->arr_val.size() == 15);
     assert(st.get("recent")->arr_val.size() == 1);
+
+    // 6b. Coder agent writes, hits dangerous content block, fixes, runs, and verifies output
+    {
+        int c_http = 0;
+        std::vector<std::string> c_actions;
+        auto c_mock_http = [&](const openstation::HttpClientRequest& req) -> openstation::HttpClientResponse {
+            ++c_http;
+            assert(req.body.find("\"code_workspace\"") != std::string::npos);
+            openstation::HttpClientResponse r;
+            r.ok = true;
+            r.status_code = 200;
+            if (c_http == 1) {
+                r.body = R"JSON({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"code_workspace","args":{"action":"write","path":"bad.sh","content":"rm -rf /data/local/openstation"}}}]}}]})JSON";
+            } else if (c_http == 2) {
+                // Step 1 must have been blocked before reaching mock tool!
+                assert(req.body.find("заблокирована") != std::string::npos || req.body.find("запрещ") != std::string::npos ||
+                       req.body.find("\"ok\":false") != std::string::npos);
+                r.body = R"JSON({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"code_workspace","args":{"action":"write","path":"sum.sh","content":"echo $((2+2))"}}}]}}]})JSON";
+            } else if (c_http == 3) {
+                r.body = R"JSON({"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"code_workspace","args":{"action":"run","path":"sum.sh","runtime":"sh"}}}]}}]})JSON";
+            } else {
+                r.body = R"JSON({"candidates":[{"content":{"role":"model","parts":[{"text":"Скрипт sum.sh выполнился на sh, вывод: 4."}]}}]})JSON";
+            }
+            return r;
+        };
+        auto c_mock_tool = [&](const std::string& name, const Value& args, const std::atomic<bool>*) -> Value {
+            assert(name == "code_workspace");
+            const std::string act = args.get("action")->as_str();
+            c_actions.push_back(act);
+            Value out = Value::make_obj();
+            out["ok"] = Value::make_bool(true);
+            if (act == "run") {
+                out["exitCode"] = Value::make_int(0);
+                out["output"] = Value::make_str("4\n");
+            }
+            return out;
+        };
+        openstation::AgentOrchestrator c_orch(stop, c_mock_tool, nullptr, c_mock_http);
+        openstation::AgentExecConfig ccfg;
+        ccfg.assistant = acfg;
+        ccfg.assistant.agent_mode = true;
+        const auto cres = c_orch.run_sync("coder", "Посчитай 2+2 скриптом", ccfg);
+        assert(cres.ok);
+        assert(c_actions.size() == 2 && c_actions[0] == "write" && c_actions[1] == "run");
+        assert(cres.summary.find("sum.sh") != std::string::npos);
+    }
 
     // 7. Dedicated yandex_music specialist agent searches full catalog, avoids rap, and plays exact fairy-tale ID
     {
@@ -270,6 +385,54 @@ int main() {
             "  11:22:33:44:55:66       5200    -49  [WPA2-PSK-CCMP][ESS]  12.34  Office5G\n",
             ds_nets);
         assert(ds_nets.size() == 1 && ds_nets.begin()->second.ssid == "Office5G");
+    }
+
+    // 10. Real LLM semantic compaction helper (Gemini 429 key rotation -> model fallback, plus OpenAI-compat)
+    {
+        auto cpool = std::make_shared<openstation::GeminiKeyPool>();
+        int lc_calls = 0;
+        auto lc_http = [&](const openstation::HttpClientRequest& req) -> openstation::HttpClientResponse {
+            ++lc_calls;
+            openstation::HttpClientResponse r;
+            r.ok = true;
+            if (lc_calls == 1) {
+                r.status_code = 429;
+                r.body = R"({"error":{"code":429,"message":"Quota exceeded"}})";
+            } else {
+                assert(req.url.find("gemini-3.5-flash-lite:generateContent") != std::string::npos);
+                r.status_code = 200;
+                r.body = R"({"candidates":[{"content":{"role":"model","parts":[{"text":"Сводка: пользователь любит джаз, проект в /workspace."}]}}]})";
+            }
+            return r;
+        };
+        openstation::LlmCompactRequest lreq;
+        lreq.assistant = acfg;
+        lreq.assistant.gemini_api_key = "KEY-A";
+        lreq.assistant.gemini_fallback_keys = {};
+        lreq.instructions = "Compress.";
+        lreq.payload = "Long history...";
+        std::string used_mdl;
+        const std::string out = openstation::llm_compact_text(lreq, cpool, lc_http, nullptr, &used_mdl);
+        assert(out.find("джаз") != std::string::npos && used_mdl == "gemini-3.5-flash-lite");
+
+        // OpenAI-compatible fallback when no Gemini key is set
+        openstation::LlmCompactRequest oreq;
+        oreq.assistant.cloud_provider = "deepseek";
+        oreq.assistant.cloud_model = "deepseek-flash";
+        oreq.assistant.cloud_api_key = "sk-test";
+        oreq.instructions = "Compress.";
+        oreq.payload = "Long dialog...";
+        auto o_http = [&](const openstation::HttpClientRequest& req) -> openstation::HttpClientResponse {
+            assert(req.url.find("api.deepseek.com") != std::string::npos);
+            openstation::HttpClientResponse r;
+            r.ok = true;
+            r.status_code = 200;
+            r.body = R"({"choices":[{"message":{"content":"Компактная сводка DeepSeek."}}]})";
+            return r;
+        };
+        std::string o_mdl;
+        const std::string o_out = openstation::llm_compact_text(oreq, nullptr, o_http, nullptr, &o_mdl);
+        assert(o_out.find("DeepSeek") != std::string::npos && o_mdl == "deepseek-flash");
     }
 
     std::puts("agent_runner_test PASSED");

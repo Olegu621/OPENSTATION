@@ -95,6 +95,8 @@
     const screenCard = [...document.querySelectorAll("#tab-sound .card > h2")]
       .find((h) => h.textContent.trim() === "Экран станции");
     if (screenCard) screenCard.closest(".card")?.classList.add("midi-hide");
+    // Remote tab: keep only the Midi-tailored remote (assistant/media/volume).
+    document.querySelectorAll("#tab-remote .tv-tools, #tab-remote .grid-2").forEach((n) => n.classList.add("midi-hide"));
     // Home tab: Android / Home Assistant / Yandex IoT blocks
     hide("haLocalCard");
     hide("haSetupCard");
@@ -123,6 +125,12 @@
     hideClosest("astGigaAmAsrEn", ".form-row");
     hideClosest("captureMode", ".form-row");
     hideClosest("pdmGain", ".grid-2-tight");
+    // Remote tab on Midi: keep only the Midi-tailored remote card (assistant, media,
+    // volume); hide the Android TV D-pad / touchpad / apps / BLE / CEC surfaces.
+    const remoteTab = $("tab-remote");
+    if (remoteTab) {
+      remoteTab.querySelectorAll(":scope > .tv-tools, :scope > .grid-2").forEach((n) => n.classList.add("midi-hide"));
+    }
     // Lock music defaults to the local radio provider
     currentMusicProvider = "radio";
     voiceMusicProvider = "radio";
@@ -349,6 +357,7 @@
     gemini_openai: { label: "Google Gemini", baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", modelHint: "gemini-2.5-flash" },
     deepseek: { label: "DeepSeek", baseUrl: "https://api.deepseek.com", modelHint: deepSeekDefaultModel },
     glm: { label: "GLM (Z.ai)", baseUrl: "https://api.z.ai/api/paas/v4", modelHint: "glm-4.5-air" },
+    kimi: { label: "Kimi (Moonshot)", baseUrl: "https://api.moonshot.ai/v1", modelHint: "kimi-k3.2-flash" },
     qwen: { label: "Qwen", baseUrl: "", modelHint: "qwen-plus" },
     ollama: { label: "Ollama", baseUrl: "http://192.168.1.20:11434/v1", modelHint: "qwen2.5:7b", keyless: true },
     lmstudio: { label: "LM Studio", baseUrl: "http://192.168.1.20:1234/v1", modelHint: "local-model", keyless: true },
@@ -792,7 +801,6 @@
   }
 
   function switchTab(tabName) {
-    if (isMidi && tabName === "remote") tabName = "overview";
     if (!$("tab-" + tabName)) tabName = "music";
     document.querySelectorAll(".tab").forEach((b) => {
       b.classList.toggle("active", b.dataset.tab === tabName);
@@ -1335,6 +1343,11 @@
         }
         ast.geminiModel = ($("astModel")?.value.trim()) || state?.config?.assistant?.geminiModel || GEMINI_MODEL;
         if ($("astProxyHost")) ast.geminiProxyHost = $("astProxyHost").value.trim();
+        if ($("astGeminiThinking")) ast.geminiThinkingLevel = $("astGeminiThinking").value || "minimal";
+        if ($("astGeminiAffective")) ast.geminiAffectiveDialog = $("astGeminiAffective").checked;
+        if ($("astGeminiProactive")) ast.geminiProactiveAudio = $("astGeminiProactive").checked;
+        if ($("astGeminiUrlContext")) ast.geminiUrlContext = $("astGeminiUrlContext").checked;
+        if ($("astGeminiCodeExec")) ast.geminiCodeExecution = $("astGeminiCodeExec").checked;
         if ($("astSearch")) ast.googleSearch = $("astSearch").checked;
       }
       if ($("astFollowUp")) ast.followUpSec = Number.isFinite(parseInt($("astFollowUp").value, 10)) ? parseInt($("astFollowUp").value, 10) : 4;
@@ -1606,6 +1619,18 @@
       e.classList.toggle("active", shOn);
       e.setAttribute("aria-pressed", shOn ? "true" : "false");
     });
+    const noRepeat = isRadio || isSoundCloud || isSpotify || isExternal || (!hasActive && pref !== "yandex" && pref !== "qobuz" && pref !== "tidal" && pref !== "navidrome");
+    const repMode = noRepeat ? "off" : (m.repeatMode === "track" || m.repeatMode === "all" ? m.repeatMode : "off");
+    const repLabel = repMode === "track" ? "Повтор: один трек" : repMode === "all" ? "Повтор: очередь" : "Повтор: выкл";
+    const repBtn = $("btnMusicRepeat");
+    if (repBtn) {
+      repBtn.disabled = noRepeat;
+      repBtn.dataset.repeatMode = repMode;
+      repBtn.classList.toggle("active", repMode !== "off");
+      repBtn.title = repLabel;
+      repBtn.setAttribute("aria-label", repLabel);
+      repBtn.setAttribute("aria-pressed", repMode !== "off" ? "true" : "false");
+    }
     document.querySelectorAll('[data-mini="like"]').forEach((e) => {
       e.disabled = noLike;
       e.classList.toggle("liked", !noLike && !!m.liked);
@@ -2845,6 +2870,11 @@
         }
         syncWakePhraseUI(cfgAst.wakePhrase || "alisa");
         if ($("astChime")) $("astChime").checked = cfgAst.chimeEnabled !== false;
+        if ($("astGeminiThinking")) $("astGeminiThinking").value = ["minimal", "low", "medium", "high"].includes(cfgAst.geminiThinkingLevel) ? cfgAst.geminiThinkingLevel : "minimal";
+        if ($("astGeminiAffective")) $("astGeminiAffective").checked = cfgAst.geminiAffectiveDialog !== false;
+        if ($("astGeminiProactive")) $("astGeminiProactive").checked = cfgAst.geminiProactiveAudio !== false;
+        if ($("astGeminiUrlContext")) $("astGeminiUrlContext").checked = cfgAst.geminiUrlContext !== false;
+        if ($("astGeminiCodeExec")) $("astGeminiCodeExec").checked = cfgAst.geminiCodeExecution !== false;
         if ($("astSearch")) $("astSearch").checked = cfgAst.googleSearch === true;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfgAst.echoGuard !== false;
         if ($("astVoiceBargeIn")) {
@@ -3800,6 +3830,39 @@
 
   if ($("btnSaveAll")) $("btnSaveAll").addEventListener("click", () => pushConfig(true));
   if ($("btnSaveAlice")) $("btnSaveAlice").addEventListener("click", () => pushConfig(true));
+  function renderAgentProfiles(st) {
+    const box = $("agentProfilesList");
+    if (!box || !st || !Array.isArray(st.profiles)) return;
+    const byAgent = st.stats?.byAgent || {};
+    box.replaceChildren();
+    st.profiles.forEach((p) => {
+      const row = document.createElement("div");
+      row.style.cssText = "padding:7px 9px;border-radius:9px;background:rgba(15,23,42,0.45);font-size:.82rem;";
+      const top = document.createElement("div");
+      top.style.cssText = "display:flex;justify-content:space-between;gap:8px;align-items:center;";
+      const name = document.createElement("strong");
+      name.style.color = p.available === false ? "#94a3b8" : "#f1f5f9";
+      name.textContent = `${p.title || p.id} (${p.id})`;
+      const stInfo = byAgent[p.id];
+      const meta = document.createElement("span");
+      meta.className = "hint";
+      meta.style.margin = "0";
+      const parts = [];
+      if (p.vision) parts.push("зрение");
+      if (p.requiresAgentMode) parts.push(p.available ? "ADB активен" : "нужен Режим Агента");
+      if (stInfo && stInfo.runs > 0) parts.push(`${stInfo.ok}/${stInfo.runs} · ${Math.round(stInfo.avgElapsedMs || 0)} мс`);
+      else parts.push(`${p.maxSteps || 6} шаг.`);
+      meta.textContent = parts.join(" · ");
+      top.append(name, meta);
+      const desc = document.createElement("div");
+      desc.className = "hint";
+      desc.style.margin = "2px 0 0";
+      desc.textContent = p.description || "";
+      row.append(top, desc);
+      box.appendChild(row);
+    });
+  }
+
   function renderAgentBanner(agent, text, step, maxSteps, model, running) {
     const box = $("agentLiveBanner");
     const lbl = $("agentLiveText");
@@ -4154,6 +4217,7 @@
   if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => dispatchActiveMusicAction("NEXT"));
   if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => dispatchActiveMusicAction("LIKE"));
   if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
+  if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "REPEAT" }));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
   document.querySelectorAll('[data-mini="seek"]').forEach((el) => {
@@ -4766,10 +4830,29 @@
     volume_up: "ТВ громче",
     volume_down: "ТВ тише"
   };
+  const MIDI_REMOTE_LABELS = {
+    assistant: "Алиса",
+    prev: "Предыдущий трек",
+    play_pause: "Пауза / воспроизведение",
+    next: "Следующий трек",
+    vol_down: "Громкость −",
+    mute: "Без звука",
+    vol_up: "Громкость +"
+  };
   document.querySelectorAll("[data-key]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ cmd: "key", action: btn.dataset.key }));
-      else api("/api/remote/key", "POST", { action: btn.dataset.key }).catch(() => {});
+      const action = btn.dataset.key;
+      if (isMidi && MIDI_REMOTE_LABELS[action]) {
+        api("/api/remote/key", "POST", { action })
+          .then((r) => {
+            if (r && r.ok === false) throw new Error("команда не выполнена");
+            showToast(MIDI_REMOTE_LABELS[action]);
+          })
+          .catch((e) => showToast("Не удалось: " + (e?.message || e), true));
+        return;
+      }
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ cmd: "key", action }));
+      else api("/api/remote/key", "POST", { action }).catch(() => {});
     });
   });
   document.querySelectorAll("[data-cec]").forEach((btn) => {
@@ -5391,6 +5474,7 @@
       stopHttpFallbackPoll();
       api("/api/assistant/search_sources").then(renderSearchSources).catch(() => {});
       api("/api/assistant/agents").then((st) => {
+        renderAgentProfiles(st);
         if (st?.active?.running) renderAgentBanner(st.active.agent, st.active.lastStep || st.active.goal, st.active.step, st.active.maxSteps, st.active.model, true);
         else renderAgentBanner("", "", 0, 0, "", false);
       }).catch(() => {});
@@ -5445,6 +5529,7 @@
             renderAgentBanner(msg.agent || "", msg.text || "", msg.step || 0, msg.maxSteps || 0, msg.model || "", running);
             if (msg.kind === "done" || msg.kind === "error" || msg.kind === "stopped") {
               showToast(`Агент ${msg.agent || ""}: ${String(msg.text || "").slice(0, 90)}`);
+              api("/api/assistant/agents").then(renderAgentProfiles).catch(() => {});
             }
           } else if (msg.type === "assistant_event") {
             const fakeAst = Object.assign({}, state?.assistant || {}, {
@@ -6674,6 +6759,55 @@
       } catch (e) { showToast("Ошибка: " + e.message, true); }
     });
   }
+  async function loadHdmiDisplayModes() {
+    const sel = $("hdmiDisplayMode");
+    const badge = $("hdmiDisplayBadge");
+    const hint = $("hdmiDisplayHint");
+    if (!sel) return;
+    try {
+      const r = await api("/api/display/modes");
+      if (!r.ok || !Array.isArray(r.modes) || !r.modes.length) {
+        sel.replaceChildren(new Option("Недоступно на этом устройстве", ""));
+        if (badge) badge.textContent = "—";
+        return;
+      }
+      sel.replaceChildren();
+      for (const m of r.modes) {
+        const is30 = /30hz/i.test(m);
+        const label = is30 ? `${m} (30 FPS)` : m;
+        const opt = new Option(label, m);
+        if (m === r.current) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      if (badge) badge.textContent = r.current || "—";
+      if (hint && r.current) {
+        hint.textContent = /30hz/i.test(r.current)
+          ? `Сейчас активен режим ${r.current} (ограничение 30 FPS). Выберите 60hz, например 1080p60hz или 2160p60hz.`
+          : `Текущий режим HDMI: ${r.current}.`;
+      }
+    } catch {
+      sel.replaceChildren(new Option("Ошибка загрузки режимов", ""));
+    }
+  }
+  if ($("btnHdmiModeRefresh")) {
+    $("btnHdmiModeRefresh").addEventListener("click", () => loadHdmiDisplayModes());
+  }
+  if ($("btnHdmiModeApply")) {
+    $("btnHdmiModeApply").addEventListener("click", async () => {
+      const mode = $("hdmiDisplayMode")?.value || "";
+      if (!mode) { showToast("Выберите режим HDMI", true); return; }
+      try {
+        const r = await api("/api/display/mode", "POST", { mode });
+        if (r.appliedNow) {
+          showToast(`Режим HDMI переключён: ${r.activeMode || mode}`);
+        } else {
+          showToast(`Режим ${mode} отправлен (сейчас ${r.activeMode || "?"}) — перезагрузите станцию`);
+        }
+        await loadHdmiDisplayModes();
+      } catch (e) { showToast("Ошибка HDMI: " + e.message, true); }
+    });
+  }
+  if ($("hdmiDisplayMode")) loadHdmiDisplayModes();
   if ($("btnRebootStation")) {
     $("btnRebootStation").addEventListener("click", async () => {
       if (!confirm("Перезагрузить Яндекс Станцию Макс? Панель станет недоступна на ~30 секунд.")) return;
@@ -9037,7 +9171,6 @@
       setConn(true);
       applyTelemetry(status, true);
       if (status.platform === "midi" || status.hasAndroid === false) applyMidiUi();
-      if (isMidi && savedTab === "remote") savedTab = "overview";
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);

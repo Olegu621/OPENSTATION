@@ -198,6 +198,7 @@ public:
     // decoder for backpressure so a network burst cannot build multi-second latency).
     size_t playback_queue_depth() const;
     bool echo_reference_aligned() const { return aec_aligned_.load(); }
+    int aec_source() const { return aec_source_.load(); }
     float playback_level() const { return playback_rms_.load(); }
     float processed_noise_level() const { return last_noise_floor_.load() * last_agc_gain_.load(); }
 

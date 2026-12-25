@@ -198,7 +198,7 @@ int main() {
             mc.sanitize_and_validate();
             assert(mc.led_screen.mode == mode);
         }
-        for (const char* style : {"matrix", "bold", "yandex1", "yandex2", "yandex3"}) {
+        for (const char* style : {"matrix", "matrix_wide", "bold", "yandex1", "yandex2", "yandex3"}) {
             DaemonConfig cc;
             json::Value patch = json::Value::make_obj();
             patch["ledScreen"]["clockStyle"] = json::Value::make_str(style);

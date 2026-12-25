@@ -127,6 +127,7 @@ json::Value MusicPlaybackState::to_json() const {
     o["positionMs"] = Value::make_int(position_ms);
     o["liked"] = Value::make_bool(liked);
     o["shuffle"] = Value::make_bool(shuffle);
+    o["repeatMode"] = Value::make_str(repeat_mode);
     o["hasAuth"] = Value::make_bool(has_auth);
     o["userLogin"] = Value::make_str(user_login);
     o["hasPlus"] = Value::make_bool(has_plus);
@@ -189,6 +190,10 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
     if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
     if (const auto* p = v.get("liked")) liked = p->as_bool(liked);
     if (const auto* p = v.get("shuffle")) shuffle = p->as_bool(shuffle);
+    if (const auto* p = v.get("repeatMode"); p && p->is_str()) {
+        const std::string rm = p->as_str();
+        repeat_mode = (rm == "track" || rm == "one") ? "track" : (rm == "all" || rm == "context") ? "all" : "off";
+    }
     if (const auto* p = v.get("hasAuth")) has_auth = p->as_bool(has_auth);
     if (const auto* p = v.get("userLogin"); p && p->is_str()) user_login = p->as_str();
     if (const auto* p = v.get("hasPlus")) has_plus = p->as_bool(has_plus);
@@ -553,7 +558,7 @@ bool is_valid_eq_preset(const std::string& p) {
 bool is_valid_clock_style(const std::string& s) {
     return s == "classic" || s == "minimal" || s == "bold" || s == "seconds" ||
            s == "binary" || s == "neon" || s == "retro" || s == "matrix" ||
-           s == "yandex1" || s == "yandex2" || s == "yandex3";
+           s == "matrix_wide" || s == "yandex1" || s == "yandex2" || s == "yandex3";
 }
 
 bool is_valid_visualizer_style(const std::string& s) {

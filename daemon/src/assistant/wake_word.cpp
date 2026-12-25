@@ -560,10 +560,10 @@ void WakeWordEngine::worker_loop() {
             music_keywords.clear();
             if (cur.quick_music_commands && !tokenizer.empty()) {
                 music_keywords = idle_keywords.empty() ? normal_keywords : idle_keywords;
-                // Scale music quick-command thresholds slightly with mic sensitivity so high gain
-                // doesn't trigger on TV/speaker audio.
-                const double sens_bump = (cur.mic_sensitivity >= 70)
-                    ? std::clamp((cur.mic_sensitivity - 60) * 0.0012, 0.0, 0.05)
+                // Keep a modest sensitivity bump on music quick-commands so high gain doesn't
+                // trigger on TV/speaker bleed, without penalizing commands over AEC3-cleaned music.
+                const double sens_bump = (cur.mic_sensitivity >= 75)
+                    ? std::clamp((cur.mic_sensitivity - 70) * 0.0006, 0.0, 0.015)
                     : 0.0;
                 auto add_music_kw = [&](const char* phrase, double boost, double base_thr, const char* tag) {
                     char mod[96];
@@ -1088,7 +1088,14 @@ void WakeWordEngine::worker_loop() {
 
             // Adaptive idle energy gate: bypass Silero VAD ONNX on stationary room noise
             // while keeping 512ms wake + quick-command pre-roll rings continuously filled.
-            if (idle_gate.should_bypass_vad(rms_i16, peak_i16, cur_noise_rms,
+            // During reply playback on AEC3-cleaned capture (residual TTS ~4..15 RMS), skip
+            // mic Silero/KWS decode on dead-quiet frames so playback_stream never stalls the queue.
+            const bool reply_silence = during_reply_ && !music_active && !kws_active &&
+                hangover_wins == 0 && !command_open && !stop_stream &&
+                rms_i16 < std::max(45.0f, cur_noise_rms * 0.55f) &&
+                peak_i16 < std::max(180.0f, cur_noise_rms * 2.2f);
+            if (reply_silence ||
+                idle_gate.should_bypass_vad(rms_i16, peak_i16, cur_noise_rms,
                                             cur_cfg.mic_sensitivity,
                                             speaker_playing, kws_active,
                                             hangover_wins, command_open)) {

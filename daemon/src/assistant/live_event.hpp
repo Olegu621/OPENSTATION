@@ -46,6 +46,10 @@ struct LiveEvent {
         ToolCalls,      // calls to execute (calls)
         Interrupted,    // server-side barge-in: drop pending playback
         GoingAway,      // server will close soon (text = timeLeft)
+        SessionResumption, // Gemini sessionResumptionUpdate (text = newHandle, resumable)
+        Usage,          // Gemini usageMetadata (usage_total, usage_cached, usage_thoughts)
+        Grounding,      // Gemini serverContent.groundingMetadata (payload = normalized JSON)
+        InteractionStatus, // Gemini serverContent.interactionStatus (text = IN_PROGRESS | IDLE)
         Error,          // error frame (text, error_kind; fatal decided by host)
         Closed          // transport closed (close_code, close_reason, error_kind)
     } kind = Kind::Ready;
@@ -63,6 +67,11 @@ struct LiveEvent {
     uint16_t close_code = 0;
     std::string close_reason;
     int64_t expires_at_unix = 0;
+    bool resumable = false;
+    int64_t usage_total = 0;
+    int64_t usage_cached = 0;
+    int64_t usage_thoughts = 0;
+    json::Value payload;
 };
 
 inline const char* kind_name(LiveEvent::Kind k) {
@@ -77,6 +86,10 @@ inline const char* kind_name(LiveEvent::Kind k) {
         case LiveEvent::Kind::ToolCalls: return "tool_calls";
         case LiveEvent::Kind::Interrupted: return "interrupted";
         case LiveEvent::Kind::GoingAway: return "going_away";
+        case LiveEvent::Kind::SessionResumption: return "session_resumption";
+        case LiveEvent::Kind::Usage: return "usage";
+        case LiveEvent::Kind::Grounding: return "grounding";
+        case LiveEvent::Kind::InteractionStatus: return "interaction_status";
         case LiveEvent::Kind::Error: return "error";
         case LiveEvent::Kind::Closed: return "closed";
     }

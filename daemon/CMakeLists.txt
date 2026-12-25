@@ -118,6 +118,9 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/plugins/pc_power_plugin.cpp
         src/plugins/accessibility_plugin.cpp
         src/plugins/google_calendar_plugin.cpp
+        src/plugins/navidrome_plugin.cpp
+        src/plugins/openclaw_plugin.cpp
+        src/plugins/mqtt_broker_plugin.cpp
         src/hw/stock_volume_animation.cpp
         src/plugins/live_personas_plugin.cpp
         src/plugins/alerts_plugin.cpp

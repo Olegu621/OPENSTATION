@@ -18,10 +18,11 @@ namespace openstation {
 //
 // Per frame: "error" object -> Error (text = message, error_kind classified,
 // fatal left false); "setupComplete" present -> Ready; "goAway" present ->
-// GoingAway; "toolCall" object -> one ToolCalls; "serverContent" -> Interrupted,
+// GoingAway; "sessionResumptionUpdate" -> SessionResumption; "usageMetadata" ->
+// Usage; "toolCall" object -> one ToolCalls; "serverContent" -> Interrupted,
 // UserTextDelta, ModelTurnBegin + ModelAudio/ModelTextDelta per part,
-// ModelTextDelta for outputTranscription, TurnDone for turnComplete or
-// generationComplete. "interactionStatus" is ignored (thinking is locked off).
+// ModelTextDelta for outputTranscription, InteractionStatus, Grounding,
+// TurnDone for turnComplete or generationComplete.
 std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw);
 
 // A call can be resent in the same or a later batch. Keep identities for one

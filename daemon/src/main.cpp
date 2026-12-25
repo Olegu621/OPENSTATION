@@ -68,6 +68,9 @@
 #include "plugins/pc_power_plugin.hpp"
 #include "plugins/accessibility_plugin.hpp"
 #include "plugins/google_calendar_plugin.hpp"
+#include "plugins/navidrome_plugin.hpp"
+#include "plugins/openclaw_plugin.hpp"
+#include "plugins/mqtt_broker_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
@@ -124,7 +127,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.33";
+constexpr const char* kFirmwareVersion = "2.0.34";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -4417,6 +4420,9 @@ int main(int argc, char** argv) {
                 if (act == "play_my_wave") {
                     payload["cmd"] = Value::make_str("play_my_wave");
                     payload["mood"] = Value::make_str(mood.empty() ? "any" : mood);
+                    if (const auto* s = args.get("seed"); s && s->is_str() && !s->as_str().empty()) {
+                        payload["seed"] = Value::make_str(s->as_str());
+                    }
                     payload["openUi"] = Value::make_bool(open_ui);
                 } else if (act == "play_query") {
                     payload["cmd"] = Value::make_str("play_query");
@@ -4523,6 +4529,7 @@ int main(int argc, char** argv) {
                 return music::error("outcome_unconfirmed","Плеер не подтвердил перемотку");
             }
             const bool shuffle_action = act == "shuffle" || act == "shuffle_on" || act == "shuffle_off";
+            const bool repeat_action = act == "repeat" || act == "repeat_off" || act == "repeat_track" || act == "repeat_all";
             std::string player_act;
             if (act == "play_pause") {
                 player_act = "PLAY_PAUSE";
@@ -4542,6 +4549,8 @@ int main(int argc, char** argv) {
                 player_act = "DISLIKE";
             } else if (shuffle_action) {
                 player_act = act == "shuffle" ? "SHUFFLE" : act == "shuffle_on" ? "SHUFFLE_ON" : "SHUFFLE_OFF";
+            } else if (repeat_action) {
+                player_act = act == "repeat" ? "REPEAT" : act == "repeat_off" ? "REPEAT_OFF" : act == "repeat_track" ? "REPEAT_TRACK" : "REPEAT_ALL";
             } else {
                 res["ok"] = Value::make_bool(false);
                 res["error"] = Value::make_str("unknown music action");
@@ -4573,7 +4582,7 @@ int main(int argc, char** argv) {
                 }
 
                 const bool target_shuffle = act == "shuffle" ? !prev_shuffle : act == "shuffle_on";
-                if (act == "next" || act == "prev" || act == "dislike" || act == "like" || shuffle_action) {
+                if (act == "next" || act == "prev" || act == "dislike" || act == "like" || shuffle_action || repeat_action) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
                     MusicPlaybackState cur;
                     while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
@@ -4582,7 +4591,9 @@ int main(int argc, char** argv) {
                             cur = music_state;
                         }
                         if (cur.seq > prev_seq) {
-                            if (shuffle_action) {
+                            if (repeat_action) {
+                                break;
+                            } else if (shuffle_action) {
                                 if (cur.shuffle == target_shuffle || !cur.error.empty()) break;
                             } else if (act == "like") {
                                 if (cur.liked != prev_liked || !cur.error.empty()) break;
@@ -4609,7 +4620,9 @@ int main(int argc, char** argv) {
                 res["playing"] = Value::make_bool(snap.playing);
                 res["liked"] = Value::make_bool(snap.liked);
                 res["shuffle"] = Value::make_bool(snap.shuffle);
+                res["repeatMode"] = Value::make_str(snap.repeat_mode);
                 res["positionMs"] = Value::make_int(snap.position_ms);
+                if (repeat_action) res["confirmed"] = Value::make_bool(snap.seq > prev_seq && snap.error.empty());
                 if (shuffle_action) res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.source != "soundcloud" && snap.seq > prev_seq &&
                     snap.shuffle == target_shuffle && snap.error.empty());
                 if (act == "like") res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.source != "soundcloud" && snap.seq > prev_seq && snap.liked && snap.error.empty());
@@ -4659,7 +4672,7 @@ int main(int argc, char** argv) {
         music::Service y;
         y.id = "yandex"; y.name = "Яндекс Музыка";
         y.aliases = {"Яндекс", "яндекс", "Яндекс Музыка", "яндекс музыка"};
-        y.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek", "shuffle", "shuffle_on", "shuffle_off"};
+        y.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek", "shuffle", "shuffle_on", "shuffle_off", "repeat", "repeat_off", "repeat_track", "repeat_all"};
         y.status = [&](const std::atomic<bool>* abort) { return station_music_status("yandex", abort); };
         y.execute = [&](const std::string&, const Value& args, const std::atomic<bool>* abort) {
             return execute_yandex_music(args, abort);
@@ -5397,27 +5410,32 @@ int main(int argc, char** argv) {
     }
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
         auto result=music_router.short_command(action,dialogue_context,abort);
-        if (!music::field(result, "handled").as_bool()) {
+        const bool router_ok = music::field(result, "handled").as_bool() &&
+                               music::success(result) &&
+                               !music::str(result, "service").empty();
+        if (!router_ok) {
             bool ext_match = false;
             std::string ext_pkg;
             {
                 std::lock_guard<std::mutex> lk(ext_media_mu);
+                const bool has_ext = ext_media_state.snap.active || ext_media_state.snap.playing ||
+                                     ext_media_state.snap.paused || ext_media_state.snap.buffering;
                 if (action == "play") {
-                    ext_match = ext_media_state.snap.paused && !dialogue_context;
-                } else if (action == "play_pause") {
-                    ext_match = ext_media_state.snap.playing || ext_media_state.snap.paused || ext_media_state.snap.buffering;
-                } else if (action == "next" || action == "prev" || action == "pause" || action == "stop" ||
+                    ext_match = (ext_media_state.snap.paused || ext_media_state.snap.active) && !dialogue_context;
+                } else if (action == "play_pause" || action == "next" || action == "prev" ||
+                           action == "pause" || action == "stop" ||
                            action == "fast_forward" || action == "rewind") {
-                    ext_match = ext_media_state.snap.playing || ext_media_state.snap.buffering;
+                    ext_match = has_ext;
                 }
                 ext_pkg = ext_media_state.snap.package;
             }
             if (ext_match) {
-                result = dispatch_external_media_command(action, ext_pkg);
-                result["handled"] = json::Value::make_bool(true);
-                if (!music::success(result)) {
-                    result["shortReply"] = json::Value::make_str("Не удалось управлять текущим плеером.");
+                auto ext_res = dispatch_external_media_command(action, ext_pkg);
+                ext_res["handled"] = json::Value::make_bool(true);
+                if (!music::success(ext_res)) {
+                    ext_res["shortReply"] = json::Value::make_str("Не удалось управлять текущим плеером.");
                 }
+                result = std::move(ext_res);
             }
         } else if (music::str(result, "service") == "spotify") {
             sync_spotify_led_and_launcher(true);
@@ -5581,9 +5599,10 @@ int main(int argc, char** argv) {
                 feedback(true);
                 return;
             }
-            // No active music: check tracked external Android media session before raw media keys.
-            if(music::str(result,"code")!="no_active_player"){
-                LOGW("MusicRouter","Quick command failed: %s",music::str(result,"code").c_str());
+            // No active music (or unknown state): check tracked external Android/BT media session before raw media keys.
+            const auto err_code = music::str(result, "code");
+            if (err_code != "no_active_player" && err_code != "player_state_unknown") {
+                LOGW("MusicRouter","Quick command failed: %s",err_code.c_str());
                 feedback(false);return;
             }
             if (media_key) {
@@ -5674,7 +5693,7 @@ int main(int argc, char** argv) {
                     std::scoped_lock lk(cfg_mu,save_mu);
                     const auto& notes=cfg.assistant.memory_notes;
                     if (std::find(notes.begin(),notes.end(),intent.text)!=notes.end()) return "Уже запомнила";
-                    if (notes.size()>=25) return "В профиле уже 25 заметок. Удалите ненужные.";
+                    if (notes.size()>=200) return "В профиле уже 200 заметок. Удалите ненужные или сожмите память.";
                     next=cfg;
                     next.assistant.memory_notes.push_back(intent.text);
                     next.sanitize_and_validate();
@@ -5881,6 +5900,50 @@ int main(int argc, char** argv) {
     };
     std::mutex search_sources_mu;
     json::Value latest_search_sources = json::Value::make_obj();
+    acb.on_grounding_metadata = [&](const json::Value& gm) {
+        using json::Value;
+        Value out = Value::make_obj();
+        out["ok"] = Value::make_bool(true);
+        out["engine"] = Value::make_str("google_search");
+        std::string query;
+        if (const auto* qs = gm.get("webSearchQueries"); qs && qs->is_arr() && !qs->arr_val.empty()) {
+            query = qs->arr_val[0].as_str();
+        }
+        out["query"] = Value::make_str(query);
+        std::string suggestions_html;
+        if (const auto* sep = gm.get("searchEntryPoint"); sep && sep->is_obj()) {
+            if (const auto* rc = sep->get("renderedContent"); rc && rc->is_str()) {
+                suggestions_html = rc->as_str();
+            }
+        }
+        if (!suggestions_html.empty()) {
+            out["searchSuggestionsHtml"] = Value::make_str(suggestions_html);
+        }
+        Value items = Value::make_arr();
+        if (const auto* chunks = gm.get("groundingChunks"); chunks && chunks->is_arr()) {
+            for (const auto& ch : chunks->arr_val) {
+                const auto* web = ch.get("web");
+                if (!web || !web->is_obj()) continue;
+                const std::string uri = web->get("uri") ? web->get("uri")->as_str() : "";
+                const std::string title = web->get("title") ? web->get("title")->as_str() : uri;
+                if (uri.empty()) continue;
+                Value item = Value::make_obj();
+                item["title"] = Value::make_str(title);
+                item["url"] = Value::make_str(uri);
+                items.push(std::move(item));
+            }
+        }
+        if (items.arr_val.empty() && suggestions_html.empty()) return;
+        out["count"] = Value::make_int(static_cast<int64_t>(items.arr_val.size()));
+        out["results"] = std::move(items);
+        {
+            std::lock_guard<std::mutex> lk(search_sources_mu);
+            latest_search_sources = out;
+        }
+        auto event = out;
+        event["type"] = Value::make_str("search_sources");
+        http.broadcast_ws_text(event.dump());
+    };
     auto gemini_key_pool = std::make_shared<openstation::GeminiKeyPool>();
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
@@ -6400,6 +6463,371 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        if (name == "code_workspace") {
+            bool agent_on = false;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                agent_on = cfg.assistant.agent_mode;
+            }
+            if (!agent_on) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(
+                    "Режим Агента выключен. Включите «Режим Агента (ADB и система)» в веб-интерфейсе на вкладке «Алиса».");
+                return res;
+            }
+            const std::string ws_dir = "/data/local/openstation/agent_workspace";
+            const std::string action = args.get("action") ? trim_ws_copy(args.get("action")->as_str()) : "";
+            const std::string rel_path = args.get("path") ? trim_ws_copy(args.get("path")->as_str()) : "";
+            const std::string content = args.get("content") ? args.get("content")->as_str() : "";
+            const std::string req_rt = args.get("runtime") ? trim_ws_copy(args.get("runtime")->as_str()) : "auto";
+            const std::string raw_args = args.get("args") ? args.get("args")->as_str() : "";
+            int timeout_sec = args.get("timeout_sec") ? std::clamp(args.get("timeout_sec")->as_int(12), 1, 30) : 12;
+            if (abort_req) timeout_sec = std::min(timeout_sec, 10);
+
+            std::error_code ec;
+            ::mkdir(ws_dir.c_str(), 0700);
+            struct stat ws_st {};
+            if (::lstat(ws_dir.c_str(), &ws_st) != 0 || !S_ISDIR(ws_st.st_mode) || S_ISLNK(ws_st.st_mode)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Каталог песочницы недоступен или является символической ссылкой.");
+                return res;
+            }
+
+            auto find_bin = [](const std::vector<const char*>& candidates) -> std::string {
+                for (const char* p : candidates) {
+                    if (::access(p, X_OK) == 0) return std::string(p);
+                }
+                return {};
+            };
+            const std::string sh_bin = find_bin({"/system/bin/sh", "/bin/sh"});
+            const std::string bash_bin = find_bin({"/system/bin/bash", "/data/data/com.termux/files/usr/bin/bash", "/bin/bash"});
+            const std::string awk_bin = find_bin({"/system/bin/awk", "/usr/bin/awk"});
+            const std::string py_bin = find_bin({"/data/data/com.termux/files/usr/bin/python3", "/usr/bin/python3"});
+            const std::string node_bin = find_bin({"/data/data/com.termux/files/usr/bin/node", "/usr/bin/node"});
+            const std::string cc_bin = find_bin({"/data/data/com.termux/files/usr/bin/clang", "/data/data/com.termux/files/usr/bin/gcc", "/usr/bin/clang", "/usr/bin/gcc"});
+            const std::string cxx_bin = find_bin({"/data/data/com.termux/files/usr/bin/clang++", "/data/data/com.termux/files/usr/bin/g++", "/usr/bin/clang++", "/usr/bin/g++"});
+            const std::string env_bin = find_bin({"/system/bin/env", "/usr/bin/env"});
+
+            auto is_termux_bin = [](const std::string& p) {
+                return p.rfind("/data/data/com.termux/", 0) == 0;
+            };
+            auto wrap_cwd_argv = [&](const std::vector<std::string>& prog_argv) -> std::vector<std::string> {
+                std::vector<std::string> out = {sh_bin.empty() ? "/system/bin/sh" : sh_bin,
+                                                "-c", "cd \"$1\" && shift && exec \"$@\"", "_", ws_dir};
+                out.insert(out.end(), prog_argv.begin(), prog_argv.end());
+                return out;
+            };
+            auto maybe_termux_prefix = [&](const std::string& bin) -> std::vector<std::string> {
+                if (is_termux_bin(bin) && !env_bin.empty()) {
+                    return {env_bin,
+                            "PREFIX=/data/data/com.termux/files/usr",
+                            "LD_LIBRARY_PATH=/data/data/com.termux/files/usr/lib",
+                            "PATH=/data/data/com.termux/files/usr/bin:/system/bin:/vendor/xbin",
+                            bin};
+                }
+                return {bin};
+            };
+            auto check_no_symlink_components = [&](const std::string& rel) -> bool {
+                std::string cur = ws_dir;
+                size_t pos = 0;
+                while (pos <= rel.size()) {
+                    const size_t slash = rel.find('/', pos);
+                    const size_t end = (slash == std::string::npos) ? rel.size() : slash;
+                    cur += "/" + rel.substr(pos, end - pos);
+                    struct stat st {};
+                    if (::lstat(cur.c_str(), &st) == 0 && S_ISLNK(st.st_mode)) return false;
+                    if (slash == std::string::npos) break;
+                    pos = slash + 1;
+                }
+                return true;
+            };
+            auto ensure_parent_dirs = [&](const std::string& rel) -> bool {
+                size_t pos = 0;
+                std::string cur = ws_dir;
+                while (true) {
+                    const size_t slash = rel.find('/', pos);
+                    if (slash == std::string::npos) break;
+                    cur += "/" + rel.substr(pos, slash - pos);
+                    ::mkdir(cur.c_str(), 0700);
+                    struct stat st {};
+                    if (::lstat(cur.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) return false;
+                    pos = slash + 1;
+                }
+                return true;
+            };
+            auto write_ws_file = [&](const std::string& rel, const std::string& data, std::string& out_err) -> bool {
+                if (data.size() > 65536) {
+                    out_err = "Размер файла превышает лимит 64 КБ.";
+                    return false;
+                }
+                if (!openstation::is_safe_workspace_rel_path(rel, out_err)) return false;
+                if (!check_no_symlink_components(rel) || !ensure_parent_dirs(rel)) {
+                    out_err = "Недопустимый путь или символическая ссылка в agent_workspace.";
+                    return false;
+                }
+                const std::string abs = ws_dir + "/" + rel;
+                FILE* fp = std::fopen(abs.c_str(), "wb");
+                if (!fp) {
+                    out_err = "Не удалось открыть файл для записи.";
+                    return false;
+                }
+                const size_t wr = data.empty() ? 0 : std::fwrite(data.data(), 1, data.size(), fp);
+                const int rc = std::fclose(fp);
+                if (wr != data.size() || rc != 0) {
+                    out_err = "Ошибка записи файла.";
+                    return false;
+                }
+                return true;
+            };
+            auto read_ws_file = [&](const std::string& rel, std::string& out_data, std::string& out_err) -> bool {
+                if (!openstation::is_safe_workspace_rel_path(rel, out_err)) return false;
+                if (!check_no_symlink_components(rel)) {
+                    out_err = "Символические ссылки запрещены.";
+                    return false;
+                }
+                const std::string abs = ws_dir + "/" + rel;
+                struct stat st {};
+                if (::lstat(abs.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+                    out_err = "Файл не найден.";
+                    return false;
+                }
+                FILE* fp = std::fopen(abs.c_str(), "rb");
+                if (!fp) {
+                    out_err = "Не удалось открыть файл.";
+                    return false;
+                }
+                out_data.clear();
+                char buf[4096];
+                while (out_data.size() < 16384) {
+                    const size_t to_read = std::min(sizeof(buf), static_cast<size_t>(16384) - out_data.size());
+                    const size_t n = std::fread(buf, 1, to_read, fp);
+                    if (n == 0) break;
+                    out_data.append(buf, n);
+                }
+                std::fclose(fp);
+                return true;
+            };
+
+            res["workspaceDir"] = Value::make_str(ws_dir);
+            if (action == "runtimes") {
+                Value rts = Value::make_obj();
+                rts["sh"] = Value::make_bool(!sh_bin.empty());
+                rts["bash"] = Value::make_bool(!bash_bin.empty());
+                rts["awk"] = Value::make_bool(!awk_bin.empty());
+                rts["python3"] = Value::make_bool(!py_bin.empty());
+                rts["node"] = Value::make_bool(!node_bin.empty());
+                rts["c"] = Value::make_bool(!cc_bin.empty());
+                rts["cpp"] = Value::make_bool(!cxx_bin.empty());
+                res["ok"] = Value::make_bool(true);
+                res["runtimes"] = std::move(rts);
+                res["hint"] = Value::make_str(
+                    (py_bin.empty() && node_bin.empty() && cc_bin.empty())
+                        ? "Доступны встроенные sh/bash/awk. Для python3/node/clang установите Termux из OpenStation Маркета (pkg install python nodejs clang)."
+                        : "Обнаружены расширенные рантаймы (Termux/Linux).");
+                return res;
+            }
+            if (action == "list") {
+                Value files = Value::make_arr();
+                for (const auto& entry : std::filesystem::recursive_directory_iterator(
+                         ws_dir, std::filesystem::directory_options::skip_permission_denied, ec)) {
+                    if (ec) break;
+                    if (!entry.is_regular_file(ec) || entry.is_symlink(ec)) continue;
+                    const auto rel = std::filesystem::relative(entry.path(), ws_dir, ec);
+                    if (ec) continue;
+                    Value item = Value::make_obj();
+                    item["path"] = Value::make_str(rel.generic_string());
+                    item["bytes"] = Value::make_int(static_cast<int64_t>(entry.file_size(ec)));
+                    files.push(std::move(item));
+                    if (files.arr_val.size() >= 64) break;
+                }
+                res["ok"] = Value::make_bool(true);
+                res["files"] = std::move(files);
+                return res;
+            }
+            if (action == "read") {
+                std::string data, err;
+                if (!read_ws_file(rel_path, data, err)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(err);
+                    return res;
+                }
+                res["ok"] = Value::make_bool(true);
+                res["path"] = Value::make_str(rel_path);
+                res["content"] = Value::make_str(data);
+                return res;
+            }
+            if (action == "write") {
+                std::string err, danger;
+                if (!content.empty() && openstation::is_dangerous_agent_command(content, danger)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(danger);
+                    return res;
+                }
+                if (!write_ws_file(rel_path, content, err)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(err);
+                    return res;
+                }
+                leds.trigger_task_icon("terminal", 72, 240, 165, 3500);
+                res["ok"] = Value::make_bool(true);
+                res["path"] = Value::make_str(rel_path);
+                res["bytes"] = Value::make_int(static_cast<int64_t>(content.size()));
+                return res;
+            }
+            if (action == "delete") {
+                std::string err;
+                if (!openstation::is_safe_workspace_rel_path(rel_path, err)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(err);
+                    return res;
+                }
+                if (!check_no_symlink_components(rel_path)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Символические ссылки запрещены.");
+                    return res;
+                }
+                const std::string abs = ws_dir + "/" + rel_path;
+                const bool removed = (::unlink(abs.c_str()) == 0);
+                res["ok"] = Value::make_bool(removed);
+                res["path"] = Value::make_str(rel_path);
+                if (!removed) res["error"] = Value::make_str("Файл не найден или не удалён.");
+                return res;
+            }
+            if (action == "run") {
+                std::string rt = (req_rt.empty() || req_rt == "auto")
+                                     ? openstation::detect_code_runtime_from_path(rel_path)
+                                     : req_rt;
+                std::string target_rel = rel_path;
+                if (!content.empty()) {
+                    std::string danger;
+                    if (openstation::is_dangerous_agent_command(content, danger)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str(danger);
+                        return res;
+                    }
+                    if (target_rel.empty()) {
+                        if (rt == "python3") target_rel = "_run.py";
+                        else if (rt == "node") target_rel = "_run.js";
+                        else if (rt == "awk") target_rel = "_run.awk";
+                        else if (rt == "c") target_rel = "_run.c";
+                        else if (rt == "cpp") target_rel = "_run.cpp";
+                        else if (rt == "bash") target_rel = "_run.bash";
+                        else target_rel = "_run.sh";
+                    }
+                    if (req_rt.empty() || req_rt == "auto") rt = openstation::detect_code_runtime_from_path(target_rel);
+                    std::string err;
+                    if (!write_ws_file(target_rel, content, err)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str(err);
+                        return res;
+                    }
+                } else {
+                    std::string err, existing;
+                    if (!read_ws_file(target_rel, existing, err)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str(err);
+                        return res;
+                    }
+                    std::string danger;
+                    if (openstation::is_dangerous_agent_command(existing, danger)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str(danger);
+                        return res;
+                    }
+                }
+
+                const std::string abs_file = ws_dir + "/" + target_rel;
+                std::vector<std::string> extra_args;
+                {
+                    size_t ap = 0;
+                    while (ap < raw_args.size() && extra_args.size() < 16) {
+                        while (ap < raw_args.size() && std::isspace(static_cast<unsigned char>(raw_args[ap]))) ++ap;
+                        if (ap >= raw_args.size()) break;
+                        const size_t st = ap;
+                        while (ap < raw_args.size() && !std::isspace(static_cast<unsigned char>(raw_args[ap]))) ++ap;
+                        extra_args.push_back(raw_args.substr(st, ap - st));
+                    }
+                }
+
+                std::vector<std::string> run_argv;
+                if (rt == "sh") {
+                    if (sh_bin.empty()) { res["ok"] = Value::make_bool(false); res["error"] = Value::make_str("sh недоступен"); return res; }
+                    run_argv = {sh_bin, abs_file};
+                } else if (rt == "bash") {
+                    const std::string b = bash_bin.empty() ? sh_bin : bash_bin;
+                    run_argv = maybe_termux_prefix(b);
+                    run_argv.push_back(abs_file);
+                } else if (rt == "awk") {
+                    if (awk_bin.empty()) { res["ok"] = Value::make_bool(false); res["error"] = Value::make_str("awk недоступен"); return res; }
+                    run_argv = {awk_bin, "-f", abs_file};
+                } else if (rt == "python3") {
+                    if (py_bin.empty()) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("python3 не установлен. Поставьте Termux из маркета и выполните: pkg install python. Либо используйте bash/awk.");
+                        return res;
+                    }
+                    run_argv = maybe_termux_prefix(py_bin);
+                    run_argv.push_back(abs_file);
+                } else if (rt == "node") {
+                    if (node_bin.empty()) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("node не установлен. Поставьте Termux из маркета и выполните: pkg install nodejs. Либо используйте bash/awk.");
+                        return res;
+                    }
+                    run_argv = maybe_termux_prefix(node_bin);
+                    run_argv.push_back(abs_file);
+                } else if (rt == "c" || rt == "cpp") {
+                    const std::string compiler = (rt == "cpp") ? cxx_bin : cc_bin;
+                    if (compiler.empty()) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("Компилятор clang/gcc не установлен. Поставьте Termux из маркета и выполните: pkg install clang.");
+                        return res;
+                    }
+                    const std::string out_bin = ws_dir + "/_compiled.bin";
+                    ::unlink(out_bin.c_str());
+                    std::vector<std::string> comp_argv = maybe_termux_prefix(compiler);
+                    if (rt == "cpp") comp_argv.push_back("-std=c++17");
+                    comp_argv.push_back("-O2");
+                    comp_argv.push_back(abs_file);
+                    comp_argv.push_back("-o");
+                    comp_argv.push_back(out_bin);
+                    leds.trigger_task_icon("terminal", 130, 170, 255, 4500);
+                    ShellResult cr = run_argv_with_timeout(wrap_cwd_argv(comp_argv), timeout_sec, 16384);
+                    if (cr.timed_out || cr.exit_code != 0) {
+                        res["ok"] = Value::make_bool(false);
+                        res["stage"] = Value::make_str("compile");
+                        res["runtime"] = Value::make_str(rt);
+                        res["path"] = Value::make_str(target_rel);
+                        res["exitCode"] = Value::make_int(cr.exit_code);
+                        res["timedOut"] = Value::make_bool(cr.timed_out);
+                        res["output"] = Value::make_str(cr.output);
+                        return res;
+                    }
+                    run_argv = maybe_termux_prefix(out_bin);
+                } else {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Неизвестный runtime: " + rt);
+                    return res;
+                }
+                for (const auto& ea : extra_args) run_argv.push_back(ea);
+
+                leds.trigger_task_icon("terminal", 72, 240, 165, 5500);
+                LOGI("agent", "code_workspace run rt=%s path=%s timeout=%ds", rt.c_str(), target_rel.c_str(), timeout_sec);
+                ShellResult sr = run_argv_with_timeout(wrap_cwd_argv(run_argv), timeout_sec, 16384);
+                res["ok"] = Value::make_bool(!sr.timed_out && sr.exit_code == 0);
+                res["stage"] = Value::make_str("run");
+                res["runtime"] = Value::make_str(rt);
+                res["path"] = Value::make_str(target_rel);
+                res["exitCode"] = Value::make_int(sr.exit_code);
+                res["timedOut"] = Value::make_bool(sr.timed_out);
+                res["output"] = Value::make_str(sr.output);
+                return res;
+            }
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Неизвестный action: используйте runtimes, list, read, write, run или delete.");
+            return res;
+        }
+
         if (name == "adb_exec") {
             if (is_midi) {
                 res["ok"] = Value::make_bool(false);
@@ -6474,7 +6902,6 @@ int main(int argc, char** argv) {
             res["output"] = Value::make_str(sr.output);
             return res;
         }
-
         if (name == "draw_led_icon") {
             std::string icon = args.get("icon") ? args.get("icon")->as_str("star") : "star";
             if (icon == "music") {
@@ -6931,36 +7358,87 @@ int main(int argc, char** argv) {
         if (name == "manage_memory") {
             std::string act = args.get("action") ? args.get("action")->as_str("list") : "list";
             std::string note = args.get("note") ? trim_ws_copy(args.get("note")->as_str()) : "";
+            std::string old_note = args.get("old_note") ? trim_ws_copy(args.get("old_note")->as_str()) : "";
             int idx_1b = args.get("index") ? args.get("index")->as_int(-1) : -1;
             bool dirty = false;
+            bool updated = false;
+            int removed_count = 0;
+            std::string err_msg;
             DaemonConfig c;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
+                auto& vec = cfg.assistant.memory_notes;
                 if (act == "add") {
                     if (note.empty()) {
-                        res["ok"] = Value::make_bool(false);
-                        res["error"] = Value::make_str("note is required for action='add'");
-                        return res;
+                        err_msg = "note is required for action='add'";
+                    } else if (std::find(vec.begin(), vec.end(), note) == vec.end()) {
+                        if (vec.size() >= 200) {
+                            err_msg = "Память заполнена (200 заметок). Удалите устаревшие, обновите существующие или вызовите action='compact'.";
+                        } else {
+                            vec.push_back(note);
+                            dirty = true;
+                        }
                     }
-                    cfg.assistant.memory_notes.push_back(note);
-                    dirty = true;
+                } else if (act == "update") {
+                    if (note.empty()) {
+                        err_msg = "note is required for action='update'";
+                    } else if (idx_1b >= 1 && static_cast<size_t>(idx_1b) <= vec.size()) {
+                        vec[static_cast<size_t>(idx_1b - 1)] = note;
+                        updated = true;
+                        dirty = true;
+                    } else if (!old_note.empty()) {
+                        for (auto& item : vec) {
+                            if (contains_case_insensitive(item, old_note)) {
+                                item = note;
+                                updated = true;
+                                dirty = true;
+                                break;
+                            }
+                        }
+                        if (!updated) err_msg = "Заметка для обновления не найдена.";
+                    } else {
+                        err_msg = "Для action='update' укажите index или old_note.";
+                    }
                 } else if (act == "delete") {
-                    if (idx_1b >= 1 && static_cast<size_t>(idx_1b) <= cfg.assistant.memory_notes.size()) {
-                        cfg.assistant.memory_notes.erase(cfg.assistant.memory_notes.begin() + (idx_1b - 1));
+                    if (idx_1b >= 1 && static_cast<size_t>(idx_1b) <= vec.size()) {
+                        vec.erase(vec.begin() + (idx_1b - 1));
+                        removed_count = 1;
                         dirty = true;
                     } else if (!note.empty()) {
-                        auto& vec = cfg.assistant.memory_notes;
+                        const size_t before = vec.size();
                         auto it = std::remove_if(vec.begin(), vec.end(), [&](const std::string& item) {
                             return contains_case_insensitive(item, note);
                         });
                         if (it != vec.end()) {
                             vec.erase(it, vec.end());
+                            removed_count = static_cast<int>(before - vec.size());
                             dirty = true;
                         }
                     }
+                } else if (act == "compact") {
+                    std::vector<std::string> dedup;
+                    for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit) {
+                        std::string item = trim_ws_copy(*rit);
+                        if (item.empty()) continue;
+                        bool dup = false;
+                        for (const auto& kept : dedup) {
+                            if (kept.size() == item.size() && contains_case_insensitive(kept, item)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (!dup) dedup.push_back(std::move(item));
+                    }
+                    std::reverse(dedup.begin(), dedup.end());
+                    if (dedup.size() != vec.size()) {
+                        removed_count = static_cast<int>(vec.size() - dedup.size());
+                        vec = std::move(dedup);
+                        dirty = true;
+                    }
                 } else if (act == "clear") {
-                    if (!cfg.assistant.memory_notes.empty()) {
-                        cfg.assistant.memory_notes.clear();
+                    if (!vec.empty()) {
+                        removed_count = static_cast<int>(vec.size());
+                        vec.clear();
                         dirty = true;
                     }
                 }
@@ -6969,13 +7447,76 @@ int main(int argc, char** argv) {
                 }
                 c = cfg;
             }
+            if (!err_msg.empty()) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(err_msg);
+                return res;
+            }
             if (dirty) {
                 assistant.update_config(c.assistant);
                 save_cfg();
             }
+            bool semantic_compacted = false;
+            if (act == "compact") {
+                size_t mem_bytes = 0;
+                for (const auto& s : c.assistant.memory_notes) mem_bytes += s.size();
+                if (c.assistant.memory_notes.size() > 8 || mem_bytes > 12000) {
+                    std::string payload;
+                    for (size_t i = 0; i < c.assistant.memory_notes.size(); ++i) {
+                        payload += std::to_string(i + 1) + ") " + c.assistant.memory_notes[i] + "\n";
+                    }
+                    openstation::LlmCompactRequest creq;
+                    creq.assistant = c.assistant;
+                    creq.instructions =
+                        "Скомпактизируй список заметок долговременной памяти ассистента OpenStation Max. "
+                        "Объедини дубли и пересекающиеся факты, разреши противоречия в пользу более новых (более поздний номер), "
+                        "убери шум, но сохрани ВСЕ уникальные важные факты, предпочтения, имена, устройства и технические детали. "
+                        "Не добавляй пароли, токены или секреты. Верни СТРОГО валидный JSON-массив строк UTF-8 без markdown и пояснений.";
+                    creq.payload = std::move(payload);
+                    creq.max_output_tokens = 4096;
+                    creq.timeout_ms = 20000;
+                    std::string out = openstation::llm_compact_text(creq, gemini_key_pool, nullptr, abort_req);
+                    if (out.rfind("```", 0) == 0) {
+                        const size_t nl = out.find('\n');
+                        const size_t end_f = out.rfind("```");
+                        if (nl != std::string::npos && end_f != std::string::npos && end_f > nl) {
+                            out = trim_ws_copy(out.substr(nl + 1, end_f - nl - 1));
+                        }
+                    }
+                    Value parsed;
+                    if (!out.empty() && openstation::json::Parser::parse(out, parsed) && parsed.is_arr()) {
+                        std::vector<std::string> merged;
+                        for (const auto& el : parsed.arr_val) {
+                            if (!el.is_str()) continue;
+                            std::string s = trim_ws_copy(el.as_str());
+                            if (!s.empty()) merged.push_back(std::move(s));
+                            if (merged.size() >= 200) break;
+                        }
+                        if (!merged.empty() && merged.size() <= c.assistant.memory_notes.size()) {
+                            const size_t prev_cnt = c.assistant.memory_notes.size();
+                            {
+                                std::lock_guard<std::mutex> lk(cfg_mu);
+                                cfg.assistant.memory_notes = std::move(merged);
+                                cfg.sanitize_and_validate();
+                                c = cfg;
+                            }
+                            assistant.update_config(c.assistant);
+                            save_cfg();
+                            removed_count += static_cast<int>(prev_cnt > c.assistant.memory_notes.size()
+                                                                  ? (prev_cnt - c.assistant.memory_notes.size())
+                                                                  : 0);
+                            semantic_compacted = true;
+                        }
+                    }
+                }
+            }
             res["ok"] = Value::make_bool(true);
             res["action"] = Value::make_str(act);
+            res["updated"] = Value::make_bool(updated);
+            res["removedCount"] = Value::make_int(removed_count);
+            res["semanticCompacted"] = Value::make_bool(semantic_compacted);
             res["count"] = Value::make_int(static_cast<int64_t>(c.assistant.memory_notes.size()));
+            res["maxCount"] = Value::make_int(200);
             Value notes = Value::make_arr();
             for (const auto& s : c.assistant.memory_notes) notes.push(Value::make_str(s));
             res["notes"] = std::move(notes);
@@ -8404,6 +8945,57 @@ int main(int argc, char** argv) {
     plugins.register_native_plugin(new_year_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
     plugins.register_native_plugin(std::make_shared<openstation::GoogleCalendarPlugin>());
+    auto navidrome_plugin = std::make_shared<openstation::NavidromePlugin>(g_stop);
+    plugins.register_native_plugin(navidrome_plugin);
+    plugins.register_native_plugin(std::make_shared<openstation::OpenClawPlugin>(
+        g_stop,
+        openstation::OpenClawHost{
+            [&](const std::string& text) { assistant.announce_text(text, "openclaw"); },
+            [&](const std::string& title, const std::string& text) {
+                const std::string msg = title.empty() ? text : (title + ": " + text);
+                leds.led_indicator("notify");
+                assistant.announce_text(msg, "openclaw");
+            },
+            [&](int percent, int delta) {
+                if (percent >= 0) {
+                    set_android_volume_pct(std::clamp(percent, 0, 100), true);
+                    return true;
+                }
+                const int next = std::clamp(volume_osd_pct.load() + delta, 0, 100);
+                set_android_volume_pct(next, true);
+                return true;
+            },
+            [&](const std::string& action) {
+                json::Value ma = json::Value::make_obj();
+                ma["action"] = json::Value::make_str(action.empty() ? "play_pause" : action);
+                return music_router.execute(ma, &g_stop);
+            },
+            [&]() {
+                json::Value st = json::Value::make_obj();
+                st["version"] = json::Value::make_str(kFirmwareVersion);
+                st["volume"] = json::Value::make_int(volume_osd_pct.load());
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    st["musicPlaying"] = json::Value::make_bool(music_state.playing);
+                    st["musicTitle"] = json::Value::make_str(music_state.title);
+                    st["musicSource"] = json::Value::make_str(music_state.source);
+                    st["repeatMode"] = json::Value::make_str(music_state.repeat_mode);
+                }
+                return st;
+            },
+            [&](const std::string& domain, const std::string& service, const std::string& entity_id, const json::Value& data) {
+                HomeAssistantConfig ha;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    ha = cfg.home_assistant;
+                }
+                json::Value extra = data.is_obj() ? data : json::Value::make_obj();
+                auto r = openstation::ha_call_service_with(
+                    ha, openstation::http_perform, domain, service, entity_id, &extra, true, &g_stop);
+                return r.body;
+            }
+        }));
+    plugins.register_native_plugin(std::make_shared<openstation::MqttBrokerPlugin>(g_stop));
     if (!is_midi) {
         plugins.register_native_plugin(std::make_shared<openstation::AccessibilityPlugin>(
             openstation::AccessibilityPluginHost{
@@ -9160,7 +9752,8 @@ fi
                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
             if (to_assistant) {
-                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), vqe_input,
+                const bool echo_ready = vqe_input || (audio.aec_source() == 2 && audio.echo_reference_aligned());
+                assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), echo_ready,
                                          raw_rms, raw_noise, audio.echo_reference_aligned());
             }
             if (to_wyoming) {
@@ -9504,7 +10097,17 @@ fi
 
     auto dispatch_remote_action = [&](const std::string& action) -> bool {
         if (is_midi) {
-            // WebSocket remote keys: only media/volume actions have a Midi equivalent.
+            // WebSocket / HTTP remote keys: media, volume and the assistant button have
+            // Midi equivalents; D-pad / TV / mouse / text remain Android-only.
+            if (action == "assistant" || action == "alice" || action == "voice") {
+                DaemonConfig snap;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    snap = cfg;
+                }
+                execute_input_action("assistant", snap);
+                return true;
+            }
             if (action == "vol_up" || action == "vol_down") {
                 const bool up = (action == "vol_up");
                 const int max_steps = std::max(1, android_vol_max.load());
@@ -9637,6 +10240,7 @@ fi
         if (is_midi) return;
         int ticks = 0;
         int idle_ext_ticks = 0;
+        int steady_ext_ticks = 0;
         while (!g_stop.load()) {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             if (g_stop.load()) break;
@@ -9653,22 +10257,41 @@ fi
                 sync_spotify_led_and_launcher();
             }
             bool has_tracked_ext = false;
+            bool ext_playing_steady = false;
             {
                 std::lock_guard<std::mutex> lk(ext_media_mu);
                 has_tracked_ext = ext_media_state.snap.active || ext_media_state.snap.playing ||
                                   ext_media_state.snap.paused || ext_media_state.snap.buffering;
+                ext_playing_steady = ext_media_state.snap.playing && !ext_media_state.snap.buffering &&
+                                     !ext_media_state.snap.package.empty();
             }
             const bool need_fast_ext_poll =
                 !local_playing && (ext_android_audio || has_tracked_ext ||
                                    spotify_music.is_tv_player() || spotify_music.is_live_tv_session());
-            bool do_ext_poll = need_fast_ext_poll;
-            if (!do_ext_poll && !local_playing && !spotify_music.is_live_playing()) {
-                if (++idle_ext_ticks >= 4) { // gentle 8s check while idle for newly started external/BT players
-                    idle_ext_ticks = 0;
+            bool do_ext_poll = false;
+            if (need_fast_ext_poll) {
+                idle_ext_ticks = 0;
+                // Poll every 4s during steady external/BT playback (reduces dumpsys fork/Binder spikes
+                // that cause audible stutter on Intel 7265), 2s while discovering/transitioning.
+                if (ext_playing_steady && !spotify_music.is_tv_player()) {
+                    if (++steady_ext_ticks >= 2) {
+                        steady_ext_ticks = 0;
+                        do_ext_poll = true;
+                    }
+                } else {
+                    steady_ext_ticks = 0;
                     do_ext_poll = true;
                 }
             } else {
-                idle_ext_ticks = 0;
+                steady_ext_ticks = 0;
+                if (!local_playing && !spotify_music.is_live_playing()) {
+                    if (++idle_ext_ticks >= 4) { // gentle 8s check while idle for newly started external/BT players
+                        idle_ext_ticks = 0;
+                        do_ext_poll = true;
+                    }
+                } else {
+                    idle_ext_ticks = 0;
+                }
             }
             if (do_ext_poll && !g_stop.load()) {
                 bool sp_chg = false, ext_chg = false;
@@ -9982,7 +10605,7 @@ fi
                 cap["eqPresets"] = make_str_arr({"balanced", "flat", "bass_boost", "vocal", "night", "rock", "electronic", "custom"});
                 cap["ledModes"] = make_str_arr({"off", "solid", "breathe", "rainbow", "spinner", "music", "voice"});
                 cap["screenModes"] = make_str_arr({"off", "clock", "face", "text", "spectrum", "snake"});
-                cap["clockStyles"] = make_str_arr({"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"});
+                cap["clockStyles"] = make_str_arr({"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"});
                 cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
                 cap["inputActions"] = make_str_arr({"assistant", "wyoming", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "setup_wizard", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
@@ -9990,7 +10613,7 @@ fi
             if (is_midi) {
                 // Android-only subsystems cut on Station Midi (no Android runtime / framework).
                 const bool android_only_endpoint =
-                    req.path.rfind("/api/remote/", 0) == 0 ||
+                    (req.path.rfind("/api/remote/", 0) == 0 && req.path != "/api/remote/key") ||
                     req.path == "/api/apps" || req.path.rfind("/api/apps/", 0) == 0 ||
                     req.path.rfind("/api/bluetooth/", 0) == 0 ||
                     req.path == "/api/system/ime" ||
@@ -10076,6 +10699,42 @@ fi
                     }
                 }
                 return response;
+            }
+            if (req.method == "GET" && req.path == "/api/music/navidrome/resolve") {
+                const bool is_local_host = req.host.rfind("127.0.0.1", 0) == 0 || req.host.rfind("localhost", 0) == 0 ||
+                                           req.host.rfind("[::1]", 0) == 0;
+                if (!is_local_host) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"loopback only\"}", 403);
+                }
+                std::string tid;
+                const auto q = req.query;
+                const size_t pos = q.find("id=");
+                if (pos != std::string::npos && (pos == 0 || q[pos - 1] == '&')) {
+                    const size_t start = pos + 3;
+                    const size_t amp = q.find('&', start);
+                    std::string enc = q.substr(start, amp == std::string::npos ? std::string::npos : (amp - start));
+                    for (size_t i = 0; i < enc.size(); ++i) {
+                        if (enc[i] == '+') tid.push_back(' ');
+                        else if (enc[i] == '%' && i + 2 < enc.size()) {
+                            auto hv = [](char c) -> int {
+                                if (c >= '0' && c <= '9') return c - '0';
+                                if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                                if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                                return -1;
+                            };
+                            int hi = hv(enc[i + 1]), lo = hv(enc[i + 2]);
+                            if (hi >= 0 && lo >= 0) {
+                                tid.push_back(static_cast<char>((hi << 4) | lo));
+                                i += 2;
+                            }
+                        } else {
+                            tid.push_back(enc[i]);
+                        }
+                    }
+                }
+                int code = 200;
+                auto body = navidrome_plugin->resolve_stream(tid, code);
+                return HttpResponse::json(body.dump(-1), code);
             }
             if (req.path.rfind("/api/music/tidal/", 0) == 0) {
                 auto response = tidal_music.handle(req);
@@ -12599,11 +13258,24 @@ fi
                 if (!mf) return HttpResponse::json("{\"ok\":false,\"error\":\"cannot open /sys/class/display/mode\"}", 500);
                 const std::string line_w = req_mode + "\n";
                 const bool wrote = std::fwrite(line_w.data(), 1, line_w.size(), mf) == line_w.size();
-                std::fclose(mf);
-                if (!wrote) return HttpResponse::json("{\"ok\":false,\"error\":\"write failed\"}", 500);
+                const bool closed_ok = (std::fclose(mf) == 0);
+                if (!wrote || !closed_ok) return HttpResponse::json("{\"ok\":false,\"error\":\"write failed\"}", 500);
+                std::string active_mode;
+                if (FILE* rf = std::fopen("/sys/class/display/mode", "rb")) {
+                    char rbuf[128];
+                    const size_t rn = std::fread(rbuf, 1, sizeof(rbuf) - 1, rf);
+                    std::fclose(rf);
+                    active_mode.assign(rbuf, rn);
+                    while (!active_mode.empty() && (active_mode.back() == '\n' || active_mode.back() == '\r' || active_mode.back() == ' ')) {
+                        active_mode.pop_back();
+                    }
+                }
+                const bool applied_now = (active_mode == req_mode);
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
                 out["mode"] = json::Value::make_str(req_mode);
+                out["activeMode"] = json::Value::make_str(active_mode);
+                out["appliedNow"] = json::Value::make_bool(applied_now);
                 out["rebootHint"] = json::Value::make_bool(true);
                 return HttpResponse::json(out.dump(-1));
             }
@@ -12702,7 +13374,7 @@ fi
                 bool ok = false;
                 if (auto* act = v.get("action"); act && act->is_str()) {
                     ok = dispatch_remote_action(act->as_str());
-                } else if (auto* kc = v.get("keycode"); kc && kc->is_num()) {
+                } else if (auto* kc = v.get("keycode"); !is_midi && kc && kc->is_num()) {
                     ok = uinput.send_key(kc->as_int());
                 }
                 return HttpResponse::json(ok ? "{\"ok\":true}" : "{\"ok\":false}");

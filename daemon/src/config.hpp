@@ -190,9 +190,15 @@ struct AssistantConfig {
     std::string kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     float kws_threshold = 0.20f;
     float kws_score = 1.5f;
-    int kws_threads = 1;
+    int kws_threads = 2;
     bool chime_enabled = true;
     bool google_search = false;
+    // Gemini 4 Live free-tier capabilities (auto-stripped on pre-setup 1007/1011 if unsupported).
+    std::string gemini_thinking_level = "minimal"; // minimal | low | medium | high
+    bool gemini_affective_dialog = true;           // setup.enableAffectiveDialog
+    bool gemini_proactive_audio = true;            // setup.proactivity.proactiveAudio
+    bool gemini_url_context = true;                // tools: { urlContext: {} }
+    bool gemini_code_execution = true;             // tools: { codeExecution: {} }
     bool agent_mode = true;
     bool echo_guard = true;
     // Commands is the safe default; full additionally enables speech-level interruption.

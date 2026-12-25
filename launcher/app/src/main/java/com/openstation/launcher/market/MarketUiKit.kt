@@ -1,7 +1,6 @@
 package com.openstation.launcher.market
 
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -21,7 +20,7 @@ object MarketUiKit {
     fun dp(ctx: Context, v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), ctx.resources.displayMetrics).toInt()
 
-    fun attachFocusScale(view: View, scale: Float = 1.04f, durationMs: Long = 95L) {
+    fun attachFocusScale(view: View, scale: Float = 1.03f, durationMs: Long = 85L) {
         view.setOnFocusChangeListener { v, hasFocus ->
             v.animate()
                 .scaleX(if (hasFocus) scale else 1f)
@@ -33,43 +32,39 @@ object MarketUiKit {
 
     fun makeGlassSurface(
         ctx: Context,
-        bgColorHex: String = "#CC0C1424",
-        strokeColorHex: String = "#33FFFFFF",
-        radiusDp: Int = 18
+        bgColorHex: String = "#E6121821",
+        strokeColorHex: String = "",
+        radiusDp: Int = 14
     ): GradientDrawable {
         return GradientDrawable().apply {
             setColor(Color.parseColor(bgColorHex))
-            setStroke(dp(ctx, 1), Color.parseColor(strokeColorHex))
+            if (strokeColorHex.isNotEmpty()) {
+                setStroke(dp(ctx, 1), Color.parseColor(strokeColorHex))
+            }
             cornerRadius = dp(ctx, radiusDp).toFloat()
         }
     }
 
     fun makeFocusableGlassSelector(
         ctx: Context,
-        normalStart: String = "#B8121D30",
-        normalEnd: String = "#C40A101D",
-        normalStroke: String = "#2AFFFFFF",
-        focusStroke: String = "#E8C686",
-        radiusDp: Int = 16
+        normalStart: String = "#1E2633",
+        @Suppress("UNUSED_PARAMETER") normalEnd: String = "#1E2633",
+        @Suppress("UNUSED_PARAMETER") normalStroke: String = "",
+        focusStroke: String = "#E2E8F0",
+        radiusDp: Int = 12
     ): StateListDrawable {
         val r = dp(ctx, radiusDp).toFloat()
-        val focused = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#EB20324E"), Color.parseColor("#EB101B2E"))
-        ).apply {
+        val focused = GradientDrawable().apply {
+            setColor(Color.parseColor("#2B3648"))
             setStroke(dp(ctx, 2), Color.parseColor(focusStroke))
             cornerRadius = r
         }
         val pressed = GradientDrawable().apply {
-            setColor(Color.parseColor("#DB1D3856"))
-            setStroke(dp(ctx, 2), Color.parseColor("#38BDF8"))
+            setColor(Color.parseColor("#334155"))
             cornerRadius = r
         }
-        val normal = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor(normalStart), Color.parseColor(normalEnd))
-        ).apply {
-            setStroke(dp(ctx, 1), Color.parseColor(normalStroke))
+        val normal = GradientDrawable().apply {
+            setColor(Color.parseColor(normalStart))
             cornerRadius = r
         }
         return StateListDrawable().apply {
@@ -82,13 +77,12 @@ object MarketUiKit {
     fun makeDangerPillSelector(ctx: Context): StateListDrawable {
         val r = dp(ctx, 999).toFloat()
         val focused = GradientDrawable().apply {
-            setColor(Color.parseColor("#E67F1D1D"))
-            setStroke(dp(ctx, 2), Color.parseColor("#FDA4AF"))
+            setColor(Color.parseColor("#991B1B"))
+            setStroke(dp(ctx, 2), Color.parseColor("#FECACA"))
             cornerRadius = r
         }
         val normal = GradientDrawable().apply {
-            setColor(Color.parseColor("#B34C1D28"))
-            setStroke(dp(ctx, 1), Color.parseColor("#66FB7185"))
+            setColor(Color.parseColor("#5C1D24"))
             cornerRadius = r
         }
         return StateListDrawable().apply {
@@ -99,18 +93,13 @@ object MarketUiKit {
 
     fun makeCyanPillSelector(ctx: Context): StateListDrawable {
         val r = dp(ctx, 999).toFloat()
-        val focused = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#F00891B2"), Color.parseColor("#F00369A1"))
-        ).apply {
+        val focused = GradientDrawable().apply {
+            setColor(Color.parseColor("#0284C7"))
             setStroke(dp(ctx, 2), Color.WHITE)
             cornerRadius = r
         }
-        val normal = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(Color.parseColor("#CC0EA5E9"), Color.parseColor("#CC0284C7"))
-        ).apply {
-            setStroke(dp(ctx, 1), Color.parseColor("#66BAE6FD"))
+        val normal = GradientDrawable().apply {
+            setColor(Color.parseColor("#0369A1"))
             cornerRadius = r
         }
         return StateListDrawable().apply {
@@ -128,18 +117,18 @@ object MarketUiKit {
         return TextView(ctx).apply {
             contentDescription = label
             text = label
-            textSize = 12f
+            textSize = 12.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER
             isFocusable = true
             isClickable = true
-            setPadding(dp(ctx, 15), dp(ctx, 8), dp(ctx, 15), dp(ctx, 8))
+            setPadding(dp(ctx, 16), dp(ctx, 9), dp(ctx, 16), dp(ctx, 9))
             when (style) {
                 PillStyle.GOLD -> {
-                    setTextColor(Color.parseColor("#0B0F17"))
+                    setTextColor(Color.parseColor("#0F172A"))
                     typeface = Typeface.DEFAULT_BOLD
-                    setBackgroundResource(R.drawable.bg_pill_gold)
+                    setBackgroundResource(R.drawable.bg_market_primary)
                 }
                 PillStyle.CYAN -> {
                     setTextColor(Color.WHITE)
@@ -147,17 +136,17 @@ object MarketUiKit {
                     background = makeCyanPillSelector(ctx)
                 }
                 PillStyle.DANGER -> {
-                    setTextColor(Color.parseColor("#FFE4E6"))
+                    setTextColor(Color.parseColor("#FEE2E2"))
                     typeface = Typeface.DEFAULT_BOLD
                     background = makeDangerPillSelector(ctx)
                 }
                 PillStyle.GLASS -> {
-                    setTextColor(Color.parseColor("#E2E8F0"))
+                    setTextColor(Color.parseColor("#E5E7EB"))
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setBackgroundResource(R.drawable.bg_pill)
+                    setBackgroundResource(R.drawable.bg_market_pill)
                 }
             }
-            attachFocusScale(this, 1.05f, 85L)
+            attachFocusScale(this, 1.03f, 80L)
             setOnClickListener { onClick() }
         }
     }
@@ -167,18 +156,17 @@ object MarketUiKit {
         textStr: String,
         textColorHex: String,
         bgColorHex: String,
-        borderColorHex: String
+        @Suppress("UNUSED_PARAMETER") borderColorHex: String = ""
     ): TextView {
         return TextView(ctx).apply {
             text = textStr
-            textSize = 10.5f
+            textSize = 11f
             maxLines = 1
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor(textColorHex))
             setPadding(dp(ctx, 9), dp(ctx, 3), dp(ctx, 9), dp(ctx, 3))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgColorHex))
-                setStroke(dp(ctx, 1), Color.parseColor(borderColorHex))
                 cornerRadius = dp(ctx, 999).toFloat()
             }
         }
@@ -188,8 +176,8 @@ object MarketUiKit {
         return View(ctx).apply {
             setBackgroundColor(Color.parseColor("#1FFFFFFF"))
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
-                topMargin = dp(ctx, 8)
-                bottomMargin = dp(ctx, 8)
+                topMargin = dp(ctx, 10)
+                bottomMargin = dp(ctx, 10)
             }
         }
     }

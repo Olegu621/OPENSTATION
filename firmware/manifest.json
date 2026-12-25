@@ -1,46 +1,46 @@
 {
-  "name": "OpenStation Max",
-  "device": "yandexstation_2",
-  "version": "2.0.33",
-  "autonomous": true,
-  "changelog": "OpenStation Max 2.0.33 — два отдельных встроенных плагина: «Спецвозможности (экранный диктор)» (автовосстановление TalkBack/FocusReader через inotify, NVDA-разметка, аварийное отключение, доступность меню без HDMI) и «Google Календарь» (события на день/неделю, создание/перенос/удаление через OAuth2 + помощник обмена кода, режим чтения iCal, голосовые инструменты); PR #51 (фикс HOBEIAN ZG-302Z1), PR #52 (новый ТВ-интерфейс Яндекс Музыки), Issue #53 (параметры -DisplayMode/-Density в deploy.ps1); вход в Яндекс Музыку по коду прямо в браузере (ya.ru/device), кнопка «Плейлист дня», переворачивающиеся песочные часы scheduled (4 с), фикс автояркости и спама названия трека на LED-экране, фикс «тише» и защита от ложных срабатываний на ТВ/видео, Bluetooth play/pause + перемотка (FocusHelper), таймаут/репортинг Zigbee TS0505B, ha_get_history/ha_get_statistics, Spotify seek/слайдер, алиасы «Веном» для symbiote, круглая кнопка Play/Pause, /api/display/modes и Aptoide TV в Маркете.",
-  "buildTimeUtc": "2026-12-24T22:20:07Z",
-  "files": {
-    "daemon": {
-      "fileName": "openstationd",
-      "size": 16101848,
-      "sha256": "41a8487949ed6067f040371388b70791b20fb59829cafaa9cd0137993218f5ba",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/openstationd"
-    },
-    "bootlogod": {
-      "fileName": "bootlogod",
-      "size": 672128,
-      "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/bootlogod"
-    },
-    "launcher": {
-      "fileName": "OpenStationLauncher.apk",
-      "size": 30709888,
-      "sha256": "8032cf2c29032d1072a60a378aa43cc331c1616c44b6dd3f7e18b20cbd1061e5",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/OpenStationLauncher.apk"
-    },
-    "ime": {
-      "fileName": "OpenStationIME.apk",
-      "size": 875975,
-      "sha256": "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/OpenStationIME.apk"
-    },
-    "bootanimation": {
-      "fileName": "bootanimation.zip",
-      "size": 6709382,
-      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/bootanimation.zip"
-    },
-    "bootlogo": {
-      "fileName": "logo.img",
-      "size": 2252608,
-      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/logo.img"
-    }
-  }
+    "name":  "OpenStation Max",
+    "device":  "yandexstation_2",
+    "version":  "2.0.34",
+    "autonomous":  true,
+    "changelog":  "OpenStation Max 2.0.34 — возможности Gemini 4 Live (free tier: thinkingConfig + NON_BLOCKING, affective dialog, proactive audio, sessionResumption, urlContext, codeExecution, usage/grounding); улучшенное шумоподавление и эхоподавление AEC3 (синхронный loopback TDMOUT_A 48 кГц/16ch, fallback на AAudio, меньше задержки при ответе); встроенные модули MQTT Брокер (3.1.1/5.0), Navidrome (Subsonic) и OpenClaw Node; 15-й агент coder с песочницей, автосжатие контекста и память заметок; перегруппировка веб-панели (перенос модулей из «Плагинов» в профильные разделы, скрытие лишних настроек в «Все настройки»); фикс меню «Управление» в новогодней теме; редизайн, ТВ-отступы и тексты OpenStation Market; широкий циферблат matrix_wide (25×14); фикс управления Bluetooth и снижение частоты dumpsys до 4 с; настройка HDMI 30hz/60hz в веб-панели; фикс Яндекс Музыки (меньше каверов, убран «мне» из стоп-слов, запуск одной песни с переходом в похожие, сброс повтора при новом запуске, жанровые волны genre:*).",
+    "buildTimeUtc":  "2026-12-25T19:56:36Z",
+    "files":  {
+                  "daemon":  {
+                                 "fileName":  "openstationd",
+                                 "size":  16622936,
+                                 "sha256":  "1c5a2d26a6b9d0d115efbf5174408ae1bfe2ac4fde5685c11b11619dfbb3a694",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/openstationd"
+                             },
+                  "bootlogod":  {
+                                    "fileName":  "bootlogod",
+                                    "size":  672128,
+                                    "sha256":  "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/bootlogod"
+                                },
+                  "launcher":  {
+                                   "fileName":  "OpenStationLauncher.apk",
+                                   "size":  30718088,
+                                   "sha256":  "4e44631be728b3b73275956b9238340ad13098fd9e783edd8d5d259c87c71b8a",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/OpenStationLauncher.apk"
+                               },
+                  "ime":  {
+                              "fileName":  "OpenStationIME.apk",
+                              "size":  875975,
+                              "sha256":  "2f4973d10704ebbddce6be8efffa18b14ee9b4b24385290db51af42e491249bd",
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/OpenStationIME.apk"
+                          },
+                  "bootanimation":  {
+                                        "fileName":  "bootanimation.zip",
+                                        "size":  6709382,
+                                        "sha256":  "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/bootanimation.zip"
+                                    },
+                  "bootlogo":  {
+                                   "fileName":  "logo.img",
+                                   "size":  2252608,
+                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.34/logo.img"
+                               }
+              }
 }

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -351,6 +352,7 @@ bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
         if (low.find("playback volume") == std::string::npos) continue;
         if (low.find("capture") != std::string::npos || low.find("headphone") != std::string::npos ||
             low.find("hdmi") != std::string::npos || low.find("loopback") != std::string::npos) continue;
+        if (m.type != SNDRV_CTL_ELEM_TYPE_INTEGER && m.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN) continue;
         long maxv = std::max(m.min_val, m.max_val);
         long minv = std::min(m.min_val, m.max_val);
         long raw = 0;
@@ -381,6 +383,7 @@ bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
         });
         if (low.find("dac mute") == std::string::npos && low.find("dacmute") == std::string::npos) continue;
         if (low.find("hdmi") != std::string::npos || low.find("headphone") != std::string::npos) continue;
+        if (m.type != SNDRV_CTL_ELEM_TYPE_INTEGER && m.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN) continue;
         WriteTarget w;
         w.numid = m.numid; w.count = m.count; w.type = m.type;
         w.min_val = m.min_val; w.max_val = m.max_val; w.name = m.name;
@@ -390,6 +393,14 @@ bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
         LOGI("AlsaMixer", "Midi volume %d%% (%s): %s %d -> %d (codec=%s)",
              percent, want_mute ? "muted" : "live", first_name.c_str(), first_old, first_new,
              codec_family_.c_str());
+    } else if (!wrote_volume) {
+        static auto last_noctl_warn = std::chrono::steady_clock::time_point::min();
+        const auto now_tp = std::chrono::steady_clock::now();
+        if (now_tp - last_noctl_warn >= std::chrono::seconds(5)) {
+            last_noctl_warn = now_tp;
+            LOGW("AlsaMixer", "Midi volume %d%%: no writable playback volume/DAC mute controls (%zu controls, codec=%s)",
+                 percent, control_list_.size(), codec_family_.c_str());
+        }
     }
     return wrote_volume;
 }
@@ -591,6 +602,11 @@ bool AlsaMixer::apply_stereo_pair_channel(const std::string& channel) {
 }
 
 bool AlsaMixer::reload_amp_defaults() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        // Station Midi uses FS2105 amplifiers with no TAS5825M sysfs default-settings nodes.
+        if (codec_family_ == "fs2105") return false;
+    }
     bool a = write_sysfs("/tmp/amp_woofer_default_settings", "1\n");
     bool b = write_sysfs("/tmp/amp_mihi_default_settings", "1\n");
     if (!a) a = write_sysfs("/sys/bus/i2c/drivers/tas5825m/2-004d/default_settings", "1\n");

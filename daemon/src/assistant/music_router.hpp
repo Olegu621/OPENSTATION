@@ -1,5 +1,6 @@
 #pragma once
 #include "utils/json_min.hpp"
+#include "assistant/music_genre.hpp"
 #include "assistant/short_music_command.hpp"
 #include <algorithm>
 #include <atomic>
@@ -33,7 +34,7 @@ inline Value unwrap_plugin_result(Value raw){
  if(!field(raw,"timedOut").as_bool()&&ok&&ok->is_bool()&&!ok->as_bool())return *inner;
  return raw;
 }
-inline bool transport(const std::string& a){return a=="next"||a=="prev"||a=="pause"||a=="stop"||a=="play"||a=="play_pause"||a=="seek"||a=="like"||a=="dislike"||a=="shuffle"||a=="shuffle_on"||a=="shuffle_off";}
+inline bool transport(const std::string& a){return a=="next"||a=="prev"||a=="pause"||a=="stop"||a=="play"||a=="play_pause"||a=="seek"||a=="like"||a=="dislike"||a=="shuffle"||a=="shuffle_on"||a=="shuffle_off"||a=="repeat"||a=="repeat_off"||a=="repeat_track"||a=="repeat_all";}
 struct Service {
  std::string id,name,revision;std::vector<std::string> aliases;std::set<std::string> actions;
  std::function<Value(const std::atomic<bool>*)> status;
@@ -219,6 +220,14 @@ public:
   }else if(action=="play" && !s.actions.count("play") && s.actions.count("play_my_wave")){
    action="play_my_wave";
   }
+  if(action=="play_query" && target=="yandex" && s.actions.count("play_my_wave")){
+   const std::string gseed = detect_genre_seed(str(args,"query"), str(args,"trackTitle"), str(args,"artist"));
+   if(!gseed.empty()){
+    action="play_my_wave";
+    args["action"]=Value::make_str("play_my_wave");
+    args["seed"]=Value::make_str(gseed);
+   }
+  }
   if(!s.actions.count(action))return error("unsupported_action","Сервис «"+s.name+"» не поддерживает эту команду");
   if(!required_state.empty() && (!success(before)||str(before,"state")!=required_state))
    return error("player_state_changed","Состояние проигрывателя изменилось. Повтори команду.");
@@ -227,7 +236,7 @@ public:
   const auto executed=Clock::now();
   // Do not trust a shell exit code or accepted=true as confirmation of playback.
   bool confirmed=success(result)&&field(result,"confirmed").as_bool();
-  if(success(result)&&!confirmed&&(action=="like"||action=="seek"||action=="shuffle"||action=="shuffle_on"||action=="shuffle_off")){
+  if(success(result)&&!confirmed&&(action=="like"||action=="seek"||action=="shuffle"||action=="shuffle_on"||action=="shuffle_off"||action=="repeat"||action=="repeat_off"||action=="repeat_track"||action=="repeat_all")){
    if(!field(result,"pending").as_bool())confirmed=true;
   }
   if(success(result)&&!confirmed){
@@ -262,9 +271,17 @@ public:
   const bool acknowledge_like=action=="like"&&success(result)&&confirmed;
   const bool acknowledge_dislike=action=="dislike"&&success(result)&&confirmed&&
       str(result,"confirmationText")=="Дизлайк поставлен";
-  result["silent"]=Value::make_bool(success(result)&&confirmed&&!acknowledge_like&&!acknowledge_dislike);
+  const bool acknowledge_repeat=(action=="repeat"||action=="repeat_off"||action=="repeat_track"||action=="repeat_all")&&success(result)&&confirmed;
+  result["silent"]=Value::make_bool(success(result)&&confirmed&&!acknowledge_like&&!acknowledge_dislike&&!acknowledge_repeat);
   result["stopSession"]=Value::make_bool(true);
   if(acknowledge_like)result["confirmationText"]=Value::make_str("Лайк поставлен");
+  if(acknowledge_repeat){
+   std::string rm=str(result,"repeatMode");
+   if(rm.empty()&&action=="repeat_off")rm="off";
+   else if(rm.empty()&&action=="repeat_track")rm="track";
+   else if(rm.empty()&&action=="repeat_all")rm="all";
+   result["confirmationText"]=Value::make_str(rm=="track"?"Повтор одного трека":rm=="all"?"Повтор очереди":"Повтор выключен");
+  }
   result["timingMs"]=Value::make_obj();
   result["timingMs"]["route"]=Value::make_int(std::chrono::duration_cast<std::chrono::milliseconds>(routed-started).count());
   result["timingMs"]["execute"]=Value::make_int(std::chrono::duration_cast<std::chrono::milliseconds>(executed-routed).count());

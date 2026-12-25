@@ -194,7 +194,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
-    if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "yandex1", "yandex2", "yandex3"})) {
+    if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
     night.start=std::clamp(night.start,0,1439);
@@ -479,16 +479,24 @@ void DaemonConfig::sanitize_and_validate() {
     assistant.max_session_sec = std::clamp(assistant.max_session_sec, 15, 600);
     assistant.vad_silence_ms = std::clamp(assistant.vad_silence_ms, 300, 3000);
     {
+        std::string tl = assistant.gemini_thinking_level;
+        std::transform(tl.begin(), tl.end(), tl.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+        if (tl != "low" && tl != "medium" && tl != "high") tl = "minimal";
+        assistant.gemini_thinking_level = tl;
+    }
+    {
         std::vector<std::string> clean_notes;
         clean_notes.reserve(assistant.memory_notes.size());
         for (std::string n : assistant.memory_notes) {
             while (!n.empty() && (n.front() == ' ' || n.front() == '\t' || n.front() == '\r' || n.front() == '\n')) n.erase(n.begin());
             while (!n.empty() && (n.back() == ' ' || n.back() == '\t' || n.back() == '\r' || n.back() == '\n')) n.pop_back();
             if (n.empty()) continue;
-            utf8_truncate(n, 240);  // notes go into every Gemini setup: never split a letter
+            utf8_truncate(n, 2000);  // generous per-note limit, never split a UTF-8 character
             if (std::find(clean_notes.begin(), clean_notes.end(), n) == clean_notes.end()) {
                 clean_notes.push_back(std::move(n));
-                if (clean_notes.size() >= 25) break;
+                if (clean_notes.size() >= 200) break;
             }
         }
         assistant.memory_notes = std::move(clean_notes);
@@ -762,6 +770,11 @@ json::Value DaemonConfig::to_json() const {
     ast["kwsThreads"] = Value::make_int(assistant.kws_threads);
     ast["chimeEnabled"] = Value::make_bool(assistant.chime_enabled);
     ast["googleSearch"] = Value::make_bool(assistant.google_search);
+    ast["geminiThinkingLevel"] = Value::make_str(assistant.gemini_thinking_level);
+    ast["geminiAffectiveDialog"] = Value::make_bool(assistant.gemini_affective_dialog);
+    ast["geminiProactiveAudio"] = Value::make_bool(assistant.gemini_proactive_audio);
+    ast["geminiUrlContext"] = Value::make_bool(assistant.gemini_url_context);
+    ast["geminiCodeExecution"] = Value::make_bool(assistant.gemini_code_execution);
     ast["agentMode"] = Value::make_bool(assistant.agent_mode);
     ast["echoGuard"] = Value::make_bool(assistant.echo_guard);
     ast["voiceBargeInMode"] = Value::make_str(assistant.voice_barge_in_mode);
@@ -1151,6 +1164,11 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("kwsThreads"); x && x->is_num()) assistant.kws_threads = x->as_int();
         if (auto* x = ast->get("chimeEnabled"); x && x->is_bool()) assistant.chime_enabled = x->as_bool();
         if (auto* x = ast->get("googleSearch"); x && x->is_bool()) assistant.google_search = x->as_bool();
+        if (auto* x = ast->get("geminiThinkingLevel"); x && x->is_str()) assistant.gemini_thinking_level = x->as_str();
+        if (auto* x = ast->get("geminiAffectiveDialog"); x && x->is_bool()) assistant.gemini_affective_dialog = x->as_bool();
+        if (auto* x = ast->get("geminiProactiveAudio"); x && x->is_bool()) assistant.gemini_proactive_audio = x->as_bool();
+        if (auto* x = ast->get("geminiUrlContext"); x && x->is_bool()) assistant.gemini_url_context = x->as_bool();
+        if (auto* x = ast->get("geminiCodeExecution"); x && x->is_bool()) assistant.gemini_code_execution = x->as_bool();
         if (auto* x = ast->get("agentMode"); x && x->is_bool()) assistant.agent_mode = x->as_bool();
         if (auto* x = ast->get("echoGuard"); x && x->is_bool()) assistant.echo_guard = x->as_bool();
         // An explicit mode wins over the compatibility boolean in saved configs.

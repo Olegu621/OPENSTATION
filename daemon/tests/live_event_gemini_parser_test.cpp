@@ -237,9 +237,21 @@ int main() {
     expect_signature(R"({"serverContent":{"interrupted":1}})", "interrupted");
     expect_signature(R"({"serverContent":{"interrupted":false}})", "");
     expect_signature(R"({"serverContent":{"interrupted":"true"}})", ""); // as_bool on a string -> false
-    // interactionStatus is ignored (extended thinking is locked off).
+    // --- root interactionStatus is ignored, serverContent.interactionStatus is parsed ---
     expect_signature(R"({"interactionStatus":"IDLE"})", "");
     expect_signature(R"({"interactionStatus":"IN_PROGRESS","serverContent":{"generationComplete":true}})", "turn_done");
+    {
+        auto evs = parse_gemini_server_json(R"({"serverContent":{"interactionStatus":"IN_PROGRESS"}})");
+        assert(signature(evs) == "interaction_status" && evs[0].text == "IN_PROGRESS");
+        evs = parse_gemini_server_json(R"({"sessionResumptionUpdate":{"newHandle":"h-123","resumable":true}})");
+        assert(signature(evs) == "session_resumption" && evs[0].text == "h-123" && evs[0].resumable);
+        evs = parse_gemini_server_json(R"({"sessionResumptionUpdate":{"resumable":false}})");
+        assert(signature(evs) == "session_resumption" && !evs[0].resumable);
+        evs = parse_gemini_server_json(R"({"usageMetadata":{"totalTokenCount":420,"cachedContentTokenCount":120,"thoughtsTokenCount":35}})");
+        assert(signature(evs) == "usage" && evs[0].usage_total == 420 && evs[0].usage_cached == 120 && evs[0].usage_thoughts == 35);
+        evs = parse_gemini_server_json(R"({"serverContent":{"groundingMetadata":{"webSearchQueries":["weather"],"groundingChunks":[{"web":{"uri":"https://example.com","title":"Example"}}]}}})");
+        assert(signature(evs) == "grounding" && evs[0].payload.is_obj());
+    }
 
     // --- non-JSON / non-object -> empty ---
     assert(parse_gemini_server_json("").empty());

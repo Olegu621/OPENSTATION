@@ -8,7 +8,8 @@
 
 namespace openstation {
 
-std::unique_ptr<webrtc::EchoControlFactory> make_station_echo_control(bool export_linear);
+std::unique_ptr<webrtc::EchoControlFactory> make_station_echo_control(bool export_linear,
+                                                                      bool sync_hw_loopback = false);
 
 struct WebRtcApmFilter::Impl {
     rtc::scoped_refptr<webrtc::AudioProcessing> apm;
@@ -18,23 +19,28 @@ WebRtcApmFilter::WebRtcApmFilter() : impl_(std::make_unique<Impl>()) {}
 
 WebRtcApmFilter::~WebRtcApmFilter() = default;
 
-void WebRtcApmFilter::configure(bool enable_aec3, bool enable_ns, int ns_level, bool hpf) {
+void WebRtcApmFilter::configure(bool enable_aec3, bool enable_ns, int ns_level, bool hpf,
+                                bool sync_hw_loopback) {
     ns_level = std::clamp(ns_level, 0, 3);
+    const bool sync_flag = enable_aec3 && sync_hw_loopback;
     if (!dirty_ && impl_->apm &&
         aec3_enabled_ == enable_aec3 &&
         ns_enabled_ == enable_ns &&
         ns_level_ == ns_level &&
-        hpf_enabled_ == hpf) {
+        hpf_enabled_ == hpf &&
+        sync_hw_loopback_ == sync_flag) {
         return;
     }
     const bool only_ns_level_changed = !dirty_ && impl_->apm &&
         aec3_enabled_ == enable_aec3 &&
         ns_enabled_ == enable_ns &&
-        hpf_enabled_ == hpf;
+        hpf_enabled_ == hpf &&
+        sync_hw_loopback_ == sync_flag;
     aec3_enabled_ = enable_aec3;
     ns_enabled_ = enable_ns;
     ns_level_ = ns_level;
     hpf_enabled_ = hpf;
+    sync_hw_loopback_ = sync_flag;
     if (only_ns_level_changed) {
         // Apply NS level dynamically via ApplyConfig without tearing down converged AEC3 state.
         webrtc::AudioProcessing::Config cfg = impl_->apm->GetConfig();
@@ -56,7 +62,7 @@ void WebRtcApmFilter::rebuild_locked() {
     // APM always creates a controller if a factory is registered. Rebuild
     // on actual configuration changes so switching AEC off really bypasses it.
     webrtc::AudioProcessingBuilder builder;
-    if (aec3_enabled_) builder.SetEchoControlFactory(make_station_echo_control(ns_enabled_));
+    if (aec3_enabled_) builder.SetEchoControlFactory(make_station_echo_control(ns_enabled_, sync_hw_loopback_));
     impl_->apm = builder.Create();
     clear_stream_state();
     if (!impl_->apm) { ++errors_; return; }

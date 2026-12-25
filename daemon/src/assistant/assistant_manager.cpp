@@ -457,6 +457,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
 void AssistantManager::stop() {
     stop_warm_worker();
     announce_stop_.store(true);
+    compact_abort_.store(true);
     announce_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lock(quick_pcm_mu_);
@@ -486,6 +487,10 @@ void AssistantManager::stop() {
     }
 
     if (announce_thread_.joinable()) announce_thread_.join();
+    {
+        std::lock_guard<std::mutex> clk(compact_mu_);
+        if (compact_thread_.joinable()) compact_thread_.join();
+    }
     {
         std::lock_guard<std::mutex> lk(announce_mu_);
         announce_queue_.clear();
@@ -601,6 +606,31 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         }
         if (cfg.gemini_model != cfg_.gemini_model || cfg.gemini_api_key != cfg_.gemini_api_key) {
             gemini_live4_fallback_.store(false);
+            affective_dialog_disabled_.store(false);
+            proactivity_disabled_.store(false);
+            extra_tools_disabled_.store(false);
+            thinking_config_disabled_.store(false);
+            std::lock_guard<std::mutex> rlk(resumption_mu_);
+            resume_handle_.clear();
+            resume_handle_ms_ = 0;
+        }
+        if (cfg.gemini_affective_dialog != cfg_.gemini_affective_dialog) {
+            affective_dialog_disabled_.store(false);
+        }
+        if (cfg.gemini_proactive_audio != cfg_.gemini_proactive_audio) {
+            proactivity_disabled_.store(false);
+        }
+        if (cfg.gemini_url_context != cfg_.gemini_url_context || cfg.gemini_code_execution != cfg_.gemini_code_execution) {
+            extra_tools_disabled_.store(false);
+        }
+        if (cfg.gemini_thinking_level != cfg_.gemini_thinking_level) {
+            thinking_config_disabled_.store(false);
+        }
+        if (cfg.voice_name != cfg_.voice_name || cfg.system_prompt != cfg_.system_prompt ||
+            cfg.gemini_thinking_level != cfg_.gemini_thinking_level) {
+            std::lock_guard<std::mutex> rlk(resumption_mu_);
+            resume_handle_.clear();
+            resume_handle_ms_ = 0;
         }
         // A session is bound to one provider's wire protocol; switching the backend
         // mid-session must end it instead of letting it reconnect with the other one.
@@ -1786,11 +1816,68 @@ void AssistantManager::interrupt_context() {
 uint64_t AssistantManager::append_history(const std::string& role, const std::string& text, bool remember) {
     std::string clean = trim_str(text);
     if (clean.empty()) return 0;
-    std::lock_guard<std::mutex> lk(hist_mu_);
-    history_.push_back(DialogEntry{role, clean, now_hhmmss()});
-    const uint64_t id = remember ? conversation_.append(role, clean, role == "model" ? cur_hold_id_.load() : 0) : 0;
-    while (history_.size() > 30) history_.pop_front();
+    uint64_t id = 0;
+    bool should_compact = false;
+    {
+        std::lock_guard<std::mutex> lk(hist_mu_);
+        history_.push_back(DialogEntry{role, clean, now_hhmmss()});
+        id = remember ? conversation_.append(role, clean, role == "model" ? cur_hold_id_.load() : 0) : 0;
+        while (history_.size() > 200) history_.pop_front();
+        if (remember && conversation_.needs_llm_compaction()) should_compact = true;
+    }
+    if (should_compact) maybe_start_llm_compaction();
     return id;
+}
+
+void AssistantManager::maybe_start_llm_compaction() {
+    if (!running_.load()) return;
+    if (compacting_.exchange(true)) return;
+    ConversationContext::CompactionBatch batch;
+    {
+        std::lock_guard<std::mutex> lk(hist_mu_);
+        batch = conversation_.build_compaction_batch();
+    }
+    if (batch.up_to_id == 0 || batch.transcript.empty()) {
+        compacting_.store(false);
+        return;
+    }
+    AssistantConfig cfg_copy;
+    std::shared_ptr<GeminiKeyPool> pool;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        cfg_copy = cfg_;
+        pool = gemini_key_pool_;
+    }
+    std::lock_guard<std::mutex> clk(compact_mu_);
+    if (compact_thread_.joinable()) compact_thread_.join();
+    compact_abort_.store(false);
+    compact_thread_ = std::thread([this, batch = std::move(batch), cfg_copy = std::move(cfg_copy), pool = std::move(pool)]() mutable {
+        std::string payload;
+        if (!batch.previous_summary.empty()) {
+            payload += "ПРЕДЫДУЩАЯ СВОДКА:\n" + batch.previous_summary + "\n";
+        }
+        payload += "НОВЫЕ РЕПЛИКИ ДЛЯ СЖАТИЯ:\n" + batch.transcript;
+        LlmCompactRequest req;
+        req.assistant = cfg_copy;
+        req.instructions =
+            "Выполни автоматическую смысловую компактизацию диалога для долговременного контекста голосового ассистента OpenStation Max. "
+            "Напиши плотную структурированную памятку на русском языке (без воды и вводных фраз): "
+            "сохрани все факты о пользователе, предпочтения, имена, числа, даты, файлы/код, принятые решения, "
+            "ошибки и незавершённые темы. Не выдумывай ничего и не превращай прошлые просьбы в новые команды.";
+        req.payload = std::move(payload);
+        req.max_output_tokens = 2048;
+        req.timeout_ms = 22000;
+        std::string model_used;
+        std::string summary = llm_compact_text(req, pool, nullptr, &compact_abort_, &model_used);
+        if (!summary.empty() && !compact_abort_.load()) {
+            std::lock_guard<std::mutex> lk(hist_mu_);
+            if (conversation_.apply_llm_summary(batch.up_to_id, std::move(summary), batch.turn_count, batch.clear_gen)) {
+                LOGI("Assistant", "LLM auto-compaction applied (model=%s, turns=%zu, summaryBytes=%zu)",
+                     model_used.c_str(), batch.turn_count, conversation_.summary_bytes());
+            }
+        }
+        compacting_.store(false);
+    });
 }
 
 void AssistantManager::emit_event(const std::string& kind, const std::string& role, const std::string& text) {
@@ -1914,7 +2001,7 @@ std::string AssistantManager::build_session_prompt(const AssistantConfig& c, Ses
 }
 
 json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool announcement, bool manual_activity,
-                                               SessionStyle style) const {
+                                               SessionStyle style, const std::string& resume_handle) const {
     using json::Value;
     AssistantConfig effective = apply_session_profile(c, announcement, style);
     AssistantProfile profile;
@@ -1924,23 +2011,35 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         profile_active = profile_override_active_;
         if (profile_active) profile = profile_override_;
     }
+    if (affective_dialog_disabled_.load()) effective.gemini_affective_dialog = false;
+    if (proactivity_disabled_.load()) effective.gemini_proactive_audio = false;
+    if (extra_tools_disabled_.load()) {
+        effective.gemini_url_context = false;
+        effective.gemini_code_execution = false;
+    }
+    if (thinking_config_disabled_.load()) effective.gemini_thinking_level = "minimal";
+    if (gemini_live4_fallback_.load() &&
+        (effective.gemini_model.empty() || effective.gemini_model == "gemini-4-live" || effective.gemini_model == "models/gemini-4-live")) {
+        effective.gemini_model = "gemini-3.8-live";
+    }
     const std::string sys_text = build_session_prompt(effective, style);
     Value decls = build_tool_decls(effective, "gemini",
         cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr());
-    Value msg = build_gemini_setup(effective, announcement, manual_activity, sys_text, decls);
+    Value msg = build_gemini_setup(effective, announcement, manual_activity, sys_text, decls, resume_handle);
     auto& setup = msg["setup"];
     std::string model = effective.gemini_model.empty() ? "gemini-4-live" : effective.gemini_model;
-    if (gemini_live4_fallback_.load() && (model == "gemini-4-live" || model == "models/gemini-4-live")) {
-        model = "gemini-3.8-live";
-    }
     if (model.rfind("models/", 0) != 0) model = "models/" + model;
     setup["model"] = Value::make_str(model);
     if (profile_active) {
         auto& generation = setup["generationConfig"];
         generation["temperature"] = Value::make_num(std::clamp(profile.temperature, 0.3, 1.4));
         const bool native_audio_25 = model.find("gemini-2.5-flash-native-audio") != std::string::npos;
-        if (profile.affective_dialog && native_audio_25 && !affective_dialog_disabled_.load())
-            generation["enableAffectiveDialog"] = Value::make_bool(true);
+        if (!profile.affective_dialog) {
+            setup.obj_val.erase("enableAffectiveDialog");
+        } else if (native_audio_25 && !affective_dialog_disabled_.load()) {
+            // Root setup.enableAffectiveDialog (never inside generationConfig).
+            setup["enableAffectiveDialog"] = Value::make_bool(true);
+        }
     }
     std::vector<std::string> vocab;
     auto add_vocab = [&](const std::string& word) {
@@ -1975,6 +2074,11 @@ void AssistantManager::clear_dialog() {
     live_model_text_.clear();
     last_error_.clear();
     last_route_.clear();
+    {
+        std::lock_guard<std::mutex> rlk(resumption_mu_);
+        resume_handle_.clear();
+        resume_handle_ms_ = 0;
+    }
 }
 
 std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
@@ -2476,6 +2580,14 @@ std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
     (void)use_proxy;
     add(c.gemini_proxy_host);
     add(affective_dialog_disabled_.load() ? "1" : "0");
+    add(proactivity_disabled_.load() ? "1" : "0");
+    add(extra_tools_disabled_.load() ? "1" : "0");
+    add(thinking_config_disabled_.load() ? "1" : "0");
+    add(c.gemini_thinking_level);
+    add(c.gemini_affective_dialog ? "1" : "0");
+    add(c.gemini_proactive_audio ? "1" : "0");
+    add(c.gemini_url_context ? "1" : "0");
+    add(c.gemini_code_execution ? "1" : "0");
     add(search_quota_unsupported_.load() ? "1" : "0");
     add(profile_active ? "1" : "0");
     if (profile_active) {
@@ -2759,10 +2871,8 @@ void AssistantManager::warm_gemini_loop() {
         const json::Value setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
         bool affective_in_setup = false;
         if (const auto* setup = setup_msg.get("setup"); setup && setup->is_obj()) {
-            if (const auto* gc = setup->get("generationConfig"); gc && gc->is_obj()) {
-                const auto* ad = gc->get("enableAffectiveDialog");
-                affective_in_setup = ad && ad->as_bool(false);
-            }
+            const auto* ad = setup->get("enableAffectiveDialog");
+            affective_in_setup = ad && ad->as_bool(false);
         }
         const std::string setup_json_str = setup_msg.dump(-1);
         const std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(c.gemini_api_key);
@@ -3105,6 +3215,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
 
     bool retried_affective = false;
     bool affective_in_setup = false;
+    bool retried_proactivity = false;
+    bool proactivity_in_setup = false;
+    bool retried_extra_tools = false;
+    bool extra_tools_in_setup = false;
+    bool retried_thinking = false;
+    bool thinking_in_setup = false;
+    bool retried_resume = false;
+    std::string used_resume_handle;
     bool retried_live_model = false;
 
     bool setup_complete = false;
@@ -3307,15 +3425,36 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         if (warm_active) used_warm = false;
         std::string setup_json_str;
         affective_in_setup = false;
+        proactivity_in_setup = false;
+        extra_tools_in_setup = false;
+        thinking_in_setup = false;
+        used_resume_handle.clear();
         if (warm_active) {
             affective_in_setup = warm_affective;
         } else if (!openai) {
+            if (!announcement && !command_error_mode && !retried_resume) {
+                std::lock_guard<std::mutex> rlk(resumption_mu_);
+                const int64_t age_ms = steady_now_ms() - resume_handle_ms_;
+                if (!resume_handle_.empty() && age_ms >= 0 && age_ms < 2LL * 60 * 60 * 1000) {
+                    used_resume_handle = resume_handle_;
+                }
+            }
             const json::Value setup_msg = build_setup_json(
-                eff_cfg, announcement || command_error_mode, src == TriggerSource::Remote, style);
+                eff_cfg, announcement || command_error_mode, src == TriggerSource::Remote, style, used_resume_handle);
             if (const auto* setup = setup_msg.get("setup"); setup && setup->is_obj()) {
+                const auto* ad = setup->get("enableAffectiveDialog");
+                affective_in_setup = ad && ad->as_bool(false);
+                proactivity_in_setup = (setup->get("proactivity") != nullptr);
                 if (const auto* gc = setup->get("generationConfig"); gc && gc->is_obj()) {
-                    const auto* ad = gc->get("enableAffectiveDialog");
-                    affective_in_setup = ad && ad->as_bool(false);
+                    thinking_in_setup = (gc->get("thinkingConfig") != nullptr);
+                }
+                if (const auto* ts = setup->get("tools"); ts && ts->is_arr()) {
+                    for (const auto& t : ts->arr_val) {
+                        if (t.is_obj() && (t.get("urlContext") || t.get("codeExecution"))) {
+                            extra_tools_in_setup = true;
+                            break;
+                        }
+                    }
                 }
             }
             setup_json_str = setup_msg.dump(-1);
@@ -3450,6 +3589,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         bool retry_alternate = false;
         bool retry_without_search = false;
         bool retry_without_affective = false;
+        bool retry_without_proactivity = false;
+        bool retry_without_extra_tools = false;
+        bool retry_without_thinking = false;
+        bool retry_without_resume = false;
         bool retry_fallback_model = false;
         bool retry_rotate_key = false;
         bool switch_voice_now = false;
@@ -3594,6 +3737,35 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             case live::LiveEvent::Kind::GoingAway: {
                 LOGW("Assistant", "Gemini goAway received (timeLeft=%s)", ev.text.c_str());
                 go_away_received = true;
+                return true;
+            }
+            case live::LiveEvent::Kind::SessionResumption: {
+                if (ev.resumable && !ev.text.empty()) {
+                    std::lock_guard<std::mutex> rlk(resumption_mu_);
+                    resume_handle_ = ev.text;
+                    resume_handle_ms_ = steady_now_ms();
+                } else if (!ev.resumable) {
+                    std::lock_guard<std::mutex> rlk(resumption_mu_);
+                    resume_handle_.clear();
+                    resume_handle_ms_ = 0;
+                }
+                return true;
+            }
+            case live::LiveEvent::Kind::Usage: {
+                std::lock_guard<std::mutex> dlk(diag_mu_);
+                if (ev.usage_total > 0) last_openai_diag_.last_usage_total = ev.usage_total;
+                if (ev.usage_cached > 0) last_openai_diag_.last_usage_cached = ev.usage_cached;
+                return true;
+            }
+            case live::LiveEvent::Kind::Grounding: {
+                if (cb_.on_grounding_metadata && ev.payload.is_obj()) {
+                    cb_.on_grounding_metadata(ev.payload);
+                }
+                return true;
+            }
+            case live::LiveEvent::Kind::InteractionStatus: {
+                std::lock_guard<std::mutex> dlk(diag_mu_);
+                last_interaction_status_ = ev.text;
                 return true;
             }
             case live::LiveEvent::Kind::ToolCalls: {
@@ -4370,7 +4542,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         // aborted session or a pending reconnect is not).
         auto fail_frame = [&]() {
             if (!retry_warm_cold && !retry_alternate && !retry_without_search && !retry_without_affective &&
-                !retry_fallback_model &&
+                !retry_without_proactivity && !retry_without_extra_tools && !retry_without_thinking &&
+                !retry_without_resume && !retry_fallback_model &&
                 !switch_voice_now && !switch_persona_now && !session_done && !silent_turn &&
                 !session_abort_.load()) {
                 if (openai && running_.load() && state_.load() != AssistantState::Idle) {
@@ -4575,13 +4748,96 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         retry_warm_cold = true;
                         break;
                     }
+                    // Pre-setup geo-block check must run BEFORE disabling optional features
+                    // or downgrading gemini-4-live (e.g. "User location is not supported").
+                    const bool is_geo_block =
+                        contains_ci(close_reason, "location") ||
+                        contains_ci(close_reason, "region") ||
+                        contains_ci(close_reason, "country");
+                    const bool can_fallback =
+                        !setup_complete && !retried_route && has_proxy_cfg &&
+                        !session_abort_.load() && running_.load() &&
+                        (frame.close_code == 1007 || frame.close_code == 1006 || frame.close_code == 0 ||
+                         is_geo_block);
+                    auto do_route_fallback = [&]() {
+                        if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
+                        if (cb_.on_geo_blocked) cb_.on_geo_blocked();
+                        LOGW("Assistant", "Pre-setup close (code=%u) via '%s'; retrying via '%s'",
+                             frame.close_code,
+                             cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost,
+                             !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
+                        retry_alternate = true;
+                    };
+                    if (is_geo_block && can_fallback) {
+                        do_route_fallback();
+                        break;
+                    }
+                    // Pre-setup 1007 fallback for specifically named optional Gemini 4 Live features
+                    // runs before model downgrade so e.g. "proactivity is not supported for this model"
+                    // only turns off proactivity instead of dropping gemini-4-live.
+                    if (!setup_complete && frame.close_code == 1007 && !is_geo_block &&
+                        !session_abort_.load() && running_.load()) {
+                        const bool mentions_resume =
+                            contains_ci(close_reason, "sessionresumption") ||
+                            contains_ci(close_reason, "session_resumption") ||
+                            contains_ci(close_reason, "handle");
+                        const bool mentions_proactivity = contains_ci(close_reason, "proactiv");
+                        const bool mentions_affective = contains_ci(close_reason, "affective");
+                        const bool mentions_extra_tools =
+                            contains_ci(close_reason, "urlcontext") ||
+                            contains_ci(close_reason, "url_context") ||
+                            contains_ci(close_reason, "codeexecution") ||
+                            contains_ci(close_reason, "code_execution");
+                        const bool mentions_thinking =
+                            contains_ci(close_reason, "thinking") ||
+                            contains_ci(close_reason, "non_blocking");
+                        if (mentions_resume && !used_resume_handle.empty() && !retried_resume) {
+                            retried_resume = true;
+                            {
+                                std::lock_guard<std::mutex> rlk(resumption_mu_);
+                                resume_handle_.clear();
+                                resume_handle_ms_ = 0;
+                            }
+                            LOGW("Assistant", "Gemini 1007 named sessionResumption handle; retrying fresh");
+                            retry_without_resume = true;
+                            break;
+                        }
+                        if (mentions_proactivity && proactivity_in_setup && !retried_proactivity) {
+                            retried_proactivity = true;
+                            proactivity_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 named proactivity; retrying without it");
+                            retry_without_proactivity = true;
+                            break;
+                        }
+                        if (mentions_affective && affective_in_setup && !retried_affective) {
+                            retried_affective = true;
+                            affective_dialog_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 named enableAffectiveDialog; retrying without it");
+                            retry_without_affective = true;
+                            break;
+                        }
+                        if (mentions_extra_tools && extra_tools_in_setup && !retried_extra_tools) {
+                            retried_extra_tools = true;
+                            extra_tools_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 named urlContext/codeExecution; retrying without them");
+                            retry_without_extra_tools = true;
+                            break;
+                        }
+                        if (mentions_thinking && thinking_in_setup && !retried_thinking) {
+                            retried_thinking = true;
+                            thinking_config_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 named thinkingConfig; retrying without it");
+                            retry_without_thinking = true;
+                            break;
+                        }
+                    }
                     // Pre-setup rejection of gemini-4-live (1008/1007/not found): transparently
                     // fall back to gemini-3.8-live so keys without 4-live access keep working.
                     const std::string req_gmodel = eff_cfg.gemini_model.empty() ? "gemini-4-live" : eff_cfg.gemini_model;
                     const bool is_live4_req = (req_gmodel == "gemini-4-live" || req_gmodel == "models/gemini-4-live") &&
                                               !gemini_live4_fallback_.load();
                     const bool can_fallback_model =
-                        !setup_complete && !retried_live_model && is_live4_req &&
+                        !setup_complete && !retried_live_model && is_live4_req && !is_geo_block &&
                         !session_abort_.load() && running_.load() &&
                         (frame.close_code == 1008 ||
                          contains_ci(close_reason, "not found") ||
@@ -4597,31 +4853,51 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         retry_fallback_model = true;
                         break;
                     }
-                    bool can_fallback =
-                        !setup_complete && !retried_route && has_proxy_cfg &&
-                        !session_abort_.load() && running_.load() &&
-                        (frame.close_code == 1007 || frame.close_code == 1006 || frame.close_code == 0 ||
-                         contains_ci(close_reason, "location") || contains_ci(close_reason, "region") ||
-                         contains_ci(close_reason, "country"));
-                    // 1007 right after a setup that carried enableAffectiveDialog: retry once
-                    // without the field instead of failing the live session.
-                    if (!setup_complete && affective_in_setup && !retried_affective &&
-                        frame.close_code == 1007 && !session_abort_.load() && running_.load()) {
-                        retried_affective = true;
-                        affective_dialog_disabled_.store(true);
-                        LOGW("Assistant", "Gemini 1007 with enableAffectiveDialog; retrying without it");
-                        // Same route, setup without the field (works without a proxy too).
-                        retry_without_affective = true;
-                        break;
+                    // Generic pre-setup 1007 fallback cascade for optional Gemini 4 Live features.
+                    if (!setup_complete && frame.close_code == 1007 && !is_geo_block &&
+                        !session_abort_.load() && running_.load()) {
+                        if (!used_resume_handle.empty() && !retried_resume) {
+                            retried_resume = true;
+                            {
+                                std::lock_guard<std::mutex> rlk(resumption_mu_);
+                                resume_handle_.clear();
+                                resume_handle_ms_ = 0;
+                            }
+                            LOGW("Assistant", "Gemini 1007 with sessionResumption handle; retrying fresh");
+                            retry_without_resume = true;
+                            break;
+                        }
+                        if (proactivity_in_setup && !retried_proactivity) {
+                            retried_proactivity = true;
+                            proactivity_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 with proactivity; retrying without it");
+                            retry_without_proactivity = true;
+                            break;
+                        }
+                        if (affective_in_setup && !retried_affective) {
+                            retried_affective = true;
+                            affective_dialog_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 with enableAffectiveDialog; retrying without it");
+                            retry_without_affective = true;
+                            break;
+                        }
+                        if (extra_tools_in_setup && !retried_extra_tools) {
+                            retried_extra_tools = true;
+                            extra_tools_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 with urlContext/codeExecution; retrying without them");
+                            retry_without_extra_tools = true;
+                            break;
+                        }
+                        if (thinking_in_setup && !retried_thinking) {
+                            retried_thinking = true;
+                            thinking_config_disabled_.store(true);
+                            LOGW("Assistant", "Gemini 1007 with thinkingConfig; retrying without it");
+                            retry_without_thinking = true;
+                            break;
+                        }
                     }
                     if (can_fallback) {
-                        if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
-                        if (cb_.on_geo_blocked) cb_.on_geo_blocked();
-                        LOGW("Assistant", "Pre-setup close (code=%u) via '%s'; retrying via '%s'",
-                             frame.close_code,
-                             cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost,
-                             !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
-                        retry_alternate = true;
+                        do_route_fallback();
                         break;
                     }
                     if (!openai && session_key_pool && gemini_pick.index >= 0 &&
@@ -4689,13 +4965,15 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 break; // Timeout
             }
             if (!fatal_error && !retry_warm_cold && !retry_alternate && !retry_without_search && !retry_without_affective &&
-                !retry_fallback_model && !retry_rotate_key &&
+                !retry_without_proactivity && !retry_without_extra_tools && !retry_without_thinking &&
+                !retry_without_resume && !retry_fallback_model && !retry_rotate_key &&
                 !switch_voice_now && !switch_persona_now && !session_done &&
                 (!poll_barge_in() || !process_due())) {
                 fail_frame();
             }
             if (fatal_error || retry_warm_cold || retry_alternate || retry_without_search || retry_without_affective ||
-                retry_fallback_model || retry_rotate_key ||
+                retry_without_proactivity || retry_without_extra_tools || retry_without_thinking ||
+                retry_without_resume || retry_fallback_model || retry_rotate_key ||
                 switch_voice_now || switch_persona_now || session_done || session_abort_.load() ||
                 !ws.is_connected()) break;
 
@@ -5208,8 +5486,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             used_warm = false;
             continue;
         }
-        if (retry_without_affective && running_.load() && !session_abort_.load()) {
+        if ((retry_without_affective || retry_without_proactivity || retry_without_extra_tools ||
+             retry_without_thinking || retry_without_resume) &&
+            running_.load() && !session_abort_.load()) {
             ws.close();
+            fatal_error = false;
             continue;
         }
         if (retry_fallback_model && running_.load() && !session_abort_.load()) {
@@ -5496,12 +5777,38 @@ json::Value AssistantManager::get_status_json() {
     obj["agentOrchestrator"] = Value::make_bool(c.agent_orchestrator);
     obj["agentModel"] = Value::make_str(c.agent_model);
     obj["geminiLiveFallbackActive"] = Value::make_bool(gemini_live4_fallback_.load());
+    {
+        Value g4 = Value::make_obj();
+        bool has_resume = false;
+        {
+            std::lock_guard<std::mutex> rlk(resumption_mu_);
+            const int64_t age_ms = steady_now_ms() - resume_handle_ms_;
+            has_resume = !resume_handle_.empty() && age_ms >= 0 && age_ms < 2LL * 60 * 60 * 1000;
+        }
+        std::string ist;
+        {
+            std::lock_guard<std::mutex> dlk(diag_mu_);
+            ist = last_interaction_status_;
+        }
+        g4["sessionResumptionReady"] = Value::make_bool(has_resume);
+        g4["thinkingLevel"] = Value::make_str(thinking_config_disabled_.load() ? "minimal" : c.gemini_thinking_level);
+        g4["affectiveDialog"] = Value::make_bool(c.gemini_affective_dialog && !affective_dialog_disabled_.load());
+        g4["proactiveAudio"] = Value::make_bool(c.gemini_proactive_audio && !proactivity_disabled_.load());
+        g4["urlContext"] = Value::make_bool(c.gemini_url_context && !extra_tools_disabled_.load());
+        g4["codeExecution"] = Value::make_bool(c.gemini_code_execution && !extra_tools_disabled_.load());
+        g4["lastInteractionStatus"] = Value::make_str(ist);
+        obj["geminiLive4Features"] = std::move(g4);
+    }
 
     Value hist = Value::make_arr();
     {
         std::lock_guard<std::mutex> lk(hist_mu_);
         obj["conversationContextTurns"] = Value::make_int(conversation_.snapshot().size());
         obj["conversationContextBytes"] = Value::make_int(conversation_.bytes());
+        obj["conversationContextCompactions"] = Value::make_int(conversation_.compactions());
+        obj["conversationContextLlmCompactions"] = Value::make_int(conversation_.llm_compactions());
+        obj["conversationContextCompacting"] = Value::make_bool(compacting_.load());
+        obj["conversationContextSummaryBytes"] = Value::make_int(conversation_.summary_bytes());
         obj["lastError"] = Value::make_str(last_error_);
         obj["lastRoute"] = Value::make_str(last_route_);
         obj["lastTrigger"] = Value::make_str(last_trigger_reason_);

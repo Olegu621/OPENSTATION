@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,6 +30,8 @@ struct AgentProfile {
     bool requires_agent_mode = false;
     std::vector<std::string> allowed_tools;
     std::string system_prompt;
+    int max_output_tokens = 1024;
+    std::string description;
 };
 
 struct AgentStepLog {
@@ -73,11 +76,32 @@ using AgentToolExecutorFn = std::function<json::Value(const std::string& name,
 using AgentEventSinkFn = std::function<void(const json::Value& event)>;
 using AgentDoneCallbackFn = std::function<void(const AgentRunResult& result)>;
 
-// Pure lookup & safety helpers (directly unit-testable without network/Android).
+// Pure lookup, policy & safety helpers (directly unit-testable without network/Android).
 const AgentProfile* find_agent_profile(std::string_view id);
 std::vector<AgentProfile> all_agent_profiles();
 json::Value agent_profiles_to_json(bool agent_mode_enabled);
 bool is_dangerous_agent_command(std::string_view cmd, std::string& out_reason);
+bool is_safe_workspace_rel_path(std::string_view rel_path, std::string& out_error);
+std::string detect_code_runtime_from_path(std::string_view path);
+bool is_parallel_safe_agent_tool(std::string_view tool_name);
+std::string format_agent_step_detail(std::string_view tool_name, const json::Value& args, bool ok);
+std::string build_agent_date_context();
+
+// Single-shot LLM semantic compaction helper (Gemini REST with key rotation, fallback to OpenAI-compatible cloud).
+// Returns empty string if no API key/endpoint is configured, request fails, or aborted.
+struct LlmCompactRequest {
+    AssistantConfig assistant;
+    std::string google_connect_host;
+    std::string instructions;
+    std::string payload;
+    int max_output_tokens = 2048;
+    int timeout_ms = 20000;
+};
+std::string llm_compact_text(const LlmCompactRequest& req,
+                             const std::shared_ptr<GeminiKeyPool>& pool,
+                             const AgentHttpTransportFn& http_transport = nullptr,
+                             const std::atomic<bool>* abort_req = nullptr,
+                             std::string* out_model = nullptr);
 
 // Filters full Gemini tool declarations down to a specialist agent's allowed tool list,
 // stripping Live-API-only keys like `behavior` so REST :generateContent accepts them cleanly.
@@ -118,7 +142,7 @@ public:
     // Cancels any active (sync or background) agent task. Returns true if an active task was signalled.
     bool stop_active();
 
-    // Live status + recent run history for Web UI and `agent_status` tool.
+    // Live status, stats, and recent run history for Web UI and `agent_status` tool.
     json::Value status_json(bool agent_mode_enabled) const;
 
     // Cleanly stops and joins any background worker thread on daemon shutdown.
@@ -136,6 +160,12 @@ private:
         int current_step = 0;
         int max_steps = 0;
         int64_t started_ms = 0;
+    };
+
+    struct AgentStat {
+        int64_t total_runs = 0;
+        int64_t ok_runs = 0;
+        int64_t total_elapsed_ms = 0;
     };
 
     AgentRunResult execute_loop(const AgentProfile& profile,
@@ -173,7 +203,9 @@ private:
     void record_finished(const AgentRunResult& res);
     std::string next_task_id();
     std::string select_gemini_model(const std::string& configured) const;
+    bool is_model_in_cooldown(const std::string& model) const;
     void mark_gemini_model_cooldown(const std::string& model);
+    std::string build_fallback_step_summary(const AgentRunResult& res, const AgentProfile& profile) const;
 
     const std::atomic<bool>& shutdown_flag_;
     AgentToolExecutorFn tool_exec_;
@@ -185,6 +217,7 @@ private:
     mutable std::mutex state_mu_;
     ActiveTaskState active_;
     std::deque<AgentRunResult> history_;
+    std::map<std::string, AgentStat> stats_;
     std::atomic<uint64_t> task_seq_{0};
     std::atomic<bool> local_abort_{false};
 
@@ -192,8 +225,7 @@ private:
     std::thread bg_thread_;
 
     mutable std::mutex cooldown_mu_;
-    std::string cooled_model_;
-    int64_t cooled_until_ms_ = 0;
+    std::map<std::string, int64_t> cooled_models_;
 };
 
 } // namespace openstation

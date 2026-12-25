@@ -206,6 +206,7 @@
     ["haLocalCard", "Home Assistant на колонке", "установить переустановить обновить удалить home assistant ха ha"],
     ["zigbeeCard", "Устройства Zigbee", "подключить zigbee зигби датчик лампа лента rgb цвет подсветка розетка умный дом"],
     ["btnPluginImportOpen", "Добавить плагин", "установить расширения плагины модули"],
+    ["hdmiDisplayCard", "Экран ТВ (HDMI / 30 FPS / 60 Гц)", "hdmi разрешение частота 30fps 60fps 30hz 60hz fps экран тв 4k 1080p"],
     ["resetCard", "Сброс настроек", "сброс сбросить настройки по умолчанию заводские ассистент звук подсветка экран музыка пульт умный дом плагины"]
   ];
 
@@ -300,7 +301,7 @@
     const hits = [];
     for (const [id, label, aliases, kind] of entries) {
       const target = $(id);
-      if (!target || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
+      if (!target || target.closest(".midi-hide") || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
       const panel = target.closest(".panel");
       const section = panel ? document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]')?.dataset.title : "Управление";
       const rank = q ? matches(terms, normalize(label), normalize(aliases), normalize(section || "")) : 1;

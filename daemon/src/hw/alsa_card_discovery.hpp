@@ -236,6 +236,48 @@ inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
     return out;
 }
 
+// Station Midi (cucumber) capture order: hw:0,2 "LOOPBACK-A" carries 4 microphones
+// + 4 speaker reference channels in sync (8 ch @ 96 kHz); hw:0,1 is PDM mics only;
+// hw:0,0 is the TDM-A capture. Never open the dummy PDM node with Max's 16ch/48k geometry.
+inline std::vector<AlsaPcmOpenCandidate> select_midi_capture_pcm_candidates(
+    const std::vector<AlsaPcmEntry>& entries, int hw_card) {
+    std::vector<AlsaPcmOpenCandidate> out;
+    if (hw_card < 0) return out;
+    struct Ranked {
+        int rank;
+        int device;
+        AlsaPcmOpenCandidate cand;
+    };
+    std::vector<Ranked> ranked;
+    for (const auto& e : entries) {
+        if (e.card != hw_card || !e.has_capture) continue;
+        const bool is_hdmi = contains_ci(e.name, "hdmi") || contains_ci(e.name, "i2s2hdmi");
+        const bool is_spdif = contains_ci(e.name, "spdif");
+        if (is_hdmi || is_spdif) continue;
+        int rank = 3;
+        if (contains_ci(e.name, "loopback") || e.device == 2) {
+            rank = 0;
+        } else if (contains_ci(e.name, "tdm") || contains_ci(e.name, "fs2105") ||
+                   contains_ci(e.name, "multicodec")) {
+            rank = 1;
+        } else if (contains_ci(e.name, "pdm")) {
+            rank = 2;
+        }
+        ranked.push_back(Ranked{rank, e.device, AlsaPcmOpenCandidate{e.dev_path(true), e.name}});
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.device < b.device;
+    });
+    for (const auto& r : ranked) {
+        push_unique_candidate(out, r.cand.dev_path, r.cand.port_name);
+    }
+    push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D2c", "midi-loopback");
+    push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D1c", "midi-pdm");
+    push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D0c", "midi-tdm");
+    return out;
+}
+
 inline std::vector<AlsaPcmOpenCandidate> select_playback_pcm_candidates(
     const std::vector<AlsaPcmEntry>& entries, int hw_card, bool prefer_hdmi = false) {
     std::vector<AlsaPcmOpenCandidate> out;

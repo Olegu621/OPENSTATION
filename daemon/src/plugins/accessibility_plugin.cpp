@@ -23,6 +23,7 @@ json::Value AccessibilityPlugin::manifest_json() const {
         "uiMode": "accessibility",
         "apiVersion": 2,
         "description": "Удерживает выбранные службы AccessibilityService (TalkBack, «Чтение меню OpenStation» и др.) активными после перезагрузки и при сбросе пакетом com.yandex.tv.services.platform. Выключается мгновенно из панели (включая NVDA).",
+        "assistantHint": "Состояние экранного диктора — a11y_status; восстановить, обновить список или отключить диктор — a11y_control(action='restore'|'refresh'|'disable_now'). Отвечай коротко и понятно по-русски.",
         "permissions": ["storage.kv"],
         "settingsSchema": [
             {"key": "services", "label": "Выбранные службы (package/service через двоеточие)", "type": "string", "default": "", "placeholder": "ru.local.maxguide/ru.local.maxguide.FocusReader", "help": "Можно указать несколько служб через двоеточие (:)."}
@@ -32,7 +33,10 @@ json::Value AccessibilityPlugin::manifest_json() const {
             {"id": "restore_now", "label": "Восстановить сейчас", "runner": {"type": "native"}},
             {"id": "disable_now", "label": "Отключить диктор и автовосстановление", "confirm": "Отключить автовосстановление и убрать выбранные службы из Android?", "runner": {"type": "native"}}
         ],
-        "tools": []
+        "tools": [
+            {"name": "a11y_status", "query": true, "description": "Показать статус экранного диктора (включено ли автовосстановление, активные и установленные службы AccessibilityService, число восстановлений).", "parameters": {}, "required": [], "runner": {"type": "native"}},
+            {"name": "a11y_control", "description": "Управлять службами спецвозможностей: refresh (обновить список), restore (восстановить сейчас) или disable_now (отключить автовосстановление и выбранные службы).", "parameters": {"action": {"type": "string", "description": "refresh | restore | disable_now"}}, "required": ["action"], "runner": {"type": "native"}}
+        ]
     })JSON", v);
     return v;
 }
@@ -176,12 +180,28 @@ json::Value AccessibilityPlugin::on_action(const std::string& action_id,
     return res;
 }
 
-json::Value AccessibilityPlugin::on_tool(const std::string&,
-                                         const json::Value&,
-                                         std::map<std::string, json::Value>&) {
+json::Value AccessibilityPlugin::on_tool(const std::string& tool_name,
+                                         const json::Value& args,
+                                         std::map<std::string, json::Value>& io_settings) {
+    if (tool_name == "a11y_status") {
+        if (host_.build_status) return host_.build_status(true);
+        json::Value res = get_runtime_json();
+        res["ok"] = json::Value::make_bool(true);
+        return res;
+    }
+    if (tool_name == "a11y_control") {
+        const std::string act = args.get("action") ? args.get("action")->as_str() : "";
+        if (act == "refresh") return on_action("refresh", args, io_settings);
+        if (act == "restore" || act == "restore_now") return on_action("restore_now", args, io_settings);
+        if (act == "disable_now" || act == "disable") return on_action("disable_now", args, io_settings);
+        json::Value res = json::Value::make_obj();
+        res["ok"] = json::Value::make_bool(false);
+        res["error"] = json::Value::make_str("Поддерживаются action: refresh, restore, disable_now");
+        return res;
+    }
     json::Value res = json::Value::make_obj();
     res["ok"] = json::Value::make_bool(false);
-    res["error"] = json::Value::make_str("Инструменты не предусмотрены");
+    res["error"] = json::Value::make_str("Неизвестный инструмент");
     return res;
 }
 
