@@ -1061,8 +1061,7 @@ internal class TvMusicBrowser(
                     kind=k,hold=if(k==1)({actOnId(id)}) else null){
                     remember("queries",q,10)
                     if(k==1){
-                        p.playExact(kind="track",id=id,label=title,
-                            trackIds=List(array.length()){j->array.getJSONObject(j).optString("id")}.drop(i+1))
+                        p.playExact(kind="track",id=id,label=title,trackWave=true)
                         exit(2)
                     }else openGroup(types[k],id,uid,title,uri,artist){ search(it) }
                 }

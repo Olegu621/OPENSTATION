@@ -12485,6 +12485,7 @@ fi
                 spotify_music.pause_if_playing_async();
                 json::Value rpc = json::Value::make_obj();
                 rpc["action"] = json::Value::make_str("play_exact");
+                if (const auto* x = v.get("trackWave"); x && x->is_bool()) rpc["trackWave"] = *x;
                 rpc["kind"] = json::Value::make_str(v.get("kind") ? v.get("kind")->as_str("track") : "track");
                 if (const auto* x = v.get("id"); x && x->is_str()) rpc["id"] = json::Value::make_str(x->as_str());
                 if (const auto* x = v.get("uid"); x && x->is_str()) rpc["uid"] = json::Value::make_str(x->as_str());

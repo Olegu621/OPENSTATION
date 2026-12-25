@@ -1245,7 +1245,8 @@ class StationAudioService : Service() {
                     val trackTitle = obj.optString("trackTitle", "")
                     val artist = obj.optString("artist", "")
                     val openUi = obj.optBoolean("openUi", false)
-                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle, artist = artist)
+                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle,
+                        artist = artist, trackWave = obj.optBoolean("trackWave", false))
                     if (openUi) openYandexMusicActivity("search")
                 }
                 "music_oauth" -> {
@@ -1453,6 +1454,7 @@ class StationAudioService : Service() {
                                 }
                             }
                             musicPlayer.playExact(
+                                trackWave = req.optBoolean("trackWave", false),
                                 kind = kind,
                                 id = id,
                                 uid = uid,

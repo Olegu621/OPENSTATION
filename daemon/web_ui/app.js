@@ -4247,6 +4247,7 @@
       btn.append(meta, go);
       btn.addEventListener("click", () => {
         const body = { kind: it.kind, id: it.id, label: it.title };
+        if (it.kind === "track") body.trackWave = true;
         if (it.uid) body.uid = it.uid;
         if (typeof it.newestFirst === "boolean") body.newestFirst = it.newestFirst;
         api("/api/music/ym_play_exact", "POST", body)
@@ -4296,7 +4297,7 @@
     if (!q) return;
     if ($("ymSearchResults")) $("ymSearchResults").hidden = true;
     inp.value = "";
-    sendMusicCmd({ cmd: "play_query", query: q, openUi: false }, `Включаем: ${q}`);
+    sendMusicCmd({ cmd: "play_query", query: q, trackWave: true, openUi: false }, `Включаем: ${q}`);
   });
   if ($("musicSearchInput")) {
     $("musicSearchInput").addEventListener("keydown", (e) => {

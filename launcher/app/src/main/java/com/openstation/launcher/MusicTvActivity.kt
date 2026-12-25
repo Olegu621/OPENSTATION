@@ -383,7 +383,7 @@ class MusicTvActivity : Activity() {
             } else {
                 if(quiet)translate((if(settings.getBoolean("oled",true))8f else 0f)*sin(SystemClock.elapsedRealtime()/26000.0).toFloat(),90f)
                 coverAt(108,105,if(quiet)516 else 492)
-                label(when{ s.buffering->"ЗАГРУЗКА"; !s.playing->"НА ПАУЗЕ"; s.sourceType=="my_wave"->"МОЯ ВОЛНА"; else->"СЕЙЧАС ИГРАЕТ" },700,170,22,620,gold,true)
+                label(when{ s.buffering->"ЗАГРУЗКА"; !s.playing->"НА ПАУЗЕ"; s.sourceType=="my_wave" || s.sourceType=="track_then_wave"->s.sourceLabel.uppercase(); else->"СЕЙЧАС ИГРАЕТ" },700,170,22,620,gold,true)
                 val title=(if(s.codecLabel=="F_ckCensor" && !t.restored)"★ " else "")+t.displayTitle
                 ink.textSize=if(title.length>20)43f else 58f
                 ink.typeface=Typeface.DEFAULT_BOLD
