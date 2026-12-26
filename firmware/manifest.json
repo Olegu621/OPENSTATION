@@ -4,46 +4,46 @@
     "channel":  "max",
     "device":  "yandexstation_2",
     "isBeta":  false,
-    "version":  "2.0.37",
+    "version":  "2.0.38",
     "autonomous":  true,
-    "changelog":  "OpenStation 2.0.37: Navidrome в едином плеере станции (+ Qobuz/Tidal repeat \u0026 status), PR #56 (приоритет KWS, локальный свет voice-lights.tsv, быстрые RSS-новости, доступность выключателей Zigbee в HA и опрос TS0001), фикс статистики HA (исключение границы end_time и доучёт текущего часа), автозапуск AirPlay после перезагрузки, фикс скачков обложки/marquee в ТВ-плеере Яндекс Музыки, быстрые команды и гонка повтора трека, правки плагина «Ракетная опасность».",
-    "buildTimeUtc":  "2026-12-26T09:20:58Z",
+    "changelog":  "CalDAV-календарь (озвучка принятых PARTSTAT=ACCEPTED, фильтр по словам, авто-поиск, TZID, VALARM), фикс перемотки и паузы/плея Spotify (Connect/TV, retry без device_id, оптимистичная позиция, seekHoldUntil, большая зона клика), фикс наложения шапки на вкладке Система при баннере тревоги, исправлены битые ссылки 404 (v1.6.73, STATION_MIDI/ONE, THIRD_PARTY).",
+    "buildTimeUtc":  "2026-12-26T10:01:14Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  17388464,
-                                 "sha256":  "4849d3b09277a5cc68ba433cb650d3bd9af95adbd7a11a22266ac43672351640",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/openstationd"
+                                 "size":  17553288,
+                                 "sha256":  "74b3228e09bd3f4e37d6bbf4b6ccf82f9bf52d14ab57d24afdb76967f7c910b1",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/openstationd"
                              },
                   "bootlogod":  {
                                     "fileName":  "bootlogod",
                                     "size":  672128,
                                     "sha256":  "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/bootlogod"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/bootlogod"
                                 },
                   "launcher":  {
                                    "fileName":  "OpenStationLauncher.apk",
-                                   "size":  30956859,
-                                   "sha256":  "4ee44006dad0027487dc69355d8f1993e3ee7b9a31bb21b93303318826f44d2c",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationLauncher.apk"
+                                   "size":  30956866,
+                                   "sha256":  "39cee19dd4fdfbf753132b831850dbfa2eedcf855e350c7f50b227b75751e3d3",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationLauncher.apk"
                                },
                   "ime":  {
                               "fileName":  "OpenStationIME.apk",
                               "size":  685999,
                               "sha256":  "ca8ee61a0757cb9a43abe0c93874cf8356ac483bedf02dc9a1766e867367157b",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationIME.apk"
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationIME.apk"
                           },
                   "bootanimation":  {
                                         "fileName":  "bootanimation.zip",
                                         "size":  6709382,
                                         "sha256":  "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/bootanimation.zip"
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/bootanimation.zip"
                                     },
                   "bootlogo":  {
                                    "fileName":  "logo.img",
                                    "size":  2252608,
                                    "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/logo.img"
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/logo.img"
                                }
               }
 }

@@ -1755,7 +1755,8 @@
     document.querySelectorAll('[data-mini="dur"]').forEach((e) => { e.textContent = isRadio ? "Радио" : (durMs > 0 ? fmtMs(durMs) : (isSpotify ? "—" : "0:00")); });
     document.querySelectorAll('[data-mini="seek"]').forEach((e) => {
       e.disabled = !canSeek;
-      if (document.activeElement !== e && e.dataset.dragging !== "1") {
+      const holdUntil = Number(e.dataset.seekHoldUntil || 0);
+      if (document.activeElement !== e && e.dataset.dragging !== "1" && Date.now() >= holdUntil) {
         e.value = canSeek ? String(Math.round((posMs / durMs) * 1000)) : "0";
       }
       e.dataset.durationMs = String(durMs);
@@ -4308,24 +4309,30 @@
 
   document.querySelectorAll('[data-mini="seek"]').forEach((el) => {
     const startDrag = () => { el.dataset.dragging = "1"; };
-    const endDrag = () => { delete el.dataset.dragging; };
+    const endDrag = () => {
+      delete el.dataset.dragging;
+      el.dataset.seekHoldUntil = String(Date.now() + 800);
+    };
+    const commitSeek = () => {
+      delete el.dataset.dragging;
+      const dur = Number(el.dataset.durationMs || state?.music?.durationMs || 0);
+      if (dur <= 0) return;
+      const targetMs = Math.round((Number(el.value || 0) / 1000) * dur);
+      el.dataset.seekHoldUntil = String(Date.now() + 1800);
+      const mSrc = state?.music?.sourceType;
+      if (mSrc === "spotify" || mSrc === "soundcloud" || mSrc === "qobuz" || mSrc === "tidal" || mSrc === "navidrome") {
+        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs })
+          .catch((e) => showToast("Ошибка перемотки: " + e.message, true));
+      } else {
+        sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
+      }
+    };
     el.addEventListener("pointerdown", startDrag);
     el.addEventListener("touchstart", startDrag, { passive: true });
     el.addEventListener("pointerup", endDrag);
     el.addEventListener("touchend", endDrag);
     el.addEventListener("pointercancel", endDrag);
-    el.addEventListener("change", () => {
-      endDrag();
-      const dur = Number(el.dataset.durationMs || state?.music?.durationMs || 0);
-      if (dur <= 0) return;
-      const targetMs = Math.round((Number(el.value || 0) / 1000) * dur);
-      const mSrc = state?.music?.sourceType;
-      if (mSrc === "spotify" || mSrc === "soundcloud" || mSrc === "qobuz" || mSrc === "tidal" || mSrc === "navidrome") {
-        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
-      } else {
-        sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
-      }
-    });
+    el.addEventListener("change", commitSeek);
   });
   document.querySelectorAll(".mini-player .mini-progress").forEach((bar) => {
     bar.addEventListener("click", (ev) => {
@@ -4337,7 +4344,8 @@
       const targetMs = Math.round(frac * dur);
       const mSrc = state?.music?.sourceType;
       if (mSrc === "spotify" || mSrc === "soundcloud" || mSrc === "qobuz" || mSrc === "tidal" || mSrc === "navidrome") {
-        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
+        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs })
+          .catch((e) => showToast("Ошибка перемотки: " + e.message, true));
       } else {
         sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
       }

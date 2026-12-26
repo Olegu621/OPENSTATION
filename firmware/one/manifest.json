@@ -4,46 +4,46 @@
     "channel":  "one",
     "device":  "tulip-d1",
     "isBeta":  true,
-    "version":  "2.0.37",
+    "version":  "2.0.38",
     "autonomous":  true,
     "changelog":  "OpenStation One (Beta): нативная поддержка Яндекс Станции 1 (YNDX-0001 / tulip-d1), 32-битный звук TAS5751M, 24-LED кольцо SN3236, энкодер громкости и свой канал OTA.",
-    "buildTimeUtc":  "2026-12-26T09:26:34Z",
+    "buildTimeUtc":  "2026-12-26T10:01:16Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  17389664,
-                                 "sha256":  "a449545f4e22754da3ad0ce428ea1ce8dcbe624fc7cd9f3c973cbcbd905012de",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/one-openstationd"
+                                 "size":  17554472,
+                                 "sha256":  "32e530fb6fe3be0e4de9cb62caa990f83088b72fdebff2550304acbeddcd3966",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/one-openstationd"
                              },
                   "bootlogod":  {
                                     "fileName":  "bootlogod",
                                     "size":  672000,
                                     "sha256":  "53501ce6340a547a4b9c8baef5773fde2fe7dfd209b16d0ca601a8151d563e8a",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/one-bootlogod"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/one-bootlogod"
                                 },
                   "launcher":  {
                                    "fileName":  "OpenStationLauncher.apk",
-                                   "size":  30956859,
-                                   "sha256":  "4ee44006dad0027487dc69355d8f1993e3ee7b9a31bb21b93303318826f44d2c",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationLauncher.apk"
+                                   "size":  30956866,
+                                   "sha256":  "39cee19dd4fdfbf753132b831850dbfa2eedcf855e350c7f50b227b75751e3d3",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationLauncher.apk"
                                },
                   "ime":  {
                               "fileName":  "OpenStationIME.apk",
                               "size":  685999,
                               "sha256":  "ca8ee61a0757cb9a43abe0c93874cf8356ac483bedf02dc9a1766e867367157b",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationIME.apk"
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationIME.apk"
                           },
                   "yst1_ampd":  {
                                     "fileName":  "yst1_ampd",
                                     "size":  13160,
                                     "sha256":  "f1b72c3d58967b8ca6f95ae8f7f0c55dfa8b7f92891e0afd8756b80e4d66b01c",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/yst1_ampd"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/yst1_ampd"
                                 },
                   "libyst1route":  {
                                        "fileName":  "libyst1route.so",
                                        "size":  18800,
                                        "sha256":  "28fda1e8fdf42ead3ad9d71ee7c4d2ad3f1af8c65668b26f1242df6e782ffbf4",
-                                       "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/libyst1route.so"
+                                       "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/libyst1route.so"
                                    }
               }
 }

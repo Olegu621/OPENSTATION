@@ -29,10 +29,10 @@
 ## Установка через единый установщик `OpenStationInstaller-2.0.36.apk`
 
 1. Подключите телефон и Станцию 1 к одной Wi-Fi сети (на станции должен быть доступен root ADB `:5555` или AliceBridge `:2323`).
-2. Скачайте **`OpenStationInstaller-2.0.36.apk`** из [релизов GitHub](https://github.com/Olegu621/OPENSTATION/releases/latest) и выберите сверху вкладку **«Станция 1 · БЕТА»**.
+2. Скачайте [**`OpenStationInstaller-2.0.36.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationInstaller-2.0.36.apk) и выберите сверху вкладку **«Станция 1 · БЕТА»**.
 3. Нажмите установку — установщик сам найдёт колонку (`station-one.local`, `:5555` или `:2323`), проверит `tulip-d1` + Android 6 + root, загрузит все компоненты с проверкой SHA-256 и выполнит атомарный `apply.sh install`.
 4. При необходимости вернуть стоковую оболочку нажмите кнопку **отката** в установщике (`apply.sh rollback`).
-5. Для управления с телефона установите **`OpenStationMobile-1.1.0.apk`** — пульт автоматически адаптирует кнопки под Станцию 1 и покажет бейдж `БЕТА`.
+5. Для управления с телефона установите [**`OpenStationMobile-1.1.0.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationMobile-1.1.0.apk) — пульт автоматически адаптирует кнопки под Станцию 1 и покажет бейдж `БЕТА`.
 
 ## Сборка
 

@@ -198,7 +198,10 @@ input { accent-color: var(--accent); }
 .player-seek-row input[type="range"] {
   flex: 1;
   min-width: 0;
-  height: 4px;
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
   accent-color: var(--accent);
   cursor: pointer;
 }
@@ -1981,6 +1984,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
     background: var(--bg);
     border-bottom: 1px solid var(--border);
   }
+  body.os-alert-visible .appbar { top: var(--alert-height, 52px); }
   .page-title {
     font-size: clamp(1.22rem, 5.7vw, 1.55rem);
     letter-spacing: -.025em;
@@ -2343,7 +2347,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 body.os-alert-visible { padding-top: var(--alert-height, 52px); }
 body.os-alert-visible .app { min-height: calc(100vh - var(--alert-height, 52px)); }
 body.os-alert-visible .sidebar { height: calc(100vh - var(--alert-height, 52px)); }
-body.os-alert-visible :is(.sidebar, .appbar), body.os-alert-visible .wizard-backdrop {
+body.os-alert-visible .sidebar, body.os-alert-visible .wizard-backdrop {
   top: var(--alert-height, 52px);
 }
 .os-alert-text strong { overflow-wrap: anywhere; }
@@ -2354,7 +2358,7 @@ body.os-alert-visible :is(.sidebar, .appbar), body.os-alert-visible .wizard-back
 }
 @media (max-height: 420px) {
   .os-alert-banner { gap: 8px; padding: 8px 12px; }
-  body.os-alert-visible .appbar { position: relative; z-index: 40; }
+  body.os-alert-visible .appbar { position: relative; top: 0; z-index: 40; }
 }
 .os-alert-banner.acked { opacity: 0.72; animation: none; }
 .os-alert-ico { font-size: 1.5rem; line-height: 1; }

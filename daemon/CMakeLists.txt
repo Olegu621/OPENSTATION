@@ -121,6 +121,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/plugins/pc_power_plugin.cpp
         src/plugins/accessibility_plugin.cpp
         src/plugins/google_calendar_plugin.cpp
+        src/plugins/caldav_calendar_plugin.cpp
         src/plugins/navidrome_plugin.cpp
         src/plugins/openclaw_plugin.cpp
         src/plugins/mqtt_broker_plugin.cpp
@@ -577,6 +578,10 @@ if(OPENSTATION_BUILD_TESTS)
 
         openstation_add_test(pcm_duck_proxy_test
             tests/pcm_duck_proxy_test.cpp
+        )
+
+        openstation_add_test(caldav_calendar_test
+            tests/caldav_calendar_test.cpp
         )
 
         openstation_add_test(agent_runner_test

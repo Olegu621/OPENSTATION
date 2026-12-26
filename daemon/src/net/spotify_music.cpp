@@ -895,11 +895,12 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     const bool track = kind == "track" || kind == "episode";
     const bool context = kind == "album" || kind == "playlist";
     bool tv = false;
-    bool live_connect_playing = false;
+    bool live_connect_active = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
-        live_connect_playing = live_.playing && !is_spotify_tv_track_id(live_.track_id);
+        const bool tv_live = live_.active && is_spotify_tv_track_id(live_.track_id);
+        live_connect_active = live_.active && !is_spotify_tv_track_id(live_.track_id);
+        tv = tv_live || (player_ == "tv" && !live_connect_active);
     }
     if (tv && action != "save" && action != "unsave") return tv_command(input, abort);
     Value result;
@@ -975,7 +976,7 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
             if (mode == 2) return field(item, "is_active").as_bool() &&
                                   SpotifyMusic::is_station_device_name(item_name, model_name);
             if (mode == 3) return SpotifyMusic::is_station_device_name(item_name, model_name);
-            return live_connect_playing && field(item, "is_active").as_bool() &&
+            return live_connect_active && field(item, "is_active").as_bool() &&
                    matches_station_device(item, target, true);
         });
     };
@@ -993,9 +994,10 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     // Some Spotify Web API endpoints reject an explicit device_id on an already-active
     // Connect session with 404; retry once against the active session without device_id.
     if (response == 404 && matched_is_active &&
-        (action == "next" || action == "previous" || action == "pause" || action == "resume" || action == "repeat")) {
+        (action == "next" || action == "previous" || action == "pause" || action == "resume" ||
+         action == "repeat" || action == "seek")) {
         std::string bare_path = path;
-        if (!bare_path.empty() && bare_path.back() == '?') bare_path.pop_back();
+        while (!bare_path.empty() && (bare_path.back() == '?' || bare_path.back() == '&')) bare_path.pop_back();
         response = api("/me/player" + bare_path, result, method, "", abort);
     }
     {
@@ -1003,12 +1005,20 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
         status_until_ = {};
         if (response == 200 || response == 202 || response == 204) {
             const int64_t now_ms = steady_now_ms();
-            if (action == "next" || action == "previous") {
-                // Give librespot's local event.sh first crack at reporting the new track
-                // before hammering GET /me/player inside the router confirmation loop.
+            if (action == "next" || action == "previous" || action == "seek") {
+                // Give librespot's local event.sh / Spotify state time to settle
+                // before hammering GET /me/player inside the polling loop.
                 last_music_status_api_ = Clock::now();
             }
-            if (action == "pause" && live_.playing) {
+            if (action == "seek" && field(input, "positionMs").is_num() && live_.active) {
+                const int64_t target_pos = std::clamp<int64_t>(
+                    field(input, "positionMs").as_i64(), 0,
+                    live_.duration_ms > 0 ? live_.duration_ms : 86400000LL);
+                live_.position_ms = target_pos;
+                live_.pos_updated_ms = now_ms;
+                live_.updated_ms = now_ms;
+                ++live_.seq;
+            } else if (action == "pause" && live_.playing) {
                 if (live_.pos_updated_ms > 0 && now_ms > live_.pos_updated_ms) {
                     live_.position_ms += (now_ms - live_.pos_updated_ms);
                     if (live_.duration_ms > 0 && live_.position_ms > live_.duration_ms) live_.position_ms = live_.duration_ms;
@@ -1256,11 +1266,15 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     bool tv = false;
     bool linked = false;
     bool live_playing_now = false;
+    bool fresh_live_event = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
+        const bool tv_live = live_.active && is_spotify_tv_track_id(live_.track_id);
+        const bool connect_live = live_.active && !is_spotify_tv_track_id(live_.track_id);
+        tv = tv_live || (player_ == "tv" && !connect_live);
         linked = !refresh_.empty();
         live_playing_now = live_.playing;
+        fresh_live_event = (steady_now_ms() - live_.updated_ms) < 5000;
     }
     if (tv && action == "play_pause") {
         input["action"] = Value::make_str("toggle");
@@ -1297,7 +1311,7 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
         const bool station_active = matches_station_device(field(state, "device"), target, live_playing_now);
         if (action == "play_pause") {
             const bool api_playing = station_active && field(state, "is_playing").as_bool();
-            command_action = (api_playing || (!station_active && live_playing_now)) ? "pause" : "resume";
+            command_action = (api_playing || (!station_active && live_playing_now) || (fresh_live_event && live_playing_now)) ? "pause" : "resume";
         } else if (action == "seek") {
             if (!station_active) return error("На станции нет активного воспроизведения Spotify.", 409);
             const int64_t progress_ms = field(state, "progress_ms").as_i64(0);

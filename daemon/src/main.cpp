@@ -75,6 +75,7 @@
 #include "plugins/pc_power_plugin.hpp"
 #include "plugins/accessibility_plugin.hpp"
 #include "plugins/google_calendar_plugin.hpp"
+#include "plugins/caldav_calendar_plugin.hpp"
 #include "plugins/navidrome_plugin.hpp"
 #include "plugins/openclaw_plugin.hpp"
 #include "plugins/mqtt_broker_plugin.hpp"
@@ -134,7 +135,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.37";
+constexpr const char* kFirmwareVersion = "2.0.38";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -9292,6 +9293,7 @@ int main(int argc, char** argv) {
     plugins.register_native_plugin(new_year_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
     plugins.register_native_plugin(std::make_shared<openstation::GoogleCalendarPlugin>());
+    plugins.register_native_plugin(std::make_shared<openstation::CalDavCalendarPlugin>());
     plugins.register_native_plugin(navidrome_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::OpenClawPlugin>(
         g_stop,

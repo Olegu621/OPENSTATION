@@ -254,7 +254,7 @@ function Resolve-RomReleaseZipDownload {
         [string]$DestDir,
         [string]$ExpectedFileName,
         [string]$ExpectedSha256,
-        [string]$ExpectedTag = "v1.6.73-rom"
+        [string]$ExpectedTag = "v1.6.73"
     )
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
     New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
@@ -323,7 +323,7 @@ function Resolve-RomReleaseZipDownload {
     } catch {}
 
     if (-not $dlUrl) {
-        $fallbackTag = if ($ExpectedTag) { $ExpectedTag } else { "v1.6.73-rom" }
+        $fallbackTag = if ($ExpectedTag) { $ExpectedTag } else { "v1.6.73" }
         if (-not $fileName) { $fileName = "OpenStationMax-ROM-v1.6.73.zip" }
         $dlUrl = "https://github.com/$Repo/releases/download/$fallbackTag/$fileName"
         $resolvedManifest = $RepoManifest
@@ -541,7 +541,7 @@ if ($RomDir) {
         if (-not $foundZip) {
             $expName = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.fileName) { [string]$RepoManifest.archive.fileName } else { "OpenStationMax-ROM-v1.6.73.zip" }
             $expSha = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.sha256) { [string]$RepoManifest.archive.sha256 } else { $null }
-            $expTag = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.tag) { [string]$RepoManifest.archive.tag } else { "v1.6.73-rom" }
+            $expTag = if ($RepoManifest -and $RepoManifest.archive -and $RepoManifest.archive.tag) { [string]$RepoManifest.archive.tag } else { "v1.6.73" }
             $dlInfo = Resolve-RomReleaseZipDownload -Repo $ReleaseRepo -DestDir $RepoDistDir -ExpectedFileName $expName -ExpectedSha256 $expSha -ExpectedTag $expTag
             $foundZip = $dlInfo.Path
             $fromDownload = $true

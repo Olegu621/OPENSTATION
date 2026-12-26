@@ -946,7 +946,7 @@ def boot_uboot_via_yasta(revision: str = "auto") -> bool:
 
 
 PINNED_ROM_VERSION = "1.6.73"
-PINNED_ROM_TAG = "v1.6.73-rom"
+PINNED_ROM_TAG = "v1.6.73"
 PINNED_ROM_NAME = "OpenStationMax-ROM-v1.6.73.zip"
 PINNED_ROM_SIZE = 706717550
 PINNED_ROM_SHA256 = "d7039f9ebf635672ee036fd95fe90a994eeddad81910b911b5a9aaa48e6c36a8"

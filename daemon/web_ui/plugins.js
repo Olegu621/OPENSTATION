@@ -2548,6 +2548,199 @@
     return card;
   }
 
+  function buildCalDavCalendarCard(pl) {
+    const rt = pl.runtime || {};
+    const s = pl.settings || {};
+    const configured = Boolean(rt.configured || s.server_url);
+    const card = document.createElement("section");
+    card.className = "pl-card" + (pl.enabled ? " enabled" : "");
+    card.dataset.pluginId = pl.id;
+    card.setAttribute("aria-label", pl.name || "CalDAV Календарь");
+
+    const localYmd = (deltaDays) => {
+      const d = new Date(Date.now() + (deltaDays || 0) * 86400000);
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      return y + "-" + m + "-" + day;
+    };
+    const fmtEvtTime = (ev) => {
+      if (ev.allDay) return (ev.date || "") + " · Весь день";
+      if (ev.date && ev.time) return ev.date + " " + ev.time;
+      return String(ev.start || "").replace("T", " ").slice(0, 16);
+    };
+
+    card.innerHTML = `
+      <div class="pl-card-head">
+        <div class="pl-card-id">
+          <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/clock.svg"))}" alt="" aria-hidden="true" /></div>
+          <div>
+            <h3 class="pl-name" style="margin:0;">${esc(pl.name || "CalDAV Календарь")}</h3>
+            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · ${configured ? (rt.acceptedOnly !== false ? "Только принятые" : "Все события") : "Не настроен"}${s.exclude_keywords ? " · фильтр слов" : ""}</div>
+          </div>
+        </div>
+        <label class="pl-switch" for="plCaldavEnabledToggle" title="Включить или выключить CalDAV Календарь">
+          <input type="checkbox" id="plCaldavEnabledToggle" class="js-cdav-toggle" aria-label="Включить плагин CalDAV Календарь" ${pl.enabled ? "checked" : ""} />
+          <span class="pl-slider" aria-hidden="true"></span>
+        </label>
+      </div>
+      <div class="status-banner js-cdav-status" role="status" aria-live="polite">${esc(rt.lastError ? ("Ошибка: " + rt.lastError) : (rt.status || (configured ? "Нажмите «Сегодня» или «Обновить»." : "Укажите URL CalDAV, логин и пароль приложения в «Настройки».")))}</div>
+      <div class="btn-row" style="margin:8px 0; flex-wrap:wrap;">
+        <button type="button" class="btn btn-sm btn-accent js-cdav-load" data-days="1" data-offset="0">Сегодня</button>
+        <button type="button" class="btn btn-sm js-cdav-load" data-days="1" data-offset="1">Завтра</button>
+        <button type="button" class="btn btn-sm js-cdav-load" data-days="7" data-offset="0">7 дней</button>
+        <button type="button" class="btn btn-sm js-cdav-discover">Найти календари</button>
+        <button type="button" class="btn btn-sm js-cdav-test-speak">Тест озвучки</button>
+        <button type="button" class="btn btn-sm js-cdav-open-settings" style="margin-left:auto;">Настройки</button>
+      </div>
+      <div class="js-cdav-cals stack" style="gap:6px; margin-bottom:8px;"></div>
+      <div class="js-cdav-events stack" style="gap:6px; margin-bottom:6px;"></div>
+    `;
+
+    const statusEl = card.querySelector(".js-cdav-status");
+    const calsEl = card.querySelector(".js-cdav-cals");
+    const eventsEl = card.querySelector(".js-cdav-events");
+
+    const renderDiscovered = (cals) => {
+      if (!calsEl) return;
+      calsEl.replaceChildren();
+      if (!Array.isArray(cals) || !cals.length) return;
+      const lbl = document.createElement("div");
+      lbl.className = "hint";
+      lbl.style.margin = "0";
+      lbl.textContent = "Найденные календари (нажмите, чтобы выбрать):";
+      calsEl.appendChild(lbl);
+      cals.forEach((c) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "btn btn-sm";
+        b.style.cssText = "justify-content:flex-start;text-align:left;width:100%;overflow:hidden;text-overflow:ellipsis;";
+        b.textContent = (c.name || c.url) + (c.name && c.url && c.name !== c.url ? " — " + c.url : "");
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          try {
+            await reqJson("/api/plugins/settings", "POST", { id: "caldav-calendar", settings: { server_url: c.url } });
+            toast("Выбран календарь: " + (c.name || c.url));
+            await refresh();
+          } catch (err) { toast(err.message, true); }
+          finally { b.disabled = false; }
+        });
+        calsEl.appendChild(b);
+      });
+    };
+
+    const renderEvents = (events) => {
+      if (!eventsEl) return;
+      eventsEl.replaceChildren();
+      if (!Array.isArray(events) || !events.length) {
+        const p = document.createElement("p");
+        p.className = "hint";
+        p.style.margin = "0";
+        p.textContent = configured ? "Событий не найдено." : "Календарь ещё не подключён.";
+        eventsEl.appendChild(p);
+        return;
+      }
+      events.forEach((ev) => {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);" + (ev.shouldAnnounce ? "" : "opacity:0.62;");
+        const info = document.createElement("div");
+        info.style.cssText = "min-width:0;flex:1;";
+        const title = document.createElement("div");
+        title.style.cssText = "font-weight:600;overflow:hidden;text-overflow:ellipsis;";
+        title.textContent = ev.title || "Без названия";
+        const meta = document.createElement("div");
+        meta.className = "hint";
+        meta.style.margin = "2px 0 0";
+        meta.textContent = [fmtEvtTime(ev), ev.location].filter(Boolean).join(" · ");
+        info.append(title, meta);
+
+        const badge = document.createElement("span");
+        badge.className = "badge";
+        badge.style.flexShrink = "0";
+        if (ev.announced) {
+          badge.textContent = "♪ Озвучено";
+        } else if (ev.shouldAnnounce) {
+          badge.textContent = ev.partstat === "ACCEPTED" ? "✓ Принято" : "✓ Озвучится";
+        } else if (ev.excludedByKeyword) {
+          badge.textContent = "✗ фильтр: " + (ev.excludedKeyword || "");
+        } else {
+          badge.textContent = "⊘ " + (ev.skipReason || "пропущено");
+        }
+        row.append(info, badge);
+        eventsEl.appendChild(row);
+      });
+    };
+
+    renderDiscovered(rt.calendars || []);
+    renderEvents(rt.events || []);
+
+    card.querySelector(".js-cdav-toggle")?.addEventListener("change", async (e) => {
+      const next = Boolean(e.target.checked);
+      e.target.disabled = true;
+      try {
+        await reqJson("/api/plugins/toggle", "POST", { id: "caldav-calendar", enabled: next });
+        toast(next ? "CalDAV Календарь включён" : "CalDAV Календарь выключен");
+        await refresh();
+      } catch (err) {
+        e.target.checked = !next;
+        toast(err.message, true);
+      } finally { e.target.disabled = false; }
+    });
+
+    card.querySelector(".js-cdav-open-settings")?.addEventListener("click", () => openDetailModal(pl));
+
+    card.querySelectorAll(".js-cdav-load").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const off = Number(btn.dataset.offset || 0);
+        const days = Number(btn.dataset.days || 1);
+        if (statusEl) statusEl.textContent = "Загрузка CalDAV…";
+        btn.disabled = true;
+        try {
+          const res = await reqJson("/api/plugins/action", "POST", {
+            id: "caldav-calendar",
+            actionId: "list_events",
+            args: { date: localYmd(off), days, include_filtered: true }
+          });
+          if (res.ok === false) throw new Error(res.error || "Ошибка CalDAV");
+          if (statusEl) statusEl.textContent = res.message || "Готово";
+          renderEvents(res.events || []);
+        } catch (err) {
+          if (statusEl) statusEl.textContent = "Ошибка: " + err.message;
+        } finally { btn.disabled = false; }
+      });
+    });
+
+    card.querySelector(".js-cdav-discover")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      if (statusEl) statusEl.textContent = "Поиск календарей…";
+      try {
+        const res = await reqJson("/api/plugins/action", "POST", {
+          id: "caldav-calendar", actionId: "discover_calendars", args: {}
+        });
+        if (res.ok === false) throw new Error(res.error || "Не удалось найти календари");
+        if (statusEl) statusEl.textContent = res.message || "Готово";
+        renderDiscovered(res.calendars || []);
+      } catch (err) {
+        if (statusEl) statusEl.textContent = "Ошибка: " + err.message;
+      } finally { btn.disabled = false; }
+    });
+
+    card.querySelector(".js-cdav-test-speak")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      try {
+        const res = await reqJson("/api/plugins/action", "POST", {
+          id: "caldav-calendar", actionId: "test_announce", args: {}
+        });
+        toast(res.message || "Тестовое напоминание отправлено");
+      } catch (err) { toast(err.message, true); }
+      finally { btn.disabled = false; }
+    });
+
+    return card;
+  }
+
   let bannerObserver;
   function applyNewYearClasses(webOn, garlandOn) {
     document.documentElement.classList.toggle("os-new-year", Boolean(webOn));
@@ -2662,6 +2855,7 @@
       if (p.uiMode === "stereo_pair" || p.id === "stereo_pair") return buildStereoPairCard(p);
       if (p.uiMode === "accessibility" || p.id === "accessibility") return buildAccessibilityCard(p);
       if (p.uiMode === "google_calendar" || p.id === "google-calendar") return buildGoogleCalendarCard(p);
+      if (p.uiMode === "caldav_calendar" || p.id === "caldav-calendar") return buildCalDavCalendarCard(p);
       if (p.uiMode === "navidrome" || p.id === "navidrome") return buildNavidromeCard(p);
       if (p.uiMode === "openclaw" || p.id === "openclaw") return buildOpenClawCard(p);
       if (p.uiMode === "mqtt_broker" || p.id === "mqtt-broker") return buildMqttBrokerCard(p);
