@@ -792,6 +792,13 @@ void ZigbeeManager::worker_loop() {
                         }
                     }
                     for (auto& kv : devices_) {
+                        auto& relay = kv.second;
+                        // Refresh the OnOff attribute only, never actuate a relay.
+                        if (!using_zbhci && relay.model == "TS0001" && relay.manufacturer == "_TZ3000_tqlv4ug4"
+                            && relay.rx_on_when_idle && relay.has_cluster(6) && now_ms >= relay.next_health_read_ms) {
+                            relay.next_health_read_ms = now_ms + 120000;
+                            read_light_locked(relay, 6, false);
+                        }
                         // Reporting maxInterval is up to 900-1800s; allow 3900s before marking mains
                         // routers (e.g. TS0505B) offline so idle bulbs don't flap to "Офлайн".
                         const int64_t timeout_s = kv.second.rx_on_when_idle ? 3900 : 14400;

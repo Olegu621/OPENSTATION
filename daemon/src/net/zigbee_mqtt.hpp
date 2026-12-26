@@ -397,7 +397,7 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                         if (dev.supports_color_temp()) modes.push(Value::make_str("color_temp"));
                         if (!modes.arr_val.empty()) cfg_j["supported_color_modes"] = std::move(modes);
                     } else {
-                        cfg_j["val_tpl"] = Value::make_str("{{ value_json.state }}");
+                        cfg_j["val_tpl"] = Value::make_str("{{ value_json.state | default('') }}");
                     }
                 } else if (comp == "sensor" && dev.has_temp) {
                     cfg_j["dev_cla"] = Value::make_str("temperature");
@@ -415,7 +415,26 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                     cfg_j["val_tpl"] = Value::make_str("{{ 'ON' if value_json.occupancy else 'OFF' }}");
                 }
             }
-            cfg_j["avty_t"] = Value::make_str(base_topic + "/availability");
+            if (comp == "switch") {
+                const auto id = "openstation_zb_" + ieee_hex;
+                auto device = button_device(dev, id);
+                if (!dev.room.empty()) {
+                    device["name"] = Value::make_str(dev.room + " · " + dev.name);
+                    device["suggested_area"] = Value::make_str(dev.room);
+                }
+                cfg_j["device"] = std::move(device);
+                cfg_j["name"] = Value::make_null();
+                const auto availability = base_topic + "/zigbee/" + ieee_hex + "/availability";
+                result[availability] = dev.online ? "online" : "offline";
+                auto channels = Value::make_arr();
+                for (const auto& topic : {base_topic + "/availability", availability}) {
+                    auto source = Value::make_obj();
+                    source["topic"] = Value::make_str(topic);
+                    channels.push(std::move(source));
+                }
+                cfg_j["availability"] = std::move(channels);
+                cfg_j["availability_mode"] = Value::make_str("all");
+            } else cfg_j["avty_t"] = Value::make_str(base_topic + "/availability");
             // Older builds retained a climate entity for this wall switch across restarts.
             if (dev.hobeian_switch() && comp == "switch")
                 result["homeassistant/climate/openstation_zb_" + ieee_hex + "/config"] = "";
