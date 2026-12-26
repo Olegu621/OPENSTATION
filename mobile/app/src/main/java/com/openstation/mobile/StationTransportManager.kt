@@ -42,6 +42,14 @@ class StationTransportManager private constructor(context: Context) {
     data class ConnectionSnapshot(
         val mode: TransportMode,
         val stationName: String,
+        val edition: String,
+        val platform: String,
+        val isBeta: Boolean,
+        val hasAndroid: Boolean,
+        val hasHdmi: Boolean,
+        val hasLedMatrix: Boolean,
+        val hasZigbee: Boolean,
+        val hasRotaryVolume: Boolean,
         val firmware: String,
         val btAddress: String,
         val btTransport: String,
@@ -58,6 +66,16 @@ class StationTransportManager private constructor(context: Context) {
 
         val hasLan: Boolean
             get() = mode == TransportMode.WIFI || mode == TransportMode.BLUETOOTH_AND_WIFI
+
+        val displayTitle: String
+            get() {
+                val base = edition.ifBlank { stationName.ifBlank { "OpenStation" } }
+                return if (isBeta && !base.contains("БЕТА", true) && !base.contains("BETA", true)) {
+                    "$base · БЕТА"
+                } else {
+                    base
+                }
+            }
     }
 
     data class ApiResult(
@@ -87,6 +105,7 @@ class StationTransportManager private constructor(context: Context) {
     }
 
     private val http = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
         .connectTimeout(2500, TimeUnit.MILLISECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
         .callTimeout(18, TimeUnit.SECONDS)
@@ -107,14 +126,24 @@ class StationTransportManager private constructor(context: Context) {
 
     private val connectingBt = AtomicBoolean(false)
     private val autoConnectActive = AtomicBoolean(false)
+    @Volatile private var selected: StationTarget? = null
     private var mdns: MdnsDiscovery? = null
     private var lanWebSocket: WebSocket? = null
     private var btPollFuture: ScheduledFuture<*>? = null
+    private var lanRetry: ScheduledFuture<*>? = null
 
     @Volatile private var btConnected = false
     @Volatile private var lanVerified = false
     @Volatile private var lanBaseUrl = ""
-    @Volatile private var stationName = "OpenStation Max"
+    @Volatile private var stationName = "OpenStation"
+    @Volatile private var edition = ""
+    @Volatile private var platform = ""
+    @Volatile private var isBeta = false
+    @Volatile private var hasAndroid = true
+    @Volatile private var hasHdmi = true
+    @Volatile private var hasLedMatrix = true
+    @Volatile private var hasZigbee = true
+    @Volatile private var hasRotaryVolume = false
     @Volatile private var firmware = ""
     @Volatile private var wifiConnected = false
     @Volatile private var wifiSsid = ""
@@ -125,25 +154,36 @@ class StationTransportManager private constructor(context: Context) {
         btClient.listener = object : BluetoothStationClient.Listener {
             override fun onBtStationDiscovered(station: BluetoothStationClient.DiscoveredBtStation) {
                 listeners.forEach { it.onDiscoveredBtStation(station) }
+                val target = selected
+                if (target?.acceptsBluetooth(station.address) == false) return
                 if (autoConnectActive.get() && !btConnected && connectingBt.compareAndSet(false, true)) {
                     statusHint = "Найдена ${station.name} · подключаемся по Bluetooth…"
                     publishSnapshot()
                     workerPool.execute {
                         try {
                             val ok = btClient.connectDiscoveredBlocking(station)
-                            if (!ok && autoConnectActive.get() && !btConnected) {
+                            if (!ok && selected === target && autoConnectActive.get() && !btConnected) {
                                 btClient.startDiscovery()
                             }
                         } finally {
                             connectingBt.set(false)
+                            if (selected !== target) mainHandler.post { startAutoConnect() }
                         }
                     }
                 }
             }
 
             override fun onBtConnected(address: String, name: String, transportKind: String) {
+                if (selected?.acceptsBluetooth(address) == false) {
+                    btClient.disconnect()
+                    return
+                }
                 btConnected = true
-                stationName = name.ifBlank { stationName }
+                if (name.isNotBlank()) {
+                    stationName = name
+                    val inferred = BluetoothRpcFraming.inferStationPlatform(name)
+                    if (inferred.isNotEmpty()) applyPlatformDefaults(inferred)
+                }
                 statusHint = "Подключено по Bluetooth ($transportKind)"
                 publishSnapshot()
                 workerPool.execute {
@@ -153,6 +193,7 @@ class StationTransportManager private constructor(context: Context) {
             }
 
             override fun onBtDisconnected(reason: String) {
+                if (btClient.isConnected()) return
                 btConnected = false
                 if (!lanVerified) {
                     statusHint = "Связь Bluetooth потеряна · переподключаемся…"
@@ -190,6 +231,14 @@ class StationTransportManager private constructor(context: Context) {
         return ConnectionSnapshot(
             mode = mode,
             stationName = stationName,
+            edition = edition,
+            platform = platform,
+            isBeta = isBeta,
+            hasAndroid = hasAndroid,
+            hasHdmi = hasHdmi,
+            hasLedMatrix = hasLedMatrix,
+            hasZigbee = hasZigbee,
+            hasRotaryVolume = hasRotaryVolume,
             firmware = firmware,
             btAddress = btClient.connectedAddress,
             btTransport = btClient.connectedKind,
@@ -201,13 +250,48 @@ class StationTransportManager private constructor(context: Context) {
         )
     }
 
+    private fun applyPlatformDefaults(plat: String) {
+        platform = plat
+        when (plat) {
+            "midi" -> {
+                if (edition.isBlank()) edition = "OpenStation Midi"
+                isBeta = true
+                hasAndroid = false
+                hasHdmi = false
+                hasLedMatrix = false
+                hasZigbee = true
+                hasRotaryVolume = false
+            }
+            "one" -> {
+                if (edition.isBlank()) edition = "OpenStation One"
+                isBeta = true
+                hasAndroid = true
+                hasHdmi = true
+                hasLedMatrix = false
+                hasZigbee = false
+                hasRotaryVolume = true
+            }
+            "max" -> {
+                if (edition.isBlank()) edition = "OpenStation Max"
+                isBeta = false
+                hasAndroid = true
+                hasHdmi = true
+                hasLedMatrix = true
+                hasZigbee = true
+                hasRotaryVolume = false
+            }
+        }
+    }
+
     /**
      * Starts zero-config parallel auto-discovery & auto-connection:
      *   1. Saved Bluetooth MAC fast reconnect
      *   2. Live BLE + Classic Bluetooth scan for any OpenStation Max (works right after fresh flash!)
      *   3. Saved LAN IP probe + mDNS LAN scan
      */
-    fun startAutoConnect(explicitBaseUrl: String? = null, explicitBtAddress: String? = null) {
+    fun startAutoConnect() {
+        val target = selected
+        val saved = store.current()
         autoConnectActive.set(true)
         if (!btConnected && !lanVerified) {
             statusHint = if (!btClient.isAdapterEnabled()) {
@@ -221,52 +305,51 @@ class StationTransportManager private constructor(context: Context) {
         }
 
         // 1. Explicit or saved LAN URL probe in parallel
-        val candidateLan = explicitBaseUrl?.trim()?.trimEnd('/').orEmpty()
-            .ifEmpty { store.current()?.baseUrl.orEmpty() }
-        if (candidateLan.isNotEmpty()) {
-            workerPool.execute { probeAndActivateLan(candidateLan) }
+        val candidateLan = target?.baseUrl ?: saved?.baseUrl.orEmpty()
+        if (!lanVerified && candidateLan.isNotEmpty()) {
+            workerPool.execute { probeAndActivateLan(candidateLan, target) }
         }
 
         // 2. Explicit or saved Bluetooth MAC fast reconnect + live BLE/Classic scan
         if (BluetoothStationClient.hasPermissions(appCtx) && btClient.isAdapterEnabled()) {
-            val targetBt = explicitBtAddress?.trim()?.uppercase().orEmpty()
-                .ifEmpty { store.current()?.btAddress.orEmpty() }
-                .ifEmpty { store.lastBtAddress() }
+            val targetBt = target?.btAddress ?: saved?.btAddress.orEmpty()
 
             if (!btConnected) {
                 if (targetBt.isNotEmpty() && connectingBt.compareAndSet(false, true)) {
                     workerPool.execute {
                         try {
-                            val ok = btClient.connectByAddress(targetBt, store.current()?.displayName ?: "OpenStation Max")
-                            if (!ok && !btConnected) {
+                            val ok = btClient.connectByAddress(targetBt, if (target != null) stationName else saved?.displayName ?: "OpenStation Max")
+                            if (!ok && !btConnected && selected === target) {
                                 btClient.startDiscovery()
                             }
                         } finally {
                             connectingBt.set(false)
+                            if (selected !== target) mainHandler.post { startAutoConnect() }
                         }
                     }
-                } else {
+                } else if (target == null && !connectingBt.get()) {
                     btClient.startDiscovery()
                 }
             }
         }
 
         // 3. mDNS LAN discovery in parallel if LAN isn't verified yet
-        if (!lanVerified && explicitBaseUrl.isNullOrBlank()) {
+        if (!lanVerified && target == null) {
             mainHandler.post {
+                if (selected != null) return@post
                 try {
                     mdns?.stop()
                     mdns = MdnsDiscovery(
                         context = appCtx,
                         onFound = { found ->
-                            if (!lanVerified) {
+                            if (!lanVerified && selected == null) {
                                 val url = try {
                                     StationAddress.parse(found.host, found.port).baseUrl
                                 } catch (_: Throwable) {
                                     ""
                                 }
                                 if (url.isNotEmpty()) {
-                                    workerPool.execute { probeAndActivateLan(url) }
+                                    workerPool.execute { probeAndActivateLan(url, null) }
                                 }
                             }
                         },
@@ -277,52 +360,88 @@ class StationTransportManager private constructor(context: Context) {
         }
     }
 
-    fun connectToExplicitStation(baseUrl: String?, btAddress: String?, name: String?) {
+    @Synchronized
+    fun connectToExplicitStation(baseUrl: String?, btAddress: String?, name: String?, remember: Boolean = true) {
+        if (baseUrl.isNullOrBlank() && btAddress.isNullOrBlank()) return
+        val target = StationTarget.selected(baseUrl, btAddress, remember, store.all())
+        selected = target
         autoConnectActive.set(true)
-        if (!name.isNullOrBlank()) stationName = name
-        if (!baseUrl.isNullOrBlank()) {
-            lanVerified = false
-            lanBaseUrl = baseUrl.trim().trimEnd('/')
-            closeLanWebSocket()
-        }
-        if (!btAddress.isNullOrBlank() && btClient.connectedAddress != btAddress.trim().uppercase()) {
+        mdns?.stop()
+        mdns = null
+        btClient.stopDiscovery()
+        stationName = name?.ifBlank { null } ?: "OpenStation"
+        edition = ""
+        platform = ""
+        isBeta = false
+        val inferred = BluetoothRpcFraming.inferStationPlatform("$stationName ${baseUrl.orEmpty()}")
+        if (inferred.isNotEmpty()) applyPlatformDefaults(inferred)
+        firmware = ""
+        wifiConnected = false
+        wifiSsid = ""
+        wifiIp = ""
+        lanVerified = false
+        lanBaseUrl = ""
+        cancelLanRetryLocked()
+        closeLanWebSocketLocked()
+        stopBtPollingLocked()
+        if (!target.acceptsBluetooth(btClient.connectedAddress)) {
             btClient.disconnect()
             btConnected = false
+        } else if (btConnected) {
+            workerPool.execute { syncHelloOverBluetooth() }
+            ensureTelemetryStream()
         }
         publishSnapshot()
-        startAutoConnect(explicitBaseUrl = baseUrl, explicitBtAddress = btAddress)
+        startAutoConnect()
     }
 
     fun refreshWifiAndLanStateAsync() {
+        val target = selected
         workerPool.execute {
+            if (selected !== target) return@execute
             if (btConnected) {
                 syncHelloOverBluetooth()
             } else if (lanVerified && lanBaseUrl.isNotEmpty()) {
-                probeAndActivateLan(lanBaseUrl)
+                probeAndActivateLan(lanBaseUrl, target)
             }
         }
     }
 
     fun onStationWifiConfigured(ssid: String, ip: String) {
+        val target = selected
         wifiConnected = ip.isNotBlank() || ssid.isNotBlank()
         if (ssid.isNotBlank()) wifiSsid = ssid
         if (ip.isNotBlank()) {
             wifiIp = ip
             val newUrl = "http://$ip:8080"
             rememberCurrentStation(newUrl)
-            workerPool.execute { probeAndActivateLan(newUrl) }
+            workerPool.execute { probeAndActivateLan(newUrl, target) }
         }
         publishSnapshot()
     }
 
     private fun syncHelloOverBluetooth() {
+        val target = selected
+        val btAddress = btClient.connectedAddress
         val resp = btClient.executeRpc("GET", "/api/bt/hello", timeoutMs = 6000L) ?: return
         if (resp.status != 200) return
         try {
             val j = JSONObject(resp.body)
+            if (target !== selected || btAddress != btClient.connectedAddress) return
             val dev = j.optString("device").trim()
+            val ed = j.optString("edition").trim()
+            val plat = j.optString("platform").trim().lowercase()
+                .ifBlank { BluetoothRpcFraming.inferStationPlatform("$ed $dev") }
             val fw = j.optString("firmwareVersion").trim()
-            if (dev.isNotEmpty()) stationName = dev
+            if (plat.isNotEmpty()) applyPlatformDefaults(plat)
+            if (ed.isNotEmpty()) edition = ed
+            if (dev.isNotEmpty()) stationName = ed.ifEmpty { dev }
+            if (j.has("isBeta")) isBeta = j.optBoolean("isBeta", isBeta)
+            if (j.has("hasAndroid")) hasAndroid = j.optBoolean("hasAndroid", hasAndroid)
+            if (j.has("hasHdmi")) hasHdmi = j.optBoolean("hasHdmi", hasHdmi)
+            if (j.has("hasLedMatrix")) hasLedMatrix = j.optBoolean("hasLedMatrix", hasLedMatrix)
+            if (j.has("hasZigbee")) hasZigbee = j.optBoolean("hasZigbee", hasZigbee)
+            if (j.has("hasRotaryVolume")) hasRotaryVolume = j.optBoolean("hasRotaryVolume", hasRotaryVolume)
             if (fw.isNotEmpty()) firmware = fw
 
             val wifi = j.optJSONObject("wifi")
@@ -336,75 +455,102 @@ class StationTransportManager private constructor(context: Context) {
             publishSnapshot()
 
             if (advertisedLan.isNotEmpty()) {
-                probeAndActivateLan(advertisedLan)
+                probeAndActivateLan(advertisedLan, target)
             }
         } catch (t: Throwable) {
             Log.w(TAG, "syncHelloOverBluetooth parse error: ${t.message}")
         }
     }
 
-    private fun probeAndActivateLan(candidateUrl: String): Boolean {
+    private fun probeAndActivateLan(candidateUrl: String, target: StationTarget?): Boolean {
         val clean = candidateUrl.trim().trimEnd('/')
-        if (clean.isEmpty()) return false
+        if (clean.isEmpty() || target !== selected) return false
         return try {
-            val address = StationAddress.parse(clean, StationAddress.DEFAULT_PORT)
+            val address = StationAddress.parse(clean, if (clean.contains("://")) null else StationAddress.DEFAULT_PORT)
             val info = StationProbe.probe(address)
-            lanBaseUrl = address.baseUrl
-            lanVerified = true
-            if (info.device.isNotBlank()) stationName = info.device
-            if (info.firmware.isNotBlank()) firmware = info.firmware
-            if (info.ip.isNotBlank()) {
-                wifiIp = info.ip
-                wifiConnected = true
+            synchronized(this) {
+                if (selected !== target) return false
+                cancelLanRetryLocked()
+                if (lanBaseUrl != address.baseUrl) closeLanWebSocketLocked()
+                lanBaseUrl = address.baseUrl
+                lanVerified = true
+                if (info.platform.isNotBlank()) applyPlatformDefaults(info.platform)
+                if (info.edition.isNotBlank()) edition = info.edition
+                if (info.displayName.isNotBlank()) stationName = info.displayName
+                isBeta = info.isBeta
+                hasAndroid = info.hasAndroid
+                hasHdmi = info.hasHdmi
+                hasLedMatrix = info.hasLedMatrix
+                hasZigbee = info.hasZigbee
+                hasRotaryVolume = info.hasRotaryVolume
+                if (info.firmware.isNotBlank()) firmware = info.firmware
+                if (info.ip.isNotBlank()) {
+                    wifiIp = info.ip
+                    wifiConnected = true
+                }
+                rememberCurrentStation(address.baseUrl)
+                statusHint = if (btConnected) {
+                    "Подключено: Bluetooth + Wi-Fi (${address.host})"
+                } else {
+                    "Подключено по Wi-Fi (${address.host})"
+                }
+                publishSnapshot()
+                ensureTelemetryStream()
             }
             // Refresh Wi-Fi SSID if /api/wifi/status is available on v2.0.22+
             try {
-                val wResp = executeLanHttp("GET", "/api/wifi/status", "application/json", "", false)
+                val wResp = executeLanHttp("GET", "/api/wifi/status", "application/json", "", false, address.baseUrl)
                 if (wResp != null && wResp.status == 200) {
                     val wj = JSONObject(wResp.body)
                     if (wj.optBoolean("ok")) {
-                        wifiConnected = wj.optBoolean("connected", wifiConnected)
-                        wifiSsid = wj.optString("ssid", wifiSsid)
-                        val wip = wj.optString("ip")
-                        if (wip.isNotBlank()) wifiIp = wip
+                        synchronized(this) {
+                            if (target !== selected || !lanVerified || lanBaseUrl != address.baseUrl) return false
+                            wifiConnected = wj.optBoolean("connected", wifiConnected)
+                            wifiSsid = wj.optString("ssid", wifiSsid)
+                            val wip = wj.optString("ip")
+                            if (wip.isNotBlank()) wifiIp = wip
+                            publishSnapshot()
+                        }
                     }
                 }
             } catch (_: Throwable) {}
 
-            rememberCurrentStation(address.baseUrl)
-            statusHint = if (btConnected) {
-                "Подключено: Bluetooth + Wi-Fi (${address.host})"
-            } else {
-                "Подключено по Wi-Fi (${address.host})"
-            }
-            publishSnapshot()
-            ensureTelemetryStream()
             true
         } catch (_: Throwable) {
-            if (lanBaseUrl == clean) {
-                lanVerified = false
-                publishSnapshot()
-                ensureTelemetryStream()
+            synchronized(this) {
+                if (target === selected && !lanVerified && lanBaseUrl.isEmpty() && target?.baseUrl == clean) {
+                    // A fixed LAN address can be temporarily offline on first launch.
+                    lanBaseUrl = clean
+                    scheduleLanProbeLocked(target, clean)
+                } else if (target === selected && lanBaseUrl == clean) {
+                    markLanLostLocked()
+                }
             }
             false
         }
     }
 
     private fun rememberCurrentStation(urlCandidate: String) {
+        if (selected?.remember == false) return
         val addr = if (urlCandidate.isNotBlank()) {
-            try { StationAddress.parse(urlCandidate, StationAddress.DEFAULT_PORT) } catch (_: Throwable) { null }
+            try { StationAddress.parse(urlCandidate) } catch (_: Throwable) { null }
         } else if (lanBaseUrl.isNotBlank()) {
-            try { StationAddress.parse(lanBaseUrl, StationAddress.DEFAULT_PORT) } catch (_: Throwable) { null }
+            try { StationAddress.parse(lanBaseUrl) } catch (_: Throwable) { null }
         } else {
             null
         }
-        val btAddr = btClient.connectedAddress
+        val btAddr = btClient.connectedAddress.takeIf {
+            btConnected && selected?.acceptsBluetooth(it) != false
+        }.orEmpty()
         if (addr == null && btAddr.isBlank()) return
         store.remember(
             Station(
                 address = addr,
                 btAddress = btAddr,
                 name = stationName,
+                platform = platform,
+                edition = edition,
+                isBeta = isBeta,
                 firmware = firmware,
                 lastSeen = System.currentTimeMillis(),
             )
@@ -419,45 +565,34 @@ class StationTransportManager private constructor(context: Context) {
         contentType: String = "application/json",
         body: String = "",
         isBase64: Boolean = false,
+    ): ApiResult = executeForStation(selected, method, pathWithQuery, contentType, body, isBase64)
+
+    private fun executeForStation(
+        target: StationTarget?, method: String, pathWithQuery: String, contentType: String, body: String, isBase64: Boolean
     ): ApiResult {
         val cleanPath = if (pathWithQuery.startsWith("/")) pathWithQuery else "/$pathWithQuery"
-
-        // Note: Wi-Fi connect/forget may momentarily bounce the station's Wi-Fi interface!
-        // Always prefer Bluetooth for `/api/wifi/connect` when Bluetooth is connected so the
-        // response arrives reliably even while the station switches routers!
-        val preferBtForWifiSwitch = btConnected && cleanPath.startsWith("/api/wifi/connect")
-
-        if (!preferBtForWifiSwitch && lanVerified && lanBaseUrl.isNotEmpty()) {
-            val lanRes = executeLanHttp(method, cleanPath, contentType, body, isBase64)
-            if (lanRes != null) return lanRes
-            // LAN dropped (e.g. router changed or Wi-Fi switched): fail over to Bluetooth immediately!
-            lanVerified = false
-            closeLanWebSocket()
-            publishSnapshot()
-            ensureTelemetryStream()
-        }
-
-        if (btConnected) {
+        val base = lanBaseUrl
+        val btAddress = btClient.connectedAddress
+        val routes = requestRoutes(method, cleanPath, lanVerified && base.isNotBlank(), btConnected)
+        for (route in routes) {
+            if (target !== selected) break
+            if (route == ApiRoute.LAN) {
+                val lanRes = executeLanHttp(method, cleanPath, contentType, body, isBase64, base)
+                if (lanRes != null && target === selected) return lanRes
+                synchronized(this) {
+                    if (target === selected && lanBaseUrl == base) markLanLostLocked()
+                }
+                continue
+            }
             val timeoutMs = when {
                 cleanPath.startsWith("/api/wifi/connect") -> 28_000L
                 cleanPath.startsWith("/api/wifi/scan") -> 20_000L
                 cleanPath.startsWith("/api/assistant/") -> 25_000L
                 else -> 14_000L
             }
-            val btRes = btClient.executeRpc(method, cleanPath, contentType, body, isBase64, timeoutMs)
-            if (btRes != null) {
+            val btRes = btClient.executeRpc(method, cleanPath, contentType, body, isBase64, timeoutMs, btAddress)
+            if (btRes != null && target === selected) {
                 return ApiResult(btRes.status, btRes.contentType, btRes.body, btRes.isBase64)
-            }
-        }
-
-        // Last-chance LAN attempt if lanBaseUrl is known
-        if (lanBaseUrl.isNotEmpty()) {
-            val lanRes = executeLanHttp(method, cleanPath, contentType, body, isBase64)
-            if (lanRes != null) {
-                lanVerified = true
-                publishSnapshot()
-                ensureTelemetryStream()
-                return lanRes
             }
         }
 
@@ -477,8 +612,9 @@ class StationTransportManager private constructor(context: Context) {
         isBase64: Boolean = false,
         onDone: (ApiResult) -> Unit,
     ) {
+        val target = selected
         workerPool.execute {
-            val res = executeApi(method, pathWithQuery, contentType, body, isBase64)
+            val res = executeForStation(target, method, pathWithQuery, contentType, body, isBase64)
             onDone(res)
         }
     }
@@ -513,8 +649,8 @@ class StationTransportManager private constructor(context: Context) {
         contentType: String,
         body: String,
         isBase64: Boolean,
+        base: String,
     ): ApiResult? {
-        val base = lanBaseUrl
         if (base.isEmpty()) return null
         val upper = method.uppercase()
         val client = if (pathWithQuery.startsWith("/api/wifi/") ||
@@ -544,12 +680,13 @@ class StationTransportManager private constructor(context: Context) {
                 val out = ByteArrayOutputStream()
                 if (stream != null) {
                     val buf = ByteArray(8192)
-                    var tot = 0
-                    while (tot < 2 * 1024 * 1024) {
+                    while (true) {
                         val n = stream.read(buf)
                         if (n < 0) break
+                        if (out.size() + n > BluetoothRpcFraming.MAX_MESSAGE_BYTES) {
+                            return ApiResult(502, "application/json", """{"ok":false,"error":"Слишком большой ответ станции"}""", false)
+                        }
                         out.write(buf, 0, n)
-                        tot += n
                     }
                 }
                 val bytes = out.toByteArray()
@@ -597,31 +734,63 @@ class StationTransportManager private constructor(context: Context) {
         }
         lanWebSocket = wsHttp.newWebSocket(req, object : WebSocketListener() {
             override fun onMessage(webSocket: WebSocket, text: String) {
+                synchronized(this@StationTransportManager) {
+                    if (lanWebSocket !== webSocket) return
+                }
                 inspectStatusTelemetry(text)
                 listeners.forEach { it.onTelemetryMessage(text) }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                synchronized(this@StationTransportManager) {
-                    if (lanWebSocket === webSocket) lanWebSocket = null
-                }
-                if (btConnected) {
-                    lanVerified = false
-                    publishSnapshot()
-                    ensureTelemetryStream()
-                }
+                socketEnded(webSocket)
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(1000, null)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                synchronized(this@StationTransportManager) {
-                    if (lanWebSocket === webSocket) lanWebSocket = null
-                }
+                socketEnded(webSocket)
             }
         })
     }
 
-    private fun closeLanWebSocket() {
-        synchronized(this) { closeLanWebSocketLocked() }
+    @Synchronized
+    private fun socketEnded(socket: WebSocket) {
+        if (lanWebSocket !== socket) return
+        lanWebSocket = null
+        markLanLostLocked()
+    }
+
+    private fun markLanLostLocked() {
+        if (!lanVerified) return
+        lanVerified = false
+        val target = selected
+        val base = lanBaseUrl
+        statusHint = if (btConnected) "Подключено по Bluetooth" else "Переподключаемся к станции…"
+        publishSnapshot()
+        ensureTelemetryStream()
+        scheduleLanProbeLocked(target, base)
+    }
+
+    private fun scheduleLanProbeLocked(target: StationTarget?, base: String) {
+        if (lanRetry != null || base.isEmpty()) return
+        lanRetry = scheduler.schedule({
+            workerPool.execute {
+                synchronized(this) {
+                    if (selected !== target || lanVerified || base != lanBaseUrl) return@execute
+                    lanRetry = null
+                }
+                if (!probeAndActivateLan(base, target)) synchronized(this) {
+                    if (selected === target && !lanVerified && base == lanBaseUrl) scheduleLanProbeLocked(target, base)
+                }
+            }
+        }, 5L, TimeUnit.SECONDS)
+    }
+
+    private fun cancelLanRetryLocked() {
+        lanRetry?.cancel(false)
+        lanRetry = null
     }
 
     private fun closeLanWebSocketLocked() {
@@ -631,9 +800,11 @@ class StationTransportManager private constructor(context: Context) {
 
     private fun startBtPollingLocked() {
         if (btPollFuture != null) return
+        val target = selected
         btPollFuture = scheduler.scheduleWithFixedDelay({
             if (!btConnected || lanVerified) return@scheduleWithFixedDelay
             val resp = btClient.executeRpc("GET", "/api/status", timeoutMs = 8000L) ?: return@scheduleWithFixedDelay
+            if (target !== selected || !btConnected || lanVerified) return@scheduleWithFixedDelay
             if (resp.status == 200 && resp.body.startsWith("{")) {
                 try {
                     val statusObj = JSONObject(resp.body)
@@ -659,6 +830,17 @@ class StationTransportManager private constructor(context: Context) {
         }
     }
 
+    /** Dispatches a remote key (e.g. vol_up, vol_down, play_pause) over LAN WS or Bluetooth/HTTP fallback. */
+    fun sendRemoteKey(action: String) {
+        val sentWs = synchronized(this) {
+            lanWebSocket?.send(JSONObject().put("cmd", "key").put("action", action).toString()) == true
+        }
+        if (!sentWs) {
+            val payload = JSONObject().put("key", action).toString()
+            executeApiAsync("POST", "/api/remote/key", "application/json", payload) {}
+        }
+    }
+
     private fun inspectStatusTelemetry(wsText: String) {
         try {
             val msg = JSONObject(wsText)
@@ -670,6 +852,26 @@ class StationTransportManager private constructor(context: Context) {
 
     private fun updateMetadataFromStatus(statusObj: JSONObject) {
         var changed = false
+        val plat = statusObj.optString("platform").trim().lowercase()
+        if (plat.isNotEmpty() && plat != platform) {
+            applyPlatformDefaults(plat)
+            changed = true
+        }
+        val ed = statusObj.optString("edition").trim()
+        if (ed.isNotEmpty() && ed != edition) {
+            edition = ed
+            stationName = ed
+            changed = true
+        }
+        if (statusObj.has("isBeta")) {
+            val b = statusObj.optBoolean("isBeta", isBeta)
+            if (b != isBeta) { isBeta = b; changed = true }
+        }
+        if (statusObj.has("hasAndroid")) hasAndroid = statusObj.optBoolean("hasAndroid", hasAndroid)
+        if (statusObj.has("hasHdmi")) hasHdmi = statusObj.optBoolean("hasHdmi", hasHdmi)
+        if (statusObj.has("hasLedMatrix")) hasLedMatrix = statusObj.optBoolean("hasLedMatrix", hasLedMatrix)
+        if (statusObj.has("hasZigbee")) hasZigbee = statusObj.optBoolean("hasZigbee", hasZigbee)
+        if (statusObj.has("hasRotaryVolume")) hasRotaryVolume = statusObj.optBoolean("hasRotaryVolume", hasRotaryVolume)
         val fw = statusObj.optString("firmwareVersion").trim()
         if (fw.isNotEmpty() && fw != firmware) {
             firmware = fw
@@ -684,15 +886,18 @@ class StationTransportManager private constructor(context: Context) {
             }
             if (!lanVerified) {
                 val candidate = "http://$ip:8080"
-                workerPool.execute { probeAndActivateLan(candidate) }
+                val target = selected
+                workerPool.execute { probeAndActivateLan(candidate, target) }
             }
         }
         if (changed) publishSnapshot()
     }
 
     private fun publishSnapshot() {
+        val target = selected
         val snap = snapshot()
         mainHandler.post {
+            if (selected !== target) return@post
             listeners.forEach { it.onTransportStateChanged(snap) }
         }
     }

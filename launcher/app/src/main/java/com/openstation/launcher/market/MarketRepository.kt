@@ -6,21 +6,18 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 
 object MarketRepository {
-    private const val CACHE_FILE = "market_catalog_cache.json"
     private const val ASSET_CATALOG = "market_catalog.json"
     private const val MAX_CATALOG_BYTES = 2 * 1024 * 1024
+    @Volatile private var latest: Pair<String, MarketCatalog>? = null
 
     val PROTECTED_PACKAGES = setOf(
         "com.openstation.launcher",
@@ -34,48 +31,63 @@ object MarketRepository {
     )
 
     fun loadCatalog(context: Context, customUrl: String, forceRefresh: Boolean): MarketCatalog {
-        val bundled = loadBundledDemo(context)
         val trimmedUrl = customUrl.trim()
-        if (trimmedUrl.startsWith("https://") || trimmedUrl.startsWith("http://")) {
-            if (!forceRefresh) {
-                readCache(context)?.let { cachedRaw ->
-                    try {
-                        return mergeCatalogs(parseCatalog(cachedRaw, CatalogSource.CACHE), bundled)
-                    } catch (_: Throwable) {
-                    }
-                }
-            }
-            try {
-                val body = fetchText(trimmedUrl)
-                val parsed = parseCatalog(body, CatalogSource.NETWORK)
-                saveCache(context, body)
-                return mergeCatalogs(parsed, bundled)
-            } catch (e: Throwable) {
-                readCache(context)?.let { cachedRaw ->
-                    try {
-                        val c = parseCatalog(cachedRaw, CatalogSource.CACHE)
-                        return mergeCatalogs(c, bundled).copy(warning = "Нет сети (${friendlyErr(e)}) — показан кэш")
-                    } catch (_: Throwable) {
-                    }
-                }
-                return bundled.copy(warning = "Не удалось загрузить URL (${friendlyErr(e)}) — показан встроенный каталог")
-            }
+        if (!forceRefresh) latest?.takeIf { it.first == trimmedUrl }?.let { return it.second }
+        val result = resolveCatalog(context.filesDir, loadBundledDemo(context), trimmedUrl, forceRefresh, ::fetchText)
+        // The panel and TV share this snapshot. Never let a slow cache read
+        // overwrite a network refresh or leak the previous source after a switch.
+        if (forceRefresh && trimmedUrl == MarketPrefs.getCatalogUrl(context)) {
+            latest = trimmedUrl to result
         }
-        return bundled
+        return result
     }
 
-    fun loadFastCatalog(context: Context): MarketCatalog {
-        val bundled = loadBundledDemo(context)
-        readCache(context)?.let { cachedRaw ->
-            try {
-                return mergeCatalogs(parseCatalog(cachedRaw, CatalogSource.CACHE), bundled)
-            } catch (_: Throwable) {
-            }
+    fun loadFastCatalog(context: Context): MarketCatalog =
+        loadCatalog(context, MarketPrefs.getCatalogUrl(context), false)
+
+    internal fun resolveCatalog(
+        dir: File, bundled: MarketCatalog, url: String, refresh: Boolean, fetch: (String) -> String
+    ): MarketCatalog {
+        if (!url.startsWith("https://") && !url.startsWith("http://")) return bundled
+        val official = url == MarketPrefs.DEFAULT_CATALOG_URL
+        // The legacy unlabelled cache cannot safely be attributed to any source.
+        val cache = File(dir, if (official) "market_default.cache" else "market_custom.cache")
+        val key = MessageDigest.getInstance("SHA-256").digest(url.toByteArray()).joinToString("") {
+            "%02x".format(Locale.US, it.toInt() and 0xff)
         }
-        return bundled
+        fun parse(body: String, source: CatalogSource): MarketCatalog {
+            val catalog = parseCatalog(body, source)
+            return if (official) mergeCatalogs(catalog, bundled) else catalog
+        }
+        fun cached(): MarketCatalog? = try {
+            if (!cache.isFile || cache.length() > MAX_CATALOG_BYTES + 65) null
+            else cache.bufferedReader().use {
+                if (it.readLine() == key) parse(it.readText(), CatalogSource.CACHE) else null
+            }
+        } catch (_: Exception) { null }
+        if (!refresh) return cached() ?: bundled
+        return try {
+            val body = fetch(url)
+            val parsed = parse(body, CatalogSource.NETWORK)
+            // A reader must see either the old complete file or the new one.
+            try {
+                val tmp = File.createTempFile("market-", ".tmp", dir)
+                try {
+                    tmp.bufferedWriter().use { it.write(key + "\n"); it.write(body) }
+                    com.openstation.launcher.atomicMoveFileCompat(tmp, cache)
+                } finally {
+                    tmp.delete()
+                }
+            } catch (_: Exception) { /* low space must not discard a valid live catalog */ }
+            parsed
+        } catch (e: Exception) {
+            cached()?.copy(warning = "Не удалось обновить каталог (${friendlyErr(e)}) — показан кэш")
+                ?: bundled.copy(warning = "Не удалось загрузить каталог (${friendlyErr(e)}) — показан встроенный список")
+        }
     }
 
     fun mergeCatalogs(primary: MarketCatalog, bundled: MarketCatalog): MarketCatalog {
+        val versionOrder = compareCatalogVersion(primary.catalogVersion, bundled.catalogVersion)
         val bundledByPkg = LinkedHashMap<String, MarketApp>(bundled.apps.size)
         for (app in bundled.apps) {
             bundledByPkg[app.packageName] = app
@@ -85,7 +97,8 @@ object MarketRepository {
         for (p in primary.apps) {
             if (!seenPkgs.add(p.packageName)) continue
             val b = bundledByPkg[p.packageName]
-            if (b != null && b.versionCode > p.versionCode) {
+            if (b != null && (b.versionCode > p.versionCode ||
+                (b.versionCode == p.versionCode && versionOrder < 0))) {
                 merged.add(b)
             } else {
                 merged.add(p)
@@ -100,7 +113,7 @@ object MarketRepository {
                 merged.add(b)
             }
         }
-        val primaryNewer = compareCatalogVersion(primary.catalogVersion, bundled.catalogVersion) > 0
+        val primaryNewer = versionOrder > 0
         return primary.copy(
             catalogVersion = if (primaryNewer) primary.catalogVersion.ifEmpty { bundled.catalogVersion } else bundled.catalogVersion.ifEmpty { primary.catalogVersion },
             generatedAt = if (primaryNewer) primary.generatedAt.ifEmpty { bundled.generatedAt } else bundled.generatedAt.ifEmpty { primary.generatedAt },
@@ -136,7 +149,7 @@ object MarketRepository {
         }
         val ver = root.optString("catalogVersion", "1.0")
         val gen = root.optString("generatedAt", "")
-        val arr = root.optJSONArray("apps") ?: JSONArray()
+        val arr = root.optJSONArray("apps") ?: error("Нет списка приложений")
         val list = ArrayList<MarketApp>(arr.length())
         for (i in 0 until arr.length()) {
             val obj = arr.optJSONObject(i) ?: continue
@@ -170,6 +183,7 @@ object MarketRepository {
                 )
             )
         }
+        require(arr.length() == 0 || list.isNotEmpty()) { "В каталоге нет корректных приложений" }
         return MarketCatalog(
             schema = schema,
             catalogVersion = ver,
@@ -403,25 +417,6 @@ object MarketRepository {
                 conn?.disconnect()
             } catch (_: Throwable) {
             }
-        }
-    }
-
-    private fun saveCache(context: Context, body: String) {
-        try {
-            FileOutputStream(File(context.filesDir, CACHE_FILE)).use {
-                it.write(body.toByteArray(Charsets.UTF_8))
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
-    private fun readCache(context: Context): String? {
-        val f = File(context.filesDir, CACHE_FILE)
-        if (!f.isFile) return null
-        return try {
-            FileInputStream(f).bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } catch (_: Throwable) {
-            null
         }
     }
 

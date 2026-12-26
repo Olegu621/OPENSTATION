@@ -10,13 +10,16 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.system.Os
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -35,7 +38,9 @@ import kotlin.concurrent.thread
 object MobileUpdater {
 
     const val REQUEST_UNKNOWN_APP_SOURCES = 1090
-    private const val RELEASES_LATEST_URL = "https://api.github.com/repos/Olegu621/OPENSTATION/releases/latest"
+    private const val RELEASES_URL = "https://api.github.com/repos/Olegu621/OPENSTATION/releases"
+    private const val PAGE_SIZE = 30
+    private const val MAX_PAGES = 4
     private const val PREFS_NAME = "openstation_mobile_updater"
     private const val KEY_SKIPPED_VERSION = "skipped_version"
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
@@ -67,14 +72,13 @@ object MobileUpdater {
     private val checking = AtomicBoolean(false)
     private var checkedThisProcess = false
     private var activeDialog: AlertDialog? = null
-    private var activeDownloadCall: Call? = null
-    private var pendingInstallActivityRef: java.lang.ref.WeakReference<Activity>? = null
+    private var activeDownloadCall: Call? = null // owned only by the main thread
     private var pendingInstallVersion: String? = null
 
     fun parseSemver(raw: String): IntArray? {
         val clean = raw.trim().removePrefix("v").removePrefix("V").substringBefore("-").substringBefore("+")
         val parts = clean.split(".")
-        if (parts.isEmpty() || parts.size > 4) return null
+        if (parts.size > 3) return null
         val out = IntArray(3)
         for (i in 0 until 3) {
             val p = parts.getOrNull(i) ?: "0"
@@ -96,11 +100,12 @@ object MobileUpdater {
 
     fun parseSha256Digest(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
-        val hex = raw.trim().removePrefix("sha256:").lowercase(Locale.US)
+        val hex = raw.trim().lowercase(Locale.US).removePrefix("sha256:")
         return if (hex.length == 64 && hex.all { it in '0'..'9' || it in 'a'..'f' }) hex else null
     }
 
     fun findMobileApkAsset(releaseJson: JSONObject, currentVersion: String): UpdateInfo? {
+        if (releaseJson.optBoolean("draft") || releaseJson.optBoolean("prerelease")) return null
         val assets = releaseJson.optJSONArray("assets") ?: return null
         val tag = releaseJson.optString("tag_name", "").trim()
         val notesRaw = releaseJson.optString("body", "").trim()
@@ -112,7 +117,15 @@ object MobileUpdater {
             val ver = match.groupValues[1]
             val url = obj.optString("browser_download_url", "").trim()
             val size = obj.optLong("size", 0L)
-            if (!url.startsWith("https://") || size < MIN_APK_BYTES || size > MAX_APK_BYTES) continue
+            val parsed = url.toHttpUrlOrNull() ?: continue
+            if (!parsed.isHttps || parsed.host != "github.com" ||
+                !parsed.encodedPath.startsWith("/Olegu621/OPENSTATION/releases/download/", ignoreCase = true) ||
+                parsed.pathSegments.last() != name || size !in MIN_APK_BYTES..MAX_APK_BYTES
+            ) continue
+            if (obj.optString("state", "uploaded") != "uploaded") continue
+            val digest = if (obj.isNull("digest")) null else obj.optString("digest")
+            val sha256 = parseSha256Digest(digest)
+            if (digest != null && sha256 == null) continue
             if (!isNewerVersion(ver, currentVersion)) continue
             if (best == null || isNewerVersion(ver, best.version)) {
                 best = UpdateInfo(
@@ -120,13 +133,43 @@ object MobileUpdater {
                     assetName = name,
                     downloadUrl = url,
                     sizeBytes = size,
-                    sha256Hex = parseSha256Digest(obj.optString("digest", "")),
+                    sha256Hex = sha256,
                     releaseTag = tag,
                     notes = summarizeNotes(notesRaw),
                 )
             }
         }
         return best
+    }
+
+    // Firmware releases frequently omit the phone APK. Search stable releases, comparing
+    // the versions in APK names rather than the (unrelated) Max firmware tags.
+    internal fun findUpdate(currentVersion: String, loadPage: (Int) -> JSONArray): UpdateInfo? {
+        var best: UpdateInfo? = null
+        for (page in 1..MAX_PAGES) {
+            val releases = loadPage(page)
+            for (i in 0 until releases.length()) {
+                val release = releases.optJSONObject(i) ?: continue
+                val candidate = findMobileApkAsset(release, "0.0.0") ?: continue
+                if (best == null || isNewerVersion(candidate.version, best.version)) best = candidate
+            }
+            if (releases.length() < PAGE_SIZE) break
+        }
+        // A missing catalogue is not evidence that the installed app is up to date.
+        val latest = best ?: error("No mobile APK in recent stable releases")
+        return latest.takeIf { isNewerVersion(it.version, currentVersion) }
+    }
+
+    private fun loadReleases(page: Int): JSONArray {
+        val req = Request.Builder()
+            .url("$RELEASES_URL?per_page=$PAGE_SIZE&page=$page")
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "OpenStationMobile/${BuildConfig.VERSION_NAME}")
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            check(resp.isSuccessful) { "HTTP ${resp.code}" }
+            JSONArray(resp.body?.string().orEmpty())
+        }
     }
 
     internal fun summarizeNotes(raw: String): String {
@@ -140,6 +183,7 @@ object MobileUpdater {
     }
 
     fun checkForUpdate(activity: Activity, manual: Boolean) {
+        if (activeDownloadCall != null || pendingInstallVersion != null) return
         cleanupStaleApk(activity)
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val now = System.currentTimeMillis()
@@ -160,34 +204,16 @@ object MobileUpdater {
         }
         thread(name = "MobileUpdateCheck", isDaemon = true) {
             try {
-                val req = Request.Builder()
-                    .url(RELEASES_LATEST_URL)
-                    .header("Accept", "application/vnd.github+json")
-                    .header("User-Agent", "OpenStationMobile/${BuildConfig.VERSION_NAME}")
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        if (manual) postToast(activity, activity.getString(R.string.update_check_failed))
-                        return@thread
-                    }
-                    val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) {
-                        if (manual) postToast(activity, activity.getString(R.string.update_check_failed))
-                        return@thread
-                    }
-                    prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
-                    val json = JSONObject(body)
-                    val info = findMobileApkAsset(json, BuildConfig.VERSION_NAME)
-                    val skipped = prefs.getString(KEY_SKIPPED_VERSION, "").orEmpty()
-                    if (info == null) {
-                        if (manual) postToast(activity, activity.getString(R.string.update_up_to_date, BuildConfig.VERSION_NAME))
-                        return@thread
-                    }
-                    if (!manual && info.version == skipped) return@thread
-                    mainHandler.post {
-                        if (activity.isFinishing || activity.isDestroyed) return@post
-                        showUpdateDialog(activity, info)
-                    }
+                val info = findUpdate(BuildConfig.VERSION_NAME, ::loadReleases)
+                prefs.edit().putLong(KEY_LAST_CHECK_MS, System.currentTimeMillis()).apply()
+                if (info == null) {
+                    if (manual) postToast(activity, activity.getString(R.string.update_up_to_date, BuildConfig.VERSION_NAME))
+                    return@thread
+                }
+                if (!manual && info.version == prefs.getString(KEY_SKIPPED_VERSION, "")) return@thread
+                mainHandler.post {
+                    if (activity.isFinishing || activity.isDestroyed || activeDownloadCall != null || pendingInstallVersion != null) return@post
+                    showUpdateDialog(activity, info)
                 }
             } catch (_: Throwable) {
                 if (manual) postToast(activity, activity.getString(R.string.update_check_failed))
@@ -221,8 +247,7 @@ object MobileUpdater {
                     .apply()
             }
             .create()
-        activeDialog = dialog
-        dialog.show()
+        showDialog(activity, dialog)
     }
 
     private fun startDownloadAndInstall(activity: Activity, info: UpdateInfo) {
@@ -245,32 +270,29 @@ object MobileUpdater {
         container.addView(statusView)
         container.addView(bar)
 
-        val cancelled = AtomicBoolean(false)
+        val req = Request.Builder()
+            .url(info.downloadUrl)
+            .header("User-Agent", "OpenStationMobile/${BuildConfig.VERSION_NAME}")
+            .build()
+        val call = httpClient.newCall(req)
+        activeDownloadCall = call
         val progressDialog = AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.update_downloading_title, info.version))
             .setView(container)
             .setCancelable(false)
             .setNegativeButton(R.string.cancel) { _, _ ->
-                cancelled.set(true)
-                try { activeDownloadCall?.cancel() } catch (_: Throwable) {}
+                call.cancel()
             }
             .create()
-        activeDialog = progressDialog
-        progressDialog.show()
+        showDialog(activity, progressDialog)
 
         thread(name = "MobileUpdateDownload", isDaemon = true) {
             val target = MobileUpdateProvider.apkFile(activity.cacheDir)
-            val part = File(target.parentFile, "${target.name}.part")
+            var temp: File? = null
             try {
                 target.parentFile?.mkdirs()
-                if (part.exists()) part.delete()
-
-                val req = Request.Builder()
-                    .url(info.downloadUrl)
-                    .header("User-Agent", "OpenStationMobile/${BuildConfig.VERSION_NAME}")
-                    .build()
-                val call = httpClient.newCall(req)
-                activeDownloadCall = call
+                val part = File.createTempFile("update-", ".apk", target.parentFile)
+                temp = part
                 val md = MessageDigest.getInstance("SHA-256")
                 var totalRead = 0L
                 var lastUiMs = 0L
@@ -282,7 +304,7 @@ object MobileUpdater {
                     body.byteStream().use { input ->
                         FileOutputStream(part).use { out ->
                             val buf = ByteArray(16 * 1024)
-                            while (!cancelled.get()) {
+                            while (!call.isCanceled()) {
                                 val n = input.read(buf)
                                 if (n < 0) break
                                 out.write(buf, 0, n)
@@ -305,10 +327,7 @@ object MobileUpdater {
                         }
                     }
                 }
-                if (cancelled.get()) {
-                    part.delete()
-                    return@thread
-                }
+                if (call.isCanceled()) return@thread
                 if (totalRead < MIN_APK_BYTES) {
                     throw IllegalStateException("Downloaded file too small")
                 }
@@ -321,25 +340,23 @@ object MobileUpdater {
                         throw IllegalStateException("SHA-256 mismatch")
                     }
                 }
-                if (!verifyApkIdentity(activity, part)) {
+                if (!verifyApkIdentity(activity, part, info.version)) {
                     throw IllegalStateException("Invalid APK package")
                 }
-                if (target.exists()) target.delete()
-                if (!part.renameTo(target)) {
-                    part.copyTo(target, overwrite = true)
-                    part.delete()
-                }
+                if (call.isCanceled()) return@thread
+                // Same-directory atomic replacement. Never expose a partially copied APK.
+                Os.rename(part.absolutePath, target.absolutePath)
                 mainHandler.post {
-                    dismissDialogs()
-                    if (activity.isFinishing || activity.isDestroyed) return@post
+                    if (call.isCanceled() || activeDownloadCall !== call || activity.isFinishing || activity.isDestroyed) return@post
+                    activeDownloadCall = null
+                    progressDialog.dismiss()
                     installDownloadedApk(activity, info.version)
                 }
             } catch (t: Throwable) {
-                part.delete()
-                if (!cancelled.get()) {
+                if (!call.isCanceled()) {
                     mainHandler.post {
-                        dismissDialogs()
-                        if (activity.isFinishing || activity.isDestroyed) return@post
+                        if (call.isCanceled() || activeDownloadCall !== call || activity.isFinishing || activity.isDestroyed) return@post
+                        progressDialog.dismiss()
                         Toast.makeText(
                             activity,
                             activity.getString(R.string.update_download_failed, t.message ?: ""),
@@ -348,16 +365,18 @@ object MobileUpdater {
                     }
                 }
             } finally {
-                activeDownloadCall = null
+                temp?.delete()
+                mainHandler.post { if (activeDownloadCall === call) activeDownloadCall = null }
             }
         }
     }
 
     @Suppress("DEPRECATION")
-    private fun verifyApkIdentity(context: Context, apkFile: File): Boolean {
+    private fun verifyApkIdentity(context: Context, apkFile: File, expectedVersion: String): Boolean {
         return try {
             val info = context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_ACTIVITIES)
-            info != null && info.packageName == context.packageName
+            info != null && info.packageName == context.packageName && info.versionName == expectedVersion &&
+                info.versionCode > BuildConfig.VERSION_CODE
         } catch (_: Throwable) {
             false
         }
@@ -367,8 +386,6 @@ object MobileUpdater {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
-            pendingInstallActivityRef = java.lang.ref.WeakReference(activity)
-            pendingInstallVersion = version
             val dlg = AlertDialog.Builder(activity)
                 .setTitle(R.string.update_perm_title)
                 .setMessage(R.string.update_perm_body)
@@ -377,8 +394,10 @@ object MobileUpdater {
                         val i = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
                             data = Uri.parse("package:${activity.packageName}")
                         }
+                        pendingInstallVersion = version
                         activity.startActivityForResult(i, REQUEST_UNKNOWN_APP_SOURCES)
                     } catch (_: Throwable) {
+                        pendingInstallVersion = null
                         Toast.makeText(activity, R.string.update_install_failed, Toast.LENGTH_LONG).show()
                     }
                 }
@@ -386,8 +405,7 @@ object MobileUpdater {
                     pendingInstallVersion = null
                 }
                 .create()
-            activeDialog = dlg
-            dlg.show()
+            showDialog(activity, dlg)
             return
         }
         launchInstallerIntent(activity)
@@ -400,7 +418,7 @@ object MobileUpdater {
             activity.packageManager.canRequestPackageInstalls()
         ) {
             val file = MobileUpdateProvider.apkFile(activity.cacheDir)
-            if (file.isFile && verifyApkIdentity(activity, file)) {
+            if (file.isFile && verifyApkIdentity(activity, file, ver)) {
                 launchInstallerIntent(activity)
             } else {
                 Toast.makeText(activity, activity.getString(R.string.update_download_failed, ver), Toast.LENGTH_SHORT).show()
@@ -438,7 +456,17 @@ object MobileUpdater {
         } catch (_: Throwable) {}
     }
 
-    fun dismissDialogs() {
+    private fun showDialog(activity: Activity, dialog: AlertDialog) {
+        dialog.setOwnerActivity(activity)
+        dialog.setOnDismissListener { if (activeDialog === dialog) activeDialog = null }
+        activeDialog = dialog
+        dialog.show()
+    }
+
+    fun dismissDialogs(owner: Activity? = null) {
+        if (owner != null && activeDialog?.ownerActivity !== owner) return
+        activeDownloadCall?.cancel()
+        activeDownloadCall = null
         try {
             activeDialog?.dismiss()
         } catch (_: Throwable) {}

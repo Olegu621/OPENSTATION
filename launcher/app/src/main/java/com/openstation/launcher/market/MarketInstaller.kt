@@ -68,6 +68,10 @@ object MarketInstaller {
             var tempPart: File? = null
             var tempApk: File? = null
             try {
+                if (app.packageName in MarketRepository.PROTECTED_PACKAGES) {
+                    postError(listener, "Это приложение обновляется вместе с системой")
+                    return@thread
+                }
                 if (app.minSdk > Build.VERSION.SDK_INT) {
                     postError(listener, "Требуется Android SDK ${app.minSdk}+ (на станции SDK ${Build.VERSION.SDK_INT})")
                     return@thread
@@ -128,7 +132,13 @@ object MarketInstaller {
                 if (inspection.packageName != app.packageName) {
                     throw IllegalStateException("Пакет внутри APK (${inspection.packageName}) не совпадает с каталогом (${app.packageName})")
                 }
+                if (inspection.minSdk > Build.VERSION.SDK_INT) {
+                    throw IllegalStateException("APK требует Android SDK ${inspection.minSdk} или выше")
+                }
                 val installedVer = MarketRepository.getInstalledVersionCode(appCtx.packageManager, app.packageName)
+                if (inspection.versionCode < installedVer) {
+                    throw IllegalStateException("На станции уже установлена более новая версия приложения")
+                }
                 if (installedVer >= 0L) {
                     val installedSigs = MarketRepository.getInstalledSignatureDigests(appCtx.packageManager, app.packageName)
                     if (!MarketRepository.doSignaturesOverlap(installedSigs, inspection.signatures)) {

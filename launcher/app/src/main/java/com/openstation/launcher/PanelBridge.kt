@@ -22,7 +22,6 @@ internal class PanelBridge(private val ctx: Context) {
     private val widgets = ctx.getSharedPreferences("openstation_widgets", Context.MODE_PRIVATE)
     private val apps = ctx.getSharedPreferences("openstation_apps_prefs", Context.MODE_PRIVATE)
     private val keys = listOf("weather","bt","remote","eq")
-    @Volatile private var catalog: MarketCatalog? = null
     @Volatile private var checking = false
     @Volatile private var task = JSONObject().put("stage","idle")
     private val busy = AtomicBoolean()
@@ -104,13 +103,13 @@ internal class PanelBridge(private val ctx: Context) {
         if (req.optBoolean("refresh") && !checking) {
             checking=true
             thread(name="PanelCatalog") {
-                try { catalog=MarketRepository.loadCatalog(ctx,MarketPrefs.getCatalogUrl(ctx),true) }
+                try { MarketRepository.loadCatalog(ctx,MarketPrefs.getCatalogUrl(ctx),true) }
                 catch (_: Exception) { /* preserve previous catalog on transient refresh error */ }
                 finally { checking=false }
             }
         }
         if (checking) return JSONObject().put("checking",true)
-        val cat = catalog ?: MarketRepository.loadFastCatalog(ctx)
+        val cat = MarketRepository.loadFastCatalog(ctx)
         val page = req.optInt("page",0).coerceIn(0,10000)
         val entries = cat.apps.drop(page*16).take(16).map { app ->
             val cur = MarketRepository.getInstalledVersionCode(pm,app.packageName)
@@ -127,7 +126,7 @@ internal class PanelBridge(private val ctx: Context) {
     }
 
     private fun install(req: JSONObject): JSONObject {
-        val cat = catalog ?: MarketRepository.loadFastCatalog(ctx)
+        val cat = MarketRepository.loadFastCatalog(ctx)
         val app = cat.apps.singleOrNull { it.packageName==req.getString("id") &&
             it.versionCode==req.getLong("code") && it.sha256==req.getString("sha") }
             ?: error("Обновите каталог")

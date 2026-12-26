@@ -1,5 +1,6 @@
 package com.openstation.launcher
 
+import android.annotation.TargetApi
 import android.content.Context
 import android.graphics.ImageDecoder
 import android.graphics.drawable.Animatable
@@ -34,16 +35,25 @@ object AnimatedSpriteHelper {
     private var globalWindowActive = true
     private var exclusiveVisibleRoot: WeakReference<View>? = null
 
+    @TargetApi(Build.VERSION_CODES.P)
+    private object Api28Impl {
+        fun decode(context: Context, resId: Int, autoStart: Boolean): Drawable? {
+            val src = ImageDecoder.createSource(context.resources, resId)
+            val d = ImageDecoder.decodeDrawable(src)
+            if (d is AnimatedImageDrawable) {
+                d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
+                if (autoStart) d.start() else d.stop()
+            }
+            return d
+        }
+
+        fun isAnimated(d: Drawable?): Boolean = d is AnimatedImageDrawable
+    }
+
     fun loadDrawable(context: Context, resId: Int, autoStart: Boolean = true): Drawable? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
-                val src = ImageDecoder.createSource(context.resources, resId)
-                val d = ImageDecoder.decodeDrawable(src)
-                if (d is AnimatedImageDrawable) {
-                    d.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
-                    if (autoStart) d.start() else d.stop()
-                }
-                return d
+                return Api28Impl.decode(context, resId, autoStart)
             } catch (_: Throwable) {
             }
         }
@@ -73,7 +83,7 @@ object AnimatedSpriteHelper {
 
         val d = loadDrawable(view.context, resId, autoStart = false)
         view.setImageDrawable(d)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && d is AnimatedImageDrawable) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && Api28Impl.isAnimated(d) && d != null) {
             val isNewView = !entries.containsKey(view)
             entries[view] = SpriteEntry(resId, d)
             if (isNewView) {

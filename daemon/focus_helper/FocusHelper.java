@@ -81,21 +81,15 @@ public class FocusHelper {
                 return;
             }
 
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            AudioFocusRequest request = new AudioFocusRequest.Builder(
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                    .setAudioAttributes(attrs)
-                    .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener(new AudioManager.OnAudioFocusChangeListener() {
-                        @Override
-                        public void onAudioFocusChange(int change) {
-                            System.out.println("focus change=" + change);
-                        }
-                    }, new Handler(Looper.getMainLooper()))
-                    .build();
+            AudioManager.OnAudioFocusChangeListener listener = new AudioManager.OnAudioFocusChangeListener() {
+                @Override
+                public void onAudioFocusChange(int change) {
+                    System.out.println("focus change=" + change);
+                }
+            };
+            Object api26Request = (android.os.Build.VERSION.SDK_INT >= 26)
+                    ? Api26Focus.buildRequest(listener)
+                    : null;
 
             System.out.println("FocusHelper started flag=" + flagPath);
             boolean focused = false;
@@ -110,11 +104,18 @@ public class FocusHelper {
                 lastCheck = now;
                 boolean want = readFlag(flag);
                 if (want && !focused) {
-                    int r = am.requestAudioFocus(request);
+                    int r = (android.os.Build.VERSION.SDK_INT >= 26 && api26Request != null)
+                            ? Api26Focus.request(am, api26Request)
+                            : am.requestAudioFocus(listener, AudioManager.STREAM_MUSIC,
+                                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK);
                     System.out.println("requestAudioFocus -> " + r);
                     focused = (r == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
                 } else if (!want && focused) {
-                    am.abandonAudioFocusRequest(request);
+                    if (android.os.Build.VERSION.SDK_INT >= 26 && api26Request != null) {
+                        Api26Focus.abandon(am, api26Request);
+                    } else {
+                        am.abandonAudioFocus(listener);
+                    }
                     System.out.println("abandonAudioFocus");
                     focused = false;
                 }
@@ -122,6 +123,28 @@ public class FocusHelper {
         } catch (Throwable t) {
             System.out.println("ERROR: " + t);
             t.printStackTrace(System.out);
+        }
+    }
+
+    private static final class Api26Focus {
+        static Object buildRequest(AudioManager.OnAudioFocusChangeListener listener) {
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            return new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(attrs)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(listener, new Handler(Looper.getMainLooper()))
+                    .build();
+        }
+
+        static int request(AudioManager am, Object req) {
+            return am.requestAudioFocus((AudioFocusRequest) req);
+        }
+
+        static void abandon(AudioManager am, Object req) {
+            am.abandonAudioFocusRequest((AudioFocusRequest) req);
         }
     }
 

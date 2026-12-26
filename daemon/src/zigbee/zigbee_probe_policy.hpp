@@ -19,12 +19,14 @@ struct ZigbeeProbePaths {
     std::string dev_zigbee_uart = "/dev/zigbee_uart";
     std::string dev_lp_uart = "/dev/lp_uart";
     std::string dev_tty_s4 = "/dev/ttyS4";
+    std::string dev_tty_s2 = "/dev/ttyS2";
     std::string dt_root = "/proc/device-tree";
     std::string sys_zigbee = "/sys/devices/platform/zigbee";
     std::string kernel_module = "/vendor/lib/modules/zigbee-control.ko";
     std::string pcba_ids_path = "/sys/devices/platform/pcba_ids/pcba_ids_drv/pcba_ids";
     std::string loaded_dt_path = "/proc/device-tree/amlogic-dt-id";
     bool try_repair_fs = true;
+    bool prefer_tty_s2 = false;
     std::function<bool(const std::string&)> insmod_hook;
 };
 
@@ -164,7 +166,10 @@ inline ZigbeeProbeResult probe_zigbee_hardware(const ZigbeeProbePaths& paths, bo
         if (paths.insmod_hook) {
             (void)paths.insmod_hook(paths.kernel_module);
         } else {
-            const std::string cmd = "/system/bin/insmod " + paths.kernel_module + " >/dev/null 2>&1";
+            const char* insmod_bin = (::access("/system/bin/insmod", X_OK) == 0)
+                ? "/system/bin/insmod"
+                : ((::access("/sbin/insmod", X_OK) == 0) ? "/sbin/insmod" : "insmod");
+            const std::string cmd = std::string(insmod_bin) + " " + paths.kernel_module + " >/dev/null 2>&1";
             (void)std::system(cmd.c_str());
         }
         out.ctrl_present = has_sys_ctrl();
@@ -186,10 +191,26 @@ inline ZigbeeProbeResult probe_zigbee_hardware(const ZigbeeProbePaths& paths, bo
         }
     }
 
-    // Search UART nodes in preference order: /dev/zigbee_uart -> /dev/lp_uart -> /dev/ttyS4.
+    // On Station Midi (cucumber / Telink ZBHCI on /dev/ttyS2), ensure GPIO 504 (power) and 506 (nRST) are enabled.
+    if (paths.prefer_tty_s2 && paths.try_repair_fs && ::access("/sys/class/gpio", W_OK) == 0) {
+        for (const char* gp : {"504", "506"}) {
+            const std::string gdir = std::string("/sys/class/gpio/gpio") + gp;
+            if (::access(gdir.c_str(), F_OK) != 0) {
+                probe_detail::write_small_text("/sys/class/gpio/export", gp);
+            }
+            probe_detail::write_small_text(gdir + "/direction", "out\n");
+            probe_detail::write_small_text(gdir + "/value", "1\n");
+        }
+    }
+
+    // Search UART nodes in preference order:
+    //   Midi (prefer_tty_s2): /dev/zigbee_uart -> /dev/ttyS2 -> /dev/lp_uart -> /dev/ttyS4
+    //   Max (default):        /dev/zigbee_uart -> /dev/lp_uart -> /dev/ttyS4
     std::string chosen;
     if (probe_detail::path_exists_or_rw(paths.dev_zigbee_uart, paths.try_repair_fs, true)) {
         chosen = paths.dev_zigbee_uart;
+    } else if (paths.prefer_tty_s2 && probe_detail::path_exists_or_rw(paths.dev_tty_s2, paths.try_repair_fs, true)) {
+        chosen = paths.dev_tty_s2;
     } else if (probe_detail::path_exists_or_rw(paths.dev_lp_uart, paths.try_repair_fs, true)) {
         chosen = paths.dev_lp_uart;
     } else if (probe_detail::path_exists_or_rw(paths.dev_tty_s4, paths.try_repair_fs, true)) {

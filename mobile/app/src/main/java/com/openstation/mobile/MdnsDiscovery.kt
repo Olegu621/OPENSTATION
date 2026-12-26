@@ -193,8 +193,14 @@ class MdnsDiscovery(
         return lower.contains("station") ||
             lower.contains("openstation") ||
             lower.contains("yandex") ||
+            lower.contains("станция") ||
             lower.contains("макс") ||
-            lower.contains("max")
+            lower.contains("max") ||
+            lower.contains("миди") ||
+            lower.contains("midi") ||
+            lower.contains("one") ||
+            lower.contains("cucumber") ||
+            lower.contains("tulip")
     }
 
     private fun acquireMulticastLock() {

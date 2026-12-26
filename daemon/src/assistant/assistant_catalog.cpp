@@ -135,14 +135,17 @@ static const char* kDaysRu[7] = {
     "воскресенье", "понедельник", "вторник", "среда", "четверг", "пятница", "суббота"
 };
 const char* wday = (tm_now.tm_wday >= 0 && tm_now.tm_wday < 7) ? kDaysRu[tm_now.tm_wday] : "";
-char dt_buf[64];
+char dt_buf[160];
 snprintf(dt_buf, sizeof(dt_buf), "%04d-%02d-%02d %02d:%02d (%s)",
          tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
          tm_now.tm_hour, tm_now.tm_min, wday);
+const std::string tz_label = format_station_timezone_label(now_t);
+const std::string iso_off = format_iso_utc_offset(local_utc_offset_sec(now_t));
 
 if (!sp.empty()) sp += "\n\n";
 sp += "Системный контекст OpenStation Max:\n"
-      "- Текущие дата и время на колонке: " + std::string(dt_buf) + ".\n" +
+      "- Текущие дата и время на колонке: " + std::string(dt_buf) +
+      " (часовой пояс: " + tz_label + "; для локальной полуночи и периодов используй смещение " + iso_off + ", НЕ Z/UTC).\n" +
       "- Напоминание: Твоё имя — «" + asst_name + "». " +
       (is_male_voice
           ? "Говори о себе в мужском роде («я готов», «я нашёл», «я услышал»).\n"
@@ -283,7 +286,7 @@ if (!c.memory_notes.empty()) {
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics. "
-          "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenarioId). "
+          "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
           "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
           "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
@@ -969,8 +972,8 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
     {
         Value p = Value::make_obj();
         p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.outdoor_temperature");
-        p["start_time"] = make_prop("STRING", "Optional ISO-8601 UTC start time (default: 24h ago, e.g. 2026-12-24T00:00:00Z)");
-        p["end_time"] = make_prop("STRING", "Optional ISO-8601 UTC end time (default: now)");
+        p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
+        p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
         p["max_points"] = make_prop("INTEGER", "Optional max returned points 5..120 (default 50)");
         decls.push(make_func_decl(
             "ha_get_history",
@@ -983,12 +986,12 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
     {
         Value p = Value::make_obj();
         p["entity_id"] = make_prop("STRING", "Target Home Assistant entity_id e.g. sensor.energy_daily or sensor.temperature");
-        p["start_time"] = make_prop("STRING", "Optional ISO-8601 UTC start time (default: 24h ago)");
-        p["end_time"] = make_prop("STRING", "Optional ISO-8601 UTC end time (default: now)");
+        p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
+        p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
         p["period"] = make_prop("STRING", "Optional recorder period: 5minute, hour, day, week, month (default: hour)");
         decls.push(make_func_decl(
             "ha_get_statistics",
-            "Fetch long-term statistics (recorder.get_statistics) or aggregated min/max/avg/delta from history for a Home Assistant sensor.",
+            "Fetch long-term statistics (recorder.get_statistics with mean/min/max/sum/state/change and totalChange for energy/water/gas consumption over a period) or aggregated min/max/avg/delta/change/totalChange from history for a Home Assistant sensor.",
             std::move(p),
             {"entity_id"},
             false));
@@ -1025,6 +1028,56 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             "Control a Yandex Smart Home device or run a Yandex Smart Home scenario via api.iot.yandex.net.",
             std::move(p),
             {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["refresh"] = make_prop("BOOLEAN", "Optional: scan LAN (UDP) and refresh cloud state before returning devices (default true)");
+        decls.push(make_func_decl(
+            "tuya_devices",
+            "List configured/discovered Tuya / Smart Life Wi-Fi devices (relays, switches, sockets, lights) with their online status, local LAN IP, channels, and switch states.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["device"] = make_prop("STRING", "Device ID, device name (e.g. 'реле', 'свет в прихожей'), or IP address");
+        p["command"] = make_enum_prop("Action to perform: on, off, toggle, brightness, or dp (for custom DP code/value)", {"on", "off", "toggle", "brightness", "dp"});
+        p["channel"] = make_prop("INTEGER", "Optional relay channel 1..8 for multi-gang Tuya switches/relays (default: primary switch)");
+        p["code"] = make_prop("STRING", "Required when command='dp': explicit DP code (e.g. 'switch_1', 'switch_led', 'bright_value_v2', or '1')");
+        p["value"] = make_prop("NUMBER", "Required numeric value when command='brightness' (1..100) or when command='dp' without bool_value");
+        p["bool_value"] = make_prop("BOOLEAN", "Optional boolean value instead of value when command='dp'");
+        decls.push(make_func_decl(
+            "tuya_control",
+            "Control a Tuya / Smart Life Wi-Fi relay, switch, socket, or light. Automatically prefers instant direct Local LAN TCP (no internet needed) if IP + Local Key are available, falling back to Smart Life Cloud.",
+            std::move(p),
+            {"device", "command"},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        decls.push(make_func_decl(
+            "intercom_stations",
+            "List other OpenStation speakers discovered in the home LAN with their room names, aliases, IP addresses, and online/accepting status.",
+            std::move(p),
+            {},
+            nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["target"] = make_prop("STRING", "Destination room or speaker name (e.g. 'зал', 'кухня', 'детская', 'спальня', or 'всем' to broadcast to all speakers)");
+        p["message"] = make_prop("STRING", "Exact message text in Russian to announce on the destination speaker(s)");
+        p["chime"] = make_prop("BOOLEAN", "Optional: play attention chime before speaking (default true)");
+        decls.push(make_func_decl(
+            "intercom_send",
+            "Send a voice intercom announcement to another OpenStation speaker in another room or to all speakers in the home (e.g. 'передай сообщение в зал: ...', 'позови детей ужинать').",
+            std::move(p),
+            {"target", "message"},
             nb));
     }
 

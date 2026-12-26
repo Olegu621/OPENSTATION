@@ -107,6 +107,7 @@ private:
     std::vector<std::string> changed_components_;
 
     std::string local_daemon_sha_;
+    std::string local_wake_sha_;
     std::string local_launcher_sha_;
     std::string local_ime_sha_;
     std::string local_bootanim_sha_;
@@ -115,10 +116,13 @@ private:
     bool bootanim_has_stock_backup_ = false;
 
     OtaArtifactInfo remote_daemon_;
+    OtaArtifactInfo remote_wake_;
     OtaArtifactInfo remote_launcher_;
     OtaArtifactInfo remote_ime_;
     OtaArtifactInfo remote_bootanim_;
     OtaArtifactInfo remote_bootlogod_;
+    OtaArtifactInfo remote_ampd_;
+    OtaArtifactInfo remote_route_lib_;
     std::string remote_manifest_raw_;
 };
 

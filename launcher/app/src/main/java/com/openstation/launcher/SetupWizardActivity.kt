@@ -496,7 +496,7 @@ class SetupWizardActivity : Activity() {
             }
         brandRow.addView(
             TextView(this).apply {
-                text = "OpenStation Max"
+                text = if (StationCapabilities.isBeta) "${StationCapabilities.editionName} (Beta)" else StationCapabilities.editionName
                 setTextColor(Color.parseColor("#F5DFB0"))
                 textSize = 16.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
@@ -954,7 +954,7 @@ class SetupWizardActivity : Activity() {
             WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.OTA).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(12) }
             }
-        tvOtaVersionPill = makeStatusBadge("OpenStation Max v$curFwVersion")
+        tvOtaVersionPill = makeStatusBadge("${StationCapabilities.editionName} v$curFwVersion")
         heroCol.addView(otaHeroView)
         heroCol.addView(tvOtaVersionPill)
 
@@ -1342,7 +1342,7 @@ class SetupWizardActivity : Activity() {
                     makeChoicePill(lbl) {
                         curEq = id
                         try {
-                            startForegroundService(
+                            startForegroundServiceCompat(
                                 Intent(this, StationAudioService::class.java).apply {
                                     action = StationAudioService.ACTION_SET_EQ
                                     putExtra(StationAudioService.EXTRA_PRESET, id)
@@ -2695,7 +2695,7 @@ class SetupWizardActivity : Activity() {
         otaHeroView.otaProgress = if (curOtaBusy) curOtaPct else 0
         otaHeroView.connected = !curOtaUpdateAvailable && !curOtaBusy
         otaHeroView.highlightGold = curOtaUpdateAvailable || otaBannerVer.isNotEmpty()
-        tvOtaVersionPill.text = "OpenStation Max v$curFwVersion"
+        tvOtaVersionPill.text = "${StationCapabilities.editionName} v$curFwVersion"
         tvOtaTitle.text =
             if (otaBannerVer.isNotEmpty()) {
                 "Шаг 3 · Обновлено до v$otaBannerVer!"

@@ -43,6 +43,24 @@
   let bootanimBusy = false;
   let wifiAdbBusy = false;
   let isMidi = false;
+  let isOne = false;
+
+  function editionName() {
+    if (state?.edition) return state.edition;
+    return isMidi ? "OpenStation Midi" : (isOne ? "OpenStation One" : "OpenStation Max");
+  }
+  function editionFilePrefix() {
+    if (state?.editionPrefix) return state.editionPrefix;
+    return isMidi ? "OpenStation-Midi" : (isOne ? "OpenStation-One" : "OpenStation-Max");
+  }
+  function defaultHostLabel() {
+    if (state?.defaultHostname) return state.defaultHostname;
+    return isMidi ? "station-midi" : (isOne ? "station-one" : "station-max");
+  }
+  function ruStationLabel() {
+    if (state?.ruStationName) return state.ruStationName;
+    return isMidi ? "Яндекс Станцию Миди" : (isOne ? "Яндекс Станцию 1" : "Яндекс Станцию Макс");
+  }
 
   // Station Midi (Yandex Station Midi / cucumber) has no Android runtime and no stock
   // Yandex cloud. Prune Android/Yandex-only DOM surfaces and lock the music tab to the
@@ -50,20 +68,24 @@
   function applyMidiUi() {
     if (isMidi) return;
     isMidi = true;
+    window.__OPENSTATION_EDITION__ = "OpenStation Midi";
+    window.__OPENSTATION_PLATFORM__ = "midi";
+    window.__OPENSTATION_IS_BETA__ = true;
     document.body.classList.add("platform-midi");
-    document.title = "OpenStation Midi — Панель управления";
+    document.title = "OpenStation Midi (Beta) — Панель управления";
     const brand = document.querySelector(".brand span");
-    if (brand) brand.innerHTML = "OpenStation <strong>Midi</strong>";
+    if (brand) brand.innerHTML = "OpenStation <strong>Midi</strong> <small class=\"badge warn\" style=\"margin-left:6px;font-size:0.65rem;vertical-align:middle;\">BETA</small>";
+    if ($("logDownload")) $("logDownload").download = "OpenStation-Midi.log";
+    if ($("devHost") && $("devHost").value === "station-max") $("devHost").value = "station-midi";
     const hide = (id) => { const el = $(id); if (el) el.classList.add("midi-hide"); };
     const hideClosest = (id, sel) => {
       const el = $(id);
       if (el) { const t = el.closest(sel); if (t) t.classList.add("midi-hide"); }
     };
-    // Header / overview / navigation
+    // Header / overview / navigation (keep badgeOtaUpdate & otaCard visible for Midi OTA channel!)
     hide("btnQuickBt");
     hide("btnOpenWizard");
     hide("btnSmartOpenWizard");
-    hide("badgeOtaUpdate");
     // Music: drop the hardcoded Yandex provider buttons immediately; syncMusicProvider()
     // will then fill the real filtered service list from /api/music/provider.
     const group = $("musicProvider");
@@ -102,8 +124,12 @@
     hide("haSetupCard");
     hide("haScenesCard");
     hide("yandexIotCard");
-    // System tab: OTA/bootanimation/IME/startup show/Wi-Fi ADB/Private DNS/Pulsar
-    hide("otaCard");
+    // System tab: bootanimation/customBg/HDMI/IME/startup show/Wi-Fi ADB/Private DNS/Pulsar (keep otaCard!)
+    hide("bootanimCard");
+    hide("customBgCard");
+    hide("hdmiDisplayCard");
+    hideClosest("rotaryInvert", ".form-row");
+    hideClosest("rotaryStep", ".form-row");
     hide("btnActivateIme");
     hide("btnStartupShow");
     hide("btnRestartWifiAdb");
@@ -116,7 +142,7 @@
     const dnsLabel = [...document.querySelectorAll("#tab-system label")]
       .find((l) => l.textContent.trim() === "Защищённый DNS");
     if (dnsLabel) dnsLabel.closest(".form-row")?.classList.add("midi-hide");
-    // Assistant tab: local wake word / GigaAM / GigaEzh (no dlopen in static musl build)
+    // Assistant tab: local wake word / GigaAM / GigaEzh (Midi uses stock Yandex VQE+NPU midi_alice_wake)
     hide("astWakePhraseRow");
     hideClosest("astWakeEn", ".form-row");
     hideClosest("astWakeGuard", ".form-row");
@@ -125,24 +151,63 @@
     hideClosest("astGigaAmAsrEn", ".form-row");
     hideClosest("captureMode", ".form-row");
     hideClosest("pdmGain", ".grid-2-tight");
-    // Remote tab on Midi: keep only the Midi-tailored remote card (assistant, media,
-    // volume); hide the Android TV D-pad / touchpad / apps / BLE / CEC surfaces.
     const remoteTab = $("tab-remote");
     if (remoteTab) {
       remoteTab.querySelectorAll(":scope > .tv-tools, :scope > .grid-2").forEach((n) => n.classList.add("midi-hide"));
     }
-    // Lock music defaults to the local radio provider
     currentMusicProvider = "radio";
     voiceMusicProvider = "radio";
     renderVoiceMusicConfig("radio", Boolean(voiceMusicLocked));
     renderMusicProvider("radio");
+    try {
+      window.dispatchEvent(new CustomEvent("openstation:platform", {
+        detail: { platform: "midi", edition: "OpenStation Midi", isBeta: true }
+      }));
+    } catch {}
+  }
+
+  function applyOneUi() {
+    if (isOne) return;
+    isOne = true;
+    window.__OPENSTATION_EDITION__ = "OpenStation One";
+    window.__OPENSTATION_PLATFORM__ = "one";
+    window.__OPENSTATION_IS_BETA__ = true;
+    document.body.classList.add("platform-one");
+    document.title = "OpenStation One (Beta) — Панель управления";
+    const brand = document.querySelector(".brand span");
+    if (brand) brand.innerHTML = "OpenStation <strong>One</strong> <small class=\"badge warn\" style=\"margin-left:6px;font-size:0.65rem;vertical-align:middle;\">BETA</small>";
+    if ($("logDownload")) $("logDownload").download = "OpenStation-One.log";
+    if ($("devHost") && $("devHost").value === "station-max") $("devHost").value = "station-one";
+    const hide = (id) => { const el = $(id); if (el) el.style.display = "none"; };
+    // Station 1 has no front 25x16 LED matrix, no onboard Zigbee radio, no 3.5mm AUX jack, and no BLE remote buzzer
+    const screenCard = [...document.querySelectorAll("#tab-sound .card > h2")]
+      .find((h) => h.textContent.trim() === "Экран станции");
+    if (screenCard) { const c = screenCard.closest(".card"); if (c) c.style.display = "none"; }
+    document.querySelectorAll('#audioRoutes .seg[data-route="headphones"], #audioRoutes .seg[data-route="both"]')
+      .forEach((b) => { b.style.display = "none"; });
+    const thinTrim = [...document.querySelectorAll("details.adv-details > summary")]
+      .find((s) => s.textContent.includes("Тонкий баланс громкости"));
+    if (thinTrim) { const d = thinTrim.closest("details"); if (d) d.style.display = "none"; }
+    hide("zigbeeCard");
+    hide("bootanimCard");
+    hide("btnPairBleRemote");
+    hide("btnForgetBleRemote");
+    hide("btnFindBleRemote");
+    try {
+      window.dispatchEvent(new CustomEvent("openstation:platform", {
+        detail: { platform: "one", edition: "OpenStation One", isBeta: true }
+      }));
+    } catch {}
   }
 
   const COMPONENT_RU = {
     daemon: "Система",
+    midi_alice_wake: "Голосовой споттер",
     launcher: "ТВ-экран",
     ime: "Клавиатура",
-    bootanimation: "Заставка"
+    bootanimation: "Заставка",
+    yst1_ampd: "Драйвер усилителя",
+    libyst1route: "Аудиомаршрут 32-bit"
   };
 
   const ISO_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -836,8 +901,9 @@
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
 
-  async function api(path, method = "GET", body = null) {
+  async function api(path, method = "GET", body = null, signal = null) {
     const opts = { method, headers: {} };
+    if (signal) opts.signal = signal;
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -857,10 +923,16 @@
         if (data?.error === "unauthorized") throw new Error("Сервер отклонил токен. Проверьте адрес и введите новый токен.");
         if (data?.error === "network") throw new Error("Нет связи с Home Assistant. Проверьте адрес и дождитесь запуска сервера.");
       }
-      throw new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
+      const error = new Error((data && (data.message || data.error)) || `HTTP ${res.status}`);
+      if (path === "/api/intercom/send") error.failed = data?.failed;
+      throw error;
     }
     if (path === "/api/config" && method === "POST" && (!data?.config || data.ok === false))
       throw new Error("Станция не подтвердила сохранение настроек.");
+    if (["/api/intercom/config", "/api/intercom/status", "/api/intercom/scan"].includes(path) &&
+        (data?.ok !== true || !Array.isArray(data.peers))) {
+      throw new Error(data?.error || "Станция не подтвердила состояние интеркома.");
+    }
     if (path.startsWith("/api/zigbee/") && (!data || data.ok === false ||
         (path.endsWith("/interview") ? data.ok !== true : typeof data.hardwarePresent !== "boolean"))) {
       throw new Error(data?.error || "Нет подтверждения от модуля.");
@@ -869,10 +941,11 @@
   }
 
   function saveJson(prefix, data, directUrl) {
+    const filePrefix = editionFilePrefix() + "-";
     if (typeof window !== "undefined" && window.__OPENSTATION_MOBILE__ && directUrl) {
       const a = document.createElement("a");
       a.href = directUrl + (directUrl.includes("?") ? "&" : "?") + "download=1";
-      a.download = (isMidi ? "OpenStation-Midi-" : "OpenStation-Max-") + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
+      a.download = filePrefix + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -881,7 +954,7 @@
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: "application/json"}));
     const a = document.createElement("a");
     a.href = url;
-    a.download = "OpenStation-Max-" + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
+    a.download = filePrefix + prefix + "-" + new Date().toISOString().slice(0, 10) + ".json";
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -896,7 +969,7 @@
       ti_controls: "Нет части регуляторов TI", partial: "Не все усилители доступны", unknown: "Нет подтверждения", muted: "Выключен", idle: "Захват не нужен",
       no_frames: "Нет аудиокадров", off: "Отключено", waiting: "Нет ответа", starting: "Запуск",
       missing: "Не обнаружено", trial: "Ждём проверки загрузки", ota_error: "Ошибка последнего обновления"};
-    const board = report.revision > 0 ? "Ревизия " + report.revision : (isMidi ? "OpenStation Midi" : "Станция Макс");
+    const board = report.revision > 0 ? "Ревизия " + report.revision : editionName();
     $("healthBoard").textContent = [board, report.family === "unknown" ? "Усилитель не определён" :
       report.family === "conflict" ? "Проверьте ревизию" : report.family, "v" + report.firmware].join(" · ");
     const rows = $("healthRows");
@@ -977,9 +1050,9 @@
         if (!file || file.size > 131072) throw new Error("Выберите копию настроек до 128 КБ");
         try { data = JSON.parse(await file.text()); } catch { throw new Error("Не удалось прочитать файл"); }
       }
-      const expectedDevice = isMidi ? "cucumber" : "yandexstation_2";
+      const expectedDevice = state?.otaDevice || (isMidi ? "cucumber" : (isOne ? "tulip-d1" : "yandexstation_2"));
       if (data?.format !== "openstation-max-settings-v1" || data.device !== expectedDevice || !data.settings) {
-        throw new Error(isMidi ? "Нужна копия настроек OpenStation Midi" : "Нужна копия настроек Станции Макс");
+        throw new Error("Нужна копия настроек " + editionName());
       }
       if (!confirm(action === "restore"
           ? "Заменить настройки звука, экрана, подсветки, кнопок, голоса и будильники из файла?"
@@ -1813,11 +1886,11 @@
   }
 
   function applyOtaState(ota, fwVer) {
-    if (isMidi) return;
     ota = ota || {};
     const instVer = ota.installedVersion || fwVer || "—";
+    const chTag = ota.channel ? ` · канал ${ota.channel}` : "";
     if ($("otaVersionBadge")) {
-      $("otaVersionBadge").textContent = `v${instVer}`;
+      $("otaVersionBadge").textContent = `v${instVer}${ota.isBeta ? " beta" : ""}`;
     }
     const hdrBtn = $("badgeOtaUpdate");
     if (hdrBtn) {
@@ -1851,10 +1924,10 @@
         setSpriteText(ban, "sparkle", `Доступно обновление v${ota.latestVersion || "?"}${changedList}`);
         ban.className = "status-banner warn";
       } else if (st === "up_to_date") {
-        setSpriteText(ban, "check", ota.progressText || ("Установлена последняя версия v" + instVer));
+        setSpriteText(ban, "check", (ota.progressText || ("Установлена последняя версия v" + instVer)) + chTag);
         ban.className = "status-banner ok";
       } else {
-        ban.textContent = `Установлена версия v${instVer}`;
+        ban.textContent = `Установлена версия v${instVer}${chTag}`;
         ban.className = "status-banner";
       }
     }
@@ -2373,6 +2446,7 @@
     if (!d) return;
     state = d;
     if (!isMidi && (d.platform === "midi" || d.hasAndroid === false)) applyMidiUi();
+    if (!isOne && d.platform === "one") applyOneUi();
     const hw = d.hardware || {};
     const cfg = d.config || {};
     const au = d.audio || {};
@@ -2381,7 +2455,7 @@
     const mq = d.mqtt || {};
 
     if ($("sysSubtitle")) {
-      $("sysSubtitle").textContent = `${d.ip || "local"} · ${d.hostname || "station-max"}.local`;
+      $("sysSubtitle").textContent = `${d.ip || "local"} · ${d.hostname || defaultHostLabel()}.local`;
     }
     if (typeof au.volumePercent === "number" && desiredVolume === null && !volumeSending) {
       confirmVolume(au.volumePercent);
@@ -2658,19 +2732,19 @@
     applyMusicState(d.music || {});
     if (typeof handleRadioRevision === "function") handleRadioRevision(d.radioRevision);
     renderTimers(d);
+    applyOtaState(d.ota || {}, d.firmwareVersion);
     if (!isMidi) {
       applyBootanimState(d.bootanim || {});
-      applyOtaState(d.ota || {}, d.firmwareVersion);
       applyWifiAdbState(d.wifiAdb || {}, d);
     }
 
-    if (!isMidi && otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
+    if (otaPendingRestart && !d.ota?.busy && d.ota?.state !== "restarting") {
       otaPendingRestart = false;
       if (d.ota?.state === "error") {
         showToast("Откат OTA: " + (d.ota.error || d.ota.lastError || "ошибка обновления"), true);
       } else {
-        showToast("Прошивка OpenStation Max v" + (d.firmwareVersion || "2.0.21") + " активна!");
-        if (isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
+        showToast("Прошивка " + editionName() + " v" + (d.firmwareVersion || "2.0.35") + " активна!");
+        if (!isMidi && isPostOtaValid(d) && $("wizardModal")?.style.display !== "flex") {
           openWizard(1);
         }
       }
@@ -5522,6 +5596,11 @@
                 openWizard(1);
               }
             }
+          } else if (msg.type === "intercom_message") {
+            if (msg.direction === "in") {
+              showToast("Интерком (" + (msg.fromRoom || "Колонка") + "): " + (msg.text || ""));
+            }
+            loadIntercom().catch(() => {});
           } else if (msg.type === "search_sources") {
             renderSearchSources(msg);
           } else if (msg.type === "agent_event") {
@@ -6189,7 +6268,7 @@
         otaCls = "status-banner warn";
         otaSprite = "warn";
       } else if (ota.state === "up_to_date") {
-        otaMsg = `Установлена актуальная версия OpenStation Max v${fw}`;
+        otaMsg = `Установлена актуальная версия ${editionName()} v${fw}`;
         otaCls = "status-banner ok";
         otaSprite = "check";
       }
@@ -6810,7 +6889,7 @@
   if ($("hdmiDisplayMode")) loadHdmiDisplayModes();
   if ($("btnRebootStation")) {
     $("btnRebootStation").addEventListener("click", async () => {
-      if (!confirm("Перезагрузить Яндекс Станцию Макс? Панель станет недоступна на ~30 секунд.")) return;
+      if (!confirm(`Перезагрузить ${ruStationLabel()}? Панель станет недоступна на ~30 секунд.`)) return;
       try {
         await api("/api/system/reboot", "POST", {});
         showToast("Запрос на перезагрузку отправлен");
@@ -6839,10 +6918,11 @@
     });
   }
   async function triggerOtaInstall(force) {
-    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.21";
+    const ver = state?.ota?.latestVersion || state?.firmwareVersion || "2.0.35";
+    const ed = editionName();
     const msg = force
-      ? `Скачать и переустановить OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`
-      : `Установить обновление OpenStation Max v${ver}? Все ваши ключи и настройки сохранятся.`;
+      ? `Скачать и переустановить ${ed} v${ver}? Все ваши ключи и настройки сохранятся.`
+      : `Установить обновление ${ed} v${ver}? Все ваши ключи и настройки сохранятся.`;
     if (!confirm(msg)) return;
     otaPendingRestart = true;
     try {
@@ -7442,6 +7522,8 @@
   async function loadHome() {
     loadLocalHa().catch(() => {});
     refreshZigbee().catch(() => {});
+    loadIntercom().catch(() => {});
+    loadTuya(true).catch(() => {});
     return loadHaEntities();
   }
 
@@ -8844,7 +8926,7 @@
     const keepSecrets = $("resetKeepSecrets") ? $("resetKeepSecrets").checked : true;
     const names = list.map((s) => RESET_SECTION_LABELS[s] || s).join(", ");
     const msg = (allFlag
-      ? "Сбросить ВСЕ настройки OpenStation Max к стандартным значениям?"
+      ? `Сбросить ВСЕ настройки ${editionName()} к стандартным значениям?`
       : `Сбросить выбранные разделы (${names}) к стандартным значениям?`) +
       (keepSecrets
         ? "\n\nAPI-ключи и вход в аккаунты будут сохранены."
@@ -9074,6 +9156,883 @@
     });
   }
 
+  let tuyaQrSession = null;
+  let tuyaClearing = false;
+  let tuyaStatusRequest = 0;
+  let tuyaUserCodeEdited = false;
+
+  function cancelTuyaToken(qrToken) {
+    if (qrToken) api("/api/tuya/auth/cancel", "POST", { qrToken }).catch(() => {});
+  }
+
+  function stopTuyaQrPoll(hideBox = true, cancel = true) {
+    const session = tuyaQrSession;
+    tuyaQrSession = null;
+    if (session) {
+      clearInterval(session.timer);
+      clearTimeout(session.deadline);
+      session.poll?.abort();
+      if (cancel) cancelTuyaToken(session.token);
+    }
+    const start = $("btnTuyaQrStart");
+    if (start) start.disabled = tuyaClearing;
+    $("tuyaQrImg")?.removeAttribute("src");
+    const box = $("tuyaQrBox");
+    if (hideBox && box) box.hidden = true;
+  }
+
+  function fillTuyaLocalForm(dev) {
+    if (!dev) return;
+    const det = $("tuyaLanDetails");
+    if (det) det.open = true;
+    if ($("tuyaDevId")) $("tuyaDevId").value = dev.id || "";
+    if ($("tuyaDevName")) $("tuyaDevName").value = dev.name || dev.savedName || dev.cloudName || "";
+    if ($("tuyaDevIp")) $("tuyaDevIp").value = dev.ip || "";
+    const keyEl = $("tuyaDevLocalKey");
+    if (keyEl) {
+      keyEl.value = "";
+      keyEl.placeholder = (dev.hasLocalKey || dev.cloudKeyAvailable)
+        ? "Ключ подтянется автоматически (можно оставить пустым)"
+        : "16-символьный ключ";
+    }
+    if ($("tuyaDevVersion") && dev.version) $("tuyaDevVersion").value = String(dev.version);
+    if ($("tuyaDevChannels") && dev.channels) $("tuyaDevChannels").value = String(dev.channels);
+    if ($("tuyaDevRoom")) $("tuyaDevRoom").value = dev.room || "";
+  }
+
+  function resetTuyaLocalForm() {
+    if ($("tuyaDevId")) $("tuyaDevId").value = "";
+    if ($("tuyaDevName")) $("tuyaDevName").value = "";
+    if ($("tuyaDevIp")) $("tuyaDevIp").value = "";
+    if ($("tuyaDevLocalKey")) {
+      $("tuyaDevLocalKey").value = "";
+      $("tuyaDevLocalKey").placeholder = "16-символьный ключ";
+    }
+    if ($("tuyaDevVersion")) $("tuyaDevVersion").value = "3.4";
+    if ($("tuyaDevChannels")) $("tuyaDevChannels").value = "1";
+    if ($("tuyaDevRoom")) $("tuyaDevRoom").value = "";
+  }
+
+  function renderTuyaLocalList(localDevices) {
+    const wrap = $("tuyaLocalList");
+    if (!wrap) return;
+    wrap.replaceChildren();
+    const list = Array.isArray(localDevices) ? localDevices : [];
+    if (!list.length) {
+      const p = document.createElement("p");
+      p.className = "hint";
+      p.textContent = "Локальных устройств пока не сохранено.";
+      wrap.appendChild(p);
+      return;
+    }
+    list.forEach((ld) => {
+      const row = document.createElement("div");
+      row.className = "device-card";
+      const top = document.createElement("div");
+      top.className = "row-between";
+      const info = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "d-name";
+      title.textContent = (ld.name || ld.id) + (ld.room ? " · " + ld.room : "");
+      const sub = document.createElement("div");
+      sub.className = "hint";
+      sub.textContent =
+        "ID: " + ld.id +
+        (ld.ip ? " · IP: " + ld.ip : " · без IP") +
+        " · v" + (ld.version || "3.4") +
+        " · " + (ld.channels || 1) + " кан." +
+        (ld.hasLocalKey ? " · Ключ сохранён" : " · Нужен Local Key");
+      info.appendChild(title);
+      info.appendChild(sub);
+      const btns = document.createElement("div");
+      btns.className = "btn-row";
+      const bEdit = document.createElement("button");
+      bEdit.type = "button";
+      bEdit.className = "btn btn-sm";
+      bEdit.textContent = "Изменить";
+      bEdit.addEventListener("click", () => fillTuyaLocalForm(ld));
+      const bDel = document.createElement("button");
+      bDel.type = "button";
+      bDel.className = "btn btn-sm btn-danger";
+      bDel.textContent = "Удалить";
+      bDel.addEventListener("click", async () => {
+        if (!confirm("Удалить локальное устройство «" + (ld.name || ld.id) + "»?")) return;
+        try {
+          await api("/api/tuya/config", "POST", { deleteLocalDeviceId: ld.id });
+          showToast("Устройство Tuya удалено");
+          loadTuya(true);
+        } catch (e) { showToast("Tuya: " + e.message, true); }
+      });
+      btns.appendChild(bEdit);
+      btns.appendChild(bDel);
+      top.appendChild(info);
+      top.appendChild(btns);
+      row.appendChild(top);
+      wrap.appendChild(row);
+    });
+  }
+
+  async function loadTuya(probeLan = true) {
+    const badge = $("tuyaBadge");
+    const msg = $("tuyaStatusMsg");
+    const grid = $("tuyaDevicesGrid");
+    const enEl = $("tuyaEnabled");
+    const ucEl = $("tuyaUserCode");
+    const clearBtn = $("btnTuyaClearCloud");
+    if (!badge || !grid || tuyaClearing) return;
+    const request = ++tuyaStatusRequest;
+    try {
+      const r = await api("/api/tuya/status" + (probeLan ? "" : "?probe=0"));
+      if (request !== tuyaStatusRequest) return;
+      if (enEl) enEl.checked = !!r.enabled;
+      if (ucEl && !tuyaUserCodeEdited && !tuyaQrSession && document.activeElement !== ucEl) ucEl.value = r.userCode || "";
+      if (clearBtn) clearBtn.hidden = !r.cloudConnected;
+      renderTuyaLocalList(r.localDevices || []);
+
+      const hasCloud = !!r.cloudConnected;
+      const localCount = Array.isArray(r.localDevices) ? r.localDevices.length : 0;
+      if (!hasCloud && localCount === 0) {
+        badge.textContent = "Не настроен";
+        badge.className = "badge";
+        if (msg) msg.textContent = "Привяжите Smart Life по QR-коду или добавьте Wi-Fi реле в LAN ниже.";
+        grid.replaceChildren();
+        return;
+      }
+      if (!r.enabled) {
+        badge.textContent = "Отключён";
+        badge.className = "badge";
+        if (msg) msg.textContent = "Конфигурация сохранена. Включите переключатель «Включить интеграцию Tuya».";
+        grid.replaceChildren();
+        return;
+      }
+      if (r.ok === false) {
+        badge.textContent = "Ошибка";
+        badge.className = "badge err";
+        if (msg) msg.textContent = r.error || "Не удалось загрузить устройства Tuya.";
+        return;
+      }
+
+      const devs = Array.isArray(r.devices) ? r.devices : [];
+      badge.textContent = devs.length + " устр.";
+      badge.className = "badge ok";
+      if (msg) {
+        msg.textContent = r.cloudError
+          ? ("Облако: " + r.cloudError)
+          : (devs.length ? "Скажите ассистенту: «включи реле» или управляйте кнопками ниже." : "Устройств Tuya пока не найдено.");
+      }
+
+      grid.replaceChildren();
+      devs.forEach((d) => {
+        const box = document.createElement("div");
+        box.className = "device-card" + (d.on ? " on" : "");
+        const top = document.createElement("div");
+        top.className = "row-between";
+        const nm = document.createElement("div");
+        nm.className = "d-name";
+        nm.textContent = d.name || d.id;
+        top.appendChild(nm);
+
+        const pill = document.createElement("span");
+        pill.className = "badge" + (d.online ? " ok" : "");
+        pill.textContent = d.online
+          ? (d.mode === "lan" ? "LAN" : (d.mode === "lan+cloud" ? "LAN+Облако" : "Облако"))
+          : "Офлайн";
+        top.appendChild(pill);
+        box.appendChild(top);
+
+        const sub = document.createElement("div");
+        sub.className = "hint";
+        sub.style.marginTop = "4px";
+        const parts = [];
+        if (d.room) parts.push(d.room);
+        if (d.ip) parts.push(d.ip);
+        if (d.supportsBrightness) parts.push("Яркость " + d.brightness + "%");
+        if (d.sensors && typeof d.sensors === "object") {
+          if (typeof d.sensors.cur_power === "number") parts.push((d.sensors.cur_power / 10).toFixed(1) + " Вт");
+          if (typeof d.sensors.cur_voltage === "number") parts.push((d.sensors.cur_voltage / 10).toFixed(0) + " В");
+        }
+        if (d.lanError && !d.online) parts.push(d.lanError);
+        sub.textContent = parts.join(" · ");
+        box.appendChild(sub);
+
+        const switches = Array.isArray(d.switches) ? d.switches : [];
+        if (switches.length) {
+          const btnRow = document.createElement("div");
+          btnRow.className = "btn-row";
+          btnRow.style.marginTop = "8px";
+          switches.forEach((sw, idx) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm" + (sw.on ? " btn-accent" : "");
+            const label = sw.label || ("Канал " + (idx + 1));
+            btn.textContent = label + ": " + (sw.on ? "ВКЛ" : "ВЫКЛ");
+            btn.addEventListener("click", async () => {
+              try {
+                const res = await api("/api/tuya/action", "POST", {
+                  deviceId: d.id,
+                  command: sw.on ? "off" : "on",
+                  code: sw.code || String(idx + 1),
+                  channel: idx + 1
+                });
+                if (res && res.via) showToast((d.name || d.id) + " (" + res.via.toUpperCase() + ")");
+                loadTuya(true);
+              } catch (e) { showToast("Tuya: " + e.message, true); }
+            });
+            btnRow.appendChild(btn);
+          });
+          box.appendChild(btnRow);
+        } else if (d.supportsOnOff) {
+          const btnRow = document.createElement("div");
+          btnRow.className = "btn-row";
+          btnRow.style.marginTop = "8px";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-sm" + (d.on ? " btn-accent" : "");
+          btn.textContent = d.on ? "Выкл" : "Вкл";
+          btn.addEventListener("click", async () => {
+            try {
+              await api("/api/tuya/action", "POST", {
+                deviceId: d.id,
+                command: d.on ? "off" : "on",
+                code: d.primarySwitchCode || "switch_1"
+              });
+              loadTuya(true);
+            } catch (e) { showToast("Tuya: " + e.message, true); }
+          });
+          btnRow.appendChild(btn);
+          box.appendChild(btnRow);
+        }
+
+        if (d.supportsBrightness) {
+          const row = document.createElement("div");
+          row.className = "row";
+          row.style.marginTop = "8px";
+          const rng = document.createElement("input");
+          rng.type = "range";
+          rng.min = "1";
+          rng.max = "100";
+          rng.value = String(d.brightness || 50);
+          rng.addEventListener("change", async () => {
+            try {
+              await api("/api/tuya/action", "POST", {
+                deviceId: d.id,
+                command: "brightness",
+                value: Number(rng.value)
+              });
+              loadTuya(false);
+            } catch (e) { showToast("Tuya: " + e.message, true); }
+          });
+          row.appendChild(rng);
+          box.appendChild(row);
+        }
+
+        if (!d.localDevice || !d.hasLocalKey) {
+          const lanRow = document.createElement("div");
+          lanRow.className = "btn-row";
+          lanRow.style.marginTop = "6px";
+          const bAddLan = document.createElement("button");
+          bAddLan.type = "button";
+          bAddLan.className = "btn btn-sm";
+          bAddLan.textContent = d.localDevice ? "Указать Local Key (LAN)" : "Добавить в LAN";
+          bAddLan.addEventListener("click", () => fillTuyaLocalForm(d));
+          lanRow.appendChild(bAddLan);
+          box.appendChild(lanRow);
+        }
+        grid.appendChild(box);
+      });
+    } catch (e) {
+      if (request !== tuyaStatusRequest) return;
+      badge.textContent = "Ошибка";
+      badge.className = "badge err";
+      if (msg) msg.textContent = e.message;
+    }
+  }
+
+  function initTuya() {
+    if (!$("tuyaCard")) return;
+    $("tuyaUserCode")?.addEventListener("input", () => {
+      tuyaUserCodeEdited = true;
+      if (tuyaQrSession) stopTuyaQrPoll();
+    });
+    $("tuyaEnabled")?.addEventListener("change", async () => {
+      if (!$("tuyaEnabled").checked) stopTuyaQrPoll();
+      try {
+        await api("/api/tuya/config", "POST", {
+          enabled: !!$("tuyaEnabled").checked,
+          userCode: ($("tuyaUserCode")?.value || "").trim()
+        });
+        showToast($("tuyaEnabled").checked ? "Tuya включена" : "Tuya выключена");
+        loadTuya(true);
+      } catch (e) {
+        $("tuyaEnabled").checked = !$("tuyaEnabled").checked;
+        showToast("Tuya: " + e.message, true);
+      }
+    });
+
+    $("btnTuyaRefresh")?.addEventListener("click", () => loadTuya(true));
+
+    $("btnTuyaQrStart")?.addEventListener("click", async () => {
+      if (tuyaQrSession || tuyaClearing) return;
+      const userCode = ($("tuyaUserCode")?.value || "").trim();
+      if (!userCode) {
+        showToast("Введите Код пользователя (User Code) из Smart Life", true);
+        $("tuyaUserCode")?.focus();
+        return;
+      }
+      const session = { busy: false };
+      tuyaQrSession = session;
+      $("btnTuyaQrStart").disabled = true;
+      const box = $("tuyaQrBox");
+      const img = $("tuyaQrImg");
+      const st = $("tuyaQrStatus");
+      session.deadline = setTimeout(() => {
+        if (tuyaQrSession !== session) return;
+        stopTuyaQrPoll(false);
+        if (st) st.textContent = "Время ожидания QR-кода истекло. Нажмите «Получить QR-код» ещё раз.";
+      }, 180000);
+      try {
+        if (st) st.textContent = "Запрашиваю QR-код у Smart Life…";
+        if (box) box.hidden = false;
+        const r = await api("/api/tuya/auth/start", "POST", { userCode });
+        if (tuyaQrSession !== session) {
+          cancelTuyaToken(r.qrToken);
+          return;
+        }
+        session.token = r.qrToken;
+        if (!r.ok || !r.qrSvg || !r.qrToken) {
+          throw new Error(r.error || "Не удалось получить QR-код");
+        }
+        if (img) img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(r.qrSvg);
+        if (st) st.textContent = "Откройте Smart Life → + → Сканировать QR-код и подтвердите вход.";
+        session.timer = setInterval(async () => {
+          if (tuyaQrSession !== session || session.busy) return;
+          session.busy = true;
+          session.poll = typeof AbortController === "function" ? new AbortController() : null;
+          try {
+            const p = await api("/api/tuya/auth/poll", "POST", {
+              userCode,
+              qrToken: r.qrToken
+            }, session.poll?.signal);
+            if (tuyaQrSession !== session) return;
+            if (p.ok !== true || typeof p.authorized !== "boolean") {
+              throw new Error(p.error || "Станция не подтвердила состояние QR-кода");
+            }
+            if (p.authorized) {
+              stopTuyaQrPoll(true, false);
+              tuyaUserCodeEdited = false;
+              showToast("Smart Life успешно подключён!");
+              loadTuya(true);
+            }
+          } catch (e) {
+            if (tuyaQrSession !== session) return;
+            stopTuyaQrPoll(false);
+            if (st) st.textContent = "Ошибка проверки QR: " + e.message;
+          } finally {
+            session.busy = false;
+            session.poll = null;
+          }
+        }, 2500);
+      } catch (e) {
+        if (tuyaQrSession !== session) return;
+        stopTuyaQrPoll(false);
+        if (st) st.textContent = "Ошибка: " + e.message;
+        showToast("Tuya QR: " + e.message, true);
+      }
+    });
+
+    $("btnTuyaQrCancel")?.addEventListener("click", () => stopTuyaQrPoll(true));
+
+    $("btnTuyaClearCloud")?.addEventListener("click", async () => {
+      if (tuyaClearing || !confirm("Отвязать облачный аккаунт Smart Life / Tuya?")) return;
+      tuyaClearing = true;
+      ++tuyaStatusRequest;
+      stopTuyaQrPoll(true);
+      try {
+        const result = await api("/api/tuya/config", "POST", { clearCloud: true });
+        if (result.ok !== true) throw new Error(result.error || "Станция не подтвердила отвязку");
+        showToast("Облако Smart Life отвязано");
+      } catch (e) { showToast("Tuya: " + e.message, true); }
+      finally {
+        tuyaClearing = false;
+        const start = $("btnTuyaQrStart");
+        if (start) start.disabled = false;
+        loadTuya(false);
+      }
+    });
+
+    $("btnTuyaLanScan")?.addEventListener("click", async () => {
+      const btn = $("btnTuyaLanScan");
+      const hint = $("tuyaLanScanHint");
+      const resWrap = $("tuyaLanScanResults");
+      if (!resWrap) return;
+      if (btn) btn.disabled = true;
+      if (hint) hint.textContent = "Сканирую UDP 6666/6667/7000 (~2.6 с)…";
+      resWrap.replaceChildren();
+      try {
+        const r = await api("/api/tuya/lan/scan", "POST", { durationMs: 2600 });
+        const found = Array.isArray(r.found) ? r.found : [];
+        if (hint) hint.textContent = found.length
+          ? ("Найдено устройств: " + found.length)
+          : "В локальной сети не найдено Tuya-устройств (проверьте Wi-Fi 2.4 ГГц).";
+        found.forEach((f) => {
+          const box = document.createElement("div");
+          box.className = "device-card";
+          const top = document.createElement("div");
+          top.className = "row-between";
+          const title = document.createElement("div");
+          title.className = "d-name";
+          title.textContent = (f.savedName || f.cloudName || f.id) + " (" + f.ip + ")";
+          const pick = document.createElement("button");
+          pick.type = "button";
+          pick.className = "btn btn-sm btn-accent";
+          pick.textContent = f.saved ? "Заполнить" : "Выбрать";
+          pick.addEventListener("click", () => fillTuyaLocalForm(f));
+          top.appendChild(title);
+          top.appendChild(pick);
+          const sub = document.createElement("div");
+          sub.className = "hint";
+          sub.textContent = "ID: " + f.id + " · v" + (f.version || "3.3") +
+            (f.saved ? (f.hasLocalKey ? " · уже в LAN с ключом" : " · уже в списке, без ключа") : "") +
+            (f.cloudKeyAvailable && !f.hasLocalKey ? " · ключ из Smart Life готов" : "");
+          box.appendChild(top);
+          box.appendChild(sub);
+          resWrap.appendChild(box);
+        });
+      } catch (e) {
+        if (hint) hint.textContent = "Ошибка сканирования: " + e.message;
+        showToast("LAN-скан Tuya: " + e.message, true);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    $("btnTuyaSaveLocal")?.addEventListener("click", async () => {
+      const id = ($("tuyaDevId")?.value || "").trim();
+      const name = ($("tuyaDevName")?.value || "").trim();
+      const ip = ($("tuyaDevIp")?.value || "").trim();
+      const localKey = ($("tuyaDevLocalKey")?.value || "").trim();
+      const version = $("tuyaDevVersion")?.value || "3.4";
+      const channels = Number($("tuyaDevChannels")?.value || 1);
+      const room = ($("tuyaDevRoom")?.value || "").trim();
+      if (!id) {
+        showToast("Укажите Device ID устройства Tuya", true);
+        return;
+      }
+      if (localKey && localKey.length !== 16) {
+        showToast("Local Key должен содержать ровно 16 символов", true);
+        return;
+      }
+      try {
+        const payload = { id, name: name || id, ip, version, channels, room, category: "switch" };
+        if (localKey) payload.localKey = localKey;
+        await api("/api/tuya/config", "POST", {
+          enabled: true,
+          upsertLocalDevice: payload
+        });
+        showToast("Локальное устройство Tuya сохранено");
+        resetTuyaLocalForm();
+        loadTuya(true);
+      } catch (e) { showToast("Tuya: " + e.message, true); }
+    });
+
+    $("btnTuyaResetLocal")?.addEventListener("click", () => resetTuyaLocalForm());
+  }
+
+  let intercomStatusRequest = 0;
+  const intercomDrafts = new Set();
+  const intercomTargets = new Set();
+
+  function intercomPeerTarget(id) {
+    return typeof id === "string" && id.trim() ? "peer:" + id.trim() : "";
+  }
+
+  function selectIntercomPeer(id) {
+    const target = intercomPeerTarget(id);
+    const select = $("intercomTarget");
+    if (!select) return;
+    select.value = intercomTargets.has(target) ? target : "";
+    if (!select.value) {
+      showToast("Колонка недоступна. Выберите получателя из списка.", true);
+      select.focus();
+      return;
+    }
+    $("intercomMsg")?.focus();
+  }
+
+  function renderIntercom(r) {
+    ++intercomStatusRequest;
+    const badge = $("intercomBadge");
+    const msg = $("intercomStatusMsg");
+    const peersGrid = $("intercomPeersGrid");
+    const histWrap = $("intercomHistory");
+    const targetSel = $("intercomTarget");
+    const manualList = $("intercomManualList");
+    if (!badge || !peersGrid || !histWrap) return;
+
+    const roomEl = $("intercomRoom");
+    const enEl = $("intercomEnabled");
+    const accEl = $("intercomAccept");
+    const alEl = $("intercomAliases");
+    const vmEl = $("intercomVoiceMode");
+    const chEl = $("intercomPlayChime");
+    const asEl = $("intercomAnnounceSender");
+    const pinEl = $("intercomPin");
+    const clrPin = $("btnIntercomClearPin");
+
+    const sync = el => el && !intercomDrafts.has(el) && document.activeElement !== el;
+    if (sync(enEl)) enEl.checked = !!r.enabled;
+    if (sync(accEl)) accEl.checked = r.acceptMessages !== false;
+    if (sync(roomEl)) roomEl.value = r.selfRoom || "";
+    if (sync(alEl)) alEl.value = r.selfAliases || "";
+    if (sync(vmEl)) vmEl.value = r.voiceMode || "assistant";
+    if (sync(chEl)) chEl.checked = r.playChime !== false;
+    if (sync(asEl)) asEl.checked = r.announceSender !== false;
+    if (pinEl) pinEl.placeholder = r.pinSet ? "PIN задан (оставьте пустым, чтобы не менять)" : "Пусто = без PIN";
+    if (clrPin) clrPin.hidden = !r.pinSet;
+
+    const peers = Array.isArray(r.peers) ? r.peers : [];
+    const onlinePeers = peers.filter((p) => p.online);
+    if (!r.enabled) {
+      badge.textContent = "Отключён";
+      badge.className = "badge";
+    } else if (onlinePeers.length) {
+      badge.textContent = onlinePeers.length + " в сети";
+      badge.className = "badge ok";
+    } else {
+      badge.textContent = peers.length ? (peers.length + " сохр.") : "Только эта";
+      badge.className = "badge";
+    }
+
+    if (msg) {
+      const selfLabel = r.selfRoom || r.selfName || "Колонка";
+      if (!r.enabled) {
+        msg.textContent = "Интерком выключен. Включите переключатель выше для приёма и отправки объявлений.";
+      } else if (onlinePeers.length) {
+        msg.textContent = "Эта колонка: «" + selfLabel + "» · Можно сказать: «Алиса, передай сообщение в " +
+          onlinePeers[0].room + ": ужин готов».";
+      } else {
+        msg.textContent = "Эта колонка: «" + selfLabel + "» · Другие колонки OpenStation в Wi-Fi сети пока не найдены.";
+      }
+    }
+
+    intercomTargets.clear();
+    if (targetSel) {
+      const prev = targetSel.value;
+      targetSel.replaceChildren();
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Выберите получателя";
+      targetSel.appendChild(placeholder);
+      const optAll = document.createElement("option");
+      optAll.value = "всем";
+      optAll.textContent = "Всем колонкам (" + onlinePeers.length + ")";
+      targetSel.appendChild(optAll);
+      peers.forEach((p) => {
+        const o = document.createElement("option");
+        o.value = intercomPeerTarget(p.id);
+        o.disabled = !o.value || !p.online || p.accepting === false;
+        if (!o.disabled) intercomTargets.add(o.value);
+        const hint = !p.online ? " — офлайн" : p.accepting === false ? " — не беспокоить" : !o.value ? " — нет ID" : "";
+        o.textContent = (p.room || p.name || p.ip) + " (" + p.ip + ")" + hint;
+        targetSel.appendChild(o);
+      });
+      targetSel.value = prev === "всем" || intercomTargets.has(prev) ? prev : "";
+    }
+
+    peersGrid.replaceChildren();
+    peers.forEach((p) => {
+      const card = document.createElement("div");
+      card.className = "device-card" + (p.online ? " on" : "");
+      const top = document.createElement("div");
+      top.className = "row-between";
+      const nm = document.createElement("div");
+      nm.className = "d-name";
+      nm.textContent = p.room || p.name || p.ip;
+      const st = document.createElement("span");
+      st.className = "badge" + (p.online ? " ok" : "");
+      st.textContent = p.online ? (p.accepting === false ? "Не беспокоить" : "В сети") : "Офлайн";
+      top.appendChild(nm);
+      top.appendChild(st);
+      card.appendChild(top);
+
+      const sub = document.createElement("div");
+      sub.className = "hint";
+      sub.style.marginTop = "4px";
+      const meta = [p.ip];
+      if (p.platform) meta.push(String(p.platform).toUpperCase());
+      if (p.aliases) meta.push("синонимы: " + p.aliases);
+      if (p.manual) meta.push("вручную");
+      sub.textContent = meta.join(" · ");
+      card.appendChild(sub);
+
+      const row = document.createElement("div");
+      row.className = "btn-row";
+      row.style.marginTop = "6px";
+      const bPick = document.createElement("button");
+      bPick.type = "button";
+      bPick.className = "btn btn-sm";
+      bPick.textContent = "Написать сюда";
+      bPick.addEventListener("click", () => selectIntercomPeer(p.id));
+      row.appendChild(bPick);
+      card.appendChild(row);
+      peersGrid.appendChild(card);
+    });
+
+    histWrap.replaceChildren();
+    const hist = Array.isArray(r.history) ? r.history.slice(0, 8) : [];
+    hist.forEach((h) => {
+      const box = document.createElement("div");
+      box.className = "device-card";
+      const top = document.createElement("div");
+      top.className = "row-between";
+      const hdr = document.createElement("div");
+      hdr.className = "hint";
+      const dirLabel = h.direction === "in"
+        ? ("От «" + (h.fromRoom || "Колонка") + "» → сюда")
+        : ("Отсюда → «" + (h.toRoom || "Колонка") + "»");
+      const tm = h.timestamp ? new Date(h.timestamp * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+      hdr.textContent = dirLabel + (tm ? " · " + tm : "") + (h.delivered === false ? " · ошибка" : "");
+      top.appendChild(hdr);
+      if (h.direction === "in") {
+        const bReply = document.createElement("button");
+        bReply.type = "button";
+        bReply.className = "btn btn-sm";
+        bReply.textContent = "Ответить";
+        bReply.addEventListener("click", () => selectIntercomPeer(h.fromId));
+        top.appendChild(bReply);
+      }
+      box.appendChild(top);
+      const txt = document.createElement("div");
+      txt.style.marginTop = "4px";
+      txt.textContent = h.text || "";
+      box.appendChild(txt);
+      histWrap.appendChild(box);
+    });
+
+    if (manualList) {
+      manualList.replaceChildren();
+      const mps = Array.isArray(r.manualPeers) ? r.manualPeers : [];
+      mps.forEach((mp) => {
+        const row = document.createElement("div");
+        row.className = "device-card";
+        const top = document.createElement("div");
+        top.className = "row-between";
+        const info = document.createElement("div");
+        info.className = "hint";
+        info.textContent = (mp.room || mp.ip) + " · " + mp.ip + ":" + (mp.port || 8080) + (mp.aliases ? " (" + mp.aliases + ")" : "");
+        const bDel = document.createElement("button");
+        bDel.type = "button";
+        bDel.className = "btn btn-sm btn-danger";
+        bDel.textContent = "Удалить";
+        bDel.addEventListener("click", async () => {
+          try {
+            const st = await api("/api/intercom/config", "POST", { deleteManualPeerIp: mp.ip });
+            renderIntercom(st);
+            showToast("Ручная колонка удалена");
+          } catch (e) { showToast("Интерком: " + e.message, true); }
+        });
+        top.appendChild(info);
+        top.appendChild(bDel);
+        row.appendChild(top);
+        manualList.appendChild(row);
+      });
+    }
+  }
+
+  async function loadIntercom() {
+    if (!$("intercomCard")) return;
+    const request = ++intercomStatusRequest;
+    try {
+      const r = await api("/api/intercom/status");
+      if (request !== intercomStatusRequest) return;
+      renderIntercom(r);
+    } catch (e) {
+      if (request !== intercomStatusRequest) return;
+      const badge = $("intercomBadge");
+      const msg = $("intercomStatusMsg");
+      if (badge) { badge.textContent = "Ошибка"; badge.className = "badge err"; }
+      if (msg) msg.textContent = e.message;
+    }
+  }
+
+  function initIntercom() {
+    if (!$("intercomCard")) return;
+    const fields = [
+      [$("intercomRoom"), "room", "value"],
+      [$("intercomAliases"), "aliases", "value"],
+      [$("intercomVoiceMode"), "voiceMode", "value"],
+      [$("intercomPlayChime"), "playChime", "checked"],
+      [$("intercomAnnounceSender"), "announceSender", "checked"]
+    ];
+    for (const [el] of fields) {
+      el?.addEventListener("input", () => intercomDrafts.add(el));
+      el?.addEventListener("change", () => intercomDrafts.add(el));
+    }
+
+    const saveCfg = async () => {
+      const payload = {};
+      const edits = fields.filter(([el]) => intercomDrafts.has(el));
+      for (const [el, key, prop] of edits) {
+        payload[key] = prop === "checked" ? el.checked : el.value.trim();
+      }
+      const pin = $("intercomPin");
+      const pinVal = pin?.value.trim();
+      if (pinVal) payload.pin = pinVal;
+      const st = await api("/api/intercom/config", "POST", payload);
+      if (pinVal && pin.value.trim() === pinVal) pin.value = "";
+      for (const [el, key, prop] of edits) {
+        const now = prop === "checked" ? el.checked : el.value.trim();
+        if (now === payload[key]) intercomDrafts.delete(el);
+      }
+      renderIntercom(st);
+      return st;
+    };
+
+    $("btnIntercomSave")?.addEventListener("click", async () => {
+      try {
+        await saveCfg();
+        showToast("Настройки интеркома сохранены");
+      } catch (e) { showToast("Интерком: " + e.message, true); }
+    });
+    $("btnIntercomSaveAdv")?.addEventListener("click", async () => {
+      try {
+        await saveCfg();
+        showToast("Параметры интеркома сохранены");
+      } catch (e) { showToast("Интерком: " + e.message, true); }
+    });
+    for (const [el, key] of [[$("intercomEnabled"), "enabled"], [$("intercomAccept"), "acceptMessages"]]) {
+      el?.addEventListener("change", async () => {
+        const value = el.checked;
+        intercomDrafts.add(el);
+        el.disabled = true;
+        try {
+          const st = await api("/api/intercom/config", "POST", { [key]: value });
+          intercomDrafts.delete(el);
+          renderIntercom(st);
+        } catch (e) {
+          el.checked = !value;
+          showToast("Интерком: " + e.message, true);
+        } finally {
+          intercomDrafts.delete(el);
+          el.disabled = false;
+        }
+      });
+    }
+    $("btnIntercomScan")?.addEventListener("click", async () => {
+      const btn = $("btnIntercomScan");
+      if (btn) btn.disabled = true;
+      try {
+        const st = await api("/api/intercom/scan", "POST", {});
+        renderIntercom(st);
+        const cnt = (st.peers || []).filter((p) => p.online).length;
+        showToast(cnt ? ("Найдено колонок: " + cnt) : "Других колонок в сети пока не найдено");
+      } catch (e) { showToast("Интерком: " + e.message, true); }
+      finally { if (btn) btn.disabled = false; }
+    });
+
+    let sending = false;
+    let messageRevision = 0;
+    const input = $("intercomMsg");
+    input?.addEventListener("input", () => ++messageRevision);
+    const report = (text, error = false) => {
+      const label = $("intercomDelivery");
+      if (label) {
+        label.hidden = false;
+        label.textContent = text;
+      }
+      showToast(text, error);
+    };
+    const recipient = x => x.room && x.ip ? x.room + " (" + x.ip + ")" : x.room || x.ip || "Колонка";
+    const failures = list => Array.isArray(list) ? list.map(x =>
+      recipient(x) + (x.error ? " — " + x.error : "")).join(", ") : "";
+    const doSend = async () => {
+      if (sending) return;
+      const select = $("intercomTarget");
+      const target = select?.value;
+      if (target !== "всем" && !intercomTargets.has(target)) {
+        report("Выберите получателя сообщения", true);
+        select?.focus();
+        return;
+      }
+      const draft = input?.value || "";
+      const revision = messageRevision;
+      const message = draft.trim();
+      if (!message) {
+        report("Введите текст сообщения", true);
+        input?.focus();
+        return;
+      }
+      if (new TextEncoder().encode(message).length > 600) {
+        report("Сократите сообщение до 600 байт", true);
+        input?.focus();
+        return;
+      }
+      const btn = $("btnIntercomSend");
+      sending = true;
+      if (btn) btn.disabled = true;
+      try {
+        const r = await api("/api/intercom/send", "POST", { target, message });
+        const rooms = Array.isArray(r.delivered) ? r.delivered.map(recipient).join(", ") : "";
+        const failed = failures(r.failed);
+        if (r.ok !== true || !rooms) {
+          report("Интерком: " + (failed || r.error || "Доставка не подтверждена"), true);
+          return;
+        }
+        const sameTarget = select.value === target;
+        if (target === "всем" && sameTarget) select.value = "";
+        if (r.partial || failed) {
+          report("Доставлено: " + rooms + ". Не доставлено: " + (failed || "часть колонок"), true);
+        } else {
+          if (sameTarget && revision === messageRevision && input.value === draft) {
+            input.value = "";
+          }
+          report("Доставлено: " + rooms);
+        }
+        loadIntercom().catch(() => {});
+      } catch (e) {
+        const failed = failures(e.failed);
+        report("Интерком: " + (failed ? "Не доставлено: " + failed : e.message), true);
+      } finally {
+        sending = false;
+        if (btn) btn.disabled = false;
+      }
+    };
+    $("btnIntercomSend")?.addEventListener("click", doSend);
+    input?.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      if (!e.repeat) doSend();
+    });
+
+    $("btnIntercomClearPin")?.addEventListener("click", async () => {
+      if (!confirm("Удалить PIN-код интеркома?")) return;
+      try {
+        const st = await api("/api/intercom/config", "POST", { clearPin: true });
+        renderIntercom(st);
+        showToast("PIN-код интеркома удалён");
+      } catch (e) { showToast("Интерком: " + e.message, true); }
+    });
+
+    $("btnIntercomAddManual")?.addEventListener("click", async () => {
+      const ip = ($("intercomManualIp")?.value || "").trim();
+      const room = ($("intercomManualRoom")?.value || "").trim();
+      const port = Number($("intercomManualPort")?.value || 8080);
+      const aliases = ($("intercomManualAliases")?.value || "").trim();
+      if (!ip) { showToast("Укажите IP колонки", true); return; }
+      try {
+        const st = await api("/api/intercom/config", "POST", {
+          enabled: true,
+          upsertManualPeer: { ip, room: room || ip, port, aliases }
+        });
+        if ($("intercomManualIp")) $("intercomManualIp").value = "";
+        if ($("intercomManualRoom")) $("intercomManualRoom").value = "";
+        if ($("intercomManualAliases")) $("intercomManualAliases").value = "";
+        renderIntercom(st);
+        showToast("Колонка добавлена");
+      } catch (e) { showToast("Интерком: " + e.message, true); }
+    });
+  }
+
   async function loadCustomBgStatus() {
     if (isMidi) return;
     const badge = $("customBgBadge");
@@ -9162,6 +10121,8 @@
   const panel = window.createStationPanel({api,switchTab,showToast,pushSystemVolume,loadApps,safeMediaUrl});
   async function init() {
     initYandexIot();
+    initIntercom();
+    initTuya();
     initCustomBg();
     let savedTab = null;
     try { savedTab = localStorage.getItem("os_tab"); } catch {}
@@ -9171,6 +10132,7 @@
       setConn(true);
       applyTelemetry(status, true);
       if (status.platform === "midi" || status.hasAndroid === false) applyMidiUi();
+      else if (status.platform === "one") applyOneUi();
     } catch {
       setConn(false);
       showToast("Нет связи со станцией, переподключение...", true);
@@ -9183,6 +10145,8 @@
       }
       if (!isMidi) loadApps();
       syncMusicProvider();
+      loadIntercom().catch(() => {});
+      loadTuya(false).catch(() => {});
       if (!isMidi) {
         loadYandexIot();
         loadCustomBgStatus();

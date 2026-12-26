@@ -66,6 +66,7 @@ inline const char* short_music_action(ShortMusicCommand command) {
 struct ShortMusicDecision {
     bool handled = true;
     std::string service, error;
+    bool all_idle = false;
 };
 // Select by the state required by THIS command, not the generic playing-first
 // transport preference. Resume must never start an idle queue or a new track.
@@ -75,15 +76,16 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
     const auto* rows=catalog.get("services");
     if(!rows || !rows->is_arr()) return {true,{},"Не удалось проверить проигрыватель."};
     std::vector<std::string> candidates;
-    bool unknown=false, paused=false;
+    bool unknown=false, paused=false, playing=false;
     for(const auto& row:rows->arr_val) {
         const auto* s=row.get("status");
         const auto* ok=s?s->get("ok"):nullptr;
         const auto* state=s?s->get("state"):nullptr;
         const auto* id=row.get("id");
-        if(!ok || !ok->as_bool() || !state || !id ||
+        if(!ok || !ok->as_bool() || !state || !id || id->as_str().empty() ||
            (state->as_str()!="playing" && state->as_str()!="paused" && state->as_str()!="idle")) {unknown=true;continue;}
         paused |= state->as_str()=="paused";
+        playing |= state->as_str()=="playing";
         const auto required=command==ShortMusicCommand::Resume?"paused":"playing";
         if(state->as_str()==required) candidates.push_back(id->as_str());
     }
@@ -94,10 +96,10 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
         return {true,{},{}};
     if(candidates.size()>1) return {true,{},"Есть несколько проигрывателей. Уточни сервис."};
     if(candidates.size()==1) return {true,candidates.front(),{}};
-    if(command==ShortMusicCommand::Next) return dialogue_context?ShortMusicDecision{false,{},{}}:ShortMusicDecision{true,{},"Что продолжить?"};
-    if(command==ShortMusicCommand::Prev) return {true,{},"Сейчас ничего не играет."};
-    if(command==ShortMusicCommand::Stop) return {true,{},"Сейчас ничего не играет."};
-    if(command==ShortMusicCommand::Resume) return {true,{},"Нет музыки на паузе."};
-    return {true,{},paused?"Музыка уже на паузе.":"Сейчас ничего не играет."};
+    const bool idle = !paused && !playing;
+    if(command==ShortMusicCommand::Next) return dialogue_context?ShortMusicDecision{false,{},{},idle}:ShortMusicDecision{true,{},"Что продолжить?",idle};
+    if(command==ShortMusicCommand::Prev || command==ShortMusicCommand::Stop) return {true,{},"Сейчас ничего не играет.",idle};
+    if(command==ShortMusicCommand::Resume) return {true,{},"Нет музыки на паузе.",idle};
+    return {true,{},paused?"Музыка уже на паузе.":"Сейчас ничего не играет.",idle};
 }
 } // namespace openstation

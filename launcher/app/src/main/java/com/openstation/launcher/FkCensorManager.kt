@@ -7,8 +7,6 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -144,8 +142,7 @@ internal class FkCensorManager(context: Context, private val fetch: (List<String
                 val temp = File.createTempFile("fkc", ".tmp", cache.parentFile)
                 try {
                     temp.writeText(json)
-                    Files.move(temp.toPath(), cache.toPath(), StandardCopyOption.ATOMIC_MOVE,
-                        StandardCopyOption.REPLACE_EXISTING)
+                    atomicMoveFileCompat(temp, cache)
                 } finally {
                     temp.delete()
                 }

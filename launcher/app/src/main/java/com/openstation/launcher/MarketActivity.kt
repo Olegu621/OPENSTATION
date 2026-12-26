@@ -124,7 +124,7 @@ class MarketActivity : Activity() {
         StationAudioService.ensureStarted(this)
         buildRootUi()
         switchTab(MarketTab.CATALOG)
-        probeDaemonAndLoadCatalog(forceNetwork = false)
+        probeDaemonAndLoadCatalog(forceNetwork = MarketPrefs.getAutoCheckUpdates(this), showLocalFirst = true)
     }
 
     override fun onResume() {
@@ -509,12 +509,22 @@ class MarketActivity : Activity() {
     // -----------------------------------------------------------------------------------------
     // Data Loading & Live Updates
     // -----------------------------------------------------------------------------------------
-    private fun probeDaemonAndLoadCatalog(forceNetwork: Boolean) {
+    private fun probeDaemonAndLoadCatalog(forceNetwork: Boolean, showLocalFirst: Boolean = false) {
         val customUrl = MarketPrefs.getCatalogUrl(this)
         val loadSeq = catalogLoadSeq.incrementAndGet()
         val instSeq = installedRefreshSeq.incrementAndGet()
         val includeSys = showSystemInstalled
         thread(name = "MarketBootstrap") {
+            if (showLocalFirst && forceNetwork && customUrl.isNotEmpty()) {
+                val local = MarketRepository.loadCatalog(applicationContext, customUrl, false)
+                mainHandler.post {
+                    if (isFinishing || isDestroyed || loadSeq != catalogLoadSeq.get()) return@post
+                    catalog = local
+                    updateHeaderBadges()
+                    if (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES) renderActiveTabIfNoModal()
+                    focusPrimaryCatalogCardIfIdle()
+                }
+            }
             val alive = MarketInstaller.checkDaemonOnline()
             val cat = MarketRepository.loadCatalog(applicationContext, customUrl, forceNetwork)
             val apps = MarketRepository.queryInstalledApps(applicationContext, includeSys)
@@ -526,7 +536,8 @@ class MarketActivity : Activity() {
                     installedApps = apps
                 }
                 updateHeaderBadges()
-                renderActiveTabIfNoModal()
+                // A background response must not recreate the URL editor while the user is typing.
+                if (currentTab != MarketTab.SETTINGS && currentTab != MarketTab.LOCAL_APK) renderActiveTabIfNoModal()
                 if (!catalogLoadedOnce) {
                     catalogLoadedOnce = true
                     focusPrimaryCatalogCardIfIdle()
@@ -594,9 +605,13 @@ class MarketActivity : Activity() {
         val cat = catalog ?: return emptyList()
         return cat.apps.filter { app ->
             val cur = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
-            cur >= 0L && app.versionCode > cur
+            catalogState(app, cur) == "update"
         }
     }
+
+    private fun catalogState(app: MarketApp, installedCode: Long) =
+        PanelPolicy.state(installedCode, app.versionCode, app.minSdk, Build.VERSION.SDK_INT,
+            app.packageName in MarketRepository.PROTECTED_PACKAGES)
 
     private fun switchTab(tab: MarketTab) {
         currentTab = tab
@@ -811,7 +826,8 @@ class MarketActivity : Activity() {
     private fun buildCatalogAppCard(app: MarketApp, colW: Int, marginPx: Int): LinearLayout {
         val installedCode = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
         val installedName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
-        val hasUpdate = installedCode >= 0L && app.versionCode > installedCode
+        val state = catalogState(app, installedCode)
+        val hasUpdate = state == "update"
         val isInstalled = installedCode >= 0L
 
         val card = LinearLayout(this).apply {
@@ -881,6 +897,7 @@ class MarketActivity : Activity() {
         })
 
         val statusBadge = when {
+            state == "blocked" -> MarketUiKit.createBadgeChip(this, "Недоступно", "#CBD5E1", "#263142")
             hasUpdate -> MarketUiKit.createBadgeChip(this, "Обновить", "#0F172A", "#FCD34D")
             isInstalled -> MarketUiKit.createBadgeChip(this, "Есть", "#BBF7D0", "#14532D")
             else -> MarketUiKit.createBadgeChip(this, "Новое", "#BAE6FD", "#0C4A6E")
@@ -952,11 +969,18 @@ class MarketActivity : Activity() {
             clipToPadding = false
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
+        val cat = catalog
+        if (cat == null) {
+            col.addView(buildCenteredGlassCard("Загрузка каталога...", "Проверяем список приложений.", null, null))
+            scroll.addView(col)
+            return scroll
+        }
+        if (cat.warning.isNotEmpty()) col.addView(buildSlimBanner(cat.warning))
         val updates = computeAvailableUpdates()
         if (updates.isEmpty()) {
             col.addView(buildCenteredGlassCard(
-                "Все приложения свежие",
-                "Обновлений сейчас нет.",
+                "Нет доступных обновлений",
+                "В текущем каталоге нет более новых совместимых версий.",
                 "Проверить снова"
             ) {
                 probeDaemonAndLoadCatalog(forceNetwork = true)
@@ -1400,6 +1424,7 @@ class MarketActivity : Activity() {
                 Toast.makeText(this, "Адрес должен начинаться с http:// или https://", Toast.LENGTH_LONG).show()
                 return@createPill
             }
+            if (u != MarketPrefs.getCatalogUrl(this)) catalog = null
             MarketPrefs.setCatalogUrl(this, u)
             Toast.makeText(this, "Сохранено, обновляю каталог", Toast.LENGTH_SHORT).show()
             probeDaemonAndLoadCatalog(forceNetwork = true)
@@ -1412,8 +1437,9 @@ class MarketActivity : Activity() {
         registerFocusKey(btnSave, "set_save")
         val btnReset = MarketUiKit.createPill(this, "По умолчанию", PillStyle.GLASS) {
             editUrl.setText(MarketPrefs.DEFAULT_CATALOG_URL)
+            catalog = null
             MarketPrefs.setCatalogUrl(this, MarketPrefs.DEFAULT_CATALOG_URL)
-            Toast.makeText(this, "Восстановлен встроенный каталог", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "Восстановлен стандартный адрес каталога", Toast.LENGTH_SHORT).show()
             probeDaemonAndLoadCatalog(forceNetwork = true)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1594,7 +1620,8 @@ class MarketActivity : Activity() {
         val installedVer = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
         val installedName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
         val isInstalled = installedVer >= 0L
-        val hasUpdate = isInstalled && app.versionCode > installedVer
+        val state = catalogState(app, installedVer)
+        val hasUpdate = state == "update"
         val isProtected = MarketRepository.PROTECTED_PACKAGES.contains(app.packageName)
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -1637,6 +1664,9 @@ class MarketActivity : Activity() {
 
         // Specs box
         val verSummary = when {
+            isProtected -> "Защищённое приложение"
+            state == "blocked" -> "Требуется Android SDK ${app.minSdk} или выше"
+            installedVer > app.versionCode -> "Установлена более новая версия v$installedName"
             hasUpdate -> "Установлено v$installedName → Доступно v${app.versionName}"
             isInstalled -> "Установлено v$installedName (код $installedVer)"
             else -> "Версия v${app.versionName} (код ${app.versionCode})"
@@ -1750,6 +1780,12 @@ class MarketActivity : Activity() {
             }
         }
 
+        if (state == "blocked" || installedVer > app.versionCode) {
+            root.addView(btnRow)
+            showModal(root, anchor, 640)
+            btnClose.requestFocus()
+            return
+        }
         val primaryText = when {
             hasUpdate -> "Обновить"
             isInstalled -> "Переустановить"

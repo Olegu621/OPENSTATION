@@ -34,6 +34,9 @@ CXXFLAGS=("${BASEFLAGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"})
 
 # name|sources (relative to $ROOT)
 TESTS=(
+  "intercom_routing_test|daemon/tests/intercom_routing_test.cpp"
+  "ha_client_test|daemon/tests/ha_client_test.cpp"
+  "tuya_runtime_test|daemon/tests/tuya_runtime_test.cpp daemon/src/config.cpp"
   "volume_command_test|daemon/tests/volume_command_test.cpp"
   "grounded_search_test|daemon/tests/grounded_search_test.cpp daemon/src/net/grounded_search.cpp"
   "conversation_context_test|daemon/tests/conversation_context_test.cpp"
@@ -92,7 +95,7 @@ else
 fi
 
 if command -v node >/dev/null 2>&1; then
-  if node daemon/tests/web_search_sources_test.cjs; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
+  if node --test daemon/tests/*_test.js daemon/tests/*_test.cjs; then pass=$((pass + 1)); else fail=$((fail + 1)); fi
 fi
 
 echo "----"

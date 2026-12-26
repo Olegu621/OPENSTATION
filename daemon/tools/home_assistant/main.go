@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -220,12 +221,16 @@ func measure(ctx context.Context, transport http.RoundTripper, rel release) floa
 		return 0
 	}
 	defer blob.Close()
+	return sampleThroughput(blob, size)
+}
+
+func sampleThroughput(blob io.Reader, size int64) float64 {
 	start := time.Now()
-	n, _ := io.CopyN(io.Discard, blob, measureBytes)
-	if n == 0 {
+	n, err := io.CopyN(io.Discard, blob, min(size, measureBytes))
+	if err != nil || n <= 0 {
 		return 0
 	}
-	return float64(n) / time.Since(start).Seconds()
+	return float64(n) / max(time.Since(start), time.Nanosecond).Seconds()
 }
 
 // rank orders registries fastest first (stable: ghcr.io wins ties).
@@ -377,7 +382,7 @@ func installBootstrap(ctx context.Context, client *http.Client, stage string) er
 			return err
 		}
 		tr := tar.NewReader(data)
-		found := 0
+		found := make(map[string]bool, len(pkg.files))
 		for {
 			h, err := tr.Next()
 			if errors.Is(err, io.EOF) {
@@ -386,10 +391,16 @@ func installBootstrap(ctx context.Context, client *http.Client, stage string) er
 			if err != nil {
 				return err
 			}
-			file := strings.TrimPrefix(path.Clean(h.Name), prefix)
+			file, ok := strings.CutPrefix(strings.TrimPrefix(path.Clean(h.Name), "/"), prefix)
+			if !ok {
+				continue
+			}
 			dest, selected := selectFile(pkg, file)
 			if !selected || h.Typeflag != tar.TypeReg {
 				continue
+			}
+			if found[dest] || h.Size <= 0 {
+				return fmt.Errorf("duplicate or empty bootstrap file %s in %s", dest, pkg.name)
 			}
 			content, err := io.ReadAll(io.LimitReader(tr, maxDownload+1))
 			if err != nil {
@@ -401,16 +412,69 @@ func installBootstrap(ctx context.Context, client *http.Client, stage string) er
 			if err = os.WriteFile(filepath.Join(stage, dest), content, 0o700); err != nil {
 				return err
 			}
-			found++
+			found[dest] = true
 		}
-		if found != len(pkg.files) {
+		if len(found) != len(pkg.files) {
 			return fmt.Errorf("required files missing from %s", filepath.Base(pkg.path))
 		}
 	}
 	return nil
 }
 
-type hardLink struct{ name, target string }
+type archiveLink struct{ name, target string }
+
+// mutate.Extract visits upper layers first. A file under lib/ may arrive
+// before the lower layer's lib -> usr/lib. Do not follow links during writes.
+// If an implicit directory exists, move its files into the in-image target
+// before installing the alias. Reject ambiguous paths and collisions.
+func prepareDirectoryAlias(root *os.Root, name, target string) error {
+	info, err := root.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	dst := filepath.Join(filepath.Dir(name), target)
+	if strings.HasPrefix(target, "/") {
+		dst = filepath.Clean(strings.TrimPrefix(target, "/"))
+	}
+	if !info.IsDir() || !filepath.IsLocal(dst) || dst == "." || dst == name ||
+		strings.HasPrefix(dst, name+string(filepath.Separator)) ||
+		strings.HasPrefix(name, dst+string(filepath.Separator)) {
+		return fmt.Errorf("invalid directory alias %q -> %q", name, target)
+	}
+	dest, err := root.Lstat(dst)
+	if err != nil || !dest.IsDir() {
+		return fmt.Errorf("missing directory for alias %q -> %q", name, target)
+	}
+	return mergeAliasDirectory(root, name, dst)
+}
+
+func mergeAliasDirectory(root *os.Root, src, dst string) error {
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(src))
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		from, to := filepath.Join(src, entry.Name()), filepath.Join(dst, entry.Name())
+		existing, err := root.Lstat(to)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			err = root.Rename(from, to)
+		case err != nil:
+			return err
+		case entry.IsDir() && existing.IsDir():
+			err = mergeAliasDirectory(root, from, to)
+		default:
+			return fmt.Errorf("conflicting files in directory alias: %s", to)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return root.Remove(src)
+}
 
 func extractRoot(reader io.Reader, path string) error {
 	if err := os.Mkdir(path, 0o700); err != nil {
@@ -422,7 +486,7 @@ func extractRoot(reader io.Reader, path string) error {
 	}
 	defer root.Close()
 	tr := tar.NewReader(reader)
-	var links []hardLink
+	var links, symlinks []archiveLink
 	var extracted int64
 	for {
 		h, err := tr.Next()
@@ -452,13 +516,13 @@ func extractRoot(reader io.Reader, path string) error {
 			extracted += h.Size
 			err = extractFile(root, entry, tr, h.Size, os.FileMode(h.Mode)&0o700|0o600)
 		case tar.TypeSymlink:
-			err = root.Symlink(h.Linkname, entry)
+			symlinks = append(symlinks, archiveLink{entry, h.Linkname})
 		case tar.TypeLink:
 			target := filepath.Clean(h.Linkname)
 			if !filepath.IsLocal(target) {
 				return fmt.Errorf("invalid hard link target: %q", h.Linkname)
 			}
-			links = append(links, hardLink{entry, target})
+			links = append(links, archiveLink{entry, target})
 		case tar.TypeChar, tar.TypeBlock, tar.TypeFifo:
 			// PRoot binds the devices it needs at launch.
 		default:
@@ -483,6 +547,18 @@ func extractRoot(reader io.Reader, path string) error {
 		}
 		links = remaining
 	}
+	// Finish children before moving their parent directory to its final location.
+	sort.SliceStable(symlinks, func(i, j int) bool {
+		return len(symlinks[i].name) > len(symlinks[j].name)
+	})
+	for _, link := range symlinks {
+		if err := prepareDirectoryAlias(root, link.name, link.target); err != nil {
+			return err
+		}
+		if err := root.Symlink(link.target, link.name); err != nil {
+			return fmt.Errorf("restore symlink %s: %w", link.name, err)
+		}
+	}
 	return nil
 }
 
@@ -496,6 +572,20 @@ func extractFile(root *os.Root, name string, reader io.Reader, size int64, mode 
 }
 
 func stageImage(ctx context.Context, client *http.Client, transport http.RoundTripper, path string, found []release) error {
+	// A failed attempt removes ha-root before retrying. Never reuse a previous runtime.
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return errors.New("Home Assistant staging directory is not empty")
+	}
+	if len(found) == 0 {
+		return errors.New("no Home Assistant images available")
+	}
 	if err := installBootstrap(ctx, client, path); err != nil {
 		return fmt.Errorf("install PRoot bootstrap: %w", err)
 	}
@@ -550,7 +640,7 @@ func extractFrom(parent context.Context, transport http.RoundTripper, path strin
 }
 
 func readInstalledVersion(runtimeDir string) (string, error) {
-	matches, err := filepath.Glob(filepath.Join(runtimeDir, "ha-root", "usr/local/lib", "python*", "site-packages", "homeassistant-*.dist-info", "METADATA"))
+	matches, err := fs.Glob(os.DirFS(runtimeDir), "ha-root/usr/local/lib/python*/site-packages/homeassistant-*.dist-info/METADATA")
 	if err != nil || len(matches) != 1 {
 		return "", errors.New("could not identify the installed Home Assistant version")
 	}

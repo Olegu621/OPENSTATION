@@ -338,9 +338,11 @@ bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
     percent = std::clamp(percent, 0, 100);
     const bool want_mute = muted || percent <= 0;
 
-    // FS210x TLV: 0.19 dB per step, 0 dB at max_val. Map 100% -> 0 dB and
-    // 1% -> -49.5 dB, so the lower end of the UI range is actually audible.
-    const double target_db = want_mute ? -100.0 : -0.5 * static_cast<double>(100 - percent);
+    // Volume is applied in software on the daemon's direct TDM-A stream (see
+    // AudioEngine::play_alsa_fallback): a direct hw:0,0 write bypasses the stock alsa-lib
+    // "speakers" softvol. Keep the FS210x hardware playback controls at unity
+    // (raw max = 0 dB per FS210x TLV) and only toggle DAC mute here, so hardware
+    // attenuation never stacks with the software gain.
     bool wrote_volume = false;
     int first_old = -1, first_new = -1;
     std::string first_name;
@@ -353,14 +355,9 @@ bool AlsaMixer::apply_midi_volume(int percent, bool muted) {
         if (low.find("capture") != std::string::npos || low.find("headphone") != std::string::npos ||
             low.find("hdmi") != std::string::npos || low.find("loopback") != std::string::npos) continue;
         if (m.type != SNDRV_CTL_ELEM_TYPE_INTEGER && m.type != SNDRV_CTL_ELEM_TYPE_BOOLEAN) continue;
-        long maxv = std::max(m.min_val, m.max_val);
-        long minv = std::min(m.min_val, m.max_val);
-        long raw = 0;
-        if (!want_mute && maxv > 0) {
-            const double steps = (target_db + 0.19 * static_cast<double>(maxv)) / 0.19;
-            raw = static_cast<long>(std::llround(steps));
-            raw = std::clamp(raw, minv, maxv);
-        }
+        const long maxv = std::max(m.min_val, m.max_val);
+        const long minv = std::min(m.min_val, m.max_val);
+        const long raw = want_mute ? minv : maxv;
         WriteTarget w;
         w.numid = m.numid; w.count = m.count; w.type = m.type;
         w.min_val = m.min_val; w.max_val = m.max_val; w.name = m.name;
@@ -684,7 +681,7 @@ json::Value AlsaMixer::get_status_json() {
         if (get_int("Woofer Digital Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);
         if (get_int("Tweeters DSP Playback Volume", v)) obj["tweetersVolume"] = Value::make_int(v);
         if (get_int("Headphone HPA Volume", v)) obj["headphoneVolume"] = Value::make_int(v);
-    } else {
+    } else if (!is_midi_status) {
         if (get_int("Woofer Master Playback Volume", v) || get_int("Woofer DSP Playback Volume", v)) obj["wooferVolume"] = Value::make_int(v);
         if (get_int("Tweeters Master Playback Volume", v) || get_int("Tweeters DSP Playback Volume", v)) obj["tweetersVolume"] = Value::make_int(v);
         if (get_int("Headphone DAC Playback Volume", v) || get_int("Headphone HPA Volume", v)) obj["headphoneVolume"] = Value::make_int(v);

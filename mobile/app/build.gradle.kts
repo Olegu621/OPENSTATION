@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.mobile"
         minSdk = 23
         targetSdk = 34
-        versionCode = 26
-        versionName = "1.0.6"
+        versionCode = 27
+        versionName = "1.1.0"
     }
 
     dependenciesInfo {

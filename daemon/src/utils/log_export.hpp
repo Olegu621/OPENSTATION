@@ -1,5 +1,6 @@
 #pragma once
 
+#include "platform/device_profile.hpp"
 #include "utils/text.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -77,7 +78,7 @@ inline bool private_message(const std::string& line) {
 }
 
 inline std::vector<uint8_t> format(const std::string& version, const std::string& raw) {
-    const std::string header = "OpenStation Max " + utf8_prefix(version, 64) +
+    const std::string header = std::string(platform::current_profile().edition_name) + " " + utf8_prefix(version, 64) +
         " | openstationd.log | UTF-8 | 1048576 bytes\n"
         "# Latest complete records, oldest first. Sensitive entries may be hidden.\n";
     const std::string footer = "# End of log. Unused space below is padding.\n";

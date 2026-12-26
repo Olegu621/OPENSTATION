@@ -60,8 +60,33 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     $("morePanel").showModal();
   };
   const labels={music:"Музыка",volume:"Громкость",quick:"Быстрые действия",tv:"Телевизор",screen:"Экран станции"};
+  const unsupportedWidgets=new Set();
+  let appliedPlatform="";
   const actionsHeading=el("h2",labels.quick,"dash-heading");
   const screensHeading=el("h2","Станция и ТВ","dash-heading");
+  function activeWidgets(){return widgets.filter(w=>!unsupportedWidgets.has(w.id));}
+  function applyPlatformCapabilities(d){
+    const plat=d?.platform||(d?.hasAndroid===false?"midi":(d?.hasLedMatrix===false?"one":""));
+    if(!plat||plat===appliedPlatform)return;
+    appliedPlatform=plat;
+    unsupportedWidgets.clear();
+    if(plat==="midi"||d?.hasAndroid===false){
+      unsupportedWidgets.add("tv");
+      unsupportedWidgets.add("screen");
+      sections.sound="Громкость, кольцо и часы корпуса";
+      const btBtn=$("dashBt")?.closest("button");
+      if(btBtn)btBtn.hidden=true;
+    }else if(plat==="one"||d?.hasLedMatrix===false){
+      unsupportedWidgets.add("screen");
+      sections.sound="Громкость, кольцо, 32-bit EQ и HDMI";
+      screensHeading.textContent="Телевизор и HDMI";
+    }
+    for(const id of ["tv","screen"]){
+      const box=document.querySelector('[data-widget="'+id+'"]');
+      if(box&&unsupportedWidgets.has(id))box.hidden=true;
+    }
+    arrange();
+  }
   function orderList(root,items,refresh) {
     root.replaceChildren();
     items.forEach((item,i)=>{
@@ -93,17 +118,19 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     screensHeading.remove();
     for(const w of widgets) {
       const box=document.querySelector('[data-widget="'+w.id+'"]');
-      box.hidden=w.hidden;
+      if(!box)continue;
+      box.hidden=w.hidden||unsupportedWidgets.has(w.id);
       $("dashGrid").append(box);
     }
     const grid=$("dashGrid");
-    grid.classList.toggle("empty",widgets.every(w=>w.hidden));
+    grid.classList.toggle("empty",widgets.every(w=>w.hidden||unsupportedWidgets.has(w.id)));
     // Fill each row, keeping the order selected in the editor even with hidden tiles.
     let row=[];
     for(const w of widgets) {
       const tile=grid.querySelector('[data-widget="'+w.id+'"]');
+      if(!tile)continue;
       tile.style.removeProperty("--span");
-      if(w.hidden)continue;
+      if(w.hidden||unsupportedWidgets.has(w.id))continue;
       if(w.id==="quick"){
         tile.before(actionsHeading);
         row=[];
@@ -120,7 +147,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     }
     // Custom layouts can split screen and TV or pair them with a player.
     // Keep headings out of mixed rows, including when a tile is hidden.
-    const visible=widgets.filter(w=>!w.hidden);
+    const visible=widgets.filter(w=>!w.hidden&&!unsupportedWidgets.has(w.id));
     const first=visible.findIndex(w=>w.id==="tv"||w.id==="screen");
     if(first!==-1 && visible.slice(first).every(w=>w.id==="tv"||w.id==="screen")){
       const start=visible.slice(0,first).map(w=>w.id).lastIndexOf("quick")+1;
@@ -129,8 +156,8 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     save("widgets",widgets);
     if(document.body.classList.contains("tab-overview")) preview();
   }
-  $("dashEdit").onclick=()=>{orderList($("widgetList"),widgets,arrange);$("dashDialog").showModal();};
-  $("resetWidgets").onclick=()=>{widgets=defaults();arrange();orderList($("widgetList"),widgets,arrange);};
+  $("dashEdit").onclick=()=>{orderList($("widgetList"),activeWidgets(),arrange);$("dashDialog").showModal();};
+  $("resetWidgets").onclick=()=>{widgets=defaults();arrange();orderList($("widgetList"),activeWidgets(),arrange);};
   let layout,layoutId=0;
   const widgetTitles={eq:"Эквалайзер",bt:"Bluetooth",weather:"Погода",remote:"Пульт"};
   function tvMock() {
@@ -370,6 +397,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       preview();
     },
     sync(d,populate){
+      applyPlatformCapabilities(d);
       const cfg=d.config||{},m=d.music||{},s=cfg.ledScreen||{};
       if(d.time&&Number.isFinite(d.time.epochMs)){
         clockOffsetMs=d.time.epochMs-Date.now();

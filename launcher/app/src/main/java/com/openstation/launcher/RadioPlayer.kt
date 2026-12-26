@@ -50,7 +50,7 @@ class RadioPlayer(
     private var mediaPlayer: MediaPlayer? = null
     private var aacPlayer: AdtsAacStreamPlayer? = null
     private var mediaSession: MediaSession? = null
-    private var focusRequest: AudioFocusRequest? = null
+    private var focusRequest: Any? = null
 
     private var currentStation: Station? = null
     private var liveArtist = ""
@@ -243,17 +243,8 @@ class RadioPlayer(
 
     private fun requestFocusLocked(): Boolean {
         return try {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-            val req = focusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setAcceptsDelayedFocusGain(false)
-                .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener(focusListener)
-                .build().also { focusRequest = it }
-            val granted = audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            val (granted, tok) = audioManager.requestMusicFocusCompat(focusRequest, focusListener)
+            focusRequest = tok
             if (granted) focusDucked = false
             granted
         } catch (_: Throwable) {
@@ -265,7 +256,7 @@ class RadioPlayer(
     private fun abandonFocusLocked() {
         focusDucked = false
         try {
-            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+            audioManager.abandonMusicFocusCompat(focusRequest, focusListener)
         } catch (_: Throwable) {}
     }
 

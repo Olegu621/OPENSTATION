@@ -19,6 +19,7 @@ import android.util.Base64
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsetsController
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -36,8 +37,6 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentLinkedQueue
 
 class MainActivity : Activity(), StationTransportManager.Listener {
 
@@ -56,16 +55,13 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     private lateinit var retryButton: Button
     private lateinit var changeButton: Button
 
-    private lateinit var store: StationStore
     private lateinit var transport: StationTransportManager
+    private var selection: Bundle? = null
     private var wifiDialog: WifiSetupDialog? = null
 
-    private var panelLoadedOnce = false
+    private val panel = StationPanel()
     private var promptedWifiOnce = false
     private var promptedBtEnableOnce = false
-
-    private val completedApiResponses = ConcurrentHashMap<Int, String>()
-    private val wsIncomingQueue = ConcurrentLinkedQueue<String>()
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingDownload: PendingDownload? = null
@@ -82,18 +78,13 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        store = StationStore(this)
         transport = StationTransportManager.get(this)
 
         bindViews()
         setupWebView()
 
-        val explicitUrl = intent?.getStringExtra(IntentKeys.EXTRA_BASE_URL)?.takeIf { it.isNotBlank() }
-        val explicitBt = intent?.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)?.takeIf { it.isNotBlank() }
-        val explicitName = intent?.getStringExtra(IntentKeys.EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
-
-        ensurePermissionsAndStartConnect(explicitUrl, explicitBt, explicitName)
-        PlaybackService.start(this, explicitUrl.orEmpty())
+        ensurePermissionsAndStartConnect(savedInstanceState?.getBundle(STATE_SELECTION) ?: intent.extras)
+        PlaybackService.start(this)
         window.decorView.postDelayed({
             if (!isFinishing && !isDestroyed) MobileUpdater.checkForUpdate(this, manual = false)
         }, 1800L)
@@ -101,15 +92,52 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
-        if (intent == null) return
-        setIntent(intent)
-        val explicitUrl = intent.getStringExtra(IntentKeys.EXTRA_BASE_URL)?.takeIf { it.isNotBlank() }
-        val explicitBt = intent.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)?.takeIf { it.isNotBlank() }
-        val explicitName = intent.getStringExtra(IntentKeys.EXTRA_STATION_NAME)?.takeIf { it.isNotBlank() }
-        if (explicitUrl != null || explicitBt != null) {
-            promptedWifiOnce = false
-            transport.connectToExplicitStation(explicitUrl, explicitBt, explicitName)
+        selectStation(intent?.extras)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBundle(STATE_SELECTION, selection)
+    }
+
+    private fun selectStation(choice: Bundle?): Boolean {
+        if (choice == null) return false
+        val url = choice.getString(IntentKeys.EXTRA_BASE_URL)
+        val bt = choice.getString(IntentKeys.EXTRA_BT_ADDRESS)
+        if (url.isNullOrBlank() && bt.isNullOrBlank()) return false
+        val name = choice.getString(IntentKeys.EXTRA_STATION_NAME)
+        val remember = choice.getBoolean(IntentKeys.EXTRA_REMEMBER, true)
+        selection = Bundle().apply {
+            putString(IntentKeys.EXTRA_BASE_URL, url)
+            putString(IntentKeys.EXTRA_BT_ADDRESS, bt)
+            putString(IntentKeys.EXTRA_STATION_NAME, name)
+            putBoolean(IntentKeys.EXTRA_REMEMBER, remember)
         }
+
+        promptedWifiOnce = false
+        wifiDialog?.dismiss()
+        wifiDialog = null
+        if (panel.current != null) {
+            // Both stations share a virtual origin. Discard history, running scripts and
+            // the old bridge before the transport can point at the new station.
+            panel.detach()
+            filePathCallback?.onReceiveValue(null)
+            filePathCallback = null
+            pendingDownload = null
+            val old = webView
+            val parent = old.parent as ViewGroup
+            val index = parent.indexOfChild(old)
+            old.stopLoading()
+            parent.removeView(old)
+            webView = WebView(this).apply { id = R.id.webView }
+            parent.addView(webView, index, old.layoutParams)
+            old.destroy()
+            setupWebView()
+            errorOverlay.visibility = View.VISIBLE
+            progress.visibility = View.GONE
+        }
+        transport.connectToExplicitStation(url, bt, name, remember)
+        return true
     }
 
     private fun bindViews() {
@@ -134,11 +162,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         changeButton.setOnClickListener { changeStation() }
     }
 
-    private fun ensurePermissionsAndStartConnect(
-        explicitUrl: String? = null,
-        explicitBt: String? = null,
-        explicitName: String? = null,
-    ) {
+    private fun ensurePermissionsAndStartConnect(choice: Bundle?) {
         val needed = ArrayList<String>()
         for (p in BluetoothStationClient.requiredPermissions()) {
             if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
@@ -156,11 +180,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             maybePromptEnableBluetooth()
         }
 
-        if (explicitUrl != null || explicitBt != null) {
-            transport.connectToExplicitStation(explicitUrl, explicitBt, explicitName)
-        } else {
-            transport.startAutoConnect()
-        }
+        if (!selectStation(choice)) transport.startAutoConnect()
     }
 
     @SuppressLint("MissingPermission")
@@ -208,21 +228,22 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
         if (isFinishing || isDestroyed) return
 
-        // Update top bar dot, title, and Wi-Fi quick button
+        // Update top bar dot, per-station edition title (Max / Midi [БЕТА] / One [БЕТА]), and Wi-Fi quick button
+        val titlePrefix = snapshot.displayTitle
         when (snapshot.mode) {
             StationTransportManager.TransportMode.BLUETOOTH_AND_WIFI -> {
                 transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
                 val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
-                transportTitle.text = "${snapshot.stationName} · BT + Wi-Fi ($ipShort)"
+                transportTitle.text = "$titlePrefix · BT + Wi-Fi ($ipShort)"
             }
             StationTransportManager.TransportMode.WIFI -> {
                 transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
                 val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
-                transportTitle.text = "${snapshot.stationName} · Wi-Fi ($ipShort)"
+                transportTitle.text = "$titlePrefix · Wi-Fi ($ipShort)"
             }
             StationTransportManager.TransportMode.BLUETOOTH -> {
                 transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
-                transportTitle.text = "${snapshot.stationName} · Bluetooth"
+                transportTitle.text = "$titlePrefix · Bluetooth"
             }
             StationTransportManager.TransportMode.SEARCHING -> {
                 transportDot.setBackgroundResource(R.drawable.bg_dot_warn)
@@ -233,6 +254,15 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                 transportTitle.text = getString(R.string.no_connection_title)
             }
         }
+        transportTitle.setTextColor(
+            getColor(
+                when (snapshot.platform) {
+                    "midi" -> R.color.success
+                    "one" -> R.color.warning
+                    else -> R.color.text
+                }
+            )
+        )
 
         if (snapshot.isConnected && !snapshot.wifiConnected && snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH) {
             wifiQuickBtn.text = getString(R.string.wifi_setup_needed_label)
@@ -247,11 +277,9 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
         if (snapshot.isConnected) {
             errorOverlay.visibility = View.GONE
-            if (!panelLoadedOnce) {
-                panelLoadedOnce = true
-                loadVirtualStationUi()
-            }
-            PlaybackService.start(this, snapshot.lanBaseUrl)
+            panel.openIfNeeded()?.let { loadVirtualStationUi(it) }
+            pushNativeStationProfileToWeb(snapshot)
+            PlaybackService.start(this)
 
             // Freshly flashed station connected over Bluetooth with NO Wi-Fi:
             // automatically open the Wi-Fi setup sheet once so the user can pick their router right away!
@@ -261,13 +289,14 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                 snapshot.wifiIp.isBlank()
             ) {
                 promptedWifiOnce = true
+                val page = panel.current
                 webView.postDelayed({
-                    if (!isFinishing && !isDestroyed && !transport.snapshot().wifiConnected) {
+                    if (page === panel.current && !isFinishing && !isDestroyed && !transport.snapshot().wifiConnected) {
                         openWifiConfigurator()
                     }
                 }, 700L)
             }
-        } else if (!panelLoadedOnce) {
+        } else if (panel.current == null) {
             errorOverlay.visibility = View.VISIBLE
             val searching = snapshot.mode == StationTransportManager.TransportMode.SEARCHING
             overlaySpinner.visibility = if (searching) View.VISIBLE else View.GONE
@@ -286,14 +315,15 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     override fun onTelemetryMessage(rawWsJson: String) {
-        if (isFinishing || isDestroyed || !panelLoadedOnce) return
+        val page = panel.current ?: return
+        if (isFinishing || isDestroyed) return
         // Bound queue size if WebView is backgrounded
-        while (wsIncomingQueue.size > 16) {
-            wsIncomingQueue.poll()
+        while (page.telemetry.size >= 16) {
+            page.telemetry.poll()
         }
-        wsIncomingQueue.offer(rawWsJson)
+        page.telemetry.offer(rawWsJson)
         runOnUiThread {
-            if (!isFinishing && !isDestroyed && this::webView.isInitialized) {
+            if (panel.isCurrent(page) && !isFinishing && !isDestroyed && this::webView.isInitialized) {
                 webView.evaluateJavascript("window.__osmFlushWs && window.__osmFlushWs();", null)
             }
         }
@@ -301,7 +331,15 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
     // --- Virtual Origin WebView + Native JS Bridge ---------------------------
 
-    inner class NativeJsBridge {
+    inner class NativeJsBridge internal constructor(private val page: StationPanel.Page) {
+        // JavaScript invokes the bridge on its own thread. Serialize the ownership
+        // check and dispatch with station selection on the main thread.
+        private fun onCurrentPage(action: () -> Unit) {
+            runOnUiThread {
+                if (panel.isCurrent(page) && !isFinishing && !isDestroyed) action()
+            }
+        }
+
         @JavascriptInterface
         fun apiRequest(
             reqId: Int,
@@ -310,7 +348,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             contentType: String,
             body: String,
             isBase64: Boolean,
-        ) {
+        ) = onCurrentPage {
             transport.executeApiAsync(method, pathWithQuery, contentType, body, isBase64) { res ->
                 val packed = JSONObject()
                     .put("s", res.status)
@@ -318,26 +356,22 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                     .put("b", res.body)
                     .put("b64", res.isBase64)
                     .toString()
-                completedApiResponses[reqId] = packed
-                runOnUiThread {
-                    if (!isFinishing && !isDestroyed && this@MainActivity::webView.isInitialized) {
-                        webView.evaluateJavascript(
-                            "window.__osmNotifyApi && window.__osmNotifyApi($reqId);",
-                            null
-                        )
-                    } else {
-                        completedApiResponses.remove(reqId)
-                    }
+                onCurrentPage {
+                    page.responses[reqId] = packed
+                    webView.evaluateJavascript(
+                        "window.__osmNotifyApi && window.__osmNotifyApi($reqId);",
+                        null
+                    )
                 }
             }
         }
 
         @JavascriptInterface
         fun takeResponse(reqId: Int): String =
-            completedApiResponses.remove(reqId).orEmpty()
+            page.responses.remove(reqId).orEmpty()
 
         @JavascriptInterface
-        fun wsOpen(@Suppress("UNUSED_PARAMETER") wsId: Int) {
+        fun wsOpen(@Suppress("UNUSED_PARAMETER") wsId: Int) = onCurrentPage {
             // Force an immediate status refresh when the Web UI opens /ws
             transport.executeApiAsync("GET", "/api/status") { res ->
                 if (res.status == 200 && res.body.startsWith("{")) {
@@ -346,14 +380,14 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                             .put("type", "telemetry")
                             .put("data", JSONObject(res.body))
                             .toString()
-                        onTelemetryMessage(env)
+                        onCurrentPage { onTelemetryMessage(env) }
                     } catch (_: Throwable) {}
                 }
             }
         }
 
         @JavascriptInterface
-        fun wsSend(@Suppress("UNUSED_PARAMETER") wsId: Int, data: String) {
+        fun wsSend(@Suppress("UNUSED_PARAMETER") wsId: Int, data: String) = onCurrentPage {
             transport.sendWsText(data)
         }
 
@@ -362,22 +396,22 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
         @JavascriptInterface
         fun takeWsMessage(): String =
-            wsIncomingQueue.poll().orEmpty()
+            page.telemetry.poll().orEmpty()
 
         @JavascriptInterface
         fun openWifiSetup() {
-            runOnUiThread { openWifiConfigurator() }
+            onCurrentPage { openWifiConfigurator() }
         }
 
         @JavascriptInterface
         fun openStationPicker() {
-            runOnUiThread { changeStation() }
+            onCurrentPage { changeStation() }
         }
 
         @JavascriptInterface
         fun setTheme(theme: String) {
             val light = theme.equals("light", ignoreCase = true)
-            runOnUiThread { applySystemBarTheme(light) }
+            onCurrentPage { applySystemBarTheme(light) }
         }
     }
 
@@ -449,7 +483,6 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         webView.setBackgroundColor(getColor(R.color.bg))
         webView.overScrollMode = View.OVER_SCROLL_NEVER
         webView.isScrollbarFadingEnabled = true
-        webView.addJavascriptInterface(NativeJsBridge(), "OpenStationNative")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldInterceptRequest(
@@ -525,7 +558,8 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
     }
 
-    private fun loadVirtualStationUi() {
+    private fun loadVirtualStationUi(page: StationPanel.Page) {
+        webView.addJavascriptInterface(NativeJsBridge(page), "OpenStationNative")
         progress.visibility = View.VISIBLE
         progress.progress = 0
         webView.loadUrl(VIRTUAL_ORIGIN)
@@ -634,6 +668,21 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
     }
 
+    private fun pushNativeStationProfileToWeb(snapshot: StationTransportManager.ConnectionSnapshot) {
+        if (!this::webView.isInitialized || panel.current == null || snapshot.platform.isBlank()) return
+        val meta = JSONObject()
+            .put("platform", snapshot.platform)
+            .put("edition", snapshot.edition)
+            .put("isBeta", snapshot.isBeta)
+            .put("hasAndroid", snapshot.hasAndroid)
+            .put("hasHdmi", snapshot.hasHdmi)
+            .put("hasLedMatrix", snapshot.hasLedMatrix)
+            .put("hasZigbee", snapshot.hasZigbee)
+            .put("hasRotaryVolume", snapshot.hasRotaryVolume)
+            .toString()
+        webView.evaluateJavascript("window.__osmApplyStationProfile && window.__osmApplyStationProfile($meta);", null)
+    }
+
     private fun injectEnhancements(view: WebView?) {
         val raw = try {
             assets.open("mobile-enhancements.js").bufferedReader(Charsets.UTF_8).use { it.readText() }
@@ -642,7 +691,9 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             return
         }
         val js = raw.replace("__OPENSTATION_MOBILE_VERSION__", BuildConfig.VERSION_NAME)
-        view?.evaluateJavascript(js, null)
+        view?.evaluateJavascript(js) {
+            pushNativeStationProfileToWeb(transport.snapshot())
+        }
     }
 
     private fun handleUrl(url: String): Boolean {
@@ -697,11 +748,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             return
         }
         if (requestCode == REQUEST_CHANGE && resultCode == RESULT_OK) {
-            val baseUrl = data?.getStringExtra(IntentKeys.EXTRA_BASE_URL)
-            val btAddr = data?.getStringExtra(IntentKeys.EXTRA_BT_ADDRESS)
-            val name = data?.getStringExtra(IntentKeys.EXTRA_STATION_NAME)
-            promptedWifiOnce = false
-            transport.connectToExplicitStation(baseUrl, btAddr, name)
+            selectStation(data?.extras)
             return
         }
         super.onActivityResult(requestCode, resultCode, data)
@@ -795,7 +842,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             transport.snapshot().isConnected
         ) {
             val action = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) "vol_up" else "vol_down"
-            transport.sendWsText(JSONObject().put("cmd", "key").put("action", action).toString())
+            transport.sendRemoteKey(action)
             return true
         }
         return super.onKeyDown(keyCode, event)
@@ -843,7 +890,8 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     override fun onDestroy() {
-        MobileUpdater.dismissDialogs()
+        panel.detach()
+        MobileUpdater.dismissDialogs(this)
         wifiDialog?.dismiss()
         wifiDialog = null
         if (this::webView.isInitialized) {
@@ -854,6 +902,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     companion object {
+        private const val STATE_SELECTION = "station_selection"
         private const val VIRTUAL_HOST = "openstation.local"
         private const val VIRTUAL_ORIGIN = "http://openstation.local/"
         private const val REQUEST_CHANGE = 1001

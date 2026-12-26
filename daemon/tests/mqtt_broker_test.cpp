@@ -108,9 +108,12 @@ int main() {
     cfg["port"] = json::Value::make_int(11883);
     cfg["allow_anonymous"] = json::Value::make_bool(true);
     assert(broker.on_init(cfg, true));
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     auto rt = broker.get_runtime_json();
+    while (!rt.get("running")->as_bool() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        rt = broker.get_runtime_json();
+    }
     assert(rt.get("running")->as_bool());
 
     // MQTT 3.1.1 publisher sends retained QoS 1 message.

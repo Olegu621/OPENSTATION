@@ -1,6 +1,7 @@
 #pragma once
 
 #include "config.hpp"
+#include "system/accessibility_component.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -31,9 +32,6 @@ struct A11ySettingsSnapshot {
 };
 
 // Pure helpers (unit-tested without Android).
-bool is_valid_a11y_component(const std::string& comp);
-std::string canonical_a11y_component(const std::string& comp);
-std::string a11y_component_package(const std::string& comp);
 std::vector<std::string> parse_a11y_component_list(const std::string& colon_sep);
 std::string join_a11y_services(const std::vector<std::string>& items);
 std::vector<std::string> merge_a11y_services(const std::vector<std::string>& current,

@@ -4,7 +4,7 @@
     <string name="setup_title">OpenStation</string>
     <string name="setup_subtitle">Mobile station remote</string>
     <string name="connect_card_title">Connect to station</string>
-    <string name="connect_card_hint">Enter the station IP address. Names like station-max.local are not resolvable on every phone, so IP is more reliable.</string>
+    <string name="connect_card_hint">Auto-discovers OpenStation Max &amp; One over Bluetooth + Wi-Fi, and OpenStation Midi over Wi-Fi (station-midi.local or IP).</string>
     <string name="label_host">STATION ADDRESS</string>
     <string name="label_port">PORT</string>
     <string name="hint_port">8080</string>
@@ -54,7 +54,8 @@
     <string name="wifi_setup_menu">Station Wi-Fi</string>
     <string name="stations_button_label">Stations</string>
     <string name="auto_connect_title">Connecting to station</string>
-    <string name="auto_connect_hint">Searching for OpenStation Max over Bluetooth and Wi-Fi. Works right after flashing even without Wi-Fi.</string>
+    <string name="auto_connect_hint">Searching for OpenStation Max, Midi (Beta) &amp; One (Beta) over Bluetooth and Wi-Fi.</string>
+    <string name="check_remote_update">Check app updates</string>
     <string name="retry_bluetooth_scan">Scan via Bluetooth</string>
     <string name="search_found">Found: %1$d</string>
     <string name="unknown_device">OpenStation</string>

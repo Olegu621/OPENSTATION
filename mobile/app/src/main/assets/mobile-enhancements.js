@@ -297,8 +297,23 @@
       alice: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 11v2m4-6v10m4-14v18m4-12v6m4-10v14m4-9v4"/></svg>',
       note: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></svg>',
       search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>',
-      theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>'
+      theme: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>',
+      tv: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+      matrix: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="6" cy="7" r="1.7"/><circle cx="12" cy="7" r="1.7"/><circle cx="18" cy="7" r="1.7"/><circle cx="6" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="18" cy="12" r="1.7"/><circle cx="6" cy="17" r="1.7"/><circle cx="12" cy="17" r="1.7"/><circle cx="18" cy="17" r="1.7"/></svg>',
+      ring: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg>',
+      zigbee: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 7h14L5 17h14"/></svg>'
     };
+
+    var osmPlatform = '';
+    function detectStationPlatform() {
+      if (osmPlatform) return osmPlatform;
+      if (window.__OPENSTATION_PLATFORM__) return String(window.__OPENSTATION_PLATFORM__);
+      if (document.body) {
+        if (document.body.classList.contains('platform-midi')) return 'midi';
+        if (document.body.classList.contains('platform-one')) return 'one';
+      }
+      return 'max';
+    }
 
     var OSM_THEME_KEY = 'osm_theme';
     function osmCurrentTheme() {
@@ -367,6 +382,13 @@
           btn.classList.toggle('active', osmCurrentTheme() === 'light');
           continue;
         }
+        if (source && source.indexOf('__tab__:') === 0) {
+          var tabId = source.slice(8).split('#')[0];
+          var tabBtn = document.querySelector('#tabNav [data-tab="' + tabId + '"]');
+          btn.disabled = false;
+          btn.classList.toggle('active', !!(tabBtn && tabBtn.classList.contains('active')));
+          continue;
+        }
         var src = document.getElementById(source);
         if (!src) { btn.disabled = true; continue; }
         btn.disabled = !!src.disabled;
@@ -377,22 +399,59 @@
     }
     window.__osmSyncQuickbar = syncQuickbar;
 
-    function ensureQuickbar() {
-      var appbar = document.querySelector('.appbar');
-      if (!appbar || document.getElementById('osm-quickbar')) return;
-      var bar = document.createElement('div');
-      bar.id = 'osm-quickbar';
-      bar.className = 'osm-quickbar';
-      bar.setAttribute('role', 'toolbar');
-      bar.setAttribute('aria-label', 'Быстрые действия');
-      var items = [
+    function quickbarItemsForPlatform(plat) {
+      if (plat === 'midi') {
+        return [
+          { src: '__theme__', label: 'Тема', icon: quickbarIcons.theme },
+          { src: 'badgeVol', label: 'Громкость', icon: quickbarIcons.volume },
+          { src: 'btnQuickMute', label: 'Микрофон', icon: quickbarIcons.mic },
+          { src: 'btnQuickAlice', label: 'Алиса', icon: quickbarIcons.alice },
+          { src: '__tab__:music', label: 'Радио', icon: quickbarIcons.note },
+          { src: '__tab__:sound', label: 'Кольцо и часы', icon: quickbarIcons.ring },
+          { src: '__tab__:home', label: 'Zigbee', icon: quickbarIcons.zigbee },
+          { src: 'findSettings', label: 'Найти', icon: quickbarIcons.search }
+        ];
+      }
+      if (plat === 'one') {
+        return [
+          { src: '__theme__', label: 'Тема', icon: quickbarIcons.theme },
+          { src: 'badgeVol', label: 'Громкость', icon: quickbarIcons.volume },
+          { src: 'btnQuickMute', label: 'Микрофон', icon: quickbarIcons.mic },
+          { src: 'btnQuickAlice', label: 'Алиса', icon: quickbarIcons.alice },
+          { src: '__tab__:remote', label: 'ТВ-пульт', icon: quickbarIcons.tv },
+          { src: '__tab__:sound', label: 'Кольцо и HDMI', icon: quickbarIcons.ring },
+          { src: 'btnQuickMusic', label: 'Моя волна', icon: quickbarIcons.note },
+          { src: 'findSettings', label: 'Найти', icon: quickbarIcons.search }
+        ];
+      }
+      return [
         { src: '__theme__', label: 'Тема', icon: quickbarIcons.theme },
         { src: 'badgeVol', label: 'Громкость', icon: quickbarIcons.volume },
         { src: 'btnQuickMute', label: 'Микрофон', icon: quickbarIcons.mic },
         { src: 'btnQuickAlice', label: 'Алиса', icon: quickbarIcons.alice },
+        { src: '__tab__:remote', label: 'ТВ-пульт', icon: quickbarIcons.tv },
+        { src: '__tab__:sound#faceStudio', label: 'Экран 25×16', icon: quickbarIcons.matrix },
         { src: 'btnQuickMusic', label: 'Моя волна', icon: quickbarIcons.note },
         { src: 'findSettings', label: 'Найти', icon: quickbarIcons.search }
       ];
+    }
+
+    function ensureQuickbar(forceRebuild) {
+      var appbar = document.querySelector('.appbar');
+      if (!appbar) return;
+      var plat = detectStationPlatform();
+      var existing = document.getElementById('osm-quickbar');
+      if (existing) {
+        if (!forceRebuild && existing.getAttribute('data-osm-platform') === plat) return;
+        existing.remove();
+      }
+      var bar = document.createElement('div');
+      bar.id = 'osm-quickbar';
+      bar.className = 'osm-quickbar';
+      bar.setAttribute('data-osm-platform', plat);
+      bar.setAttribute('role', 'toolbar');
+      bar.setAttribute('aria-label', 'Быстрые действия');
+      var items = quickbarItemsForPlatform(plat);
       for (var i = 0; i < items.length; i++) {
         (function (item) {
           var b = document.createElement('button');
@@ -403,6 +462,18 @@
           b.addEventListener('click', function () {
             if (item.src === '__theme__') {
               osmToggleTheme();
+              syncQuickbar();
+              return;
+            }
+            if (item.src.indexOf('__tab__:') === 0) {
+              var parts = item.src.slice(8).split('#');
+              if (window.__osmOpenTab) window.__osmOpenTab(parts[0]);
+              if (parts[1]) {
+                setTimeout(function () {
+                  var anchor = document.getElementById(parts[1]);
+                  if (anchor && anchor.scrollIntoView) anchor.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }, 120);
+              }
               syncQuickbar();
               return;
             }
@@ -417,6 +488,25 @@
       osmThemeButtons();
       syncQuickbar();
     }
+
+    window.__osmApplyStationProfile = function (meta) {
+      if (!meta || typeof meta !== 'object') return;
+      var p = String(meta.platform || '').toLowerCase();
+      if (p === 'max' || p === 'midi' || p === 'one') {
+        if (window.__OPENSTATION_MOBILE__) {
+          window.__OPENSTATION_MOBILE__.stationPlatform = p;
+          window.__OPENSTATION_MOBILE__.stationEdition = String(meta.edition || '');
+          window.__OPENSTATION_MOBILE__.stationIsBeta = !!meta.isBeta;
+        }
+        if (osmPlatform !== p) {
+          osmPlatform = p;
+          ensureQuickbar(true);
+        }
+      }
+    };
+    window.addEventListener('openstation:platform', function (ev) {
+      if (ev && ev.detail) window.__osmApplyStationProfile(ev.detail);
+    });
 
     var OSM_DOCK_NS = 'http://www.w3.org/2000/svg';
     function osmMod(v, m) { v = v % m; return v < 0 ? v + m : v; }

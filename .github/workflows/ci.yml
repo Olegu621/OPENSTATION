@@ -33,6 +33,8 @@ jobs:
         run: |
           python3 -m unittest discover -s installer -p "test_*.py" -v
           python3 -m unittest discover -s service_flash/tests -p "test_*.py" -v
+          python3 -m pip install numpy Pillow
+          python3 -m unittest discover -s scripts/tests -p "test_*.py" -v
           python3 daemon/tests/ota_trial_test.py -v
           python3 -m unittest discover -s plugins/tests -p "test_*.py" -v
 
@@ -44,7 +46,7 @@ jobs:
           for f in daemon/web_ui/*.js; do
             node --check "$f"
           done
-          node --test daemon/tests/web_controls_test.js
+          node --test daemon/tests/*_test.js daemon/tests/*_test.cjs
 
   daemon-ndk-build:
     name: Android arm64 NDK daemon build
@@ -126,7 +128,7 @@ jobs:
 
       - name: Build IME
         working-directory: ime
-        run: gradle :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --no-daemon
 
       - name: Build and test Mobile companion app
         working-directory: mobile

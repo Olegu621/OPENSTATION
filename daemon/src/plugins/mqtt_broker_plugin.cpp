@@ -334,7 +334,11 @@ void MqttBrokerPlugin::worker_loop(uint64_t gen, Settings cfg) {
 
     sockaddr_in addr {};
     addr.sin_family = AF_INET;
+#ifdef OPENSTATION_MQTT_TEST_LOOPBACK
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+#else
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
+#endif
     addr.sin_port = htons(static_cast<uint16_t>(cfg.port));
     if (::bind(lfd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 || ::listen(lfd, 16) != 0) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -345,8 +349,8 @@ void MqttBrokerPlugin::worker_loop(uint64_t gen, Settings cfg) {
     }
 
     running_.store(true);
-    LOGI("MqttBroker", "Listening on 0.0.0.0:%d (MQTT 3.1.1 / 5.0, anon=%d)",
-         cfg.port, cfg.allow_anonymous ? 1 : 0);
+    LOGI("MqttBroker", "Listening on %s:%d (MQTT 3.1.1 / 5.0, anon=%d)",
+         addr.sin_addr.s_addr == htonl(INADDR_LOOPBACK) ? "127.0.0.1" : "0.0.0.0", cfg.port, cfg.allow_anonymous ? 1 : 0);
 
     std::vector<Client> clients;
     auto route_publish = [&](const std::string& topic, const std::string& payload, uint8_t qos, bool retain) {

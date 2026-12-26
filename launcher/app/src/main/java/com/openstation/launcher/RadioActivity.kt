@@ -319,14 +319,15 @@ class RadioActivity : Activity() {
         val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
         heroCard.addView(spacer)
 
+        val fallbackHost = "${StationCapabilities.defaultHostname}.local"
         tvWebHint = TextView(this).apply {
-            text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://station-max.local:8080"
+            text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$fallbackHost:8080"
             textSize = 11.5f
             setTextColor(Color.parseColor("#64748B"))
             gravity = Gravity.CENTER
         }
         submitIo {
-            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { "station-max.local" }
+            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { fallbackHost }
             handler.post {
                 if (!isFinishing && !isDestroyed) {
                     tvWebHint.text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$ip:8080"

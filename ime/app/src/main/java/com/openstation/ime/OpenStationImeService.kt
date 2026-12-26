@@ -34,8 +34,8 @@ class OpenStationImeService : InputMethodService() {
 
     private enum class LayoutMode { RU, EN, SYM }
 
-    // Voice input: the station microphones record, the daemon recognises speech locally and streams
-    // the running text back over UDP; the text is shown as composing text until it is final.
+    // The daemon sends progress and the final transcript over UDP. The status endpoint
+    // can recover the result when recognition outlives the synchronous stop request.
     private enum class DictState { IDLE, STARTING, LISTENING, FINISHING }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -320,7 +320,7 @@ class OpenStationImeService : InputMethodService() {
 
     private fun postDaemon(
         path: String,
-        body: JSONObject,
+        body: JSONObject?,
         readTimeoutMs: Int = 6000,
         executor: ExecutorService = daemonIo,
         onResult: ((JSONObject?) -> Unit)? = null
@@ -330,13 +330,13 @@ class OpenStationImeService : InputMethodService() {
                 var conn: HttpURLConnection? = null
                 val res = try {
                     conn = (URL("http://127.0.0.1:8080$path").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
+                        requestMethod = if (body == null) "GET" else "POST"
+                        doOutput = body != null
                         connectTimeout = 1500
                         readTimeout = readTimeoutMs
                         setRequestProperty("Content-Type", "application/json")
                     }
-                    conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                    if (body != null) conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                     val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
                     val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                     if (text.isBlank()) null else JSONObject(text)
@@ -420,21 +420,47 @@ class OpenStationImeService : InputMethodService() {
         val session = dictSession
         dictState = DictState.FINISHING
         mainHandler.removeCallbacks(dictWatchdog)
-        mainHandler.postDelayed(dictWatchdog, 15_000L)
+        mainHandler.postDelayed(dictWatchdog, 35_000L)
         updateDictationUi()
         postDaemon("/api/dictation/stop", JSONObject().put("session", session), readTimeoutMs = 12_000) { res ->
-            if (dictSession != session || dictState == DictState.IDLE) return@postDaemon
-            if (res != null && res.optBoolean("ok", false)) {
-                applyFinal(res.optString("text"), "user")
+            if (!acceptsSession(session)) return@postDaemon
+            val text = res?.optString("text").orEmpty()
+            if (DictationPolicy.needsStatus(res?.optBoolean("ok") == true, text)) {
+                recoverFinal(session)
             } else {
-                endDictationLocal(null)
+                applyFinal(text, "user")
             }
+        }
+    }
+
+    private fun acceptsSession(session: String): Boolean = DictationPolicy.accepts(
+        dictSession, session, isPasswordField(currentInputEditorInfo)
+    )
+
+    private fun recoverFinal(session: String) {
+        if (!acceptsSession(session) || dictState != DictState.FINISHING) return
+        // Generated session IDs contain only letters, digits and an underscore.
+        postDaemon("/api/dictation/status?session=$session", null, readTimeoutMs = 2500) { res ->
+            if (!acceptsSession(session)) return@postDaemon
+            if (res?.optString("session") == session) {
+                when (res.optString("state")) {
+                    "final", "error" -> {
+                        onDictationEvent(res)
+                        return@postDaemon
+                    }
+                    "cancelled", "unknown" -> {
+                        endDictationLocal("Сеанс голосового ввода завершён")
+                        return@postDaemon
+                    }
+                }
+            }
+            mainHandler.postDelayed({ recoverFinal(session) }, 800L)
         }
     }
 
     private fun onDictationEvent(obj: JSONObject) {
         val session = obj.optString("session")
-        if (session.isEmpty() || session != dictSession || dictState == DictState.IDLE) return
+        if (!acceptsSession(session)) return
         when (obj.optString("state")) {
             "loading" -> {
                 if (dictState == DictState.STARTING) {
@@ -445,6 +471,7 @@ class OpenStationImeService : InputMethodService() {
                 }
             }
             "listening" -> {
+                if (dictState == DictState.FINISHING) return
                 if (dictState == DictState.STARTING) {
                     dictState = DictState.LISTENING
                     mainHandler.removeCallbacks(dictWatchdog)
@@ -505,7 +532,6 @@ class OpenStationImeService : InputMethodService() {
         mainHandler.removeCallbacks(dictWatchdog)
         val session = dictSession
         if (dictShown.isNotEmpty()) currentInputConnection?.finishComposingText()
-        mainHandler.removeCallbacks(dictWatchdog)
         resetDictation()
         if (session.isNotEmpty()) {
             postDaemon(
@@ -849,7 +875,9 @@ class OpenStationImeService : InputMethodService() {
                 if (!handled) {
                     sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
                 }
-                requestHideSelf(0)
+                if (DictationPolicy.hideAfterEnter(currentInputEditorInfo?.inputType ?: 0, handled)) {
+                    requestHideSelf(0)
+                }
             }
             else -> {
                 val out = if (shifted && k.length == 1) k.uppercase() else k

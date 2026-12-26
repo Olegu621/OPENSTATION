@@ -1,5 +1,7 @@
 # Build outputs & Gradle caches
 daemon/build/
+daemon/build-midi/
+daemon/build-one/
 daemon/build_tests/
 daemon/build-tests/
 build/

@@ -654,7 +654,8 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             json::Value info = json::Value::make_obj();
             json::Value sat = json::Value::make_obj();
             sat["name"] = json::Value::make_str(c.device_name);
-            sat["description"] = json::Value::make_str("OpenStation Max Voice Satellite");
+            sat["description"] = json::Value::make_str(
+                std::string(platform::current_profile().edition_name) + " Voice Satellite");
             json::Value attr = json::Value::make_obj();
             attr["name"] = json::Value::make_str("OpenStation");
             attr["url"] = json::Value::make_str("https://github.com/openstation");

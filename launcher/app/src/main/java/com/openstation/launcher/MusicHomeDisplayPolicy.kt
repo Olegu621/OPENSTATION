@@ -48,7 +48,7 @@ internal object MusicHomeDisplayPolicy {
     }
 
     fun idleSubtitle(provider: String, assistantName: String): String = when (normalizeProvider(provider)) {
-        "spotify" -> "Выберите «OpenStation Max» в Spotify на телефоне или нажмите «Полный плеер»"
+        "spotify" -> "Выберите «${StationCapabilities.editionName}» в Spotify на телефоне или нажмите «Полный плеер»"
         "soundcloud" -> "Скажите «$assistantName, включи музыку» или выберите подборку ниже"
         "qobuz" -> "Войдите в Qobuz в полном плеере или веб-панели — поток в FLAC"
         "tidal" -> "Войдите в Tidal в полном плеере или веб-панели — поток в Lossless"

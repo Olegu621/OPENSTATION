@@ -10,8 +10,12 @@
 #include <cstdio>
 #include <random>
 #include <string_view>
-#ifndef _WIN32
+#if !defined(_WIN32) && (!defined(__ANDROID__) || __ANDROID_API__ >= 28)
 #include <sys/random.h>
+#endif
+#ifndef _WIN32
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace openstation {
@@ -152,8 +156,16 @@ std::string NavidromePlugin::make_salt(size_t len) {
     out.resize(len);
     unsigned char buf[32] {};
     bool ok = false;
-#ifndef _WIN32
+#if !defined(_WIN32) && (!defined(__ANDROID__) || __ANDROID_API__ >= 28)
     ok = (::getrandom(buf, len, 0) == static_cast<ssize_t>(len));
+#elif !defined(_WIN32)
+    {
+        int ufd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            ok = (::read(ufd, buf, len) == static_cast<ssize_t>(len));
+            ::close(ufd);
+        }
+    }
 #endif
     if (!ok) {
         std::random_device rd;

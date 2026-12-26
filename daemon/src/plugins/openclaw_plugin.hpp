@@ -22,6 +22,7 @@ struct OpenClawHost {
                               const std::string& service,
                               const std::string& entity_id,
                               const json::Value& data)> ha_service_cb;
+    std::string firmware_version;
 };
 
 // Built-in optional OpenClaw Gateway WebSocket node plugin (role: "node").
@@ -60,7 +61,8 @@ public:
                                            const std::string& node_name,
                                            bool allow_speak,
                                            bool allow_control,
-                                           bool allow_ha);
+                                           bool allow_ha,
+                                           const std::string& firmware_version);
     static bool is_command_allowed(const std::string& cmd,
                                    bool allow_speak,
                                    bool allow_control,

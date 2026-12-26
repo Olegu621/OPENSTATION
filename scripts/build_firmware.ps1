@@ -6,8 +6,9 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = "2.0.29",
-    [string]$Changelog = "OpenStation Max 2.0.29 — фикс HDMI и спама /api/logs на ревизиях с Binder-ответом 0x73622a85 (sb*) на tx 50 (авто-fallback на tx 52 + троттлинг лога 60 с); фикс отмены единственного активного таймера («удали его, пожалуйста», «отменим»); улучшено распознавание «тише» на фоне громкой музыки (и добавлен лог отфильтрованных команд); пульт в веб-панели и приложении теперь управляет громкостью и треками напрямую при играющей музыке + отступ снизу под мини-плеер на мобильных; «хватит» теперь работает как «стоп» (останавливает звонок, иначе музыку); фикс продолжения диалога на 1 сек (без раздувания до 4 с); ускорен голосовой перезапуск демона (1.8 с, сохранение boot.log); улучшена диагностика radar-map в плагине alerts (BOM/HTML/пустой ответ); устранена рассинхронизация city и lat/lon при смене города или autoDetect; аппаратные кнопки громкости телефона в OpenStation Mobile 1.0.4 регулируют громкость колонки.",
+    [string]$Version,
+    [string]$Changelog,
+    [switch]$CheckVersion,
     [switch]$Clean,
     [switch]$RebuildIme
 )
@@ -68,12 +69,23 @@ function Resolve-FirstTool {
     throw $HelpMsg
 }
 
-Write-Host "=== Сборка прошивки OpenStation Max v$Version ===" -ForegroundColor Cyan
-
 $daemonVersion = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\daemon\src\main.cpp"), 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
-if (-not $daemonVersion -or $daemonVersion -ne $Version) {
-    throw "Версия службы '$daemonVersion' не совпадает с версией прошивки '$Version'."
+$launcherVersion = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\launcher\app\build.gradle.kts"), '(?m)^\s*versionName\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = $daemonVersion }
+if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $daemonVersion -ne $Version -or $launcherVersion -ne $Version) {
+    throw "Версии Max не совпадают или имеют неверный формат. Служба '$daemonVersion', лаунчер '$launcherVersion', прошивка '$Version'."
 }
+if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPath "$RootDir\firmware\manifest.json")) {
+    $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\firmware\manifest.json" | ConvertFrom-Json
+    if ($previous.version -eq $Version -and $previous.device -eq "yandexstation_2") {
+        $Changelog = $previous.changelog
+    }
+}
+if ([string]::IsNullOrWhiteSpace($Changelog)) {
+    throw "Укажите -Changelog для версии $Version."
+}
+Write-Host "=== Сборка прошивки OpenStation Max v$Version ===" -ForegroundColor Cyan
+if ($CheckVersion) { return }
 
 $sdkRoot = Resolve-AndroidSdkRoot
 $javaHome = Resolve-Java17Home
@@ -150,13 +162,13 @@ if ($imeNeedsRebuild) {
     Push-Location "$RootDir\ime"
     try {
         if ($Clean) {
-            & $gradle clean assembleDebug --no-daemon --console=plain
+            & $gradle clean assembleRelease --no-daemon --console=plain
         } else {
-            & $gradle assembleDebug --no-daemon --console=plain
+            & $gradle assembleRelease --no-daemon --console=plain
         }
         if ($LASTEXITCODE -ne 0) { throw "OpenStationIME Gradle build failed" }
     } finally { Pop-Location }
-    $imeSrcPath = "$RootDir\ime\app\build\outputs\apk\debug\app-debug.apk"
+    $imeSrcPath = "$RootDir\ime\app\build\outputs\apk\release\app-release.apk"
 } else {
     Write-Host "[3/4] Сборка OpenStationLauncher (OpenStationIME.apk без изменений — сохранён для совместимости OTA v1.3.x)..." -ForegroundColor Yellow
     $imeSrcPath = $fwImePrebuilt
@@ -171,6 +183,25 @@ try {
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
+
+if (Test-Path "$RootDir\mobile\app\build.gradle.kts") {
+    $mobileVer = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\mobile\app\build.gradle.kts"), '(?m)^\s*versionName\s*=\s*"([^"]+)"').Groups[1].Value
+    Write-Host "[3b/4] Сборка мобильного пульта OpenStationMobile v$mobileVer..." -ForegroundColor Yellow
+    Push-Location "$RootDir\mobile"
+    try {
+        if ($Clean) {
+            & $gradle clean assembleRelease --no-daemon --console=plain
+        } else {
+            & $gradle assembleRelease --no-daemon --console=plain
+        }
+        if ($LASTEXITCODE -ne 0) { throw "OpenStationMobile Gradle build failed" }
+    } finally { Pop-Location }
+    $mobileApkSrc = "$RootDir\mobile\app\build\outputs\apk\release\app-release.apk"
+    if (Test-Path $mobileApkSrc) {
+        Copy-Item -LiteralPath $mobileApkSrc -Destination "$RootDir\firmware\OpenStationMobile-$mobileVer.apk" -Force
+        Copy-Item -LiteralPath $mobileApkSrc -Destination "$RootDir\firmware\OpenStationMobile.apk" -Force
+    }
+}
 
 # Validate the actual Gradle output before copying any part of the firmware package.
 $launcherMetadata = Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\launcher\app\build\outputs\apk\release\output-metadata.json" | ConvertFrom-Json
@@ -207,18 +238,15 @@ $sources = @(
 
 $filesManifest = [ordered]@{}
 foreach ($s in $sources) {
-    if (-not (Test-Path $s.Src)) {
+    if (-not (Test-Path -LiteralPath $s.Src -PathType Leaf)) {
         throw "Не найден собранный файл: $($s.Src)"
     }
-    $dst = Join-Path $fwDir $s.FileName
-    if ([System.IO.Path]::GetFullPath($s.Src) -ne [System.IO.Path]::GetFullPath($dst)) {
-        Copy-Item -Force $s.Src $dst
-    }
-    $item = Get-Item $dst
+    $item = Get-Item -LiteralPath $s.Src
+    if ($item.Length -eq 0) { throw "Пустой файл: $($s.Src)" }
     if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 32MB) {
         throw "OTA не примет $($s.FileName): размер превышает 32 МиБ."
     }
-    $hash = (Get-FileHash -Path $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+    $hash = (Get-FileHash -LiteralPath $s.Src -Algorithm SHA256).Hash.ToLowerInvariant()
     $filesManifest[$s.Key] = [ordered]@{
         fileName = $s.FileName
         size     = [int64]$item.Length
@@ -230,7 +258,10 @@ foreach ($s in $sources) {
 
 $manifest = [ordered]@{
     name         = "OpenStation Max"
+    edition      = "OpenStation Max"
+    channel      = "max"
     device       = "yandexstation_2"
+    isBeta       = $false
     version      = $Version
     autonomous   = $true
     changelog    = $Changelog
@@ -238,8 +269,52 @@ $manifest = [ordered]@{
     files        = $filesManifest
 }
 
-$manifestPath = Join-Path $fwDir "manifest.json"
 $manifestJson = ($manifest | ConvertTo-Json -Depth 6) + "`n"
-[System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+# Validate the complete set before replacing the first file. Keep the old files
+# on the same volume until every replacement (manifest last) has succeeded.
+$stage = Join-Path $fwDir (".package-" + [guid]::NewGuid().ToString("N"))
+[System.IO.Directory]::CreateDirectory($stage) | Out-Null
+$published = @()
+$cleanup = $true
+try {
+    $pending = @()
+    foreach ($s in $sources) {
+        $dst = Join-Path $fwDir $s.FileName
+        if ([System.IO.Path]::GetFullPath($s.Src) -eq [System.IO.Path]::GetFullPath($dst)) { continue }
+        $copy = Join-Path $stage $s.FileName
+        Copy-Item -LiteralPath $s.Src -Destination $copy
+        if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash -ne $filesManifest[$s.Key].sha256) {
+            throw "Файл изменился во время упаковки: $($s.FileName)"
+        }
+        $pending += $s.FileName
+    }
+    [System.IO.File]::WriteAllText((Join-Path $stage "manifest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
+    foreach ($name in ($pending + "manifest.json")) {
+        $src = Join-Path $stage $name
+        $dst = Join-Path $fwDir $name
+        if ([System.IO.File]::Exists($dst)) {
+            [System.IO.File]::Replace($src, $dst, "$src.old")
+        } else {
+            [System.IO.File]::Move($src, $dst)
+        }
+        $published += $name
+    }
+} catch {
+    $cleanup = $false
+    foreach ($name in $published) {
+        $dst = Join-Path $fwDir $name
+        $backup = Join-Path $stage "$name.old"
+        if ([System.IO.File]::Exists($backup)) {
+            [System.IO.File]::Replace($backup, $dst, (Join-Path $stage "$name.failed"))
+        } else {
+            [System.IO.File]::Move($dst, (Join-Path $stage $name))
+        }
+    }
+    $cleanup = $true
+    throw
+} finally {
+    if ($cleanup) { [System.IO.Directory]::Delete($stage, $true) }
+    else { Write-Warning "Резервная копия осталась в $stage" }
+}
 
 Write-Host "=== Прошивка готова в firmware/ (версия $Version) ===" -ForegroundColor Green

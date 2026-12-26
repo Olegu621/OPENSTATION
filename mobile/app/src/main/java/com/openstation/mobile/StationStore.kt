@@ -13,8 +13,19 @@ data class Station(
     val name: String,
     val firmware: String,
     val lastSeen: Long,
+    val platform: String = "",
+    val edition: String = "",
+    val isBeta: Boolean = false,
 ) {
     val baseUrl: String get() = address?.baseUrl.orEmpty()
+
+    val resolvedPlatform: String
+        get() = platform.ifBlank {
+            BluetoothRpcFraming.inferStationPlatform("$edition $name ${address?.host.orEmpty()}")
+        }
+
+    val resolvedBeta: Boolean
+        get() = isBeta || resolvedPlatform == "midi" || resolvedPlatform == "one"
 
     val key: String
         get() = when {
@@ -24,7 +35,14 @@ data class Station(
         }
 
     val displayName: String
-        get() = name.ifBlank { "OpenStation Max" }
+        get() {
+            val base = edition.ifBlank { name.ifBlank { "OpenStation" } }
+            return if (resolvedBeta && !base.contains("БЕТА", ignoreCase = true) && !base.contains("BETA", ignoreCase = true)) {
+                "$base · БЕТА"
+            } else {
+                base
+            }
+        }
 
     val displaySubtitle: String
         get() = when {
@@ -43,6 +61,9 @@ data class Station(
         }
         if (btAddress.isNotBlank()) put("btAddress", btAddress.uppercase())
         put("name", name)
+        if (platform.isNotBlank()) put("platform", platform)
+        if (edition.isNotBlank()) put("edition", edition)
+        put("isBeta", resolvedBeta)
         put("firmware", firmware)
         put("lastSeen", lastSeen)
     }
@@ -61,10 +82,14 @@ data class Station(
                     else -> null
                 }
                 if (address == null && bt.isBlank()) return null
+                val plat = json.optString("platform").trim().lowercase()
                 Station(
                     address = address,
                     btAddress = bt,
                     name = json.optString("name"),
+                    platform = plat,
+                    edition = json.optString("edition"),
+                    isBeta = json.optBoolean("isBeta", plat == "midi" || plat == "one"),
                     firmware = json.optString("firmware"),
                     lastSeen = json.optLong("lastSeen", 0L),
                 )
@@ -123,6 +148,9 @@ class StationStore(context: Context) {
             address = station.address ?: existing?.address,
             btAddress = station.btAddress.ifBlank { existing?.btAddress.orEmpty() }.uppercase(),
             name = station.name.ifBlank { existing?.name.orEmpty() },
+            platform = station.platform.ifBlank { existing?.platform.orEmpty() },
+            edition = station.edition.ifBlank { existing?.edition.orEmpty() },
+            isBeta = station.isBeta || (station.platform.isBlank() && existing?.isBeta == true),
             firmware = station.firmware.ifBlank { existing?.firmware.orEmpty() },
             lastSeen = now,
         )

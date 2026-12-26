@@ -6,6 +6,24 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 object StationCapabilities {
+    val isStationOne: Boolean by lazy {
+        val dev = try { android.os.Build.DEVICE.orEmpty().lowercase() } catch (_: Throwable) { "" }
+        val prod = try { android.os.Build.PRODUCT.orEmpty().lowercase() } catch (_: Throwable) { "" }
+        dev == "tulip-d1" || prod == "yandexstation" || try { java.io.File("/system/lib/libyst1route.so").exists() } catch (_: Throwable) { false }
+    }
+
+    val editionName: String
+        get() = if (isStationOne) "OpenStation One" else "OpenStation Max"
+
+    val defaultHostname: String
+        get() = if (isStationOne) "station-one" else "station-max"
+
+    val isBeta: Boolean
+        get() = isStationOne
+
+    val hasLedMatrix: Boolean
+        get() = !isStationOne
+
     @Volatile var synced: Boolean = false
         private set
 
@@ -13,7 +31,9 @@ object StationCapabilities {
         AssistantPersonalities.geminiFallbackVoices.map { it.id to it.label }
         private set
 
-    @Volatile var audioRoutes: List<String> = listOf("auto", "speakers", "headphones", "both", "hdmi")
+    @Volatile var audioRoutes: List<String> =
+        if (isStationOne) listOf("auto", "speakers", "hdmi")
+        else listOf("auto", "speakers", "headphones", "both", "hdmi")
         private set
 
     @Volatile var eqPresets: List<String> = listOf(

@@ -25,6 +25,7 @@
 #include "assistant/quiet_speech.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
+#include "net/timezone_db.hpp"
 #include "utils/base64.hpp"
 #include "utils/logger.hpp"
 
@@ -179,12 +180,14 @@ std::string now_hhmmss() {
 
 std::string now_dt_minute() {
     std::time_t t = std::time(nullptr);
+    refresh_process_timezone(false);
     struct tm tm_now {};
     localtime_r(&t, &tm_now);
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d",
+    const std::string tz_label = format_station_timezone_label(t);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d (%s)",
              tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-             tm_now.tm_hour, tm_now.tm_min);
+             tm_now.tm_hour, tm_now.tm_min, tz_label.c_str());
     return buf;
 }
 

@@ -32,9 +32,13 @@
 #include "hw/input_monitor.hpp"
 #include "hw/hw_bus_probe.hpp"
 #include "hw/uinput_keys.hpp"
+#include "hw/yst1_dsp_shm.hpp"
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
 #include "net/yandex_iot.hpp"
+#include "net/tuya_client.hpp"
+#include "net/tuya_runtime.hpp"
+#include "net/intercom_manager.hpp"
 #include "net/http_client.hpp"
 #include "net/internet_radio.hpp"
 #include "net/local_radio_player.hpp"
@@ -127,7 +131,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.35";
+constexpr const char* kFirmwareVersion = "2.0.36";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -399,7 +403,7 @@ int main(int argc, char** argv) {
 
     // Enable jemalloc 10s dirty-page decay on Android Bionic so periodic ONNX Runtime inference
     // reuses heap pages instead of churning madvise/minor page faults on every audio chunk.
-#if defined(__ANDROID__) && defined(M_DECAY_TIME)
+#if defined(__ANDROID__) && (__ANDROID_API__ >= 26) && defined(M_DECAY_TIME)
     mallopt(M_DECAY_TIME, 1);
 #endif
 
@@ -582,7 +586,9 @@ int main(int argc, char** argv) {
     // Acquire after daemonization (which closes descriptors), before any hardware,
     // audio, recognition or network workers. Competing launchers are harmless.
     openstation::DaemonInstanceLock instance_lock;
-    if (!instance_lock.acquire("/data/local/openstation/openstationd.lock")) {
+    const std::string lock_path = std::string(openstation::platform::current_profile().data_dir) + "/openstationd.lock";
+    if (!instance_lock.acquire(lock_path.c_str()) &&
+        !instance_lock.acquire("/data/local/openstation/openstationd.lock")) {
         const int error = errno;
         fprintf(stderr, "OpenStation instance lock: %s\n", strerror(error));
         return (error == EACCES || error == EAGAIN) ? 0 : 1;
@@ -597,7 +603,9 @@ int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
 
     using namespace openstation;
-    const bool is_midi = platform::current_profile().kind == platform::DeviceKind::Midi;
+    const auto& dev_prof = platform::current_profile();
+    const bool is_midi = dev_prof.kind == platform::DeviceKind::Midi;
+    const bool is_one = dev_prof.kind == platform::DeviceKind::One;
     // Launch before hardware and HTTP initialization so a crash here is observable.
     bool trial_boot = false;
     std::string trial_boot_id;
@@ -610,8 +618,9 @@ int main(int argc, char** argv) {
             spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion});
         }
     }
-    Logger::instance().init("/data/local/openstation/openstationd.log");
-    LOGI("Main", "=== OpenStation Max Daemon v%s starting ===", kFirmwareVersion);
+    Logger::instance().init((std::string(dev_prof.data_dir) + "/openstationd.log").c_str());
+    LOGI("Main", "=== %s%s Daemon v%s starting ===",
+         dev_prof.edition_name, dev_prof.is_beta ? " [BETA]" : "", kFirmwareVersion);
     std::thread wireless_startup_thread([](bool midi) { if (!midi) startup_wireless_hardware(); }, is_midi);
     std::thread remove_test_tts([is_midi] {
         if (is_midi) return;
@@ -680,7 +689,32 @@ int main(int argc, char** argv) {
 
     DaemonConfig cfg;
     const bool loaded_cfg = cfg.load();
-    if (loaded_cfg && !file_exists_plain(kVqeInputMigratedPath)) {
+    if (dev_prof.kind != platform::DeviceKind::Max) {
+        const std::string brand_marker = std::string(dev_prof.data_dir) + "/.edition_brand_v1";
+        if (!file_exists_plain(brand_marker.c_str())) {
+            bool changed = false;
+            if (cfg.device_hostname == "station-max" || cfg.device_hostname == "station-1") {
+                cfg.device_hostname = dev_prof.default_hostname;
+                changed = true;
+            }
+            if (cfg.wyoming.pulsar_name == "station-max" || cfg.wyoming.pulsar_name == "station-1") {
+                cfg.wyoming.pulsar_name = dev_prof.default_hostname;
+                changed = true;
+            }
+            if (cfg.wyoming.device_name == "Station Max") {
+                cfg.wyoming.device_name = dev_prof.short_model;
+                changed = true;
+            }
+            if (cfg.mqtt.base_topic == "openstation/station_max") {
+                cfg.mqtt.base_topic = dev_prof.default_mqtt_topic;
+                changed = true;
+            }
+            if (!changed || cfg.save()) {
+                write_text_file_atomic(brand_marker.c_str(), std::string(dev_prof.edition_name) + "\n");
+            }
+        }
+    }
+    if (!is_midi && !is_one && loaded_cfg && !file_exists_plain(kVqeInputMigratedPath)) {
         // Older installers seeded direct ALSA. Prefer the stock VQE input
         // once on upgrade. Explicit changes after this migration are retained.
         bool saved = true;
@@ -1190,6 +1224,7 @@ int main(int argc, char** argv) {
     OtaManager ota;
     PluginManager plugins;
     ConnectRoom connect_room;
+    IntercomManager intercom;
     HttpWsServer http;
     http.connect_room=&connect_room;
 
@@ -1213,6 +1248,50 @@ int main(int argc, char** argv) {
             return leds.led_animation(on ? "light_on" : "light_off", 3200);
         }
         return false;
+    };
+
+    // Runtime state and TuyaConfig share cfg_mu. Do not hold it during HTTP calls.
+    TuyaRuntime tuya_runtime;
+    auto stale_tuya_request = [] {
+        return HttpResponse::json(R"({"ok":false,"error":"Запрос Tuya устарел или отменён"})", 409);
+    };
+    auto sync_tuya_config_after_cloud = [&](const std::string& prev_refresh, const TuyaConfig& updated) {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        if (cfg.tuya.refresh_token != prev_refresh) return;
+        if (cfg.tuya.access_token == updated.access_token &&
+            cfg.tuya.refresh_token == updated.refresh_token &&
+            cfg.tuya.expire_time_ms == updated.expire_time_ms &&
+            cfg.tuya.uid == updated.uid) {
+            return;
+        }
+        DaemonConfig next = cfg;
+        next.tuya.access_token = updated.access_token;
+        next.tuya.refresh_token = updated.refresh_token;
+        next.tuya.expire_time_ms = updated.expire_time_ms;
+        if (!updated.uid.empty()) next.tuya.uid = updated.uid;
+        next.sanitize_and_validate();
+        cfg.commit(next);
+    };
+    auto append_tuya_public_meta = [](json::Value& obj, const TuyaConfig& ty) {
+        obj["enabled"] = json::Value::make_bool(ty.enabled);
+        obj["userCode"] = json::Value::make_str(ty.user_code);
+        obj["endpoint"] = json::Value::make_str(ty.endpoint);
+        obj["uid"] = json::Value::make_str(ty.uid);
+        obj["cloudConnected"] = json::Value::make_bool(!ty.endpoint.empty() && !ty.refresh_token.empty());
+        json::Value lds = json::Value::make_arr();
+        for (const auto& d : ty.local_devices) {
+            json::Value item = json::Value::make_obj();
+            item["id"] = json::Value::make_str(d.id);
+            item["name"] = json::Value::make_str(d.name);
+            item["ip"] = json::Value::make_str(d.ip);
+            item["hasLocalKey"] = json::Value::make_bool(!d.local_key.empty());
+            item["version"] = json::Value::make_str(d.version);
+            item["channels"] = json::Value::make_int(d.channels);
+            item["category"] = json::Value::make_str(d.category);
+            item["room"] = json::Value::make_str(d.room);
+            lds.push(std::move(item));
+        }
+        obj["localDevices"] = std::move(lds);
     };
 
     std::atomic<bool> bluetooth_enabled{false};          // A2DP speaker mode enabled/active
@@ -1490,12 +1569,12 @@ int main(int argc, char** argv) {
         });
     };
 
-    if (!is_midi) repair_jtag_audio_conflict_if_needed();
-    for (int attempt = 0; attempt < 25 && !g_stop.load(); ++attempt) {
+    if (!is_midi && !is_one) repair_jtag_audio_conflict_if_needed();
+    for (int attempt = 0; attempt < (is_one ? 3 : 25) && !g_stop.load(); ++attempt) {
         if (mixer.init(-1)) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(400));
     }
-    if (!mixer.is_open()) {
+    if (!mixer.is_open() && !is_one) {
         LOGW("AlsaMixer",
              "AMLAUGESOUND card unavailable after boot wait (cards=%s); audio hardware or DTB may be mismatched",
              mixer.cards_summary().c_str());
@@ -1504,9 +1583,18 @@ int main(int argc, char** argv) {
         // previous Book 0x8C register writes on 2-004d from older builds are cleared immediately.
         mixer.reload_amp_defaults();
     }
-    if (!is_midi) {
+    if (!is_midi && !is_one) {
         ensure_hardvol_passthrough_active(mixer);
         ensure_hwcomposer_video_scaling_fix_active();
+    }
+    hw::Yst1DspShmWriter yst1_dsp_shm;
+    std::string last_yst1_route_prop;
+    if (is_one) {
+        if (yst1_dsp_shm.open("/data/local/openstation/yst1_dsp.shm")) {
+            LOGI("Audio", "Station 1 DSP shared memory initialized (/data/local/openstation/yst1_dsp.shm)");
+        } else {
+            LOGW("Audio", "Failed to open /data/local/openstation/yst1_dsp.shm");
+        }
     }
     LOGI("Audio", "Platform profile: %s (midi=%d, mixerCodec=%s)",
          platform::current_profile().display_name, is_midi ? 1 : 0, mixer.codec_family().c_str());
@@ -1548,7 +1636,7 @@ int main(int argc, char** argv) {
 
     if (!is_midi) uinput.init();
     leds.start(cfg.led_ring, cfg.led_screen);
-    openstation::ensure_daemon_watchdog();
+    if (!is_midi && !is_one) openstation::ensure_daemon_watchdog();
     if (!read_first_line(kPostOtaWizardPath).empty()) {
         leds.trigger_task_icon("check", 255, 255, 255, 6500);
     }
@@ -1770,6 +1858,22 @@ int main(int argc, char** argv) {
 
     auto request_hdmi_route = [&](bool enabled) {
         if (is_midi) return;
+        if (is_one) {
+            const bool plugged = hw::read_yst1_hdmi_plugged();
+            const bool use_hdmi = enabled && plugged;
+            leds.set_hdmi_output(use_hdmi);
+            const std::string want_prop = use_hdmi ? "hdmi" : "speakers";
+            if (want_prop != last_yst1_route_prop) {
+                const auto sr = run_argv_with_timeout({"/system/bin/setprop", "sys.yst1_audio_route", want_prop}, 2, 128);
+                if (sr.exit_code == 0) {
+                    last_yst1_route_prop = want_prop;
+                    LOGI("Audio", "Station 1 audio route -> %s (hdmi_plugged=%d)", want_prop.c_str(), plugged ? 1 : 0);
+                } else {
+                    LOGW("Audio", "Station 1 setprop sys.yst1_audio_route=%s failed (rc=%d)", want_prop.c_str(), sr.exit_code);
+                }
+            }
+            return;
+        }
         const int desired = enabled ? 1 : 0;
         leds.set_hdmi_output(enabled);
         if (hdmi_requested_state.exchange(desired) != desired) {
@@ -1797,6 +1901,10 @@ int main(int argc, char** argv) {
             // launcher, softvol Master or HDMI routing participates.
             const bool muted = (p <= 0);
             mixer.apply_midi_volume(p, muted);
+            // Direct hw:0,0 playback bypasses the stock alsa-lib "speakers" softvol
+            // (Master Playback Volume): also scale the PCM in software so the top touch
+            // volume keys and web remote always change the audible level.
+            audio.set_playback_volume_percent(p);
             if (last_applied_woo != p || last_applied_twe != p || last_applied_muted != muted) {
                 last_applied_woo = p;
                 last_applied_twe = p;
@@ -1804,6 +1912,27 @@ int main(int argc, char** argv) {
                 last_applied_muted = muted;
                 has_last_mute_state = true;
             }
+            if (out_woo) *out_woo = p;
+            if (out_twe) *out_twe = p;
+            if (out_hp) *out_hp = 0;
+            return;
+        }
+        if (is_one) {
+            std::string route_snap;
+            {
+                std::lock_guard<std::mutex> clk(cfg_mu);
+                route_snap = cfg.audio.effective_route();
+            }
+            if (route_snap != "speakers") audio.cancel_room_measurement();
+            request_hdmi_route(uses_hdmi(route_snap));
+            yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
+                s.current_volume_pct = p;
+            });
+            last_applied_woo = p;
+            last_applied_twe = p;
+            last_applied_hp = 0;
+            last_applied_muted = (p <= 0);
+            has_last_mute_state = true;
             if (out_woo) *out_woo = p;
             if (out_twe) *out_twe = p;
             if (out_hp) *out_hp = 0;
@@ -1948,7 +2077,7 @@ int main(int argc, char** argv) {
     };
 
     auto reconcile_unlocked = [&]() {
-        if (is_midi) return;
+        if (is_midi || is_one) return;
         if (last_applied_woo < 0 || last_applied_twe < 0 || last_applied_hp < 0) {
             return;
         }
@@ -2154,8 +2283,19 @@ int main(int argc, char** argv) {
         return eq;
     };
     auto push_eq_to_launcher = [&](const DaemonConfig& c) {
-        if (is_midi || !is_udp_port_bound(8086)) return;
+        if (is_midi) return;
         const auto eq=playback_eq(c);
+        if (is_one) {
+            yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
+                s.dsp_enabled = (eq.eq_preset != "stock") ? 1u : 0u;
+                s.bass_boost_pct = std::clamp(eq.bass_boost, 0, 100);
+                for (size_t i = 0; i < 10; ++i) {
+                    const float g = (i < eq.eq_bands.size()) ? eq.eq_bands[i] : 0.0f;
+                    s.eq_bands_db[i] = std::clamp(g, -12.0f, 12.0f);
+                }
+            });
+        }
+        if (!is_udp_port_bound(8086)) return;
         json::Value lcmd = json::Value::make_obj();
         lcmd["cmd"] = json::Value::make_str("eq");
         lcmd["preset"] = json::Value::make_str(eq.eq_preset);
@@ -2297,6 +2437,7 @@ int main(int argc, char** argv) {
         adb_mgr.update_config(c.network, c.device_hostname);
         mqtt.update_config(c.mqtt);
         zigbee.update_config(c.zigbee);
+        intercom.update_config(c.intercom);
         ota.update_config(c.ota);
 
         push_eq_to_launcher(c);
@@ -2950,6 +3091,10 @@ int main(int argc, char** argv) {
             }
             case HwEventType::RemoteBackLong: {
                 execute_input_action(c.input.remote_back_long, c);
+                break;
+            }
+            case HwEventType::RemotePlaySingle: {
+                execute_input_action("play_pause", c);
                 break;
             }
             case HwEventType::RemotePlayDouble: {
@@ -5431,7 +5576,7 @@ int main(int argc, char** argv) {
         const bool router_ok = music::field(result, "handled").as_bool() &&
                                music::success(result) &&
                                !music::str(result, "service").empty();
-        if (!router_ok) {
+        if (!router_ok && music::allow_external_transport(result, "", abort)) {
             bool ext_match = false;
             std::string ext_pkg;
             {
@@ -5455,7 +5600,7 @@ int main(int argc, char** argv) {
                 }
                 result = std::move(ext_res);
             }
-        } else if (music::str(result, "service") == "spotify") {
+        } else if (router_ok && music::str(result, "service") == "spotify") {
             sync_spotify_led_and_launcher(true);
         }
         LOGI("MusicRouter","Short command action=%s handled=%d service=%s ok=%d",
@@ -5617,9 +5762,9 @@ int main(int argc, char** argv) {
                 feedback(true);
                 return;
             }
-            // No active music (or unknown state): check tracked external Android/BT media session before raw media keys.
+            // Only a known idle registry can fall through to external media.
             const auto err_code = music::str(result, "code");
-            if (err_code != "no_active_player" && err_code != "player_state_unknown") {
+            if (!music::allow_external_transport(result, "", &g_stop)) {
                 LOGW("MusicRouter","Quick command failed: %s",err_code.c_str());
                 feedback(false);return;
             }
@@ -5637,10 +5782,8 @@ int main(int argc, char** argv) {
                 }
                 if (ext_match) {
                     auto ext_res = dispatch_external_media_command(media_key, ext_pkg);
-                    if (music::success(ext_res)) {
-                        feedback(true);
-                        return;
-                    }
+                    feedback(music::success(ext_res));
+                    return;
                 }
             }
         }
@@ -5767,6 +5910,8 @@ int main(int argc, char** argv) {
         msg["text"]=json::Value::make_str(short_text);
         return send_udp_json(8086,msg.dump(-1));
     };
+    // The assistant takes ownership of acb before the intercom host is installed.
+    const auto intercom_speak_local = acb.speak_local;
     acb.get_runtime_context = [&]() -> std::string {
         DaemonConfig c;
         {
@@ -5795,6 +5940,12 @@ int main(int argc, char** argv) {
         std::string ctx = "Текущее состояние колонки:\n";
         ctx += "- Местоположение: " + eff_city +
                (c.location.city.empty() ? " (авто по IP)" : " (указано вручную)") + "\n";
+        {
+            const std::time_t tz_now = std::time(nullptr);
+            ctx += "- Часовой пояс станции: " + openstation::format_station_timezone_label(tz_now) +
+                   " (смещение " + openstation::format_iso_utc_offset(openstation::local_utc_offset_sec(tz_now)) +
+                   "; локальная полночь — 00:00:00 с этим смещением, не Z).\n";
+        }
         ctx += "- Голос: " + active_voice(c.assistant) +
                "; стиль часов: " + c.led_screen.clock_style +
                "; стиль визуализатора: " + c.led_screen.visualizer_style +
@@ -5808,12 +5959,20 @@ int main(int argc, char** argv) {
                "; микрофон: " + std::string(c.audio.mic_muted ? "выкл" : "вкл") +
                " (чувствительность " + std::to_string(c.audio.mic_sensitivity) + "%)\n";
         if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
-            ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, а для управления — ha_call_service.\n";
+            ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
         ctx += zigbee.get_assistant_summary();
         ctx += house.get_assistant_summary();
+        if (c.tuya.enabled) {
+            const bool tuya_cloud = !c.tuya.endpoint.empty() && !c.tuya.refresh_token.empty();
+            ctx += "- Tuya / Smart Life Wi-Fi подключён (облако: " +
+                   std::string(tuya_cloud ? "да" : "нет") +
+                   ", локальных устройств в LAN: " + std::to_string(c.tuya.local_devices.size()) +
+                   "): для списка устройств и состояний вызывай tuya_devices, для управления реле/выключателями/светом — tuya_control.\n";
+        }
+        ctx += intercom.get_assistant_summary();
         if (ms.playing && !ms.title.empty()) {
             ctx += "- Встроенная музыка (" + (ms.source_label.empty() ? ms.source : ms.source_label) + ") играет: " + ms.artist + " — " + ms.title + "\n";
             ctx += "Если во время музыки пользователь называет только музыкальную группу или исполнителя, "
@@ -6889,14 +7048,15 @@ int main(int argc, char** argv) {
                 res["ok"] = Value::make_bool(true);
                 res["exitCode"] = Value::make_int(0);
                 res["command"] = Value::make_str(raw_cmd);
-                res["output"] = Value::make_str("List of devices attached\nlocalhost:5555\tdevice product:yandexstation_2\n");
+                res["output"] = Value::make_str(std::string("List of devices attached\nlocalhost:5555\tdevice product:") +
+                                                dev_prof.device_id + "\n");
                 return res;
             }
             std::string exec_cmd;
             if (cmd == "shell") {
                 res["ok"] = Value::make_bool(true);
                 res["exitCode"] = Value::make_int(0);
-                res["output"] = Value::make_str("root@yandexstation_2 (uid=0, adbd active on tcp:5555)");
+                res["output"] = Value::make_str(std::string("root@") + dev_prof.device_id + " (uid=0, adbd active on tcp:5555)");
                 return res;
             } else if (cmd.rfind("shell ", 0) == 0) {
                 exec_cmd = trim_ws_copy(cmd.substr(6));
@@ -8084,30 +8244,26 @@ int main(int argc, char** argv) {
                 routed_args["service"] = Value::make_str(provider);
             // The upstream voice contract uses seconds for offsets and position_sec
             // for absolute positions. Internally all music services use mode + seconds.
-            if (music::str(args, "action") == "seek") {
-                if (const auto* position = args.get("position_sec")) {
-                    if (!position->is_num() || position->as_i64() < 0)
-                        return music::error("invalid_seconds", "Неверная позиция перемотки");
-                    routed_args["mode"] = Value::make_str("absolute");
-                    routed_args["seconds"] = *position;
-                    routed_args.obj_val.erase("position_sec");
-                } else if (music::str(args, "mode").empty()) {
-                    routed_args["mode"] = Value::make_str("relative");
-                }
-            }
+            const auto requested_action = music::str(args, "action");
+            if (requested_action == "seek" && !music::normalize_voice_seek(routed_args))
+                return music::error("invalid_seconds", "Неверная позиция или смещение перемотки");
+            if (requested_action == "toggle") routed_args["action"] = Value::make_str("play_pause");
+            if (requested_action == "previous") routed_args["action"] = Value::make_str("prev");
             auto result = music_router.execute(routed_args, abort);
             // Fall back to active Bluetooth / external Android media session for transport & seek commands.
             const std::string act_low = music::str(routed_args, "action");
             const std::string svc_low = music::str(routed_args, "service");
-            const bool is_bt_req = (svc_low == "bluetooth" || svc_low == "блютуз" || svc_low == "external" || svc_low == "телефон");
+            const bool is_bt_req = music::bluetooth_service(svc_low);
             const bool is_ext_transport = (act_low == "play" || act_low == "pause" || act_low == "play_pause" ||
-                                           act_low == "toggle" || act_low == "stop" || act_low == "next" ||
-                                           act_low == "prev" || act_low == "previous" || act_low == "seek" ||
+                                           act_low == "stop" || act_low == "next" ||
+                                           act_low == "prev" || act_low == "seek" ||
                                            act_low == "fast_forward" || act_low == "rewind");
-            if (!is_midi && is_ext_transport && (!music::success(result) || is_bt_req)) {
+            if (!is_midi && is_ext_transport && music::allow_external_transport(result, svc_low, abort)) {
                 bool ext_active = false;
                 std::string ext_pkg;
                 int64_t ext_pos_ms = 0;
+                int64_t elapsed_ms = 0;
+                double rate = 1.0;
                 {
                     std::lock_guard<std::mutex> lk(ext_media_mu);
                     ext_active = ext_media_state.snap.active || ext_media_state.snap.playing ||
@@ -8117,22 +8273,24 @@ int main(int argc, char** argv) {
                         const int64_t now_ms = steady_ms_now();
                         ext_pos_ms = ext_media_state.snap.position_ms;
                         if (ext_media_state.snap.playing && ext_media_state.pos_updated_ms > 0 && now_ms > ext_media_state.pos_updated_ms) {
-                            const double rate = ext_media_state.snap.speed > 0.0f ? static_cast<double>(ext_media_state.snap.speed) : 1.0;
-                            ext_pos_ms += static_cast<int64_t>(static_cast<double>(now_ms - ext_media_state.pos_updated_ms) * rate);
+                            rate = ext_media_state.snap.speed > 0.0f ? static_cast<double>(ext_media_state.snap.speed) : 1.0;
+                            elapsed_ms = now_ms - ext_media_state.pos_updated_ms;
                         }
                     }
                 }
                 if (ext_active || is_bt_req) {
-                    const std::string target_pkg = is_bt_req && ext_pkg.empty() ? "com.android.bluetooth" : ext_pkg;
+                    const std::string target_pkg = is_bt_req ? "com.android.bluetooth" : ext_pkg;
+                    if (abort && abort->load()) return music::error("cancelled", "Команда отменена");
                     if (act_low == "seek") {
-                        int64_t sec_val = 0;
-                        if (const auto* sv = routed_args.get("seconds"); sv && sv->is_num()) sec_val = sv->as_i64();
+                        const auto sec_val = music::field(routed_args, "seconds").as_i64();
                         const std::string mode_val = music::str(routed_args, "mode");
-                        int64_t target_ms = (mode_val == "absolute")
-                            ? std::max<int64_t>(0, sec_val * 1000LL)
-                            : std::max<int64_t>(0, ext_pos_ms + sec_val * 1000LL);
+                        int64_t target_ms = 0;
+                        if ((mode_val != "absolute" && (!ext_active || ext_pkg != target_pkg)) ||
+                            !music::external_seek_position_ms(routed_args, ext_pos_ms, elapsed_ms, rate, target_ms))
+                            return music::error("position_unknown", "Не удалось определить позицию плеера");
                         result = dispatch_external_media_command("seek", target_pkg, std::to_string(target_ms));
-                        if (!music::success(result) && mode_val != "absolute") {
+                        if (music::str(result, "code") == "seek_unsupported" && mode_val != "absolute" &&
+                            !(abort && abort->load())) {
                             result = dispatch_external_media_command(sec_val >= 0 ? "fast_forward" : "rewind", target_pkg);
                         }
                     } else {
@@ -8735,6 +8893,76 @@ int main(int argc, char** argv) {
             return r.body;
         }
 
+        if (name == "tuya_devices") {
+            TuyaConfig ty;
+            uint64_t ticket;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ty = cfg.tuya;
+                ticket = tuya_runtime.begin_fetch();
+            }
+            const std::string prev_ref = ty.refresh_token;
+            const bool refresh = args.get("refresh") ? args.get("refresh")->as_bool(true) : true;
+            bool tok_updated = false;
+            std::map<std::string, std::string> cloud_keys;
+            auto r = openstation::tuya_fetch_all_devices_with(
+                ty, openstation::http_perform, tok_updated, refresh, &g_stop, &cloud_keys);
+            if (tok_updated) sync_tuya_config_after_cloud(prev_ref, ty);
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                tuya_runtime.publish(ticket, r.body.get("devices"), cloud_keys);
+            }
+            return r.body;
+        }
+
+        if (name == "tuya_control") {
+            TuyaConfig ty;
+            json::Value cached_snap;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ty = cfg.tuya;
+                cached_snap = tuya_runtime.devices();
+            }
+            const std::string prev_ref = ty.refresh_token;
+            const std::string device_q = args.get("device") ? args.get("device")->as_str() : "";
+            const std::string command = args.get("command") ? args.get("command")->as_str() : "toggle";
+            const std::string code = args.get("code") ? args.get("code")->as_str() : "";
+            const int channel = tuya_command_channel(args);
+            const double num_val = tuya_command_number(args);
+            const auto* bv = args.get("bool_value");
+            const bool has_bv = (bv && bv->is_bool());
+            const bool bval = has_bv ? bv->as_bool(false) : false;
+
+            bool tok_updated = false;
+            auto r = openstation::tuya_control_device_with(
+                ty, openstation::http_perform, &cached_snap,
+                device_q, command, code, channel, num_val, has_bv, bval, tok_updated, &g_stop);
+            if (tok_updated) sync_tuya_config_after_cloud(prev_ref, ty);
+            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    tuya_runtime.invalidate_devices();
+                }
+                leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+            }
+            return r.body;
+        }
+
+        if (name == "intercom_stations") {
+            return intercom.get_status_json();
+        }
+
+        if (name == "intercom_send") {
+            const std::string target = args.get("target") ? args.get("target")->as_str() : "";
+            const std::string message = args.get("message") ? args.get("message")->as_str() : "";
+            const bool chime = args.get("chime") ? args.get("chime")->as_bool(true) : true;
+            auto r = intercom.send_message(target, message, chime);
+            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                leds.trigger_task_icon("sparkle", 80, 210, 255, 3200);
+            }
+            return r.body;
+        }
+
         if (name == "smart_home_scene") {
             std::string action = args.get("action") ? args.get("action")->as_str() : "";
             std::string scene_name;
@@ -9011,7 +9239,8 @@ int main(int argc, char** argv) {
                 auto r = openstation::ha_call_service_with(
                     ha, openstation::http_perform, domain, service, entity_id, &extra, true, &g_stop);
                 return r.body;
-            }
+            },
+            kFirmwareVersion
         }));
     plugins.register_native_plugin(std::make_shared<openstation::MqttBrokerPlugin>(g_stop));
     if (!is_midi) {
@@ -9286,7 +9515,7 @@ int main(int argc, char** argv) {
     };
     dsp_plugin->set_host_callbacks(std::move(dsp_host));
 
-    plugins.init("/data/local/openstation/plugins", std::move(pcb));
+    plugins.init(std::string(dev_prof.data_dir) + "/plugins", std::move(pcb));
     // Self-updating apps (Zona, APK stores) hand their update to the system installer, which on
     // Android 9 needs "install unknown apps" for that app; the station has no Settings screen to
     // grant it, so the update silently never installs. Grant the app-op once per user-installed
@@ -9794,6 +10023,65 @@ fi
     });
 
     mdns.start(start_cfg.device_hostname, start_cfg.web_port, start_cfg.wyoming.port);
+    {
+        openstation::IntercomHost ihost;
+        ihost.get_config = [&]() {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            return cfg.intercom;
+        };
+        ihost.get_device_hostname = [&]() {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            return cfg.device_hostname;
+        };
+        ihost.get_platform = [&]() {
+            return is_midi ? std::string("midi") : std::string("max");
+        };
+        ihost.get_firmware_version = []() {
+            return std::string(kFirmwareVersion);
+        };
+        ihost.get_web_port = [&]() {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            return cfg.web_port;
+        };
+        ihost.get_local_ip = []() {
+            return openstation::MdnsResponder::detect_local_ipv4();
+        };
+        ihost.http_fn = openstation::http_perform;
+        ihost.play_pcm = [&](const int16_t* s, size_t n, int rate, int ch) {
+            audio.play_pcm(s, n, rate, ch, /*hold=*/false, /*hold_id=*/0, /*clocked=*/true);
+        };
+        ihost.show_screen_text = [&](const std::string& txt, uint8_t r, uint8_t g, uint8_t b, int dur) {
+            leds.trigger_screen_text(txt, r, g, b, dur);
+        };
+        ihost.trigger_led_icon = [&](const std::string& icon, uint8_t r, uint8_t g, uint8_t b, int dur) {
+            leds.trigger_task_icon(icon, r, g, b, dur);
+        };
+        ihost.speak_announcement = [&, intercom_speak_local](const std::string& txt, const std::string& vmode) -> bool {
+            if (vmode == "local") {
+                return intercom_speak_local(static_cast<uint64_t>(steady_ms_now()), txt, false);
+            }
+            DaemonConfig snap;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                snap = cfg;
+            }
+            const bool ai_ready = snap.assistant.enabled &&
+                (!snap.assistant.gemini_api_key.empty() ||
+                 !snap.assistant.openai_api_key.empty() ||
+                 !snap.assistant.cloud_api_key.empty());
+            if (ai_ready && assistant.announce_text(txt, "announcement")) return true;
+            if (snap.assistant.enabled && assistant.announce_text(txt, "home")) return true;
+            return intercom_speak_local(static_cast<uint64_t>(steady_ms_now()), txt, false);
+        };
+        ihost.broadcast_ws = [&](const std::string& evt, const json::Value& payload) {
+            if (http.ws_client_count() <= 0) return;
+            json::Value msg = payload.is_obj() ? payload : json::Value::make_obj();
+            msg["type"] = json::Value::make_str(evt);
+            http.broadcast_ws_text(msg.dump(-1));
+        };
+        intercom.set_host(std::move(ihost));
+        intercom.start();
+    }
     if (!is_midi) {
         adb_mgr.start(start_cfg.network, start_cfg.device_hostname, [&](int adb_port) {
             mdns.update_adb_port(adb_port);
@@ -9939,9 +10227,20 @@ fi
         root["uptimeSec"] = Value::make_int(up);
         root["firmwareVersion"] = Value::make_str(kFirmwareVersion);
         root["autonomous"] = Value::make_bool(true);
-        root["device"] = Value::make_str(platform::current_profile().display_name);
-        root["platform"] = Value::make_str(is_midi ? "midi" : "max");
-        root["hasAndroid"] = Value::make_bool(platform::current_profile().has_android);
+        root["device"] = Value::make_str(dev_prof.display_name);
+        root["platform"] = Value::make_str(dev_prof.platform_tag);
+        root["edition"] = Value::make_str(dev_prof.edition_name);
+        root["editionPrefix"] = Value::make_str(dev_prof.edition_file_prefix);
+        root["ruStationName"] = Value::make_str(dev_prof.ru_station_name);
+        root["otaChannel"] = Value::make_str(dev_prof.ota_channel);
+        root["otaDevice"] = Value::make_str(dev_prof.ota_device);
+        root["defaultHostname"] = Value::make_str(dev_prof.default_hostname);
+        root["isBeta"] = Value::make_bool(dev_prof.is_beta);
+        root["hasAndroid"] = Value::make_bool(dev_prof.has_android);
+        root["hasHdmi"] = Value::make_bool(dev_prof.has_hdmi);
+        root["hasLedMatrix"] = Value::make_bool(dev_prof.has_led_matrix);
+        root["hasZigbee"] = Value::make_bool(dev_prof.has_zigbee);
+        root["hasRotaryVolume"] = Value::make_bool(dev_prof.has_rotary_volume);
         {
             std::lock_guard<std::mutex> lk(dns_mu);
             root["privateDnsMode"] = Value::make_str(private_dns_mode_cache);
@@ -10107,6 +10406,26 @@ fi
             yiot->obj_val.erase("token");
             (*yiot)["tokenSet"] = Value::make_bool(!c.yandex_iot.token.empty());
         }
+        if (Value* ty = &public_config["tuya"]; ty->is_obj()) {
+            ty->obj_val.erase("accessToken");
+            ty->obj_val.erase("refreshToken");
+            const bool has_cloud = !c.tuya.endpoint.empty() && !c.tuya.refresh_token.empty();
+            (*ty)["cloudConnected"] = Value::make_bool(has_cloud);
+            if (auto lds_it = ty->obj_val.find("localDevices");
+                lds_it != ty->obj_val.end() && lds_it->second.is_arr()) {
+                for (auto& ld : lds_it->second.arr_val) {
+                    if (!ld.is_obj()) continue;
+                    const bool has_key = ld.get("localKey") && ld.get("localKey")->is_str() &&
+                                         !ld.get("localKey")->as_str().empty();
+                    ld.obj_val.erase("localKey");
+                    ld["hasLocalKey"] = Value::make_bool(has_key);
+                }
+            }
+        }
+        if (Value* ic = &public_config["intercom"]; ic->is_obj()) {
+            ic->obj_val.erase("pin");
+            (*ic)["pinSet"] = Value::make_bool(!c.intercom.pin.empty());
+        }
         root["alarms"] = public_config["alarms"];
         root["ringingAlarm"] = ringing_alarm_json();
         root["config"] = std::move(public_config);
@@ -10187,32 +10506,25 @@ fi
             return true;
         }
         if (action == "next" || action == "prev" || action == "play_pause") {
-            const std::string mact = (action == "play_pause") ? "toggle" : action;
-            bool is_paused = false;
-            {
-                std::lock_guard<std::mutex> lk(music_mu);
-                is_paused = music_state.paused;
-            }
+            // Resolve a toggle against the selected player's own fresh state,
+            // not the cached pause flag of the TV service.
             auto args = json::Value::make_obj();
-            args["action"] = json::Value::make_str(mact == "toggle" ? (is_paused ? "play" : "pause") : mact);
+            args["action"] = json::Value::make_str(action);
             auto mr = music_router.execute(args, &g_stop);
             if (music::success(mr)) {
                 if (music::str(mr, "service") == "spotify") sync_spotify_led_and_launcher(true);
                 return true;
             }
+            if (!music::allow_external_transport(mr, "", &g_stop)) return false;
             bool ext_active = false;
             std::string ext_pkg;
-            bool ext_paused = false;
             {
                 std::lock_guard<std::mutex> lk(ext_media_mu);
                 ext_active = ext_media_state.snap.playing || ext_media_state.snap.buffering || ext_media_state.snap.paused;
-                ext_paused = ext_media_state.snap.paused;
                 ext_pkg = ext_media_state.snap.package;
             }
             if (ext_active && !ext_pkg.empty()) {
-                const std::string eact = (mact == "toggle") ? (ext_paused ? "play" : "pause") : mact;
-                auto er = dispatch_external_media_command(eact, ext_pkg);
-                if (music::success(er)) return true;
+                return music::success(dispatch_external_media_command(action, ext_pkg));
             }
         }
         return uinput.send_android_action(action);
@@ -10252,7 +10564,7 @@ fi
         log_ws_cv.notify_one();
     });
 
-    ::unlink("/data/local/openstation/openstationd.ready");
+    ::unlink((std::string(dev_prof.data_dir) + "/openstationd.ready").c_str());
     MediaReceiverManager media_receivers(g_stop);
     std::thread spotify_poll_thread([&]() {
         if (is_midi) return;
@@ -10364,8 +10676,8 @@ fi
         s.bt_ready = bluetooth_adapter_enabled.load();
         s.launcher = is_udp_port_bound(8086);
         s.booted = android_boot_done();
-        s.trial = file_exists_plain(kTrialPath);
-        s.rollback_error = file_exists_plain("/data/local/openstation/ota_last_error.txt");
+        s.trial = file_exists_plain((std::string(dev_prof.data_dir) + "/ota_trial").c_str());
+        s.rollback_error = file_exists_plain((std::string(dev_prof.data_dir) + "/ota_last_error.txt").c_str());
         s.capture_retries = capture_retries.load();
         s.launcher_retries = launcher_retries.load();
         s.screen_retries = leds.screen_recoveries();
@@ -10375,7 +10687,7 @@ fi
             if (req.method == "GET" && req.path == "/api/system/health") {
                 auto res = HttpResponse::json(health_report().dump(-1));
                 if (get_query_param(req.query, "download") == "1") {
-                    res.attachment_name = "OpenStation-Max-report.json";
+                    res.attachment_name = std::string(dev_prof.edition_file_prefix) + "-report.json";
                 }
                 return res;
             }
@@ -10385,12 +10697,12 @@ fi
                 auto res = HttpResponse::json(stability::backup(copy, kFirmwareVersion,
                     OtaManager::compute_bytes_sha256).dump(-1));
                 if (get_query_param(req.query, "download") == "1") {
-                    res.attachment_name = "OpenStation-Max-settings.json";
+                    res.attachment_name = std::string(dev_prof.edition_file_prefix) + "-settings.json";
                 }
                 return res;
             }
             if (req.method == "POST" && req.path == "/api/settings/restore") {
-                if (ota.is_busy() || file_exists_plain("/data/local/openstation/ota_apply.sh"))
+                if (ota.is_busy() || file_exists_plain((std::string(dev_prof.data_dir) + "/ota_apply.sh").c_str()))
                     return HttpResponse::json("{\"error\":\"Дождитесь завершения обновления\"}", 409);
                 json::Value file;
                 if (req.body.size() > 131072 || !json::Parser::parse(req.body, file))
@@ -10401,7 +10713,7 @@ fi
                     std::scoped_lock lk(cfg_mu, save_mu);
                     next = cfg;
                     if (!stability::restore(file, next, OtaManager::compute_bytes_sha256))
-                        return HttpResponse::json("{\"error\":\"Копия повреждена или несовместима с Максом\"}", 400);
+                        return HttpResponse::json("{\"error\":\"Копия повреждена или несовместима с " + std::string(dev_prof.edition_name) + "\"}", 400);
                     next.audio.mic_muted |= inputs.mic_hardware_muted();
                     if (!next.save())
                         return HttpResponse::json("{\"error\":\"Не удалось записать настройки\"}", 500);
@@ -10543,7 +10855,7 @@ fi
                 }
                 if (provider == "openrouter") {
                     mreq.headers["HTTP-Referer"] = "https://github.com/Olegu621/OPENSTATION";
-                    mreq.headers["X-Title"] = "OpenStation Max";
+                    mreq.headers["X-Title"] = dev_prof.edition_name;
                 }
                 auto mresp = openstation::http_perform(mreq);
                 if (!mresp.ok || mresp.status_code != 200) {
@@ -10597,8 +10909,15 @@ fi
                 using json::Value;
                 Value cap = Value::make_obj();
                 cap["firmwareVersion"] = Value::make_str(kFirmwareVersion);
-                cap["platform"] = Value::make_str(is_midi ? "midi" : "max");
-                cap["hasAndroid"] = Value::make_bool(platform::current_profile().has_android);
+                cap["platform"] = Value::make_str(dev_prof.platform_tag);
+                cap["edition"] = Value::make_str(dev_prof.edition_name);
+                cap["otaChannel"] = Value::make_str(dev_prof.ota_channel);
+                cap["isBeta"] = Value::make_bool(dev_prof.is_beta);
+                cap["hasAndroid"] = Value::make_bool(dev_prof.has_android);
+                cap["hasHdmi"] = Value::make_bool(dev_prof.has_hdmi);
+                cap["hasLedMatrix"] = Value::make_bool(dev_prof.has_led_matrix);
+                cap["hasZigbee"] = Value::make_bool(dev_prof.has_zigbee);
+                cap["hasRotaryVolume"] = Value::make_bool(dev_prof.has_rotary_volume);
                 auto voice_options = [](const char* provider) {
                     Value voices = Value::make_arr();
                     for (const auto& voice : voices_for(provider)) {
@@ -10619,7 +10938,13 @@ fi
                     for (const char* s : items) a.push(Value::make_str(s));
                     return a;
                 };
-                cap["audioRoutes"] = make_str_arr({"auto", "speakers", "headphones", "both", "hdmi"});
+                if (!dev_prof.has_android) {
+                    cap["audioRoutes"] = make_str_arr({"speakers"});
+                } else if (dev_prof.kind == openstation::platform::DeviceKind::One) {
+                    cap["audioRoutes"] = make_str_arr({"auto", "speakers", "hdmi"});
+                } else {
+                    cap["audioRoutes"] = make_str_arr({"auto", "speakers", "headphones", "both", "hdmi"});
+                }
                 cap["eqPresets"] = make_str_arr({"balanced", "flat", "bass_boost", "vocal", "night", "rock", "electronic", "custom"});
                 cap["ledModes"] = make_str_arr({"off", "solid", "breathe", "rainbow", "spinner", "music", "voice"});
                 cap["screenModes"] = make_str_arr({"off", "clock", "face", "text", "spectrum", "snake"});
@@ -10639,7 +10964,6 @@ fi
                     req.path.rfind("/api/system/accessibility/", 0) == 0 ||
                     req.path == "/api/system/wifi_adb" ||
                     req.path == "/api/system/startup_show" ||
-                    req.path == "/api/ota" || req.path.rfind("/api/ota/", 0) == 0 ||
                     req.path.rfind("/api/bootanim/", 0) == 0 ||
                     req.path.rfind("/api/screensaver/", 0) == 0 ||
                     req.path == "/api/panel" ||
@@ -10651,7 +10975,7 @@ fi
                     Value err = Value::make_obj();
                     err["ok"] = Value::make_bool(false);
                     err["code"] = Value::make_str("not_supported_on_midi");
-                    err["error"] = Value::make_str("Функция недоступна на Yandex Station Midi");
+                    err["error"] = Value::make_str("Функция недоступна на OpenStation Midi");
                     return HttpResponse::json(err.dump(-1), 501);
                 }
             }
@@ -11139,6 +11463,7 @@ fi
                     }
                     if (!cfg.commit(c))
                         return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
+                    if (const auto* ty = v.get("tuya"); ty && ty->is_obj()) tuya_runtime.reset();
                     if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
                 }
                 // The persona owns the effective voice/name/follow-up. Keep web
@@ -11252,9 +11577,13 @@ fi
                         MqttConfig def_mqtt;
                         HomeAssistantConfig def_ha;
                         YandexIotConfig def_yiot;
+                        TuyaConfig def_tuya;
+                        IntercomConfig def_intercom;
                         if (keep_secrets) {
                             def_ha = c.home_assistant;
                             def_yiot = c.yandex_iot;
+                            def_tuya = c.tuya;
+                            def_intercom = c.intercom;
                             def_mqtt.host = c.mqtt.host;
                             def_mqtt.port = c.mqtt.port;
                             def_mqtt.username = c.mqtt.username;
@@ -11263,18 +11592,21 @@ fi
                         c.mqtt = std::move(def_mqtt);
                         c.home_assistant = std::move(def_ha);
                         c.yandex_iot = std::move(def_yiot);
+                        c.tuya = std::move(def_tuya);
+                        c.intercom = std::move(def_intercom);
                     }
                     if (wanted.count("network")) {
                         c.network = NetworkConfig{};
                         c.location = LocationConfig{};
                         c.ota = OtaConfig{};
-                        c.device_hostname = "station-max";
+                        c.device_hostname = dev_prof.default_hostname;
                     }
                     c.audio.mic_muted |= inputs.mic_hardware_muted();
                     c.sanitize_and_validate();
                     if (!cfg.commit(c)) {
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки\"}", 500);
                     }
+                    if (wanted.count("smart_home")) tuya_runtime.reset();
                 }
 
                 if (wanted.count("assistant") && !keep_secrets) {
@@ -14142,6 +14474,410 @@ fi
                 }
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
             }
+            if (req.method == "GET" && req.path == "/api/tuya/status") {
+                TuyaConfig ty;
+                uint64_t ticket;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    ty = cfg.tuya;
+                    ticket = tuya_runtime.begin_fetch();
+                }
+                const std::string prev_ref = ty.refresh_token;
+                const bool probe_lan = (req.query.find("probe=0") == std::string::npos);
+                bool tok_updated = false;
+                std::map<std::string, std::string> cloud_keys;
+                auto r = openstation::tuya_fetch_all_devices_with(
+                    ty, openstation::http_perform, tok_updated, probe_lan, &g_stop, &cloud_keys);
+                if (tok_updated) sync_tuya_config_after_cloud(prev_ref, ty);
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    tuya_runtime.publish(ticket, r.body.get("devices"), cloud_keys);
+                }
+                append_tuya_public_meta(r.body, ty);
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/tuya/config") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                TuyaConfig saved;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    DaemonConfig next = cfg;
+                    if (const auto* en = v.get("enabled"); en && en->is_bool()) {
+                        next.tuya.enabled = en->as_bool();
+                    }
+                    if (const auto* uc = v.get("userCode"); uc && uc->is_str()) {
+                        next.tuya.user_code = uc->as_str();
+                    }
+                    if (const auto* clr = v.get("clearCloud"); clr && clr->is_bool() && clr->as_bool()) {
+                        next.tuya.endpoint.clear();
+                        next.tuya.terminal_id.clear();
+                        next.tuya.uid.clear();
+                        next.tuya.access_token.clear();
+                        next.tuya.refresh_token.clear();
+                        next.tuya.expire_time_ms = 0;
+                    }
+                    if (const auto* del_id = v.get("deleteLocalDeviceId"); del_id && del_id->is_str() && !del_id->as_str().empty()) {
+                        const std::string& target = del_id->as_str();
+                        next.tuya.local_devices.erase(
+                            std::remove_if(next.tuya.local_devices.begin(), next.tuya.local_devices.end(),
+                                           [&](const TuyaLocalDevice& d) { return d.id == target; }),
+                            next.tuya.local_devices.end());
+                    }
+                    if (const auto* up = v.get("upsertLocalDevice"); up && up->is_obj()) {
+                        const auto* idv = up->get("id");
+                        const std::string did = (idv && idv->is_str()) ? idv->as_str() : "";
+                        if (did.empty()) {
+                            return HttpResponse::json("{\"ok\":false,\"error\":\"Укажите ID устройства Tuya\"}", 400);
+                        }
+                        if (const auto* lkv = up->get("localKey"); lkv && lkv->is_str() && !lkv->as_str().empty() && lkv->as_str().size() != 16) {
+                            return HttpResponse::json("{\"ok\":false,\"error\":\"Local Key должен содержать ровно 16 символов\"}", 400);
+                        }
+                        auto it = std::find_if(next.tuya.local_devices.begin(), next.tuya.local_devices.end(),
+                                               [&](const TuyaLocalDevice& d) { return d.id == did; });
+                        TuyaLocalDevice ld = (it != next.tuya.local_devices.end()) ? *it : TuyaLocalDevice{};
+                        ld.id = did;
+                        if (const auto* x = up->get("name"); x && x->is_str()) ld.name = x->as_str();
+                        if (const auto* x = up->get("ip"); x && x->is_str()) ld.ip = x->as_str();
+                        if (const auto* x = up->get("localKey"); x && x->is_str() && !x->as_str().empty()) {
+                            ld.local_key = x->as_str();
+                        } else if (ld.local_key.empty() &&
+                                   !(v.get("clearCloud") && v.get("clearCloud")->as_bool(false))) {
+                            const auto key = tuya_runtime.keys().find(did);
+                            if (key != tuya_runtime.keys().end()) ld.local_key = key->second;
+                        }
+                        if (const auto* x = up->get("version"); x && x->is_str() && !x->as_str().empty()) ld.version = x->as_str();
+                        if (const auto* x = up->get("channels"); x && x->is_num()) ld.channels = x->as_int(1);
+                        if (const auto* x = up->get("category"); x && x->is_str() && !x->as_str().empty()) ld.category = x->as_str();
+                        if (const auto* x = up->get("room"); x && x->is_str()) ld.room = x->as_str();
+                        if (it != next.tuya.local_devices.end()) {
+                            *it = std::move(ld);
+                        } else {
+                            next.tuya.local_devices.push_back(std::move(ld));
+                        }
+                        if (!v.get("enabled") && !next.tuya.enabled) {
+                            next.tuya.enabled = true;
+                        }
+                    }
+                    if (const auto* lds = v.get("localDevices"); lds && lds->is_arr()) {
+                        std::map<std::string, std::string> prev_keys;
+                        for (const auto& prev : next.tuya.local_devices) {
+                            if (!prev.id.empty() && !prev.local_key.empty()) prev_keys[prev.id] = prev.local_key;
+                        }
+                        next.tuya.local_devices.clear();
+                        for (const auto& item : lds->arr_val) {
+                            if (!item.is_obj()) continue;
+                            TuyaLocalDevice ld;
+                            if (const auto* x = item.get("id"); x && x->is_str()) ld.id = x->as_str();
+                            if (ld.id.empty()) continue;
+                            if (const auto* x = item.get("name"); x && x->is_str()) ld.name = x->as_str();
+                            if (const auto* x = item.get("ip"); x && x->is_str()) ld.ip = x->as_str();
+                            if (const auto* x = item.get("localKey"); x && x->is_str() && !x->as_str().empty()) {
+                                ld.local_key = x->as_str();
+                            } else if (auto pit = prev_keys.find(ld.id); pit != prev_keys.end()) {
+                                ld.local_key = pit->second;
+                            }
+                            if (const auto* x = item.get("version"); x && x->is_str()) ld.version = x->as_str();
+                            if (const auto* x = item.get("channels"); x && x->is_num()) ld.channels = x->as_int(1);
+                            if (const auto* x = item.get("category"); x && x->is_str()) ld.category = x->as_str();
+                            if (const auto* x = item.get("room"); x && x->is_str()) ld.room = x->as_str();
+                            next.tuya.local_devices.push_back(std::move(ld));
+                        }
+                    }
+                    next.sanitize_and_validate();
+                    if (!cfg.commit(next)) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки Tuya\"}", 500);
+                    }
+                    tuya_runtime.reset();
+                    saved = cfg.tuya;
+                }
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(true);
+                append_tuya_public_meta(out, saved);
+                return HttpResponse::json(out.dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/tuya/auth/start") {
+                json::Value v;
+                if (!req.body.empty() && (!json::Parser::parse(req.body, v) || !v.is_obj())) {
+                    return HttpResponse::json(R"({"ok":false,"error":"invalid json"})", 400);
+                }
+                std::string user_code = v.get("userCode") ? v.get("userCode")->as_str() : "";
+                uint64_t ticket;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    if (!user_code.empty() && user_code != cfg.tuya.user_code) {
+                        DaemonConfig next = cfg;
+                        next.tuya.user_code = user_code;
+                        next.sanitize_and_validate();
+                        if (!cfg.commit(next)) {
+                            return HttpResponse::json(R"({"ok":false,"error":"Не удалось сохранить код Tuya"})", 500);
+                        }
+                    }
+                    user_code = cfg.tuya.user_code;
+                    ticket = tuya_runtime.begin_login();
+                }
+                auto r = openstation::tuya_qr_start_with(user_code, openstation::http_perform, &g_stop);
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    const auto* token = r.body.get("qrToken");
+                    if (!tuya_runtime.finish_start(ticket, token ? token->as_str() : "")) return stale_tuya_request();
+                }
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && (req.path == "/api/tuya/auth/poll" || req.path == "/api/tuya/auth/cancel")) {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json(R"({"ok":false,"error":"invalid json"})", 400);
+                }
+                const std::string qr_token = v.get("qrToken") ? v.get("qrToken")->as_str() : "";
+                std::string user_code;
+                uint64_t ticket;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    if (req.path == "/api/tuya/auth/cancel") {
+                        if (!tuya_runtime.cancel(qr_token)) return stale_tuya_request();
+                        return HttpResponse::json(R"({"ok":true})");
+                    }
+                    user_code = cfg.tuya.user_code;
+                    const std::string supplied = v.get("userCode") ? v.get("userCode")->as_str() : "";
+                    if (!tuya_runtime.active(qr_token) || (!supplied.empty() && supplied != user_code)) {
+                        return stale_tuya_request();
+                    }
+                    ticket = tuya_runtime.login_epoch();
+                }
+                auto r = openstation::tuya_qr_poll_with(user_code, qr_token, openstation::http_perform, &g_stop);
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                if (ticket != tuya_runtime.login_epoch() || !tuya_runtime.active(qr_token)) return stale_tuya_request();
+                if (r.body.get("ok") && r.body.get("ok")->as_bool(false) &&
+                    r.body.get("authorized") && r.body.get("authorized")->as_bool(false)) {
+                    auto str_from = [&](const char* k) -> std::string {
+                        const auto* p = r.body.get(k);
+                        return (p && p->is_str()) ? p->as_str() : "";
+                    };
+                    DaemonConfig next = cfg;
+                    next.tuya.enabled = true;
+                    if (!user_code.empty()) next.tuya.user_code = user_code;
+                    next.tuya.endpoint = str_from("endpoint");
+                    next.tuya.terminal_id = str_from("terminalId");
+                    next.tuya.uid = str_from("uid");
+                    next.tuya.access_token = str_from("accessToken");
+                    next.tuya.refresh_token = str_from("refreshToken");
+                    if (const auto* ex = r.body.get("expireTimeMs")) next.tuya.expire_time_ms = ex->as_i64(0);
+                    next.sanitize_and_validate();
+                    if (!cfg.commit(next)) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить сессию Tuya\"}", 500);
+                    }
+                    tuya_runtime.reset();
+                    r.body.obj_val.erase("accessToken");
+                    r.body.obj_val.erase("refreshToken");
+                    append_tuya_public_meta(r.body, cfg.tuya);
+                }
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/tuya/lan/scan") {
+                int duration_ms = 2600;
+                if (!req.body.empty()) {
+                    json::Value v;
+                    if (json::Parser::parse(req.body, v) && v.is_obj() && v.get("durationMs")) {
+                        duration_ms = std::clamp(v.get("durationMs")->as_int(2600), 800, 6000);
+                    }
+                }
+                auto r = openstation::tuya_lan_scan(duration_ms, &g_stop);
+                TuyaConfig snap;
+                TuyaRuntime::Keys cloud_keys_snap;
+                json::Value cached_devs_snap;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    snap = cfg.tuya;
+                    cloud_keys_snap = tuya_runtime.keys();
+                    cached_devs_snap = tuya_runtime.devices();
+                }
+                if (auto arr_it = r.body.obj_val.find("found");
+                    arr_it != r.body.obj_val.end() && arr_it->second.is_arr()) {
+                    for (auto& item : arr_it->second.arr_val) {
+                        const auto* idp = item.get("id");
+                        const std::string did = (idp && idp->is_str()) ? idp->as_str() : "";
+                        bool saved = false;
+                        bool has_key = false;
+                        std::string sname;
+                        for (const auto& ld : snap.local_devices) {
+                            if (ld.id == did) {
+                                saved = true;
+                                has_key = !ld.local_key.empty();
+                                sname = ld.name;
+                                break;
+                            }
+                        }
+                        const bool cloud_key_avail =
+                            (cloud_keys_snap.find(did) != cloud_keys_snap.end());
+                        std::string cname;
+                        if (cached_devs_snap.is_arr()) {
+                            for (const auto& cd : cached_devs_snap.arr_val) {
+                                const auto* cid = cd.get("id");
+                                if (cid && cid->is_str() && cid->as_str() == did) {
+                                    const auto* cnp = cd.get("name");
+                                    if (cnp && cnp->is_str()) cname = cnp->as_str();
+                                    break;
+                                }
+                            }
+                        }
+                        item["saved"] = json::Value::make_bool(saved);
+                        item["hasLocalKey"] = json::Value::make_bool(has_key);
+                        item["cloudKeyAvailable"] = json::Value::make_bool(cloud_key_avail);
+                        if (!sname.empty()) item["savedName"] = json::Value::make_str(sname);
+                        if (sname.empty() && !cname.empty()) item["cloudName"] = json::Value::make_str(cname);
+                    }
+                }
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/tuya/action") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                TuyaConfig ty;
+                json::Value cached_snap;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    ty = cfg.tuya;
+                    cached_snap = tuya_runtime.devices();
+                }
+                const std::string prev_ref = ty.refresh_token;
+                auto str_of_v = [&](const char* k) -> std::string {
+                    const auto* x = v.get(k);
+                    return (x && x->is_str()) ? x->as_str() : "";
+                };
+                std::string dev_q = str_of_v("deviceId");
+                if (dev_q.empty()) dev_q = str_of_v("device");
+                if (dev_q.empty()) dev_q = str_of_v("id");
+                std::string cmd = str_of_v("command");
+                if (cmd.empty()) cmd = str_of_v("cmd");
+                if (cmd.empty()) cmd = "toggle";
+                const std::string code = str_of_v("code");
+                const int channel = tuya_command_channel(v);
+                const double num_val = tuya_command_number(v);
+                const auto* bv = v.get("boolValue") ? v.get("boolValue") : v.get("bool_value");
+                const bool has_bv = (bv && bv->is_bool());
+                const bool bval = has_bv ? bv->as_bool(false) : false;
+
+                bool tok_updated = false;
+                auto r = openstation::tuya_control_device_with(
+                    ty, openstation::http_perform, &cached_snap,
+                    dev_q, cmd, code, channel, num_val, has_bv, bval, tok_updated, &g_stop);
+                if (tok_updated) sync_tuya_config_after_cloud(prev_ref, ty);
+                if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        tuya_runtime.invalidate_devices();
+                    }
+                    leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
+                }
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "GET" && req.path == "/api/intercom/status") {
+                return HttpResponse::json(intercom.get_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/intercom/config") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                IntercomConfig saved;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    DaemonConfig next = cfg;
+                    if (const auto* x = v.get("enabled"); x && x->is_bool()) next.intercom.enabled = x->as_bool();
+                    if (const auto* x = v.get("room"); x && x->is_str()) next.intercom.room = x->as_str();
+                    if (const auto* x = v.get("aliases"); x && x->is_str()) next.intercom.aliases = x->as_str();
+                    if (const auto* x = v.get("acceptMessages"); x && x->is_bool()) next.intercom.accept_messages = x->as_bool();
+                    if (const auto* x = v.get("playChime"); x && x->is_bool()) next.intercom.play_chime = x->as_bool();
+                    if (const auto* x = v.get("announceSender"); x && x->is_bool()) next.intercom.announce_sender = x->as_bool();
+                    if (const auto* x = v.get("voiceMode"); x && x->is_str()) next.intercom.voice_mode = x->as_str();
+                    if (const auto* clr = v.get("clearPin"); clr && clr->is_bool() && clr->as_bool()) {
+                        next.intercom.pin.clear();
+                    } else if (const auto* x = v.get("pin"); x && x->is_str() && !x->as_str().empty()) {
+                        next.intercom.pin = x->as_str();
+                    }
+                    if (const auto* x = v.get("discoveryPort"); x && x->is_num()) next.intercom.discovery_port = x->as_int(10722);
+                    if (const auto* del_ip = v.get("deleteManualPeerIp"); del_ip && del_ip->is_str() && !del_ip->as_str().empty()) {
+                        const std::string& tip = del_ip->as_str();
+                        next.intercom.manual_peers.erase(
+                            std::remove_if(next.intercom.manual_peers.begin(), next.intercom.manual_peers.end(),
+                                           [&](const IntercomManualPeer& p) { return p.ip == tip; }),
+                            next.intercom.manual_peers.end());
+                    }
+                    if (const auto* up = v.get("upsertManualPeer"); up && up->is_obj()) {
+                        const auto* ipv = up->get("ip");
+                        const std::string pip = (ipv && ipv->is_str()) ? openstation::intercom_trim(ipv->as_str()) : "";
+                        if (!openstation::intercom_is_private_lan_ipv4(pip)) {
+                            return HttpResponse::json("{\"ok\":false,\"error\":\"Укажите корректный локальный IP колонки (например 192.168.0.x)\"}", 400);
+                        }
+                        auto it = std::find_if(next.intercom.manual_peers.begin(), next.intercom.manual_peers.end(),
+                                               [&](const IntercomManualPeer& p) { return p.ip == pip; });
+                        IntercomManualPeer mp = (it != next.intercom.manual_peers.end()) ? *it : IntercomManualPeer{};
+                        mp.ip = pip;
+                        if (const auto* x = up->get("room"); x && x->is_str()) mp.room = x->as_str();
+                        if (const auto* x = up->get("aliases"); x && x->is_str()) mp.aliases = x->as_str();
+                        if (const auto* x = up->get("port"); x && x->is_num()) mp.port = x->as_int(8080);
+                        if (it != next.intercom.manual_peers.end()) *it = std::move(mp);
+                        else next.intercom.manual_peers.push_back(std::move(mp));
+                    }
+                    if (const auto* mps = v.get("manualPeers"); mps && mps->is_arr()) {
+                        next.intercom.manual_peers.clear();
+                        for (const auto& item : mps->arr_val) {
+                            if (!item.is_obj()) continue;
+                            const auto* ipv = item.get("ip");
+                            const std::string pip = (ipv && ipv->is_str()) ? openstation::intercom_trim(ipv->as_str()) : "";
+                            if (!openstation::intercom_is_private_lan_ipv4(pip)) continue;
+                            IntercomManualPeer mp;
+                            mp.ip = pip;
+                            if (const auto* x = item.get("room"); x && x->is_str()) mp.room = x->as_str();
+                            if (const auto* x = item.get("aliases"); x && x->is_str()) mp.aliases = x->as_str();
+                            if (const auto* x = item.get("port"); x && x->is_num()) mp.port = x->as_int(8080);
+                            next.intercom.manual_peers.push_back(std::move(mp));
+                        }
+                    }
+                    next.sanitize_and_validate();
+                    if (!cfg.commit(next)) {
+                        return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки интеркома\"}", 500);
+                    }
+                    saved = cfg.intercom;
+                }
+                intercom.update_config(saved);
+                return HttpResponse::json(intercom.get_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/intercom/scan") {
+                intercom.trigger_scan(/*wait_short=*/true);
+                return HttpResponse::json(intercom.get_status_json().dump(-1));
+            }
+            if (req.method == "POST" && req.path == "/api/intercom/send") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const auto* tp = v.get("target");
+                const std::string target = (tp && tp->is_str()) ? tp->as_str() : "";
+                std::string msg;
+                if (const auto* mp = v.get("message"); mp && mp->is_str()) msg = mp->as_str();
+                else if (const auto* tx = v.get("text"); tx && tx->is_str()) msg = tx->as_str();
+                const bool chime = v.get("chime") ? v.get("chime")->as_bool(true) : true;
+                auto r = intercom.send_message(target, msg, chime);
+                if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+                    leds.trigger_task_icon("sparkle", 80, 210, 255, 3200);
+                }
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/intercom/receive") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                auto r = intercom.handle_receive(v);
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
             if (req.path == "/api/screensaver/background/status" && req.method == "GET") {
                 static const char* kBgImg = "/data/local/openstation/screensaver_bg.img";
                 static const char* kBgMeta = "/data/local/openstation/screensaver_bg.json";
@@ -14450,7 +15186,7 @@ fi
             if (req.method == "GET" && req.path == "/api/logs/download") {
                 auto response = HttpResponse::bytes(Logger::instance().download(kFirmwareVersion),
                                                     "text/plain; charset=utf-8");
-                response.attachment_name = "OpenStation-Max.log";
+                response.attachment_name = std::string(dev_prof.edition_file_prefix) + ".log";
                 return response;
             }
             if (req.method == "GET" && req.path == "/api/logs") {
@@ -14502,9 +15238,9 @@ fi
     if (http_started) {
         const std::string ready_marker =
             openstation::format_daemon_ready_marker(static_cast<long>(getpid()), kFirmwareVersion);
-        write_text_file_atomic("/data/local/openstation/openstationd.ready", ready_marker);
+        write_text_file_atomic((std::string(dev_prof.data_dir) + "/openstationd.ready").c_str(), ready_marker);
         // From here on a crash no longer leaves the station without OpenStation until a reboot.
-        openstation::ensure_daemon_watchdog();
+        if (!is_midi && !is_one) openstation::ensure_daemon_watchdog();
         if (!is_midi) {
             dns_init_thread = std::thread([&]() {
                 refresh_private_dns_cache();
@@ -14536,22 +15272,20 @@ fi
             std::lock_guard<std::mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
-        if (!is_midi) {
-            ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
-                const auto* state_value = st.get("state");
-                const auto* percent_value = st.get("progressPct");
-                const std::string state = state_value ? state_value->as_str() : "";
-                const bool updating = state == "downloading" || state == "verifying" ||
-                                      state == "installing" || state == "restarting";
-                leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
-                if (http.ws_client_count() > 0) {
-                    json::Value msg = json::Value::make_obj();
-                    msg["type"] = json::Value::make_str("ota");
-                    msg["data"] = st;
-                    http.broadcast_ws_text(msg.dump(-1));
-                }
-            });
-        }
+        ota.start(kFirmwareVersion, start_cfg.ota, [&](const json::Value& st) {
+            const auto* state_value = st.get("state");
+            const auto* percent_value = st.get("progressPct");
+            const std::string state = state_value ? state_value->as_str() : "";
+            const bool updating = state == "downloading" || state == "verifying" ||
+                                  state == "installing" || state == "restarting";
+            leds.set_ota_progress(updating, percent_value ? percent_value->as_int() : 0);
+            if (http.ws_client_count() > 0) {
+                json::Value msg = json::Value::make_obj();
+                msg["type"] = json::Value::make_str("ota");
+                msg["data"] = st;
+                http.broadcast_ws_text(msg.dump(-1));
+            }
+        });
     } else {
         LOGE("Main", "HttpServer failed to bind port %d after retries; exiting so watchdog/rollback recovers",
              start_cfg.web_port);
@@ -15084,7 +15818,7 @@ fi
     vm_cv.notify_all();
     if (vm_worker.joinable()) vm_worker.join();
     if (install_grant_worker.joinable()) install_grant_worker.join();
-    ::unlink("/data/local/openstation/openstationd.ready");
+    ::unlink((std::string(dev_prof.data_dir) + "/openstationd.ready").c_str());
     if (spec_udp_fd >= 0) ::close(spec_udp_fd);
     Logger::instance().set_sink(nullptr);
     log_ws_stop.store(true);
@@ -15143,6 +15877,7 @@ fi
     if (remove_test_tts.joinable()) remove_test_tts.join();
     if (agent_orchestrator) agent_orchestrator->shutdown();
     // Now tear down core managers in strict dependency order (assistant/plugins before audio/leds/mixer).
+    intercom.stop();
     ota.stop();
     native_wake.stop();
     assistant.stop();

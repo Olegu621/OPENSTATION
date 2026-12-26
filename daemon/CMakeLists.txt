@@ -98,6 +98,8 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/net/local_home_assistant.cpp
         src/net/media_receivers.cpp
         src/net/mqtt_client.cpp
+        src/net/tuya_client.cpp
+        src/net/intercom_manager.cpp
         src/net/http_client.cpp
         src/net/internet_radio.cpp
         src/net/local_radio_player.cpp
@@ -316,6 +318,7 @@ if(OPENSTATION_BUILD_TESTS)
         dictation_policy_test
         framebuffer_pixel_test
         ha_client_test
+        intercom_routing_test
         hardvol_policy_test
         hdmi_route_worker_test
         http_chunked_test
@@ -373,15 +376,14 @@ if(OPENSTATION_BUILD_TESTS)
     set_tests_properties(golden_setup PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     find_program(OPENSTATION_NODE_EXECUTABLE NAMES node nodejs)
     if(OPENSTATION_NODE_EXECUTABLE)
-        add_test(NAME web_search_sources_test
-            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/web_search_sources_test.cjs")
-        set_tests_properties(web_search_sources_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
-        add_test(NAME plugin_install_ui_test
-            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/plugin_install_ui_test.cjs")
-        set_tests_properties(plugin_install_ui_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
-        add_test(NAME local_ha_test
-            COMMAND "${OPENSTATION_NODE_EXECUTABLE}" --test "${CMAKE_CURRENT_SOURCE_DIR}/tests/local_ha_test.js")
-        set_tests_properties(local_ha_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        file(GLOB OPENSTATION_WEB_TESTS CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.js"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/*_test.cjs")
+        foreach(script IN LISTS OPENSTATION_WEB_TESTS)
+            get_filename_component(test_name "${script}" NAME_WE)
+            add_test(NAME ${test_name} COMMAND "${OPENSTATION_NODE_EXECUTABLE}" --test "${script}")
+            set_tests_properties(${test_name} PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+        endforeach()
     endif()
 
     openstation_add_test(room_measurement_test tests/room_measurement_test.cpp)
@@ -391,6 +393,7 @@ if(OPENSTATION_BUILD_TESTS)
     )
     target_link_libraries(stability_test PRIVATE mbedcrypto m)
 
+    openstation_add_test(tuya_runtime_test tests/tuya_runtime_test.cpp src/config.cpp)
     openstation_add_test(connect_test tests/connect_test.cpp src/config.cpp)
     openstation_add_test(native_vqe_config_test tests/native_vqe_config_test.cpp src/config.cpp)
     openstation_add_test(persona_settings_test tests/persona_settings_test.cpp src/plugins/live_personas_plugin.cpp)
@@ -424,6 +427,24 @@ if(OPENSTATION_BUILD_TESTS)
     endif()
 
     if(UNIX AND NOT APPLE)
+        openstation_add_test(midi_platform_test tests/midi_platform_test.cpp)
+        openstation_add_test(mqtt_broker_test tests/mqtt_broker_test.cpp src/plugins/mqtt_broker_plugin.cpp)
+        target_compile_definitions(mqtt_broker_test PRIVATE OPENSTATION_MQTT_TEST_LOOPBACK)
+        target_link_libraries(mqtt_broker_test PRIVATE Threads::Threads)
+        set_tests_properties(mqtt_broker_test PROPERTIES TIMEOUT 20)
+        openstation_add_test(navidrome_openclaw_test
+            tests/navidrome_openclaw_test.cpp
+            src/plugins/navidrome_plugin.cpp
+            src/plugins/openclaw_plugin.cpp
+            src/net/http_client.cpp
+            src/assistant/tls_ws_client.cpp
+            src/system/station_helpers.cpp
+        )
+        target_link_libraries(navidrome_openclaw_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
+        openstation_add_test(intercom_test tests/intercom_test.cpp src/net/intercom_manager.cpp)
+        target_link_libraries(intercom_test PRIVATE Threads::Threads)
+        openstation_add_test(tuya_client_test tests/tuya_client_test.cpp src/net/tuya_client.cpp)
+        target_link_libraries(tuya_client_test PRIVATE mbedcrypto Threads::Threads m)
         openstation_add_test(zigbee_button_test tests/zigbee_button_test.cpp src/zigbee/zigbee_manager.cpp)
         target_link_libraries(zigbee_button_test PRIVATE mbedcrypto m)
         openstation_add_test(zigbee_color_test tests/zigbee_color_test.cpp src/zigbee/zigbee_manager.cpp)
@@ -483,7 +504,6 @@ if(OPENSTATION_BUILD_TESTS)
         openstation_add_test(pulsar_wake_test
             tests/pulsar_wake_test.cpp
             src/assistant/giga_ezh_spotter.cpp
-        src/assistant/giga_am_asr.cpp
             src/assistant/wake_word.cpp
             src/pulsar/pulsar_lan.cpp
             src/pulsar/pulsar_wake.cpp

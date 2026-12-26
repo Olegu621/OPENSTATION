@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -27,6 +28,8 @@
 #include <vector>
 
 namespace openstation {
+
+class MidiAliceWake; // hw/midi_alice_wake.hpp: armhf helper bridge for the stock «Алиса» spotter
 
 // Pure playback bookkeeping policies; AudioEngine serializes ledger access.
 class PlaybackResponseLedger {
@@ -126,6 +129,10 @@ public:
     using StereoLoopbackTapCallback = std::function<void(const float* clean_interleaved, size_t frames,
                                                          int tracked_ch, int lb_ch, int sample_rate)>;
     void set_tts_gain(double gain) { tts_gain_.store(std::clamp(gain, 0.10, 4.0)); }
+    // Software volume applied on the Station Midi direct TDM-A playback path (0..100%).
+    void set_playback_volume_percent(int percent) {
+        playback_softvol_pct_.store(std::clamp(percent, 0, 100), std::memory_order_relaxed);
+    }
     void set_stereo_tap_cb(StereoTapCallback cb) {
         std::lock_guard<std::mutex> lk(stereo_tap_mu_);
         stereo_tap_cb_ = std::move(cb);
@@ -137,7 +144,7 @@ public:
     using InputRetryAllowedCallback = std::function<bool()>;
     using HalRecoverCallback = std::function<void()>;
 
-    AudioEngine() = default;
+    AudioEngine();
     ~AudioEngine();
 
     bool start(const AudioConfig& cfg, Pcm16kCallback pcm_cb, SpectrumCallback spec_cb,
@@ -246,6 +253,7 @@ private:
                                        int& reference_sum, int& reference_samples,
                                        std::vector<int16_t>& mono16k,
                                        std::vector<int16_t>& playback_reference);
+    bool play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch);
     bool play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
                             const std::string& aaudio_err = "");
     // Per-block provenance must not be inferred from the configured preferred mode:
@@ -415,6 +423,8 @@ private:
     std::mutex stereo_tap_mu_;
     StereoTapCallback stereo_tap_cb_;
     StereoLoopbackTapCallback stereo_lb_tap_cb_;
+    std::atomic<int> playback_softvol_pct_{100};
+    std::unique_ptr<MidiAliceWake> midi_wake_;
 };
 
 } // namespace openstation

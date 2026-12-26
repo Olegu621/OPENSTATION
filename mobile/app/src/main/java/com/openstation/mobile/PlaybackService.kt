@@ -51,7 +51,7 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         .readTimeout(8, TimeUnit.SECONDS)
         .build()
 
-    private var baseUrl: String = ""
+    @Volatile private var baseUrl: String = ""
     private var music = StationMusic()
     private var assistant = StationAssistant()
     private var connected = false
@@ -110,17 +110,11 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val extraUrl = intent?.getStringExtra(EXTRA_BASE_URL).orEmpty().trim().trimEnd('/')
-        val requestedUrl = when {
-            extraUrl.isNotBlank() -> extraUrl
-            baseUrl.isBlank() -> StationStore(this).current()?.baseUrl.orEmpty().trim().trimEnd('/')
-            else -> ""
-        }
-        if (requestedUrl.isNotBlank() && requestedUrl != baseUrl) {
-            baseUrl = requestedUrl
-            lastNotificationKey = ""
-            client.connect(baseUrl)
-        }
+        // A notification intent may still point to the previous station. Never restore
+        // its LAN URL over the currently selected Bluetooth-only station.
+        val snapshot = transport.snapshot()
+        if (snapshot.mode == StationTransportManager.TransportMode.DISCONNECTED) transport.startAutoConnect()
+        onTransportStateChanged(snapshot)
         // The activity calls start() on resume: keep the bridge alive while the
         // app is open even if playback is currently idle.
         stopScheduled = false
@@ -220,9 +214,10 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
 
     override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
         if (destroyed) return
-        if (snapshot.lanBaseUrl.isNotBlank() && snapshot.lanBaseUrl != baseUrl) {
+        if (snapshot.lanBaseUrl != baseUrl) {
             baseUrl = snapshot.lanBaseUrl
-            client.connect(baseUrl)
+            lastNotificationKey = ""
+            if (baseUrl.isBlank()) client.disconnect() else client.connect(baseUrl)
         }
         onConnectionChanged(snapshot.isConnected)
     }
@@ -236,13 +231,13 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
                 val data = msg.optJSONObject("data") ?: return
                 val m = StationMusic.fromJson(data.optJSONObject("music")) ?: return
                 val a = StationAssistant.fromJson(data.optJSONObject("assistant"))
-                handler.post { onStationState(m, a) }
+                handler.post { if (baseUrl.isBlank() && transport.snapshot().isConnected) onStationState(m, a) }
             }
         } catch (_: Throwable) {}
     }
 
     private fun dispatchMusicCmd(cmdObj: JSONObject) {
-        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
+        if (baseUrl.isBlank()) {
             transport.executeApiAsync("POST", "/api/music/command", "application/json", cmdObj.toString()) { res ->
                 handler.post { onCommandResult("music", res.status in 200..299) }
             }
@@ -256,11 +251,20 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
 
     // --- Actions ---------------------------------------------------------
 
+    private fun startStationDefaultPlayback() {
+        val snap = transport.snapshot()
+        if (snap.platform == "midi" || !snap.hasAndroid) {
+            transport.sendRemoteKey("play_pause")
+        } else {
+            dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
+        }
+    }
+
     private fun ensurePlaying() {
         when {
             music.playing -> Unit
             music.paused -> dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
-            else -> dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
+            else -> startStationDefaultPlayback()
         }
     }
 
@@ -269,12 +273,12 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             music.playing || music.paused || music.buffering ->
                 dispatchMusicCmd(JSONObject().put("cmd", "music_action").put("action", "PLAY_PAUSE"))
             else ->
-                dispatchMusicCmd(JSONObject().put("cmd", "play_my_wave").put("mood", "any").put("openUi", false))
+                startStationDefaultPlayback()
         }
     }
 
     private fun toggleAssistant() {
-        if (baseUrl.isBlank() && transport.snapshot().isConnected) {
+        if (baseUrl.isBlank()) {
             val path = if (assistant.isBusy) "/api/assistant/stop" else "/api/assistant/trigger"
             val body = if (assistant.isBusy) "{}" else """{"reason":"mobile"}"""
             transport.executeApiAsync("POST", path, "application/json", body) { res ->
@@ -429,7 +433,6 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
             this,
             REQUEST_CONTENT,
             Intent(this, MainActivity::class.java).apply {
-                putExtra(IntentKeys.EXTRA_BASE_URL, baseUrl)
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             },
             pendingFlags(),
@@ -516,9 +519,6 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
     private fun action(icon: Int, title: String, action: String, request: Int): Notification.Action {
         val intent = Intent(this, PlaybackService::class.java)
             .setAction(action)
-            .apply {
-                if (baseUrl.isNotBlank()) putExtra(EXTRA_BASE_URL, baseUrl)
-            }
         val pending = PendingIntent.getService(this, request, intent, pendingFlags())
         return Notification.Action.Builder(
             Icon.createWithResource(this, icon),
@@ -622,7 +622,6 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         private const val STOP_DELAY_MS = 5 * 60 * 1000L
         private const val MAX_COVER_PX = 320
 
-        private const val EXTRA_BASE_URL = "base_url"
 
         private const val ACTION_PLAY_PAUSE = "com.openstation.mobile.PLAY_PAUSE"
         private const val ACTION_PREV = "com.openstation.mobile.PREV"
@@ -639,12 +638,9 @@ class PlaybackService : Service(), StationMediaClient.Listener, StationTransport
         private const val REQUEST_ALICE = 105
         private const val REQUEST_DISLIKE = 106
 
-        fun start(context: Context, baseUrl: String) {
+        fun start(context: Context) {
             try {
-                context.startService(
-                    Intent(context, PlaybackService::class.java)
-                        .putExtra(EXTRA_BASE_URL, baseUrl)
-                )
+                context.startService(Intent(context, PlaybackService::class.java))
             } catch (e: Exception) {
                 Log.w(TAG, "Cannot start playback service", e)
             }

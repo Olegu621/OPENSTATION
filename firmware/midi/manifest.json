@@ -1,0 +1,31 @@
+{
+    "name":  "OpenStation Midi",
+    "edition":  "OpenStation Midi",
+    "channel":  "midi",
+    "device":  "cucumber",
+    "isBeta":  true,
+    "version":  "2.0.36",
+    "autonomous":  true,
+    "changelog":  "OpenStation Midi 2.0.36 BETA (YNDX-00054 / cucumber / Amlogic A5)",
+    "buildTimeUtc":  "2026-12-26T08:31:58Z",
+    "files":  {
+                  "daemon":  {
+                                 "fileName":  "openstationd",
+                                 "size":  12340536,
+                                 "sha256":  "0ff85a9c29eef4ae49864fd9cb87fbaa389f73bd34c93937a77a679c5d3a36d2",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36-midi/openstationd"
+                             },
+                  "midi_alice_wake":  {
+                                          "fileName":  "midi_alice_wake",
+                                          "size":  49592,
+                                          "sha256":  "970b15ac5106f6c8b19e559fad5e1bdfcdcbcdbf15dcdf9f9ce89369589d06b8",
+                                          "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36-midi/midi_alice_wake"
+                                      },
+                  "install_script":  {
+                                         "fileName":  "install_midi.sh",
+                                         "size":  14752,
+                                         "sha256":  "77e67c9d31e669c83f5aebfa834cb14db472edcb07016612e2c34ba8aa429a69",
+                                         "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36-midi/install_midi.sh"
+                                     }
+              }
+}

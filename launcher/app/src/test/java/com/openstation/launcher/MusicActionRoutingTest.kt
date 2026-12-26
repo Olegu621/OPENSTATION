@@ -1,10 +1,23 @@
 package com.openstation.launcher
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicActionRoutingTest {
+    @Test fun streamSeekRespectsUnitsAndBoundaries() {
+        assertEquals(1500L, MusicActionRouting.streamSeekMs(false, 1500, 7, 0))
+        assertEquals(7000L, MusicActionRouting.streamSeekMs(false, -1, 7, 0))
+        assertEquals(8200L, MusicActionRouting.streamSeekMs(true, -1, 7, 1200))
+        assertEquals(0L, MusicActionRouting.streamSeekMs(true, -1, -7, 1200))
+        assertEquals(36_000_000L, MusicActionRouting.streamSeekMs(true, -1, 7, 35_999_900))
+        assertNull(MusicActionRouting.streamSeekMs(true, -1, Long.MAX_VALUE, 0))
+        assertNull(MusicActionRouting.streamSeekMs(false, -1, Long.MIN_VALUE, 0))
+        assertNull(MusicActionRouting.streamSeekMs(false, 36_000_001, 0, 0))
+    }
+
     @Test fun explicitYandexCommandsReachYandexEvenWhenRadioOwnsPlayback() {
         for (action in listOf("PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY", "PAUSE", "STOP",
                               "MOVE_FORWARD", "NEXT", "MOVE_BACKWARD", "PREV", "PREVIOUS", "LIKE")) {

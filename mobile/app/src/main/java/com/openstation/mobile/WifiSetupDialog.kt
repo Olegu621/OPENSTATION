@@ -31,6 +31,7 @@ class WifiSetupDialog(
     private val transport: StationTransportManager,
 ) {
     private var dialog: Dialog? = null
+    private var networkPrompt: AlertDialog? = null
     private lateinit var currentStatusView: TextView
     private lateinit var progressView: ProgressBar
     private lateinit var scanHintView: TextView
@@ -54,6 +55,8 @@ class WifiSetupDialog(
     fun isShowing(): Boolean = dialog?.isShowing == true
 
     fun dismiss() {
+        networkPrompt?.dismiss()
+        networkPrompt = null
         try { dialog?.dismiss() } catch (_: Throwable) {}
         dialog = null
     }
@@ -380,7 +383,7 @@ class WifiSetupDialog(
                 performForget(net)
             }
         }
-        builder.show()
+        networkPrompt = builder.show()
     }
 
     private fun showHiddenNetworkPrompt() {
@@ -415,7 +418,7 @@ class WifiSetupDialog(
             ).apply { topMargin = dp(10) }
         )
 
-        AlertDialog.Builder(activity)
+        networkPrompt = AlertDialog.Builder(activity)
             .setTitle("Скрытая сеть Wi-Fi")
             .setView(box)
             .setPositiveButton("Подключиться") { _, _ ->
@@ -444,7 +447,7 @@ class WifiSetupDialog(
 
         transport.executeApiAsync("POST", "/api/wifi/connect", "application/json", reqBody) { res ->
             activity.runOnUiThread {
-                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (activity.isFinishing || activity.isDestroyed || dialog == null) return@runOnUiThread
                 val j = try { JSONObject(res.body) } catch (_: Throwable) { null }
                 val ok = res.status == 200 && j?.optBoolean("ok", false) == true
                 if (ok && j != null) {
@@ -484,6 +487,14 @@ class WifiSetupDialog(
         transport.executeApiAsync("POST", "/api/wifi/forget", "application/json", body) { res ->
             activity.runOnUiThread {
                 if (activity.isFinishing || activity.isDestroyed || dialog?.isShowing != true) return@runOnUiThread
+                val result = runCatching { JSONObject(res.body) }.getOrNull()
+                if (res.status !in 200..299 || result?.optBoolean("ok") != true) {
+                    val reason = result?.optString("error")?.takeIf { it.isNotBlank() }
+                        ?: "Не удалось удалить сеть «${net.ssid}»"
+                    setBusyState(false, reason)
+                    Toast.makeText(activity, reason, Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
                 setBusyState(false, "")
                 transport.refreshWifiAndLanStateAsync()
                 scanNetworks(refresh = false)

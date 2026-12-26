@@ -102,7 +102,8 @@ int main() {
     assert(quick_command_from_transcript("стоп таймер").command == QuickCommand::AlarmStop);
     assert(quick_command_from_transcript("перемотай на двадцать одну секунду назад").seconds == -21);
     assert(quick_command_from_transcript("перемотай вперёд на сорок две секунды").seconds == 42);
-    assert(quick_command_from_transcript("хватит").command == QuickCommand::AlarmStop);
+    // Both stop a ringing alarm first and fall back to playback.
+    assert(quick_command_from_transcript("хватит").command == QuickCommand::Stop);
     assert(quick_command_from_transcript("останови будильник").command == QuickCommand::AlarmStop);
 
     for (const auto* phrase : {"выключи таймер!", "отключи таймер", "останови таймер", "стоп таймер",
@@ -114,8 +115,12 @@ int main() {
         const auto action = quick_command_from_transcript(phrase);
         assert(action.command == QuickCommand::AlarmStop && action.alarm_target == AlarmTarget::Alarm);
     }
-    for (const auto* phrase : {"хватит", "выключи", "отбой"})
+    for (const auto* phrase : {"хватит", "стоп"})
         assert(quick_command_from_transcript(phrase).alarm_target == AlarmTarget::Any);
+    for (const auto* phrase : {"выключи", "отбой"}) {
+        const auto action = quick_command_from_transcript(phrase);
+        assert(action.command == QuickCommand::AlarmStop && action.alarm_target == AlarmTarget::Any);
+    }
     for (const auto* phrase : {"не выключи будильник", "выключи таймер?", "выключи таймер потом",
                                "«выключи таймер»", "\"стоп будильник\"", "отключи будильник на завтра"})
         assert(quick_command_from_transcript(phrase).command == QuickCommand::None);

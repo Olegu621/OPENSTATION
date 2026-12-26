@@ -145,7 +145,9 @@ void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
         transport_.store(TransportMode::Zbhci);
     }
 
-    const auto probe = zigbee::probe_zigbee_hardware(zigbee::ZigbeeProbePaths{}, &insmod_tried_);
+    zigbee::ZigbeeProbePaths probe_paths;
+    probe_paths.prefer_tty_s2 = platform::current_profile().prefer_zigbee_zbhci;
+    const auto probe = zigbee::probe_zigbee_hardware(probe_paths, &insmod_tried_);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         dt_present_ = probe.dt_present;
@@ -406,10 +408,12 @@ void ZigbeeManager::worker_loop() {
     while (running_.load()) {
         if (!hw_present_.load()) {
             if (platform::current_profile().prefer_zigbee_zbhci) {
-        transport_.store(TransportMode::Zbhci);
-    }
+                transport_.store(TransportMode::Zbhci);
+            }
 
-    const auto probe = zigbee::probe_zigbee_hardware(zigbee::ZigbeeProbePaths{}, &insmod_tried_);
+            zigbee::ZigbeeProbePaths probe_paths;
+            probe_paths.prefer_tty_s2 = platform::current_profile().prefer_zigbee_zbhci;
+            const auto probe = zigbee::probe_zigbee_hardware(probe_paths, &insmod_tried_);
             bool should_emit = false;
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
@@ -928,6 +932,39 @@ void ZigbeeManager::handle_zbhci_frame(const zigbee::MuxFrame& mf) {
                 LOGI("Zigbee", "ZBHCI device joined: %s (short=0x%04X)",
                      zigbee::ieee_to_hex(ann->ieee).c_str(), ann->short_addr);
                 emit_zigbee_event("device_joined");
+            }
+            // Query Basic ManufacturerName (0x0004) + ModelIdentifier (0x0005) on ZBHCI announce
+            send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(ann->short_addr, 1, 0x0000, {0x0004, 0x0005}));
+        }
+        return;
+    }
+    if (cmd == zigbee::zbhci::kIndZclReport || cmd == zigbee::zbhci::kRspZclAttrRead) {
+        if (auto msg = zigbee::zbhci::parse_zcl_attr_msg(mf)) {
+            ZigbeeDevice dev_copy;
+            bool updated = false;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                if (ZigbeeDevice* d = find_device_by_short_locked(msg->short_addr)) {
+                    d->online = true;
+                    d->last_seen_epoch = epoch_sec_now();
+                    handle_zcl_message(*d, msg->cluster_id, msg->src_ep, msg->zcl_frame);
+                    const unsigned ep = msg->cluster_id == 6 && (msg->src_ep == 2 || msg->src_ep == 3)
+                        ? msg->src_ep : 1;
+                    if (ep != 1 && d->is_ts0013() && !unique_gang_locked(d->logical_id(ep))) {
+                        d->reported.clear();
+                        return;
+                    }
+                    dev_copy = d->view(ep);
+                    d->reported.clear();
+                    db_dirty_ = true;
+                    updated = true;
+                }
+            }
+            if (updated) {
+                if (cb_.on_device_updated) {
+                    cb_.on_device_updated(zigbee::ieee_to_hex(dev_copy.ieee), dev_copy);
+                }
+                emit_zigbee_event("device_updated", &dev_copy);
             }
         }
         return;
@@ -2615,6 +2652,18 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
                 d->has_color_temp = true;
                 d->color_temp_mireds = value;
                 d->color_mode = 2;
+            } else if (cmd == "refresh") {
+                send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(d->short_addr, on_ep, 0x0000, {0x0004, 0x0005}));
+                send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(d->short_addr, on_ep, 0x0006, {0x0000}));
+                if (d->has_cluster(0x0008) || d->has_brightness) {
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(d->short_addr, d->light_endpoint(0x0008), 0x0008, {0x0000}));
+                }
+                if (d->has_cluster(0x0402) || d->has_temp) {
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(d->short_addr, on_ep, 0x0402, {0x0000}));
+                }
+                if (d->has_cluster(0x0405) || d->has_humidity) {
+                    send_zbhci_raw(zigbee::zbhci::build_zcl_attr_read(d->short_addr, on_ep, 0x0405, {0x0000}));
+                }
             } else {
                 if (error_out) *error_out = "unsupported_command";
                 return false;

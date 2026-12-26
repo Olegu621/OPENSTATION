@@ -32,7 +32,7 @@ object BluetoothRpcFraming {
     private const val RFCOMM_MAGIC_1: Byte = 0x53 // 'S'
     private const val RFCOMM_VERSION: Byte = 0x01
 
-    /** Matches OpenStation Max and freshly-flashed stock Yandex.Max-* adapter names. */
+    /** Matches OpenStation Max / Midi / One and freshly-flashed stock Yandex station adapter names. */
     fun isStationBluetoothName(rawName: String?): Boolean {
         val n = rawName?.trim()?.lowercase(Locale.US).orEmpty()
         if (n.isEmpty()) return false
@@ -40,8 +40,29 @@ object BluetoothRpcFraming {
         return n.startsWith("openstation") ||
             n.startsWith("open-station") ||
             n.startsWith("yandex.max") ||
+            n.startsWith("yandex.midi") ||
             n.startsWith("yandex.station") ||
-            n.startsWith("station-max")
+            n.startsWith("station-max") ||
+            n.startsWith("station-midi") ||
+            n.startsWith("station-one") ||
+            n.startsWith("yndx-0001") ||
+            n.startsWith("yndx-0008") ||
+            n.startsWith("yndx-00051") ||
+            n.startsWith("yndx-00054")
+    }
+
+    /** Infers station platform ("max", "midi", "one") from edition/device/hostname/BT name. */
+    fun inferStationPlatform(raw: String?): String {
+        val n = raw?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (n.isEmpty()) return ""
+        return when {
+            n.contains("midi") || n.contains("миди") || n.contains("cucumber") || n.contains("00054") -> "midi"
+            n.contains("openstation one") || n.contains("station-one") || n.contains("tulip") ||
+                n.contains("yndx-0001") || n.contains("станция 1") || n == "yandexstation" -> "one"
+            n.contains("max") || n.contains("макс") || n.contains("yandexstation_2") ||
+                n.contains("0008") || n.contains("00051") -> "max"
+            else -> ""
+        }
     }
 
     fun compressIfBeneficial(utf8: ByteArray): Pair<ByteArray, Boolean> {
@@ -142,7 +163,10 @@ object BluetoothRpcFraming {
 
         @Synchronized
         fun feed(chunk: ByteArray): String? {
-            if (chunk.size < 4) return null
+            if (chunk.size < 4) {
+                reset()
+                return null
+            }
             val flags = chunk[0].toInt() and 0xFF
             val msgId = chunk[1].toInt() and 0xFF
             val seq = ((chunk[2].toInt() and 0xFF) shl 8) or (chunk[3].toInt() and 0xFF)
@@ -180,7 +204,7 @@ object BluetoothRpcFraming {
                 }
             } else {
                 val buf = buffer
-                if (buf == null || msgId != currentMsgId || seq != expectedSeq) {
+                if (buf == null || msgId != currentMsgId || seq != expectedSeq || gz != isGzip) {
                     reset()
                     return null
                 }
@@ -240,6 +264,8 @@ object BluetoothRpcFraming {
             throw IllegalArgumentException("Invalid RFCOMM frame magic")
         }
         val flags = hdr[2].toInt() and 0xFF
+        require(hdr[3] == RFCOMM_VERSION) { "Unsupported RFCOMM frame version" }
+        require(flags == 0 || flags == FLAG_GZIP) { "Unsupported RFCOMM frame flags" }
         val len = ((hdr[4].toInt() and 0xFF) shl 24) or
             ((hdr[5].toInt() and 0xFF) shl 16) or
             ((hdr[6].toInt() and 0xFF) shl 8) or

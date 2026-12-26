@@ -13,11 +13,20 @@ import javax.net.ssl.SSLException
 data class StationInfo(
     val address: StationAddress,
     val device: String,
+    val edition: String = "",
+    val platform: String = "",
+    val isBeta: Boolean = false,
     val firmware: String,
     val hostname: String,
     val ip: String,
+    val hasAndroid: Boolean = true,
+    val hasHdmi: Boolean = true,
+    val hasLedMatrix: Boolean = true,
+    val hasZigbee: Boolean = true,
+    val hasRotaryVolume: Boolean = false,
 ) {
-    val displayName: String get() = device.ifBlank { "OpenStation" }
+    val displayName: String
+        get() = edition.ifBlank { device.ifBlank { "OpenStation" } }
 }
 
 class ProbeException(
@@ -71,12 +80,37 @@ object StationProbe {
                     json.has("music") ||
                     json.has("assistant")
                 if (looksLikeStatus) {
+                    val rawDev = json.optString("device").trim()
+                    val rawEd = json.optString("edition").trim()
+                    val rawHost = json.optString("hostname").trim()
+                    val plat = json.optString("platform").trim().lowercase().ifBlank {
+                        BluetoothRpcFraming.inferStationPlatform("$rawEd $rawDev $rawHost").ifBlank {
+                            if (!json.optBoolean("hasAndroid", true)) "midi" else "max"
+                        }
+                    }
+                    val edition = rawEd.ifBlank {
+                        when (plat) {
+                            "midi" -> "OpenStation Midi"
+                            "one" -> "OpenStation One"
+                            "max" -> "OpenStation Max"
+                            else -> ""
+                        }
+                    }
+                    val hasAndroid = json.optBoolean("hasAndroid", plat != "midi")
                     return StationInfo(
                         address = address,
-                        device = json.optString("device").trim(),
+                        device = rawDev,
+                        edition = edition,
+                        platform = plat,
+                        isBeta = json.optBoolean("isBeta", plat == "midi" || plat == "one"),
                         firmware = json.optString("firmwareVersion").trim(),
-                        hostname = json.optString("hostname").trim(),
+                        hostname = rawHost,
                         ip = json.optString("ip").trim(),
+                        hasAndroid = hasAndroid,
+                        hasHdmi = json.optBoolean("hasHdmi", hasAndroid),
+                        hasLedMatrix = json.optBoolean("hasLedMatrix", plat == "max"),
+                        hasZigbee = json.optBoolean("hasZigbee", plat != "one"),
+                        hasRotaryVolume = json.optBoolean("hasRotaryVolume", plat == "one"),
                     )
                 }
             }
@@ -87,10 +121,22 @@ object StationProbe {
         val root = get("$base/", connectMs = 4000, readMs = 7000)
         if (root.code in 200..399) {
             val body = root.body.lowercase()
-            if (body.contains("openstation") || body.contains("station-max")) {
+            if (body.contains("openstation") || body.contains("station-max") ||
+                body.contains("station-midi") || body.contains("station-one")
+            ) {
+                val plat = BluetoothRpcFraming.inferStationPlatform(body)
+                val edition = when (plat) {
+                    "midi" -> "OpenStation Midi"
+                    "one" -> "OpenStation One"
+                    "max" -> "OpenStation Max"
+                    else -> "OpenStation"
+                }
                 return StationInfo(
                     address = address,
-                    device = "OpenStation",
+                    device = edition,
+                    edition = edition,
+                    platform = plat,
+                    isBeta = plat == "midi" || plat == "one",
                     firmware = "",
                     hostname = "",
                     ip = "",

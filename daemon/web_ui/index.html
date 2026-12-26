@@ -1853,6 +1853,216 @@
           <div class="chips" id="yiotScenarios" style="margin-top:8px;"></div>
           <div class="device-grid" id="yiotDevicesGrid" style="margin-top:12px;"></div>
         </div>
+        <div class="card" id="intercomCard" style="margin-top:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <h2>Интерком (сообщения между колонками)</h2>
+            <span class="badge" id="intercomBadge">Поиск…</span>
+          </div>
+          <p class="hint" style="margin-bottom:10px;">
+            Передавайте голосовые объявления на любую колонку OpenStation в доме по Wi-Fi или всем сразу. Например: «Алиса, передай сообщение в зал: идите ужинать».
+          </p>
+          <div class="grid-2-tight">
+            <div class="form-row">
+              <label for="intercomRoom">Название комнаты этой колонки</label>
+              <input type="text" id="intercomRoom" list="intercomRoomPresets" placeholder="Например: Кухня" autocomplete="off" />
+              <datalist id="intercomRoomPresets">
+                <option value="Зал"></option>
+                <option value="Гостиная"></option>
+                <option value="Кухня"></option>
+                <option value="Спальня"></option>
+                <option value="Детская"></option>
+                <option value="Коридор"></option>
+                <option value="Кабинет"></option>
+                <option value="Ванная"></option>
+                <option value="Прихожая"></option>
+                <option value="Балкон"></option>
+              </datalist>
+            </div>
+            <div class="stack" style="gap:6px; align-self:end;">
+              <div class="form-row toggle-row">
+                <label for="intercomEnabled">Включить интерком</label>
+                <input type="checkbox" id="intercomEnabled" />
+              </div>
+              <div class="form-row toggle-row">
+                <label for="intercomAccept">Принимать входящие сообщения</label>
+                <input type="checkbox" id="intercomAccept" />
+              </div>
+            </div>
+          </div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button class="btn btn-sm btn-accent" id="btnIntercomSave" type="button">Сохранить комнату</button>
+            <button class="btn btn-sm" id="btnIntercomScan" type="button">Найти колонки</button>
+          </div>
+          <div class="grid-2-tight" style="margin-top:12px;">
+            <div class="form-row">
+              <label for="intercomTarget">Куда отправить</label>
+              <select id="intercomTarget">
+                <option value="">Выберите получателя</option>
+                <option value="всем">Всем колонкам</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="intercomMsg">Текст сообщения</label>
+              <input type="text" id="intercomMsg" placeholder="Например: Идите к столу, ужин готов" autocomplete="off" aria-describedby="intercomDelivery" />
+            </div>
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-accent" id="btnIntercomSend" type="button">Отправить</button>
+          </div>
+          <p class="hint" id="intercomDelivery" role="status" hidden></p>
+          <p class="hint" id="intercomStatusMsg" style="margin-top:8px;"></p>
+          <div class="device-grid" id="intercomPeersGrid" style="margin-top:10px;"></div>
+          <div class="stack" id="intercomHistory" style="gap:6px; margin-top:10px;"></div>
+          <details class="adv-details" id="intercomAdvDetails" style="margin-top:12px;">
+            <summary>Дополнительно (синонимы комнаты, голос, PIN и ручной IP)</summary>
+            <div class="stack" style="gap:10px; margin-top:10px;">
+              <div class="grid-2-tight">
+                <div class="form-row">
+                  <label for="intercomAliases">Синонимы комнаты (через запятую)</label>
+                  <input type="text" id="intercomAliases" placeholder="гостиная, большая комната" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="intercomVoiceMode">Способ озвучки входящих</label>
+                  <select id="intercomVoiceMode">
+                    <option value="assistant">Голосом ассистента (с локальным fallback)</option>
+                    <option value="local">Локальным системным TTS (быстро)</option>
+                  </select>
+                </div>
+                <div class="form-row toggle-row">
+                  <label for="intercomPlayChime">Короткий сигнал перед объявлением</label>
+                  <input type="checkbox" id="intercomPlayChime" />
+                </div>
+                <div class="form-row toggle-row">
+                  <label for="intercomAnnounceSender">Объявлять комнату отправителя</label>
+                  <input type="checkbox" id="intercomAnnounceSender" />
+                </div>
+                <div class="form-row">
+                  <label for="intercomPin">Общий PIN-код домашней сети (необязательно)</label>
+                  <input type="password" id="intercomPin" placeholder="Пусто = без PIN" autocomplete="off" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-accent" id="btnIntercomSaveAdv" type="button">Сохранить параметры</button>
+                <button class="btn btn-sm btn-danger" id="btnIntercomClearPin" type="button" hidden>Удалить PIN</button>
+              </div>
+              <p class="hint">Если роутер изолирует UDP-поиск, можно добавить колонку вручную по IP:</p>
+              <div class="grid-2-tight">
+                <div class="form-row">
+                  <label for="intercomManualRoom">Комната</label>
+                  <input type="text" id="intercomManualRoom" placeholder="Зал" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="intercomManualIp">Локальный IP колонки</label>
+                  <input type="text" id="intercomManualIp" placeholder="192.168.0.26" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="intercomManualPort">HTTP-порт</label>
+                  <input type="number" id="intercomManualPort" value="8080" min="1" max="65535" />
+                </div>
+                <div class="form-row">
+                  <label for="intercomManualAliases">Синонимы</label>
+                  <input type="text" id="intercomManualAliases" placeholder="гостиная" autocomplete="off" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm" id="btnIntercomAddManual" type="button">Добавить колонку по IP</button>
+              </div>
+              <div id="intercomManualList" class="stack" style="gap:6px;"></div>
+            </div>
+          </details>
+        </div>
+        <div class="card" id="tuyaCard" style="margin-top:14px;">
+          <div class="row-between" style="margin-bottom:8px;">
+            <h2>Tuya / Smart Life (Wi-Fi 2.4 ГГц)</h2>
+            <span class="badge" id="tuyaBadge">Не настроен</span>
+          </div>
+          <p class="hint" style="margin-bottom:10px;">
+            Подключение Wi-Fi реле, выключателей, розеток и ламп Tuya / Smart Life: через облако (QR-код в приложении Smart Life) и/или напрямую по локальной сети Wi-Fi (LAN + Local Key без интернета).
+          </p>
+          <div class="grid-2-tight">
+            <div class="form-row">
+              <label for="tuyaUserCode">Код пользователя (User Code) из Smart Life</label>
+              <input type="text" id="tuyaUserCode" placeholder="Например: xxxxxxxx" autocomplete="off" />
+            </div>
+            <div class="form-row toggle-row" style="align-self:end;">
+              <label for="tuyaEnabled">Включить интеграцию Tuya</label>
+              <input type="checkbox" id="tuyaEnabled" />
+            </div>
+          </div>
+          <p class="hint" style="margin-top:2px; margin-bottom:8px;">
+            В Smart Life / Tuya Smart: Профиль → Настройки → Учётная запись и безопасность → Код пользователя. Затем нажмите «Получить QR-код» и отсканируйте через «+ → Сканировать».
+          </p>
+          <div class="btn-row">
+            <button class="btn btn-sm btn-accent" id="btnTuyaQrStart" type="button">Получить QR-код</button>
+            <button class="btn btn-sm" id="btnTuyaRefresh" type="button">Обновить устройства</button>
+            <button class="btn btn-sm btn-danger" id="btnTuyaClearCloud" type="button" hidden>Отвязать облако</button>
+          </div>
+          <div id="tuyaQrBox" hidden style="margin-top:12px; display:flex; gap:14px; align-items:center; flex-wrap:wrap;">
+            <img id="tuyaQrImg" alt="QR-код Smart Life" style="width:184px; height:184px; background:#fff; border-radius:10px; padding:6px; display:block;" />
+            <div class="stack" style="gap:8px; flex:1; min-width:200px;">
+              <div id="tuyaQrStatus" class="hint" role="status">Откройте Smart Life → + → Сканировать QR-код. Ожидаю подтверждения…</div>
+              <div class="btn-row">
+                <button class="btn btn-sm" id="btnTuyaQrCancel" type="button">Отмена</button>
+              </div>
+            </div>
+          </div>
+          <p class="hint" id="tuyaStatusMsg" style="margin-top:8px;"></p>
+          <div class="device-grid" id="tuyaDevicesGrid" style="margin-top:12px;"></div>
+          <details class="adv-details" id="tuyaLanDetails" style="margin-top:14px;">
+            <summary>Локальное управление по Wi-Fi (LAN + Local Key без облака)</summary>
+            <div class="stack" style="gap:10px; margin-top:10px;">
+              <div class="btn-row">
+                <button class="btn btn-sm" id="btnTuyaLanScan" type="button">Найти устройства в сети (LAN)</button>
+                <span class="hint" id="tuyaLanScanHint"></span>
+              </div>
+              <div class="device-grid" id="tuyaLanScanResults"></div>
+              <div class="grid-2-tight">
+                <div class="form-row">
+                  <label for="tuyaDevId">ID устройства (Device ID)</label>
+                  <input type="text" id="tuyaDevId" placeholder="bf..." autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevName">Название</label>
+                  <input type="text" id="tuyaDevName" placeholder="Например: Реле свет" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevIp">IP-адрес в сети Wi-Fi</label>
+                  <input type="text" id="tuyaDevIp" placeholder="192.168.0.50" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevLocalKey">Local Key (16 символов)</label>
+                  <input type="password" id="tuyaDevLocalKey" placeholder="16-символьный ключ" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevVersion">Протокол Tuya</label>
+                  <select id="tuyaDevVersion">
+                    <option value="3.4" selected>3.4 (современные Wi-Fi реле)</option>
+                    <option value="3.3">3.3 (классический)</option>
+                    <option value="3.5">3.5 (GCM)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevChannels">Каналов (клавиш)</label>
+                  <select id="tuyaDevChannels">
+                    <option value="1" selected>1 канал</option>
+                    <option value="2">2 канала</option>
+                    <option value="3">3 канала</option>
+                    <option value="4">4 канала</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="tuyaDevRoom">Комната (необязательно)</label>
+                  <input type="text" id="tuyaDevRoom" placeholder="Прихожая" autocomplete="off" />
+                </div>
+              </div>
+              <div class="btn-row">
+                <button class="btn btn-sm btn-accent" id="btnTuyaSaveLocal" type="button">Сохранить локально</button>
+                <button class="btn btn-sm" id="btnTuyaResetLocal" type="button">Очистить форму</button>
+              </div>
+              <div id="tuyaLocalList" class="stack" style="gap:6px;"></div>
+            </div>
+          </details>
+        </div>
         <div id="homeExtrasMount" class="stack" style="gap:14px; margin-top:14px;"></div>
       </section>
 

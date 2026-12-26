@@ -1,5 +1,5 @@
 #include "config.hpp"
-#include "system/accessibility_guard.hpp"
+#include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "hw/face_styles.hpp"
@@ -70,7 +70,7 @@ std::string sanitize_hostname(const std::string& raw) {
     }
     while (!out.empty() && out.front() == '-') out.erase(out.begin());
     while (!out.empty() && out.back() == '-') out.pop_back();
-    return out.empty() ? std::string("station-max") : out;
+    return out.empty() ? std::string(platform::current_profile().default_hostname) : out;
 }
 
 std::string sanitize_topic(const std::string& raw) {
@@ -85,7 +85,7 @@ std::string sanitize_topic(const std::string& raw) {
     }
     while (!out.empty() && out.front() == '/') out.erase(out.begin());
     while (!out.empty() && out.back() == '/') out.pop_back();
-    return out.empty() ? std::string("openstation/station_max") : out;
+    return out.empty() ? std::string(platform::current_profile().default_mqtt_topic) : out;
 }
 
 std::string sanitize_github_repo(const std::string& raw) {
@@ -506,7 +506,7 @@ void DaemonConfig::sanitize_and_validate() {
     wyoming.vad_threshold = std::clamp(wyoming.vad_threshold, 0, 32767);
     if (wyoming.pulsar_name.empty() || wyoming.pulsar_name.size() > 31 ||
         wyoming.pulsar_name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos) {
-        wyoming.pulsar_name = "station-max";
+        wyoming.pulsar_name = platform::current_profile().default_hostname;
     }
     wyoming.pulsar_offset_db = std::clamp(wyoming.pulsar_offset_db, -24, 24);
     if (wyoming.pulsar_nearest) {
@@ -582,6 +582,73 @@ void DaemonConfig::sanitize_and_validate() {
         while (!home_assistant.url.empty() && home_assistant.url.back() == '/') home_assistant.url.pop_back();
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
         yandex_iot.token = strip_ascii(yandex_iot.token, 2048);
+        tuya.user_code = strip_ascii(tuya.user_code, 64);
+        tuya.endpoint = strip_ascii(tuya.endpoint, 256);
+        while (!tuya.endpoint.empty() && tuya.endpoint.back() == '/') tuya.endpoint.pop_back();
+        tuya.terminal_id = strip_ascii(tuya.terminal_id, 128);
+        tuya.uid = strip_ascii(tuya.uid, 128);
+        tuya.access_token = strip_ascii(tuya.access_token, 512);
+        tuya.refresh_token = strip_ascii(tuya.refresh_token, 512);
+        if (tuya.expire_time_ms < 0) tuya.expire_time_ms = 0;
+        auto strip_text = [](const std::string& raw, size_t max_len) {
+            std::string out;
+            out.reserve(std::min(raw.size(), max_len + 4));
+            for (unsigned char uc : raw) {
+                if (uc < 0x20 || uc == 0x7F) continue;
+                if (out.size() >= max_len && (uc < 0x80u || uc >= 0xC0u)) break;
+                out.push_back(static_cast<char>(uc));
+            }
+            while (!out.empty() && out.front() == ' ') out.erase(out.begin());
+            while (!out.empty() && out.back() == ' ') out.pop_back();
+            return out;
+        };
+        {
+            std::vector<TuyaLocalDevice> clean_tuya;
+            std::set<std::string> seen_tuya_ids;
+            for (const auto& d_in : tuya.local_devices) {
+                TuyaLocalDevice d = d_in;
+                d.id = strip_ascii(d.id, 64);
+                if (d.id.empty() || !seen_tuya_ids.insert(d.id).second) continue;
+                d.name = strip_text(d.name, 96);
+                if (d.name.empty()) d.name = "Tuya " + d.id.substr(d.id.size() > 6 ? d.id.size() - 6 : 0);
+                d.ip = strip_ascii(d.ip, 64);
+                d.local_key = strip_text(d.local_key, 32);
+                d.version = strip_ascii(d.version, 8);
+                if (d.version != "3.3" && d.version != "3.4" && d.version != "3.5") d.version = "3.4";
+                d.channels = std::clamp(d.channels, 1, 4);
+                d.category = strip_ascii(d.category, 32);
+                if (d.category != "switch" && d.category != "plug" && d.category != "light") d.category = "switch";
+                d.room = strip_text(d.room, 64);
+                clean_tuya.push_back(std::move(d));
+                if (clean_tuya.size() >= 32) break;
+            }
+            tuya.local_devices = std::move(clean_tuya);
+        }
+        {
+            intercom.room = strip_text(intercom.room, 64);
+            intercom.aliases = strip_text(intercom.aliases, 160);
+            intercom.voice_mode = strip_ascii(intercom.voice_mode, 24);
+            if (intercom.voice_mode != "local" && intercom.voice_mode != "assistant") {
+                intercom.voice_mode = "assistant";
+            }
+            intercom.pin = strip_text(intercom.pin, 32);
+            if (intercom.discovery_port < 1024 || intercom.discovery_port > 65535) {
+                intercom.discovery_port = 10722;
+            }
+            std::vector<IntercomManualPeer> clean_peers;
+            std::set<std::string> seen_ips;
+            for (const auto& mp_in : intercom.manual_peers) {
+                IntercomManualPeer mp = mp_in;
+                mp.ip = strip_ascii(mp.ip, 64);
+                if (mp.ip.empty() || !seen_ips.insert(mp.ip).second) continue;
+                mp.room = strip_text(mp.room, 64);
+                mp.aliases = strip_text(mp.aliases, 160);
+                mp.port = std::clamp(mp.port, 1, 65535);
+                clean_peers.push_back(std::move(mp));
+                if (clean_peers.size() >= 16) break;
+            }
+            intercom.manual_peers = std::move(clean_peers);
+        }
     }
 
     zigbee.channel = std::clamp(zigbee.channel, 11, 26);
@@ -875,6 +942,53 @@ json::Value DaemonConfig::to_json() const {
     yiot["enabled"] = Value::make_bool(yandex_iot.enabled);
     yiot["token"] = Value::make_str(yandex_iot.token);
     root["yandexIot"] = std::move(yiot);
+
+    Value ty = Value::make_obj();
+    ty["enabled"] = Value::make_bool(tuya.enabled);
+    ty["userCode"] = Value::make_str(tuya.user_code);
+    ty["endpoint"] = Value::make_str(tuya.endpoint);
+    ty["terminalId"] = Value::make_str(tuya.terminal_id);
+    ty["uid"] = Value::make_str(tuya.uid);
+    ty["accessToken"] = Value::make_str(tuya.access_token);
+    ty["refreshToken"] = Value::make_str(tuya.refresh_token);
+    ty["expireTimeMs"] = Value::make_int(tuya.expire_time_ms);
+    Value ty_devs = Value::make_arr();
+    for (const auto& d : tuya.local_devices) {
+        Value do_v = Value::make_obj();
+        do_v["id"] = Value::make_str(d.id);
+        do_v["name"] = Value::make_str(d.name);
+        do_v["ip"] = Value::make_str(d.ip);
+        do_v["localKey"] = Value::make_str(d.local_key);
+        do_v["version"] = Value::make_str(d.version);
+        do_v["channels"] = Value::make_int(d.channels);
+        do_v["category"] = Value::make_str(d.category);
+        do_v["room"] = Value::make_str(d.room);
+        ty_devs.push(std::move(do_v));
+    }
+    ty["localDevices"] = std::move(ty_devs);
+    root["tuya"] = std::move(ty);
+
+    Value ic = Value::make_obj();
+    ic["enabled"] = Value::make_bool(intercom.enabled);
+    ic["room"] = Value::make_str(intercom.room);
+    ic["aliases"] = Value::make_str(intercom.aliases);
+    ic["acceptMessages"] = Value::make_bool(intercom.accept_messages);
+    ic["playChime"] = Value::make_bool(intercom.play_chime);
+    ic["announceSender"] = Value::make_bool(intercom.announce_sender);
+    ic["voiceMode"] = Value::make_str(intercom.voice_mode);
+    ic["pin"] = Value::make_str(intercom.pin);
+    ic["discoveryPort"] = Value::make_int(intercom.discovery_port);
+    Value ic_peers = Value::make_arr();
+    for (const auto& mp : intercom.manual_peers) {
+        Value pv = Value::make_obj();
+        pv["room"] = Value::make_str(mp.room);
+        pv["aliases"] = Value::make_str(mp.aliases);
+        pv["ip"] = Value::make_str(mp.ip);
+        pv["port"] = Value::make_int(mp.port);
+        ic_peers.push(std::move(pv));
+    }
+    ic["manualPeers"] = std::move(ic_peers);
+    root["intercom"] = std::move(ic);
 
     Value zb = Value::make_obj();
     zb["enabled"] = Value::make_bool(zigbee.enabled);
@@ -1302,6 +1416,81 @@ void DaemonConfig::from_json(const json::Value& v) {
             yandex_iot.token.clear();
         } else if (auto* x = yiot->get("token"); x && x->is_str() && !x->as_str().empty()) {
             yandex_iot.token = x->as_str();
+        }
+    }
+
+    if (auto* ty = v.get("tuya"); ty && ty->is_obj()) {
+        if (auto* x = ty->get("enabled"); x && x->is_bool()) tuya.enabled = x->as_bool();
+        if (auto* x = ty->get("userCode"); x && x->is_str()) tuya.user_code = x->as_str();
+        if (auto* clr = ty->get("clearCloud"); clr && clr->is_bool() && clr->as_bool()) {
+            tuya.endpoint.clear();
+            tuya.terminal_id.clear();
+            tuya.uid.clear();
+            tuya.access_token.clear();
+            tuya.refresh_token.clear();
+            tuya.expire_time_ms = 0;
+        } else {
+            if (auto* x = ty->get("endpoint"); x && x->is_str() && !x->as_str().empty()) tuya.endpoint = x->as_str();
+            if (auto* x = ty->get("terminalId"); x && x->is_str() && !x->as_str().empty()) tuya.terminal_id = x->as_str();
+            if (auto* x = ty->get("uid"); x && x->is_str() && !x->as_str().empty()) tuya.uid = x->as_str();
+            if (auto* x = ty->get("accessToken"); x && x->is_str() && !x->as_str().empty()) tuya.access_token = x->as_str();
+            if (auto* x = ty->get("refreshToken"); x && x->is_str() && !x->as_str().empty()) tuya.refresh_token = x->as_str();
+            if (auto* x = ty->get("expireTimeMs"); x && x->is_num()) tuya.expire_time_ms = x->as_i64(0);
+        }
+        if (auto* arr = ty->get("localDevices"); arr && arr->is_arr()) {
+            std::map<std::string, std::string> prev_keys;
+            for (const auto& prev : tuya.local_devices) {
+                if (!prev.id.empty() && !prev.local_key.empty()) prev_keys[prev.id] = prev.local_key;
+            }
+            tuya.local_devices.clear();
+            for (const auto& item : arr->arr_val) {
+                if (!item.is_obj()) continue;
+                TuyaLocalDevice d;
+                if (auto* x = item.get("id"); x && x->is_str()) d.id = x->as_str();
+                if (d.id.empty()) continue;
+                if (auto* x = item.get("name"); x && x->is_str()) d.name = x->as_str();
+                if (auto* x = item.get("ip"); x && x->is_str()) d.ip = x->as_str();
+                if (auto* x = item.get("localKey"); x && x->is_str() && !x->as_str().empty()) {
+                    d.local_key = x->as_str();
+                } else {
+                    auto it = prev_keys.find(d.id);
+                    if (it != prev_keys.end()) d.local_key = it->second;
+                }
+                if (auto* x = item.get("version"); x && x->is_str()) d.version = x->as_str();
+                if (auto* x = item.get("channels"); x && x->is_num()) d.channels = x->as_int(1);
+                if (auto* x = item.get("category"); x && x->is_str()) d.category = x->as_str();
+                if (auto* x = item.get("room"); x && x->is_str()) d.room = x->as_str();
+                tuya.local_devices.push_back(std::move(d));
+            }
+        }
+    }
+
+    if (auto* ic = v.get("intercom"); ic && ic->is_obj()) {
+        if (auto* x = ic->get("enabled"); x && x->is_bool()) intercom.enabled = x->as_bool();
+        if (auto* x = ic->get("room"); x && x->is_str()) intercom.room = x->as_str();
+        if (auto* x = ic->get("aliases"); x && x->is_str()) intercom.aliases = x->as_str();
+        if (auto* x = ic->get("acceptMessages"); x && x->is_bool()) intercom.accept_messages = x->as_bool();
+        if (auto* x = ic->get("playChime"); x && x->is_bool()) intercom.play_chime = x->as_bool();
+        if (auto* x = ic->get("announceSender"); x && x->is_bool()) intercom.announce_sender = x->as_bool();
+        if (auto* x = ic->get("voiceMode"); x && x->is_str()) intercom.voice_mode = x->as_str();
+        if (auto* clr = ic->get("clearPin"); clr && clr->is_bool() && clr->as_bool()) {
+            intercom.pin.clear();
+        } else if (auto* x = ic->get("pin"); x && x->is_str() && !x->as_str().empty()) {
+            intercom.pin = x->as_str();
+        }
+        if (auto* x = ic->get("discoveryPort"); x && x->is_num()) intercom.discovery_port = x->as_int(10722);
+        if (auto* arr = ic->get("manualPeers"); arr && arr->is_arr()) {
+            intercom.manual_peers.clear();
+            for (const auto& item : arr->arr_val) {
+                if (!item.is_obj()) continue;
+                IntercomManualPeer mp;
+                if (auto* x = item.get("ip"); x && x->is_str()) mp.ip = x->as_str();
+                if (mp.ip.empty()) continue;
+                if (auto* x = item.get("room"); x && x->is_str()) mp.room = x->as_str();
+                if (auto* x = item.get("aliases"); x && x->is_str()) mp.aliases = x->as_str();
+                if (auto* x = item.get("port"); x && x->is_num()) mp.port = x->as_int(8080);
+                intercom.manual_peers.push_back(std::move(mp));
+            }
         }
     }
 

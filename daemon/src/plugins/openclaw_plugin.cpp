@@ -18,7 +18,9 @@
 #include <poll.h>
 #include <random>
 #include <string_view>
+#if !defined(_WIN32) && (!defined(__ANDROID__) || __ANDROID_API__ >= 28)
 #include <sys/random.h>
+#endif
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -61,8 +63,22 @@ std::string lower_ascii(std::string s) {
 }
 
 void random_bytes(unsigned char* out, size_t len) {
-#ifndef _WIN32
+#if !defined(_WIN32) && (!defined(__ANDROID__) || __ANDROID_API__ >= 28)
     if (::getrandom(out, len, 0) == static_cast<ssize_t>(len)) return;
+#elif !defined(_WIN32)
+    {
+        int ufd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (ufd >= 0) {
+            size_t got = 0;
+            while (got < len) {
+                ssize_t n = ::read(ufd, out + got, len - got);
+                if (n <= 0) break;
+                got += static_cast<size_t>(n);
+            }
+            ::close(ufd);
+            if (got == len) return;
+        }
+    }
 #endif
     std::random_device rd;
     for (size_t i = 0; i < len; ++i) out[i] = static_cast<unsigned char>(rd() & 0xFF);
@@ -431,7 +447,8 @@ std::string OpenClawPlugin::build_connect_frame(const std::string& req_id,
                                                 const std::string& node_name,
                                                 bool allow_speak,
                                                 bool allow_control,
-                                                bool allow_ha) {
+                                                bool allow_ha,
+                                                const std::string& firmware_version) {
     using json::Value;
     Value root = Value::make_obj();
     root["type"] = Value::make_str("req");
@@ -448,7 +465,7 @@ std::string OpenClawPlugin::build_connect_frame(const std::string& req_id,
     info["name"] = Value::make_str("openstation-max");
     info["displayName"] = Value::make_str(node_name.empty() ? "OpenStation Max" : node_name);
     info["deviceId"] = Value::make_str(device_id);
-    info["version"] = Value::make_str("2.0.34");
+    if (!firmware_version.empty()) info["version"] = Value::make_str(firmware_version);
     params["clientInfo"] = std::move(info);
     Value cmds = Value::make_arr();
     cmds.push(Value::make_str("openstation.status"));
@@ -822,7 +839,7 @@ void OpenClawPlugin::worker_loop(uint64_t gen) {
 
         const std::string connect_frame = build_connect_frame(
             "connect-1", cfg.auth_token, dev_id, cfg.node_name,
-            cfg.allow_speak, cfg.allow_control, cfg.allow_ha);
+            cfg.allow_speak, cfg.allow_control, cfg.allow_ha, host_.firmware_version);
         {
             std::lock_guard<std::mutex> slk(send_mu_);
             send_raw_locked(connect_frame);

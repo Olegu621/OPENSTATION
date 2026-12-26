@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #ifdef _WIN32
@@ -25,6 +26,54 @@ inline const Value& field(const Value& v,const char* k){static const Value empty
 inline std::string str(const Value& v,const char* k){return field(v,k).as_str();}
 inline Value error(const std::string& code,const std::string& message){Value v=Value::make_obj();v["ok"]=Value::make_bool(false);v["error"]=Value::make_str(message);v["code"]=Value::make_str(code);v["silent"]=Value::make_bool(false);v["stopSession"]=Value::make_bool(true);return v;}
 inline bool success(const Value& v){return field(v,"ok").is_bool()&&field(v,"ok").as_bool()&&str(v,"error").empty();}
+inline bool bluetooth_service(const std::string& id) {
+ return id=="bluetooth" || id=="блютуз" || id=="телефон";
+}
+// Only an unused route may fall through to Android. A player can itself
+// report no_active_player after attempting a command; never repeat that call.
+inline bool allow_external_transport(const Value& result,const std::string& service,
+                                     const std::atomic<bool>* abort) {
+ if((abort&&abort->load())||success(result)||!str(result,"service").empty())return false;
+ if(service.empty())return str(result,"code")=="no_active_player";
+ return (bluetooth_service(service)||service=="external")&&str(result,"code")=="service_unavailable";
+}
+// Convert the voice API to one unambiguous representation before contacting
+// a player. Keep zero valid for an absolute jump to the beginning only.
+inline bool normalize_voice_seek(Value& args) {
+ const auto* position=args.get("position_sec");
+ const auto* seconds=args.get("seconds");
+ const auto* mode=args.get("mode");
+ if((position!=nullptr)==(seconds!=nullptr))return false;
+ if(mode&&mode->as_str()!="absolute"&&mode->as_str()!="relative")return false;
+ if(position&&mode&&mode->as_str()=="relative")return false;
+ const bool absolute=position||(mode&&mode->as_str()=="absolute");
+ const double n=(position?position:seconds)->as_double(NAN);
+ if(!std::isfinite(n)||n!=std::trunc(n))return false;
+ if(absolute ? (n<0||(position?position:seconds)->as_i64()>INT64_MAX/1000)
+             : (n==0||n< -600||n>600))return false;
+ args["mode"]=Value::make_str(absolute?"absolute":"relative");
+ args["seconds"]=Value::make_int(static_cast<int64_t>(n));
+ args.obj_val.erase("position_sec");
+ return true;
+}
+// Android positions may be stale or missing. Reject unrepresentable
+// extrapolations instead of overflowing the target or seeking to zero.
+inline bool external_seek_position_ms(const Value& normalized,int64_t position_ms,
+                                      int64_t elapsed_ms,double speed,int64_t& target_ms) {
+ const auto sec=field(normalized,"seconds").as_i64();
+ if(sec>INT64_MAX/1000 || sec<INT64_MIN/1000)return false;
+ const auto offset=sec*1000;
+ if(str(normalized,"mode")=="absolute"){target_ms=offset;return target_ms>=0;}
+ if(position_ms<0||elapsed_ms<0||!std::isfinite(speed)||speed<0)return false;
+ const double advanced=static_cast<double>(elapsed_ms)*speed;
+ if(advanced>=static_cast<double>(INT64_MAX))return false;
+ const auto delta=static_cast<int64_t>(advanced);
+ if(position_ms>INT64_MAX-delta)return false;
+ const auto now=position_ms+delta;
+ if(offset>0&&now>INT64_MAX-offset)return false;
+ target_ms=std::max<int64_t>(0,now+offset);
+ return true;
+}
 inline Value unwrap_plugin_result(Value raw){
  const auto* inner=raw.get("json");if(!inner||!inner->is_obj())return raw;
  if(success(raw))return *inner;
@@ -34,7 +83,7 @@ inline Value unwrap_plugin_result(Value raw){
  if(!field(raw,"timedOut").as_bool()&&ok&&ok->is_bool()&&!ok->as_bool())return *inner;
  return raw;
 }
-inline bool transport(const std::string& a){return a=="next"||a=="prev"||a=="pause"||a=="stop"||a=="play"||a=="play_pause"||a=="seek"||a=="like"||a=="dislike"||a=="shuffle"||a=="shuffle_on"||a=="shuffle_off"||a=="repeat"||a=="repeat_off"||a=="repeat_track"||a=="repeat_all";}
+inline bool transport(const std::string& a){return a=="next"||a=="prev"||a=="pause"||a=="stop"||a=="play"||a=="play_pause"||a=="seek"||a=="like"||a=="dislike"||a=="shuffle"||a=="shuffle_on"||a=="shuffle_off"||a=="repeat"||a=="repeat_off"||a=="repeat_track"||a=="repeat_all"||a=="fast_forward"||a=="rewind";}
 struct Service {
  std::string id,name,revision;std::vector<std::string> aliases;std::set<std::string> actions;
  std::function<Value(const std::atomic<bool>*)> status;
@@ -128,10 +177,12 @@ public:
   const auto command=action=="next"?ShortMusicCommand::Next:action=="prev"?ShortMusicCommand::Prev:action=="stop"?ShortMusicCommand::Stop:action=="pause"?ShortMusicCommand::Pause:action=="play"?ShortMusicCommand::Resume:ShortMusicCommand::None;
   if(abort&&abort->load())return error("cancelled","Команда отменена");
   const auto decision=choose_short_music(command,catalog(true,abort,true),dialogue_context);
+  if(abort&&abort->load())return error("cancelled","Команда отменена");
   Value result=Value::make_obj();
   result["handled"]=Value::make_bool(decision.handled);
+  if(decision.all_idle)result["code"]=Value::make_str("no_active_player");
   if(!decision.handled)return result;
-  if(!decision.error.empty())result=error("short_command_unavailable",decision.error);
+  if(!decision.error.empty())result=error(decision.all_idle?"no_active_player":"short_command_unavailable",decision.error);
   else {Value args=Value::make_obj();args["action"]=Value::make_str(action);
    if(!decision.service.empty())args["service"]=Value::make_str(decision.service);
    result=execute(args,abort,command==ShortMusicCommand::Resume?"paused":"playing");}
@@ -140,6 +191,7 @@ public:
   return result;
  }
  Value execute(Value args,const std::atomic<bool>* abort,const std::string& required_state=""){
+  if(abort&&abort->load())return error("cancelled","Команда отменена");
   std::unique_lock<std::mutex> command(command_mu_,std::try_to_lock);if(!command.owns_lock())return error("music_busy","Другая музыкальная команда ещё выполняется");
   const auto started=Clock::now();
   auto services=registry_();std::string action=str(args,"action"),explicit_id=str(args,"service"),failure;
@@ -148,6 +200,7 @@ public:
   if(explicit_id.empty()&&transport(action)){
    std::vector<std::future<Value>> jobs;for(const auto& s:services)jobs.push_back(std::async(std::launch::async,[&,s]{return state(s,abort,true);}));
    for(size_t i=0;i<services.size();++i)states[services[i].id]=jobs[i].get();
+   if(abort&&abort->load())return error("cancelled","Команда отменена");
    if(action=="pause"||action=="stop"||action=="play_pause"){
     std::vector<std::string> playing_ids;bool any_unknown=false;
     for(const auto& s:services){
@@ -211,9 +264,11 @@ public:
   const auto it=std::find_if(services.begin(),services.end(),[&](const Service& s){return s.id==target;});const Service s=*it;
   if(abort&&abort->load())return error("cancelled","Команда отменена");
   Value before=states.count(target)?states.at(target):state(s,abort,true),result;
+  if(abort&&abort->load())return error("cancelled","Команда отменена");
   // Translate play_pause -> pause/play (and idle play <-> play_my_wave) for plugin:* services
   // that declare explicit play/pause actions instead of combined play_pause (e.g. Music Assistant).
   if(action=="play_pause" && !s.actions.count("play_pause") && s.actions.count("play") && s.actions.count("pause")){
+   if(!success(before))return error("player_state_unknown","Не удалось определить состояние проигрывателя");
    action=(str(before,"state")=="playing")?"pause":"play";
   }else if(action=="play_my_wave" && !s.actions.count("play_my_wave") && s.actions.count("play")){
    action="play";
@@ -231,6 +286,7 @@ public:
   if(!s.actions.count(action))return error("unsupported_action","Сервис «"+s.name+"» не поддерживает эту команду");
   if(!required_state.empty() && (!success(before)||str(before,"state")!=required_state))
    return error("player_state_changed","Состояние проигрывателя изменилось. Повтори команду.");
+  args["action"]=Value::make_str(action);
   const auto routed=Clock::now();
   try { result=s.execute(action,args,abort); } catch(...) { result=error("execution_failed","Сервис не подтвердил выполнение команды. Повторять автоматически нельзя"); }result["service"]=Value::make_str(target);
   const auto executed=Clock::now();
@@ -267,6 +323,11 @@ public:
    }while(Clock::now()<deadline);
   }
   if(success(result)&&!confirmed)result=error("outcome_unconfirmed","Команда принята, но результат пока не подтверждён. Повторно её не выполняю");
+  if(confirmed){
+   result["confirmed"]=Value::make_bool(true);
+   result.obj_val.erase("pending");
+   result.obj_val.erase("buffering");
+  }
   result["service"]=Value::make_str(target);
   const bool acknowledge_like=action=="like"&&success(result)&&confirmed;
   const bool acknowledge_dislike=action=="dislike"&&success(result)&&confirmed&&

@@ -33,6 +33,7 @@ import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
@@ -54,7 +55,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
         private const val TAG = "BtRemoteServer"
         private const val PREFS_NAME = "openstation_bt"
         private const val KEY_EXPLICIT_OFF = "adapter_explicit_off"
-        private const val DEFAULT_DEVICE_NAME = "OpenStation Max"
+        private val defaultDeviceName: String get() = StationCapabilities.editionName
         private const val WATCHDOG_INTERVAL_MS = 18_000L
     }
 
@@ -77,7 +78,8 @@ internal class BluetoothRemoteServer(private val context: Context) {
     @Volatile private var rfcommServerSocket: BluetoothServerSocket? = null
     @Volatile private var rfcommThread: Thread? = null
 
-    private val activeClients = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val bleClients = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
+    private val rfcommClients = ConcurrentHashMap<BluetoothSocket, String>()
     private val assemblers = ConcurrentHashMap<String, BluetoothRpcFraming.BleChunkAssembler>()
     private val mtuPayloadByAddr = ConcurrentHashMap<String, Int>()
     private val notifyLatches = ConcurrentHashMap<String, CountDownLatch>()
@@ -113,7 +115,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
 
     fun isRemoteClient(address: String?): Boolean {
         if (address.isNullOrBlank()) return false
-        return activeClients.contains(address)
+        return bleClients.contains(address) || rfcommClients.containsValue(address)
     }
 
     fun isBleAdvertising(): Boolean = advertising
@@ -186,7 +188,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
         if (bm != null && gattServer == null) {
             startGattServer(bm)
         }
-        if (!advertising && nowMs >= bleAdvertiseRetryAfterMs) {
+        if (gattServer != null && !advertising && nowMs >= bleAdvertiseRetryAfterMs) {
             startBleAdvertising(adapter, minimal = false)
         }
         if (rfcommServerSocket == null) {
@@ -207,14 +209,21 @@ internal class BluetoothRemoteServer(private val context: Context) {
         } catch (_: Throwable) {}
         gattServer = null
 
-        try {
-            rfcommServerSocket?.close()
-        } catch (_: Throwable) {}
-        rfcommServerSocket = null
-        rfcommThread?.interrupt()
-        rfcommThread = null
+        val listener = synchronized(this) {
+            val old = rfcommServerSocket
+            rfcommServerSocket = null
+            rfcommThread?.interrupt()
+            rfcommThread = null
+            old
+        }
+        try { listener?.close() } catch (_: Throwable) {}
+        // Closing the listener and interrupting a worker do not unblock socket.read().
+        for (socket in rfcommClients.keys) {
+            rfcommClients.remove(socket)
+            try { socket.close() } catch (_: Throwable) {}
+        }
 
-        activeClients.clear()
+        bleClients.clear()
         assemblers.clear()
         mtuPayloadByAddr.clear()
         notifyLatches.values.forEach { it.countDown() }
@@ -230,12 +239,14 @@ internal class BluetoothRemoteServer(private val context: Context) {
     private fun ensureFriendlyAdapterName(adapter: BluetoothAdapter) {
         try {
             val cur = adapter.name?.trim().orEmpty()
+            val baseName = defaultDeviceName
             if (cur.isEmpty() ||
                 cur.startsWith("Yandex.Max", ignoreCase = true) ||
-                cur.startsWith("Yandex.Station", ignoreCase = true)
+                cur.startsWith("Yandex.Station", ignoreCase = true) ||
+                (StationCapabilities.isStationOne && cur.startsWith("OpenStation Max", ignoreCase = true))
             ) {
-                val suffix = cur.substringAfter('-', "").take(6)
-                val target = if (suffix.isNotEmpty()) "$DEFAULT_DEVICE_NAME ($suffix)" else DEFAULT_DEVICE_NAME
+                val suffix = cur.substringAfter('-', "").substringAfter('(', "").substringBefore(')').take(6)
+                val target = if (suffix.isNotEmpty()) "$baseName ($suffix)" else baseName
                 if (cur != target) {
                     adapter.name = target
                     Log.i(TAG, "Set friendly Bluetooth adapter name: '$cur' -> '$target'")
@@ -277,11 +288,13 @@ internal class BluetoothRemoteServer(private val context: Context) {
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
+            if (!running || advertiser == null) return
             advertising = true
             Log.i(TAG, "BLE Advertising active for OpenStation Mobile (${BluetoothRpcFraming.SERVICE_UUID})")
         }
 
         override fun onStartFailure(errorCode: Int) {
+            if (!running || advertiser == null) return
             if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
                 advertising = true
                 bleAdvertiseRetryAfterMs = 0L
@@ -365,7 +378,11 @@ internal class BluetoothRemoteServer(private val context: Context) {
             respChar.addDescriptor(cccd)
             service.addCharacteristic(reqChar)
             service.addCharacteristic(respChar)
-            server.addService(service)
+            if (!server.addService(service)) {
+                server.close()
+                Log.w(TAG, "GATT service registration rejected; watchdog will retry")
+                return
+            }
             gattServer = server
             Log.i(TAG, "BLE GATT Server started (${BluetoothRpcFraming.SERVICE_UUID})")
         } catch (t: Throwable) {
@@ -377,12 +394,13 @@ internal class BluetoothRemoteServer(private val context: Context) {
         override fun onConnectionStateChange(device: BluetoothDevice?, status: Int, newState: Int) {
             val addr = device?.address ?: return
             if (newState == BluetoothProfile.STATE_CONNECTED) {
-                activeClients.add(addr)
+                if (!running || gattServer == null) return
+                bleClients.add(addr)
                 assemblers[addr] = BluetoothRpcFraming.BleChunkAssembler()
                 mtuPayloadByAddr.putIfAbsent(addr, 20)
                 Log.i(TAG, "BLE remote phone connected: $addr")
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                activeClients.remove(addr)
+                bleClients.remove(addr)
                 assemblers.remove(addr)
                 mtuPayloadByAddr.remove(addr)
                 notifyLatches.remove(addr)?.countDown()
@@ -466,16 +484,16 @@ internal class BluetoothRemoteServer(private val context: Context) {
             offset: Int,
             value: ByteArray?,
         ) {
-            if (device == null) return
+            if (device == null || !running || gattServer == null) return
             val addr = device.address
-            activeClients.add(addr)
+            bleClients.add(addr)
             val copy = value?.copyOf() ?: ByteArray(0)
             if (responseNeeded) {
                 try {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
                 } catch (_: Throwable) {}
             }
-            if (characteristic?.uuid != BluetoothRpcFraming.CHAR_REQ_UUID || copy.isEmpty()) return
+            if (characteristic?.uuid != BluetoothRpcFraming.CHAR_REQ_UUID) return
 
             val assembler = assemblers.getOrPut(addr) { BluetoothRpcFraming.BleChunkAssembler() }
             val fullMsg = try {
@@ -486,10 +504,13 @@ internal class BluetoothRemoteServer(private val context: Context) {
                 null
             } ?: return
 
-            rpcExecutor.execute {
-                val respJson = executeRpcRequest(fullMsg)
-                sendBleResponse(device, respJson)
-            }
+            try {
+                rpcExecutor.execute {
+                    if (!running || assemblers[addr] !== assembler) return@execute
+                    val respJson = executeRpcRequest(fullMsg)
+                    if (assemblers[addr] === assembler) sendBleResponse(device, respJson, assembler)
+                }
+            } catch (_: RejectedExecutionException) { /* service has stopped */ }
         }
 
         override fun onNotificationSent(device: BluetoothDevice?, status: Int) {
@@ -498,7 +519,9 @@ internal class BluetoothRemoteServer(private val context: Context) {
         }
     }
 
-    private fun sendBleResponse(device: BluetoothDevice, jsonText: String) {
+    private fun sendBleResponse(
+        device: BluetoothDevice, jsonText: String, assembler: BluetoothRpcFraming.BleChunkAssembler
+    ) {
         val server = gattServer ?: return
         val service = server.getService(BluetoothRpcFraming.SERVICE_UUID) ?: return
         val respChar = service.getCharacteristic(BluetoothRpcFraming.CHAR_RESP_UUID) ?: return
@@ -514,7 +537,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
 
         synchronized(bleSendLock) {
             for (chunk in chunks) {
-                if (!running || !activeClients.contains(addr)) return
+                if (!running || assemblers[addr] !== assembler || server !== gattServer) return
                 val latch = CountDownLatch(1)
                 notifyLatches[addr] = latch
                 val sent = try {
@@ -527,6 +550,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
                 if (!sent) {
                     notifyLatches.remove(addr, latch)
                     SystemClock.sleep(15L)
+                    if (!running || assemblers[addr] !== assembler || server !== gattServer) return
                     val retryLatch = CountDownLatch(1)
                     notifyLatches[addr] = retryLatch
                     val retried = try {
@@ -538,19 +562,27 @@ internal class BluetoothRemoteServer(private val context: Context) {
                         Log.w(TAG, "Dropping remaining BLE response chunks to $addr")
                         return
                     }
-                    retryLatch.await(1500L, TimeUnit.MILLISECONDS)
-                    notifyLatches.remove(addr, retryLatch)
+                    if (!awaitNotification(addr, retryLatch)) return
                 } else {
-                    latch.await(1500L, TimeUnit.MILLISECONDS)
-                    notifyLatches.remove(addr, latch)
+                    if (!awaitNotification(addr, latch)) return
                 }
             }
         }
     }
 
+    private fun awaitNotification(addr: String, latch: CountDownLatch): Boolean = try {
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+        false
+    } finally {
+        notifyLatches.remove(addr, latch)
+    }
+
     // --- Transport 2: Pairless Insecure RFCOMM Server ------------------------
 
-    private fun startRfcommServer(adapter: BluetoothAdapter) {
+    @Synchronized private fun startRfcommServer(adapter: BluetoothAdapter) {
+        if (!running || rfcommServerSocket != null) return
         val serverSock = try {
             adapter.listenUsingInsecureRfcommWithServiceRecord(
                 BluetoothRpcFraming.RFCOMM_SERVICE_NAME,
@@ -563,29 +595,44 @@ internal class BluetoothRemoteServer(private val context: Context) {
         rfcommServerSocket = serverSock
         rfcommThread = thread(isDaemon = true, name = "OsBtRfcommAccept") {
             Log.i(TAG, "Insecure RFCOMM Server listening (${BluetoothRpcFraming.RFCOMM_UUID})")
-            while (running && rfcommServerSocket === serverSock) {
-                val client = try {
-                    serverSock.accept()
-                } catch (_: Throwable) {
-                    break
-                } ?: continue
-                handleRfcommClientAsync(client)
+            try {
+                while (running && rfcommServerSocket === serverSock) {
+                    val client = serverSock.accept() ?: continue
+                    handleRfcommClientAsync(client, serverSock)
+                }
+            } catch (e: Exception) {
+                if (running && rfcommServerSocket === serverSock) Log.w(TAG, "RFCOMM accept failed", e)
+            } finally {
+                // Keep a stopped listener from blocking the next watchdog retry.
+                synchronized(this) {
+                    if (rfcommServerSocket === serverSock) {
+                        rfcommServerSocket = null
+                        rfcommThread = null
+                    }
+                }
+                try { serverSock.close() } catch (_: Throwable) {}
             }
         }
     }
 
-    private fun handleRfcommClientAsync(socket: BluetoothSocket) {
+    private fun handleRfcommClientAsync(socket: BluetoothSocket, listener: BluetoothServerSocket) {
         val addr = try { socket.remoteDevice?.address.orEmpty() } catch (_: Throwable) { "" }
-        if (addr.isNotEmpty()) activeClients.add(addr)
-        rpcExecutor.execute {
+        rfcommClients[socket] = addr
+        if (!running || rfcommServerSocket !== listener) {
+            rfcommClients.remove(socket)
+            try { socket.close() } catch (_: Throwable) {}
+            return
+        }
+        val readLoop = Runnable {
             Log.i(TAG, "RFCOMM remote phone connected: $addr")
             try {
                 val input = socket.inputStream
                 val output = socket.outputStream
-                while (running && socket.isConnected) {
+                while (running && rfcommServerSocket === listener && socket.isConnected) {
                     val reqStr = BluetoothRpcFraming.readRfcommFrame(input) ?: break
                     // Handle each request asynchronously so overlapping WebView fetches run concurrently!
                     rpcExecutor.execute {
+                        if (!running || rfcommServerSocket !== listener || !rfcommClients.containsKey(socket)) return@execute
                         try {
                             val respStr = executeRpcRequest(reqStr)
                             BluetoothRpcFraming.writeRfcommFrame(output, respStr)
@@ -598,9 +645,15 @@ internal class BluetoothRemoteServer(private val context: Context) {
             } catch (t: Throwable) {
                 Log.i(TAG, "RFCOMM client disconnected ($addr): ${t.message}")
             } finally {
-                if (addr.isNotEmpty()) activeClients.remove(addr)
+                rfcommClients.remove(socket)
                 try { socket.close() } catch (_: Throwable) {}
             }
+        }
+        try {
+            rpcExecutor.execute(readLoop)
+        } catch (_: RejectedExecutionException) {
+            rfcommClients.remove(socket)
+            try { socket.close() } catch (_: Throwable) {}
         }
     }
 
@@ -611,9 +664,20 @@ internal class BluetoothRemoteServer(private val context: Context) {
         val ip = wifi.optString("ip").takeIf { SetupAddress.isUsableIpv4(it) }.orEmpty()
         val adapter = BluetoothAdapter.getDefaultAdapter()
         val btName = try { adapter?.name.orEmpty() } catch (_: Throwable) { "" }
+        val isOne = StationCapabilities.isStationOne
+        val ed = StationCapabilities.editionName
         return JSONObject()
             .put("ok", true)
-            .put("device", btName.ifBlank { DEFAULT_DEVICE_NAME })
+            .put("device", btName.ifBlank { ed })
+            .put("edition", ed)
+            .put("platform", if (isOne) "one" else "max")
+            .put("otaChannel", if (isOne) "one" else "max")
+            .put("isBeta", isOne)
+            .put("hasAndroid", true)
+            .put("hasHdmi", true)
+            .put("hasLedMatrix", !isOne)
+            .put("hasZigbee", !isOne)
+            .put("hasRotaryVolume", isOne)
             .put("firmwareVersion", BuildConfig.VERSION_NAME)
             .put("lanIp", ip)
             .put("lanUrl", if (ip.isNotEmpty()) "http://$ip:8080" else "")

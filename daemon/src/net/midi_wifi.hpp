@@ -194,6 +194,7 @@ inline bool is_valid_ipv4(const std::string& s) {
 
 inline std::vector<std::string> candidate_wpa_configs() {
     return {
+        "/bkupgrade/data/wpa_supplicant.conf",
         "/ota/data/wpa_supplicant.conf",
         "/data/misc/wifi/wpa_supplicant.conf",
         "/data/wpa_supplicant.conf",
@@ -1083,8 +1084,19 @@ inline std::string connect_json(const std::string& raw_ssid, const std::string& 
             return err.dump(-1);
         }
         const WpaCtx ctx = wpa_ctx();
-        if (ctx.valid()) run_wpa_cmd(ctx, {"select_network", std::to_string(saved_idx)}, 4, 512);
-        else reload_wpa(ctx);
+        int runtime_id = saved_idx;
+        if (ctx.valid()) {
+            std::vector<SavedNetwork> live_nets;
+            const auto ln = run_wpa_cmd(ctx, {"list_networks"}, 3, 65536);
+            if (parse_wpa_list_networks(ln.output, live_nets)) {
+                for (const auto& s : live_nets) {
+                    if (s.ssid == ssid) { runtime_id = s.network_id; break; }
+                }
+            }
+            run_wpa_cmd(ctx, {"select_network", std::to_string(runtime_id)}, 4, 512);
+        } else {
+            reload_wpa(ctx);
+        }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(16);
         CurrentStatus cur;
         while (std::chrono::steady_clock::now() < deadline) {
@@ -1099,7 +1111,7 @@ inline std::string connect_json(const std::string& raw_ssid, const std::string& 
         out["ok"] = Value::make_bool(ok);
         out["connected"] = Value::make_bool(cur.connected && cur.ssid == ssid);
         out["ssid"] = Value::make_str(ssid);
-        out["networkId"] = Value::make_int(saved_idx);
+        out["networkId"] = Value::make_int(runtime_id);
         out["ip"] = Value::make_str(cur.ip);
         out["supplicantState"] = Value::make_str(cur.state);
         if (!ok) out["error"] = Value::make_str("Сеть «" + ssid + "» не ответила за время ожидания");
@@ -1168,11 +1180,11 @@ inline std::string connect_json(const std::string& raw_ssid, const std::string& 
     block.push_back("}");
     for (auto& l : block) kept.push_back(std::move(l));
 
-    const int new_id = static_cast<int>(remaining_blocks);
+    int new_id = static_cast<int>(remaining_blocks);
     if (!write_wpa_config_atomic(conf_path, join_lines(kept))) {
         return error_json("Не удалось сохранить настройки Wi-Fi на станции");
     }
-    LOGI("MidiWiFi", "saved network block id=%d sec=%s hidden=%d (ssid_len=%zu)",
+    LOGI("MidiWiFi", "saved network block idx=%d sec=%s hidden=%d (ssid_len=%zu)",
          new_id, sec.c_str(), hidden ? 1 : 0, ssid.size());
 
     const WpaCtx ctx = wpa_ctx();
@@ -1180,6 +1192,13 @@ inline std::string connect_json(const std::string& raw_ssid, const std::string& 
         const auto rr = run_wpa_cmd(ctx, {"reconfigure"}, 5, 512);
         LOGI("MidiWiFi", "reconfigure rc=%d out=%s", rr.exit_code, trim_ws(rr.output).c_str());
         std::this_thread::sleep_for(std::chrono::milliseconds(350));
+        std::vector<SavedNetwork> live_nets;
+        const auto ln = run_wpa_cmd(ctx, {"list_networks"}, 3, 65536);
+        if (parse_wpa_list_networks(ln.output, live_nets)) {
+            for (const auto& s : live_nets) {
+                if (s.ssid == ssid) new_id = s.network_id;
+            }
+        }
         const auto sr = run_wpa_cmd(ctx, {"select_network", std::to_string(new_id)}, 4, 512);
         LOGI("MidiWiFi", "select_network %d rc=%d out=%s", new_id, sr.exit_code,
              trim_ws(sr.output).c_str());
@@ -1302,6 +1321,18 @@ inline std::string forget_json(const std::string& raw_ssid, int net_id) {
     }
     if (!write_wpa_config_atomic(conf_path, join_lines(kept))) {
         return error_json("Не удалось обновить настройки Wi-Fi на станции");
+    }
+    // If the user explicitly forgot the provisioned home network, remove wifi_home.conf
+    // so ensure_home_wifi.sh never re-adds it behind their back.
+    if (!resolved_ssid.empty() && file_exists("/data/openstation/wifi_home.conf")) {
+        const std::string home_cfg = read_text_bounded("/data/openstation/wifi_home.conf", 16384);
+        const auto hcf = parse_wpa_config(home_cfg);
+        for (const auto& hb : hcf.blocks) {
+            if (hb.ssid == resolved_ssid) {
+                ::unlink("/data/openstation/wifi_home.conf");
+                break;
+            }
+        }
     }
     LOGI("MidiWiFi", "forgot network ssid_len=%zu net_id=%d", resolved_ssid.size(), net_id);
 

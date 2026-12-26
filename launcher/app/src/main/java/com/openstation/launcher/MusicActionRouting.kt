@@ -21,6 +21,15 @@ internal object MusicActionRouting {
     fun isIdleStartAction(action: String): Boolean =
         action.trim().uppercase(Locale.ROOT) in idleStartActions
 
+    fun streamSeekMs(relative: Boolean, positionMs: Long, seconds: Long, currentMs: Long): Long? {
+        if (relative) {
+            if (seconds !in -600L..600L || seconds == 0L) return null
+            return (currentMs + seconds * 1000L).coerceIn(0L, 36_000_000L)
+        }
+        if (positionMs >= 0L) return positionMs.takeIf { it <= 36_000_000L }
+        return seconds.takeIf { it in 0L..36000L }?.times(1000L)
+    }
+
     fun shouldForwardToRadio(action: String, service: String, radioActiveOwner: Boolean): Boolean {
         val svc = service.trim().lowercase(Locale.ROOT)
         val act = action.trim().uppercase(Locale.ROOT)

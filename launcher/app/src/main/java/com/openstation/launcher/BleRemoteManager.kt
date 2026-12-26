@@ -1200,7 +1200,12 @@ class BleRemoteManager(private val context: Context) {
                     if (finished.get() || released) return
                     if (newState == BluetoothProfile.STATE_CONNECTED) {
                         Log.i(TAG, "GATT connected to ${device.address}, discovering services...")
-                        val started = try { gatt.discoverServices() } catch (_: Throwable) { false }
+                        val started = try {
+                            gatt.discoverServices()
+                        } catch (_: SecurityException) {
+                            finishProbe(false, "Нет разрешения на подключение к пульту", gatt)
+                            return
+                        } catch (_: RuntimeException) { false }
                         if (!started) {
                             finishProbe(false, "Не удалось запросить службы пульта", gatt)
                         }

@@ -1,7 +1,7 @@
 # OpenStation Max (`yandexstation_2`) — Полный гайд и контекст для агента
 
-> Актуальное состояние репозитория: **v1.6.76** (`versionCode = 84`), ветка `main` (`origin/main`)
-> Репозиторий: `C:\Users\admin\.gemini\antigravity\scratch\OPENSTATION`
+> Этот документ описывает исходную архитектуру v1.6.76. Версию собираемого демона задаёт `kFirmwareVersion` в `daemon/src/main.cpp`. Версию и контрольные суммы готового комплекта проверяйте по `firmware/manifest.json`. Они могут отличаться от текущих исходников.
+> Для Max и Midi используются разные профили устройства. Порт Midi описан в [STATION_MIDI.md](STATION_MIDI.md).
 
 ---
 
@@ -13,7 +13,7 @@ OpenStation Max превращает **Яндекс Станцию Макс** (`
 1. **`daemon/` (`openstationd` + `bootlogod`, ARM64 C++ / NDK):**
    - `daemon/src/main.cpp` — оркестратор, config/telemetry, HTTP/WS API (`:8080`), OTA, аудиороутинг, микшер, ревизия железа, таймеры, плагины, тулы ассистента (`ha_get_states`, `ha_call_service`, и т.д.).
    - `daemon/bootlogod/bootlogod.cpp` — ранний демон матричного экрана/кольца, запускаемый из `/init.rc` до старта Android UI (`kHandoffFlag = /dev/.openstation_boot_handoff`).
-   - `daemon/src/hw/` — ALSA/AAudio аудиодвижок, NLMS AEC, микшер, матричный экран `fb4` (`25x16`) и кольцо `fb5` (`24x1`), перехват кнопок/пульта (`input_monitor`, `uinput_keys`), политика `hardvol_policy`.
+   - `daemon/src/hw/` — ALSA/AAudio аудиодвижок, NLMS AEC, микшер, матричный экран `YNDX LED screen` (25×16, запасной путь `fb5`) и кольцо `YNDX LED ring` (24 RGB-светодиода, запасной путь `fb4`), перехват кнопок/пульта (`input_monitor`, `uinput_keys`), политика `hardvol_policy`.
    - `daemon/src/assistant/` — `assistant_manager`, Wake Word (`sherpa-onnx` + `silero_vad`), офлайн ASR, `proxy_selector` (`smart-auto` + DNS fallback), `tls_ws_client` (Gemini Live), `timer_manager`.
    - `daemon/src/net/` — `http_client`, `ha_client.hpp` (Home Assistant REST), `spotify_music`, `media_receivers`, `mqtt_client`, `mdns_responder`, `adb_manager`, `web_tools`.
    - `daemon/src/plugins/` — `plugin_manager` + `dsp_plugin` (v2).

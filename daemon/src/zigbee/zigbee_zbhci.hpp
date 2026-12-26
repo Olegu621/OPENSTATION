@@ -200,4 +200,97 @@ inline std::vector<uint8_t> build_zcl_hue_sat(uint16_t short_addr, uint8_t dst_e
     return encode(kCmdZclColorHueSatMoveTo, pay);
 }
 
+// Build ZBHCI ZCL_ATTR_READ (0x0100): dstMode(1)=0x02, dstAddr(2 BE), srcEp(1), dstEp(1),
+// profileId(2 BE)=0x0104, dir(1)=0, clusterId(2 BE), numAttr(1), attrIds(2 BE each).
+inline std::vector<uint8_t> build_zcl_attr_read(uint16_t short_addr, uint8_t dst_ep,
+                                                uint16_t cluster_id,
+                                                const std::vector<uint16_t>& attr_ids) {
+    std::vector<uint8_t> pay;
+    pay.push_back(0x02);
+    write_be16(pay, short_addr);
+    pay.push_back(0x01);
+    pay.push_back(dst_ep ? dst_ep : 0x01);
+    write_be16(pay, 0x0104);
+    pay.push_back(0x00);
+    write_be16(pay, cluster_id);
+    pay.push_back(static_cast<uint8_t>(attr_ids.size()));
+    for (uint16_t aid : attr_ids) write_be16(pay, aid);
+    return encode(kCmdZclAttrRead, pay);
+}
+
+struct ZclAttrMsg {
+    uint16_t short_addr = 0xFFFF;
+    uint8_t src_ep = 1;
+    uint8_t dst_ep = 1;
+    uint16_t cluster_id = 0;
+    std::vector<uint8_t> zcl_frame; // synthesized standard ZCL ReportAttributes (0x0A) or ReadAttributesRsp (0x01)
+};
+
+// Parse Telink ZBHCI kIndZclReport (0x8102) and kRspZclAttrRead (0x8100) into a standard ZCL payload
+// so ZigbeeManager::handle_zcl_message() decodes sensors, switches, lights, and Basic model/manufacturer!
+inline std::optional<ZclAttrMsg> parse_zcl_attr_msg(const MuxFrame& mf) {
+    const uint16_t cid = cmd_id(mf);
+    const uint8_t* p = mf.payload.data();
+    const size_t len = mf.payload.size();
+    if (cid == kIndZclReport) {
+        if (len < 7) return std::nullopt;
+        ZclAttrMsg m;
+        m.short_addr = read_be16(p);
+        m.src_ep = p[2] ? p[2] : 1;
+        m.dst_ep = p[3];
+        m.cluster_id = read_be16(p + 4);
+        const uint8_t num_attr = p[6];
+        m.zcl_frame = {0x18, 0x00, 0x0A}; // server->client, disable default rsp, ReportAttributes (0x0A)
+        size_t off = 7;
+        uint8_t parsed_cnt = 0;
+        for (uint8_t i = 0; i < num_attr && off + 3 <= len; ++i) {
+            const uint16_t aid = read_be16(p + off);
+            const uint8_t dtype = p[off + 2];
+            off += 3;
+            const size_t val_start = off;
+            int64_t iv = 0; uint64_t uv = 0; bool bv = false; std::string sv;
+            if (!skip_or_read_zcl_value(p, len, off, dtype, iv, uv, bv, sv)) break;
+            write_le16(m.zcl_frame, aid);
+            m.zcl_frame.push_back(dtype);
+            m.zcl_frame.insert(m.zcl_frame.end(), p + val_start, p + off);
+            ++parsed_cnt;
+        }
+        if (parsed_cnt == 0) return std::nullopt;
+        return m;
+    }
+    if (cid == kRspZclAttrRead) {
+        if (len < 8) return std::nullopt;
+        ZclAttrMsg m;
+        m.short_addr = read_be16(p);
+        m.src_ep = p[2] ? p[2] : 1;
+        m.dst_ep = p[3];
+        const uint8_t seq = p[4];
+        m.cluster_id = read_be16(p + 5);
+        const uint8_t num_attr = p[7];
+        m.zcl_frame = {0x18, seq, 0x01}; // ReadAttributesResponse (0x01)
+        size_t off = 8;
+        uint8_t parsed_cnt = 0;
+        for (uint8_t i = 0; i < num_attr && off + 3 <= len; ++i) {
+            const uint16_t aid = read_be16(p + off);
+            const uint8_t st = p[off + 2];
+            off += 3;
+            write_le16(m.zcl_frame, aid);
+            m.zcl_frame.push_back(st);
+            if (st == 0x00) {
+                if (off >= len) return std::nullopt;
+                const uint8_t dtype = p[off++];
+                const size_t val_start = off;
+                int64_t iv = 0; uint64_t uv = 0; bool bv = false; std::string sv;
+                if (!skip_or_read_zcl_value(p, len, off, dtype, iv, uv, bv, sv)) break;
+                m.zcl_frame.push_back(dtype);
+                m.zcl_frame.insert(m.zcl_frame.end(), p + val_start, p + off);
+            }
+            ++parsed_cnt;
+        }
+        if (parsed_cnt == 0) return std::nullopt;
+        return m;
+    }
+    return std::nullopt;
+}
+
 } // namespace openstation::zigbee::zbhci

@@ -3,6 +3,7 @@ package com.openstation.mobile
 import android.app.Activity
 import android.app.AlertDialog
 import android.bluetooth.BluetoothAdapter
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
@@ -113,6 +114,20 @@ class SetupActivity : Activity() {
 
         versionText.text = getString(R.string.version_format, BuildConfig.VERSION_NAME)
         versionText.setOnClickListener { MobileUpdater.checkForUpdate(this, manual = true) }
+        findViewById<View>(R.id.checkUpdateButton)?.setOnClickListener {
+            MobileUpdater.checkForUpdate(this, manual = true)
+        }
+        findViewById<View>(R.id.presetMaxChip)?.setOnClickListener { selectPresetHost("station-max.local") }
+        findViewById<View>(R.id.presetMidiChip)?.setOnClickListener { selectPresetHost("station-midi.local") }
+        findViewById<View>(R.id.presetOneChip)?.setOnClickListener { selectPresetHost("station-one.local") }
+    }
+
+    private fun selectPresetHost(host: String) {
+        hostInput.setText(host)
+        if (portInput.text.toString().isBlank()) {
+            portInput.setText(StationAddress.DEFAULT_PORT.toString())
+        }
+        connect()
     }
 
     private fun applyPrefill() {
@@ -200,18 +215,29 @@ class SetupActivity : Activity() {
 
     private fun selectBluetoothStation(btAddress: String, name: String) {
         stopAllDiscovery()
+        val plat = BluetoothRpcFraming.inferStationPlatform(name)
+        val ed = when (plat) {
+            "one" -> "OpenStation One"
+            "midi" -> "OpenStation Midi"
+            "max" -> "OpenStation Max"
+            else -> ""
+        }
         if (rememberCheck.isChecked) {
             store.remember(
                 Station(
                     address = null,
                     btAddress = btAddress,
                     name = name,
+                    platform = plat,
+                    edition = ed,
+                    isBeta = plat == "one" || plat == "midi",
                     firmware = "",
                     lastSeen = System.currentTimeMillis(),
                 )
             )
         }
         val result = Intent()
+            .putExtra(IntentKeys.EXTRA_REMEMBER, rememberCheck.isChecked)
             .putExtra(IntentKeys.EXTRA_BT_ADDRESS, btAddress)
             .putExtra(IntentKeys.EXTRA_STATION_NAME, name)
         finishWithSelection(result)
@@ -220,12 +246,15 @@ class SetupActivity : Activity() {
     private fun onProbeSuccess(info: StationInfo) {
         showBusy(false, discovering = false)
 
-        val displayName = info.device.ifBlank {
+        val displayName = info.displayName.ifBlank {
             info.hostname.ifBlank { info.address.displayAddress }
         }
         val station = Station(
             address = info.address,
             name = displayName,
+            platform = info.platform,
+            edition = info.edition,
+            isBeta = info.isBeta,
             firmware = info.firmware,
             lastSeen = System.currentTimeMillis(),
         )
@@ -235,6 +264,7 @@ class SetupActivity : Activity() {
         Toast.makeText(this, getString(R.string.connected_to, displayName), Toast.LENGTH_SHORT).show()
 
         val result = Intent()
+            .putExtra(IntentKeys.EXTRA_REMEMBER, rememberCheck.isChecked)
             .putExtra(IntentKeys.EXTRA_BASE_URL, info.address.baseUrl)
             .putExtra(IntentKeys.EXTRA_STATION_NAME, displayName)
             .putExtra(IntentKeys.EXTRA_FIRMWARE, info.firmware)
@@ -252,14 +282,22 @@ class SetupActivity : Activity() {
         }
     }
 
+    private fun requestBluetoothEnable() {
+        try {
+            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BT_ENABLE)
+        } catch (_: SecurityException) {
+            // Permission was revoked. LAN discovery remains available.
+        } catch (_: ActivityNotFoundException) {
+            // The device has no Bluetooth settings activity.
+        }
+    }
+
     private fun discover() {
         if (discovering || probing) return
         if (!BluetoothStationClient.hasPermissions(this)) {
             requestPermissions(BluetoothStationClient.requiredPermissions(), REQ_BT_PERM)
         } else if (!btScanner.isAdapterEnabled()) {
-            try {
-                startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            } catch (_: Throwable) {}
+            requestBluetoothEnable()
         }
 
         discovering = true
@@ -302,8 +340,15 @@ class SetupActivity : Activity() {
         discoveredCount += 1
         discoveredEmpty.visibility = View.GONE
 
+        val plat = BluetoothRpcFraming.inferStationPlatform(bt.name)
+        val badge = when (plat) {
+            "one" -> " · Станция 1 (БЕТА)"
+            "midi" -> " · Миди (БЕТА)"
+            "max" -> " · Макс"
+            else -> ""
+        }
         val row = LayoutInflater.from(this).inflate(R.layout.item_station, discoveredList, false)
-        row.findViewById<TextView>(R.id.stationName).text = bt.name
+        row.findViewById<TextView>(R.id.stationName).text = bt.name + badge
         row.findViewById<TextView>(R.id.stationAddress).text = "Bluetooth · ${bt.address}"
         row.findViewById<TextView>(R.id.stationMeta).text =
             if (bt.hasOpenStationService) "Bluetooth LE (готова без Wi-Fi)" else "Bluetooth"
@@ -329,8 +374,14 @@ class SetupActivity : Activity() {
         discoveredCount += 1
         discoveredEmpty.visibility = View.GONE
 
+        val plat = BluetoothRpcFraming.inferStationPlatform("${discovered.name} ${discovered.host}")
+        val badge = when (plat) {
+            "one" -> " · БЕТА"
+            "midi" -> " · БЕТА"
+            else -> ""
+        }
         val row = LayoutInflater.from(this).inflate(R.layout.item_station, discoveredList, false)
-        row.findViewById<TextView>(R.id.stationName).text = discovered.name
+        row.findViewById<TextView>(R.id.stationName).text = discovered.name + badge
         row.findViewById<TextView>(R.id.stationAddress).text =
             buildString {
                 if (discovered.host.contains(':')) append('[').append(discovered.host).append(']')
@@ -385,7 +436,7 @@ class SetupActivity : Activity() {
             row.setOnClickListener {
                 val addr = station.address
                 if (addr != null && station.btAddress.isBlank()) {
-                    hostInput.setText(hostForInput(addr.host))
+                    hostInput.setText("${addr.scheme}://${addr.authority}")
                     portInput.setText(addr.port.toString())
                     connect()
                 } else {
@@ -485,9 +536,8 @@ class SetupActivity : Activity() {
         grantResults: IntArray,
     ) {
         if (requestCode == REQ_BT_PERM && BluetoothStationClient.hasPermissions(this)) {
-            if (discovering && btScanner.isAdapterEnabled()) {
-                btScanner.startDiscovery()
-            }
+            if (!btScanner.isAdapterEnabled()) requestBluetoothEnable()
+            else resumeBluetoothDiscovery()
         }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     }
@@ -504,7 +554,17 @@ class SetupActivity : Activity() {
         super.onBackPressed()
     }
 
+    private fun resumeBluetoothDiscovery() {
+        if (isFinishing || isDestroyed || probing) return
+        // The parallel mDNS scan may have timed out while the prompt was open.
+        if (discovering) btScanner.startDiscovery() else discover()
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_BT_ENABLE) {
+            if (resultCode == RESULT_OK && btScanner.isAdapterEnabled()) resumeBluetoothDiscovery()
+            return
+        }
         if (requestCode == MobileUpdater.REQUEST_UNKNOWN_APP_SOURCES) {
             MobileUpdater.onInstallPermissionResult(this)
             return
@@ -513,7 +573,7 @@ class SetupActivity : Activity() {
     }
 
     override fun onDestroy() {
-        MobileUpdater.dismissDialogs()
+        MobileUpdater.dismissDialogs(this)
         stopAllDiscovery()
         executor.shutdownNow()
         super.onDestroy()
@@ -521,5 +581,6 @@ class SetupActivity : Activity() {
 
     companion object {
         private const val REQ_BT_PERM = 2001
+        private const val REQ_BT_ENABLE = 2002
     }
 }

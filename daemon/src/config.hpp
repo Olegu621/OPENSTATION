@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include "platform/device_profile.hpp"
 #include "utils/json_min.hpp"
 
 namespace openstation {
@@ -246,13 +247,13 @@ inline const std::string& active_voice(const AssistantConfig& c) {
 struct WyomingConfig {
     bool enabled = true;
     int port = 10700;
-    std::string device_name = "Station Max";
+    std::string device_name = platform::current_profile().short_model;
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     bool use_local_kws = false;       // trigger Wyoming turn via local Sherpa KWS wake word
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
     bool pulsar_nearest = false;
-    std::string pulsar_name = "station-max";
+    std::string pulsar_name = platform::current_profile().default_hostname;
     int pulsar_offset_db = 0;
 };
 
@@ -262,7 +263,7 @@ struct MqttConfig {
     int port = 1883;
     std::string username;
     std::string password;
-    std::string base_topic = "openstation/station_max";
+    std::string base_topic = platform::current_profile().default_mqtt_topic;
     bool discovery = true;
     bool zigbee_mirror = false;
     bool zigbee_pairing = false;
@@ -303,6 +304,49 @@ struct YandexIotConfig {
     std::string token; // Yandex Smart Home OAuth token (api.iot.yandex.net); never exposed via status JSON
 };
 
+struct TuyaLocalDevice {
+    std::string id;                // Tuya devId / gwId
+    std::string name;              // Human-readable name (e.g. "Реле свет")
+    std::string ip;                // Local LAN IPv4
+    std::string local_key;         // 16-char local key (secret, redacted from public status)
+    std::string version = "3.4";   // "3.3" | "3.4" | "3.5"
+    int channels = 1;              // 1..4 relay channels (DP "1".."4")
+    std::string category = "switch"; // "switch" | "plug" | "light"
+    std::string room;
+};
+
+struct TuyaConfig {
+    bool enabled = false;
+    std::string user_code;         // Smart Life / Tuya Smart User Code
+    std::string endpoint;          // e.g. "https://apigw.tuyaeu.com"
+    std::string terminal_id;
+    std::string uid;
+    std::string access_token;      // secret; never exposed in public config/status
+    std::string refresh_token;     // secret; never exposed in public config/status
+    int64_t expire_time_ms = 0;    // UNIX epoch ms
+    std::vector<TuyaLocalDevice> local_devices;
+};
+
+struct IntercomManualPeer {
+    std::string room;
+    std::string aliases;
+    std::string ip;
+    int port = 8080;
+};
+
+struct IntercomConfig {
+    bool enabled = true;
+    std::string room;                 // Friendly room label; empty falls back to device_hostname
+    std::string aliases;              // Comma-separated synonyms (e.g. "гостиная, большая комната")
+    bool accept_messages = true;
+    bool play_chime = true;
+    bool announce_sender = true;
+    std::string voice_mode = "assistant"; // "assistant" | "local"
+    std::string pin;                  // Optional shared secret; redacted from public config
+    int discovery_port = 10722;
+    std::vector<IntercomManualPeer> manual_peers;
+};
+
 struct ZigbeeConfig {
     bool enabled = true;
     int channel = 15;      // IEEE 802.15.4 channel 11..26
@@ -320,9 +364,9 @@ struct ListenerPreferences {
 };
 
 struct DaemonConfig {
-    std::string path = "/data/local/openstation/config.json";
+    std::string path = platform::current_profile().config_path;
     int web_port = 8080;
-    std::string device_hostname = "station-max";
+    std::string device_hostname = platform::current_profile().default_hostname;
     bool setup_completed = false;
     LedRingConfig led_ring;
     LedScreenConfig led_screen;
@@ -341,6 +385,8 @@ struct DaemonConfig {
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
     YandexIotConfig yandex_iot;
+    TuyaConfig tuya;
+    IntercomConfig intercom;
     ZigbeeConfig zigbee;
     AccessibilityConfig accessibility;
 

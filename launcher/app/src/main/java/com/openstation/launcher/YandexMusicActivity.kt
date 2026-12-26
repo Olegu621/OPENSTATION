@@ -318,7 +318,7 @@ class YandexMusicActivity : Activity() {
             extras?.invoke(this)
         }
         try {
-            startForegroundService(i)
+            startForegroundServiceCompat(i)
         } catch (_: Throwable) {}
     }
 

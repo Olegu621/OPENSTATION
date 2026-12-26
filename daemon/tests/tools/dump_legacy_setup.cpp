@@ -25,6 +25,7 @@
 #include "assistant/assistant_voices.hpp"
 #include "assistant/tool_scheduling_policy.hpp"
 #include "config.hpp"
+#include "net/timezone_db.hpp"
 #include "utils/json_min.hpp"
 
 #include <algorithm>
@@ -134,9 +135,12 @@ constexpr const char* kIntentionalCapabilitiesAddition =
     "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
     "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
+    "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history "
+    "или ha_get_statistics. Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, "
+    "yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
     "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
     "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
-    "Встроенный Zigbee: zigbee_list_devices, zigbee_control и zigbee_permit_join для сопряжения.\n"
+    "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
     "Для цветного света Zigbee выбери устройство с supportsColor и передай command=color и rgb в формате #RRGGBB. "
     "Для тёплого или холодного белого используй color_temp на устройствах с supportsColorTemp. "
     "Если имя неоднозначно, уточни устройство.\n"
@@ -149,11 +153,19 @@ constexpr const char* kLookAtScreenPromptAddition =
     "снимок экрана ТВ (look_at_screen).\n"
     "- Экран телевизора (look_at_screen): ты МОЖЕШЬ ВИДЕТЬ происходящее на экране ТВ! Если пользователь спрашивает «что сейчас на экране», «что включено», «прочитай текст», «помоги с настройкой/ошибкой» или просит прокомментировать картинку — СРАЗУ вызывай look_at_screen(reason=\"...\") и отвечай по полученному скриншоту и метаданным окна.\n";
 
-const std::set<std::string> kAddedToolNames = {
-    "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
-    "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
-    "look_at_screen", "new_year_mood", "set_alarm", "play_video"
-};
+std::set<std::string> added_tool_names(const AssistantConfig& cfg) {
+    std::set<std::string> names = {
+        "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
+        "zigbee_list_devices", "zigbee_control", "zigbee_permit_join",
+        "look_at_screen", "new_year_mood", "set_alarm", "play_video",
+        "ha_get_history", "ha_get_statistics", "zigbee_rename_device",
+        "yandex_iot_devices", "yandex_iot_control", "tuya_devices", "tuya_control",
+        "intercom_stations", "intercom_send"
+    };
+    if (cfg.agent_mode) names.insert("code_workspace");
+    if (cfg.agent_orchestrator) names.insert({"run_agent", "agent_status", "agent_stop"});
+    return names;
+}
 
 constexpr const char* kPlayVideoInlineAddition = "видео и YouTube на ТВ (play_video), ";
 constexpr const char* kPlayVideoPromptAddition =
@@ -163,8 +175,64 @@ constexpr const char* kNewYearPromptAddition =
     "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
 
 constexpr const char* kAlarmAndSilentPromptAddition =
-    "\n- Будильники (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй manage_timer(action='list'/'cancel').\n"
-    "- Фоновые команды (громкость, музыка, радио, ТВ-пульт, подсветка): вызывай без вступлений и не добавляй 'Сделано' после тихого ответа.\n";
+    "\n"
+    "- Будильники и таймер сна (set_alarm, manage_timer): set_alarm(hour, minute, label, music_query, days_csv, morning) "
+    "ставит будильник в формате 24ч; если просят разбудить музыкой или радио, передай запрос в music_query (например 'моя "
+    "волна', 'спокойная волна', 'радио Европа Плюс', исполнитель или жанр). Для списка или отмены будильников используй "
+    "manage_timer(action='list'/'cancel'). ТАЙМЕР СНА: если пользователь просит выключить музыку/сказку/подкаст/радио через "
+    "N минут/часов («выключи музыку через час», «останови сказку через 30 минут», «таймер сна на час») — ВСЕГДА вызывай "
+    "manage_timer(action='set', seconds=..., mode='stop_music', label='Таймер сна')! Если просит выключиться саму "
+    "колонку/уснуть через время («выключись через час», «усни через полчаса») — ВСЕГДА вызывай manage_timer(action='set', "
+    "seconds=..., mode='sleep', label='Выключение') — это тихо остановит ВСЮ музыку/сказку и усыпит колонку без звонка "
+    "будильника! Никогда не используй shell_exec или обычный звенящий таймер (mode='alert') для таймера сна.\n"
+    "- Фоновые команды (громкость, музыка, радио, ТВ-пульт, подсветка): вызывай без вступлений и не добавляй 'Сделано' после "
+    "тихого ответа.\n";
+
+constexpr const char* kAgentInstructions =
+    "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (15 субагентов на gemini-3.6-flash): простые быстрые 1-шаговые команды (громкость, "
+    "пауза/дальше/назад/лайк, моя волна, одиночный таймер, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) "
+    "выполняй САМА напрямую и мгновенно. Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, "
+    "goal, background):\n"
+    "  * agent='yandex_music' — поиск и точный запуск в Яндекс Музыке: треки, сказки, аудиокниги, подкасты, выпуски, "
+    "альбомы, плейлисты и «Плейлист дня»;\n"
+    "  * agent='calendar' — Google Календарь: события на сегодня/завтра/неделю, создание, перенос и удаление встреч + "
+    "напоминания;\n"
+    "  * agent='accessibility' — спецвозможности и зрение: статус/восстановление/отключение TalkBack и FocusReader, плюс "
+    "голосовое описание экрана ТВ с ориентирами для пульта;\n"
+    "  * agent='planner' — утренняя/дневная сводка (параллельно собирает календарь, погоду, дом, таймеры и будильники);\n"
+    "  * agent='timers' — таймеры, таймеры сна, будильники и отложенные команды плагинов (если активен 1 таймер — отменяет "
+    "сразу без уточнения);\n"
+    "  * agent='news' — свежий дайджест новостей с проверкой дат и первоисточников (вкл. RSS);\n"
+    "  * agent='spotify' — Spotify, SoundCloud, Qobuz, Tidal, интернет-радио и управление/перемотка Bluetooth;\n"
+    "  * agent='pc' — включение ПК (WOL), проверка статуса, выключение и перезагрузка сейчас или по таймеру;\n"
+    "  * agent='diagnostics' — безопасная read-only диагностика станции, сети, Zigbee, истории/статистики Home Assistant, ПК "
+    "и служб (без Режима Агента);\n"
+    "  * agent='home' — составные сценарии умного дома (HA, история/статистика, Zigbee, Яндекс Умный дом, ПК, MQTT, "
+    "отложенные действия);\n"
+    "  * agent='media' — кросс-сервисный подбор музыки, видео, кино, радио и Bluetooth-управления;\n"
+    "  * agent='screen' — многошаговая навигация внутри ТВ-приложений по скриншотам;\n"
+    "  * agent='web' — глубокий веб-ресерч по нескольким источникам (цены, характеристики, документация);\n"
+    "  * agent='adb' — многошаговая диагностика, логи и настройка Android/Linux через ADB/shell (только при Режиме Агента);\n"
+    "  * agent='coder' — написание, запуск и отладка своего кода (sh/bash/awk, а при наличии Termux — Python/Node/C/C++) в "
+    "песочнице agent_workspace (только при Режиме Агента).\n"
+    "Для большинства задач передавай background=false и сразу озвучь итог. Если run_agent вернул fallbackToLive=true (модель "
+    "агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами, не говоря пользователю об "
+    "ошибке агента. Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи "
+    "«Запустила агента, сообщу когда будет готово» и продолжай диалог. Статус/отмена: agent_status и agent_stop.\n";
+
+constexpr const char* kMemoryInstructions =
+    "- АВТОНОМНАЯ ПАМЯТЬ И ЗАМЕТКИ (manage_memory): ты имеешь право и обязан сам вести полезные заметки в своей памяти БЕЗ "
+    "ожидания отдельной просьбы! Если узнаёшь устойчивый факт о пользователе, его предпочтениях, семье, "
+    "комнатах/устройствах, привычках, проектах, важных особенностях станции/кода или поправках к прошлым данным — тихо "
+    "сохрани это через manage_memory(action='add', note='...'). Если старая заметка устарела, стала неточной, противоречит "
+    "новым словам пользователя или потеряла актуальность — сам обнови её (action='update', index=... или old_note=..., "
+    "note='...') или удали (action='delete', index=... или note='...'). При накоплении дубликатов или бардака вызови "
+    "manage_memory(action='compact'). Не записывай случайный шум, одноразовые мелкие вопросы, пароли, токены или секреты; не "
+    "объявляй вслух каждую служебную запись, если пользователь сам не просил запомнить/забыть. ";
+
+constexpr const char* kMusicSeedInstructions =
+    "жанр без конкретной песни («джаз», «джазовая музыка», «в джазовом стиле», «рок», «классика») -> play_my_wave с "
+    "seed='genre:jazz'|'genre:rock'|'genre:pop'|'genre:classical'|'genre:blues'|'genre:electronics'|'genre:lofi'|'genre:rap'|'genre:indie'|'genre:folk'|'genre:shanson'|'genre:reggae'|'genre:ambient'|'genre:metal'|'genre:funk'|'genre:soul'|'genre:disco'|'genre:rnb'|'genre:lounge'; запрос конкретной песни/исполнителя -> play_query с query и обязательно отдельными полями artist и trackTitle (если названа песня); ";
 
 std::set<std::string> checked_strings(const json::Value& values) {
     assert(values.is_arr());
@@ -219,7 +287,7 @@ void expect_enum(const json::Value& props, const char* name,
     assert(checked_strings(*props.get(name)->get("enum")) == expected);
 }
 
-void assert_catalog_contract(const json::Value& decls, bool agent,
+void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cfg,
                              const char* provider, bool plugin) {
     // Independent union, rather than a count or a comparison to voices_for()/the builder.
     std::set<std::string> expected = {
@@ -231,9 +299,12 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
         "find_remote", "setup_remote", "type_text", "music_control", "play_video", "manage_apps", "mqtt_publish",
         "draw_led_icon", "look_at_screen", "stop_assistant", "new_year_mood", "set_alarm",
         "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
-        "zigbee_list_devices", "zigbee_control", "zigbee_permit_join"
+        "zigbee_list_devices", "zigbee_control", "zigbee_permit_join", "zigbee_rename_device",
+        "ha_get_history", "ha_get_statistics", "yandex_iot_devices", "yandex_iot_control",
+        "tuya_devices", "tuya_control", "intercom_stations", "intercom_send"
     };
-    if (agent) { expected.insert("shell_exec"); expected.insert("adb_exec"); }
+    if (cfg.agent_mode) expected.insert({"shell_exec", "adb_exec", "code_workspace"});
+    if (cfg.agent_orchestrator) expected.insert({"run_agent", "agent_status", "agent_stop"});
     if (plugin) expected.insert("plugin_my_tool");
     std::set<std::string> actual;
     assert(decls.is_arr());
@@ -257,6 +328,45 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
                       {{"domain", "STRING"}, {"service", "STRING"}, {"entity_id", "STRING"},
                        {"brightness_pct", "INTEGER"}, {"temperature", "NUMBER"}, {"data_json", "STRING"}},
                       {"domain", "service", "entity_id"});
+    expect_properties(catalog_function(decls, "ha_get_history"),
+                      {{"entity_id", "STRING"}, {"start_time", "STRING"}, {"end_time", "STRING"},
+                       {"max_points", "INTEGER"}}, {"entity_id"});
+    expect_properties(catalog_function(decls, "ha_get_statistics"),
+                      {{"entity_id", "STRING"}, {"start_time", "STRING"}, {"end_time", "STRING"},
+                       {"period", "STRING"}}, {"entity_id"});
+    assert(!catalog_function(decls, "yandex_iot_devices").get("parameters"));
+    const auto& yandex = catalog_function(decls, "yandex_iot_control");
+    expect_properties(yandex, {{"device_id", "STRING"}, {"scenario_id", "STRING"}, {"command", "STRING"},
+                              {"value", "NUMBER"}}, {});
+    expect_enum(catalog_properties(yandex), "command", {"on", "off", "brightness", "temperature"});
+    expect_properties(catalog_function(decls, "tuya_devices"), {{"refresh", "BOOLEAN"}}, {});
+    const auto& tuya = catalog_function(decls, "tuya_control");
+    expect_properties(tuya, {{"device", "STRING"}, {"command", "STRING"}, {"channel", "INTEGER"},
+                            {"code", "STRING"}, {"value", "NUMBER"}, {"bool_value", "BOOLEAN"}},
+                      {"device", "command"});
+    expect_enum(catalog_properties(tuya), "command", {"on", "off", "toggle", "brightness", "dp"});
+    const auto& dp_props = catalog_properties(tuya);
+    assert(dp_props.get("bool_value")->get("description")->as_str() ==
+           "Optional boolean value instead of value when command='dp'");
+    assert(dp_props.get("code")->get("description")->as_str().find("Required when command='dp'") == 0);
+    assert(!catalog_function(decls, "intercom_stations").get("parameters"));
+    expect_properties(catalog_function(decls, "intercom_send"),
+                      {{"target", "STRING"}, {"message", "STRING"}, {"chime", "BOOLEAN"}}, {"target", "message"});
+    if (cfg.agent_orchestrator) {
+        const auto& run = catalog_function(decls, "run_agent");
+        expect_properties(run, {{"agent", "STRING"}, {"goal", "STRING"}, {"background", "BOOLEAN"}}, {"agent", "goal"});
+        expect_enum(catalog_properties(run), "agent", {"yandex_music", "calendar", "accessibility", "planner",
+                    "timers", "news", "spotify", "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder"});
+        assert(!catalog_function(decls, "agent_status").get("parameters"));
+        assert(!catalog_function(decls, "agent_stop").get("parameters"));
+    }
+    if (cfg.agent_mode) {
+        const auto& workspace = catalog_function(decls, "code_workspace");
+        expect_properties(workspace, {{"action", "STRING"}, {"args", "STRING"}, {"content", "STRING"},
+                                      {"path", "STRING"}, {"runtime", "STRING"}, {"timeout_sec", "INTEGER"}}, {"action"});
+        expect_enum(catalog_properties(workspace), "action", {"runtimes", "list", "read", "write", "run", "delete"});
+        expect_enum(catalog_properties(workspace), "runtime", {"auto", "sh", "bash", "awk", "python3", "node", "c", "cpp"});
+    }
     expect_properties(catalog_function(decls, "smart_home_scene"),
                       {{"action", "STRING"}, {"name", "STRING"}},
                       {});
@@ -266,13 +376,23 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
     expect_properties(zigbee, {{"device", "STRING"}, {"command", "STRING"}, {"value", "INTEGER"}, {"rgb", "STRING"}},
                       {"device", "command"});
     expect_enum(catalog_properties(zigbee), "command", {"on", "off", "toggle", "brightness", "color", "color_temp", "target_temp", "hvac_mode", "identify", "refresh"});
+    expect_properties(catalog_function(decls, "zigbee_rename_device"),
+                      {{"device", "STRING"}, {"name", "STRING"}, {"room", "STRING"}}, {"device"});
     expect_properties(catalog_function(decls, "zigbee_permit_join"), {{"seconds", "INTEGER"}}, {"seconds"});
     expect_properties(catalog_function(decls, "look_at_screen"), {{"reason", "STRING"}}, {});
     expect_enum(catalog_properties(catalog_function(decls, "set_led_screen")), "mode",
                 {"off", "clock", "text", "spectrum", "snake", "face"});
 
-    expect_enum(catalog_properties(catalog_function(decls, "manage_timer")), "action",
-                {"set", "list", "cancel", "stop"});
+    const auto& memory = catalog_function(decls, "manage_memory");
+    expect_properties(memory, {{"action", "STRING"}, {"index", "INTEGER"}, {"note", "STRING"},
+                              {"old_note", "STRING"}}, {"action"});
+    expect_enum(catalog_properties(memory), "action", {"add", "update", "list", "delete", "compact", "clear"});
+    const auto& timer = catalog_function(decls, "manage_timer");
+    expect_properties(timer, {{"action", "STRING"}, {"at_time", "STRING"}, {"label", "STRING"},
+                              {"minutes", "INTEGER"}, {"mode", "STRING"}, {"plugin_action", "STRING"},
+                              {"seconds", "INTEGER"}, {"target", "STRING"}}, {"action"});
+    expect_enum(catalog_properties(timer), "action", {"set", "list", "cancel", "stop"});
+    expect_enum(catalog_properties(timer), "mode", {"alert", "stop_music", "sleep"});
     expect_properties(catalog_function(decls, "set_alarm"),
                       {{"hour", "INTEGER"}, {"minute", "INTEGER"}, {"label", "STRING"},
                        {"music_query", "STRING"}, {"days_csv", "STRING"}, {"morning", "BOOLEAN"}},
@@ -289,10 +409,11 @@ void assert_catalog_contract(const json::Value& decls, bool agent,
     expect_properties(music, {{"action", "STRING"}, {"kind", "STRING"}, {"query", "STRING"},
                              {"podcast", "BOOLEAN"}, {"trackTitle", "STRING"}, {"artist", "STRING"},
                              {"mood", "STRING"}, {"open_ui", "BOOLEAN"}, {"service", "STRING"},
-                             {"seconds", "INTEGER"}, {"position_sec", "INTEGER"}, {"mode", "STRING"}}, {"action"});
+                             {"seconds", "INTEGER"}, {"position_sec", "INTEGER"}, {"mode", "STRING"}, {"seed", "STRING"}}, {"action"});
     const auto& music_props = catalog_properties(music);
     expect_enum(music_props, "action", {"play_my_wave", "play_query", "queue_query", "play_pause", "play", "pause",
-                                      "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off"});
+                                      "stop", "next", "prev", "like", "dislike", "play_liked", "open", "seek", "status", "shuffle", "shuffle_on", "shuffle_off",
+                                      "repeat", "repeat_off", "repeat_track", "repeat_all"});
     expect_enum(music_props, "kind", {"track", "album", "playlist"});
     expect_enum(music_props, "mood", {"any", "energetic", "fun", "calm", "sad"});
     expect_enum(music_props, "mode", {"absolute", "relative"});
@@ -325,7 +446,20 @@ void remove_enum_id(json::Value& property, const char* id) {
 
 // By-value projection removes only reviewed changes. Every other legacy byte
 // remains protected by the frozen snapshot, including provider-independent tools.
-json::Value project_known_additions(json::Value fresh) {
+json::Value project_known_additions(json::Value fresh, const Variant& v) {
+    auto& setup = fresh["setup"];
+    const auto model = setup["model"].as_str();
+    const bool live = model == "models/gemini-4-live" || model == "models/gemini-3.8-live";
+    if (v.cfg.gemini_proactive_audio && live && !v.announcement) {
+        assert(setup["proactivity"].dump(-1) == R"({"proactiveAudio":true})");
+        setup.obj_val.erase("proactivity");
+    } else {
+        assert(!setup.get("proactivity"));
+    }
+    assert(setup["contextWindowCompression"].dump(-1) == R"({"slidingWindow":{}})");
+    assert(setup["sessionResumption"].dump(-1) == "{}");
+    setup.obj_val.erase("contextWindowCompression");
+    setup.obj_val.erase("sessionResumption");
     // The local client owns the 900 ms pause. The server allows an
     // additional 350 ms for delivery of the end marker.
     auto& vad = fresh["setup"]["realtimeInputConfig"]["automaticActivityDetection"];
@@ -337,6 +471,25 @@ json::Value project_known_additions(json::Value fresh) {
     }
     auto& text = fresh["setup"]["systemInstruction"]["parts"].arr_val[0]["text"];
     std::string prompt = text.as_str();
+    const auto project_phrase = [&](const std::string& phrase, const std::string& legacy = "") {
+        const auto pos = prompt.find(phrase);
+        assert(pos != std::string::npos && prompt.find(phrase, pos + phrase.size()) == std::string::npos);
+        prompt.replace(pos, phrase.size(), legacy);
+    };
+    const auto fixed_now = legacy_setup::kFixedNow;
+    project_phrase(" (часовой пояс: " + format_station_timezone_label(fixed_now) +
+                   "; для локальной полуночи и периодов используй смещение " +
+                   format_iso_utc_offset(local_utc_offset_sec(fixed_now)) + ", НЕ Z/UTC)");
+    project_phrase(kMusicSeedInstructions, "запрос песни/исполнителя -> play_query с query; ");
+    project_phrase("вести собственную долговременную память-заметки (manage_memory)",
+                   "запоминать факты и предпочтения пользователя навсегда (manage_memory)");
+    project_phrase(kMemoryInstructions);
+    if (!v.cfg.memory_notes.empty()) {
+        project_phrase("Память и заметки (можно обновлять/удалять через manage_memory):\n",
+                       "Память о пользователе и колонке:\n");
+    }
+    if (v.cfg.agent_orchestrator) project_phrase(kAgentInstructions);
+
     const auto at = prompt.find(kIntentionalCapabilitiesAddition);
     assert(at != std::string::npos);
     prompt.erase(at, std::string(kIntentionalCapabilitiesAddition).size());
@@ -366,6 +519,8 @@ json::Value project_known_additions(json::Value fresh) {
         "Указывай оригинальное написание треков и артистов, русские имена и группы пиши кириллицей. "
         "Избранное, любимые треки или «мне нравится» как название подборки -> play_liked. "
         "Для перемотки используй seek с относительным seconds (назад со знаком минус) или абсолютным position_sec, в начало -> position_sec=0. "
+        "Для повтора трека/очереди используй music_control с action='repeat' (переключить), 'repeat_track' (один трек), "
+        "'repeat_all' (очередь) или 'repeat_off' (выключить). "
         "Если звенит таймер или будильник и пользователь просит остановить звонок, используй manage_timer(action=\"stop\"). ";
     const auto player_at = prompt.find(kPlayerAndAlarmInstructions);
     assert(player_at != std::string::npos);
@@ -409,6 +564,7 @@ json::Value project_known_additions(json::Value fresh) {
     phrases.push_back(json::Value::make_str("музыка"));
     transcription["customVocabulary"] = transcription["adaptationPhrases"];
     if (!fresh["setup"].get("tools")) return fresh; // Announcements have no declarations.
+    const auto additions = added_tool_names(v.cfg);
     for (auto& tool : fresh["setup"]["tools"].arr_val) {
         if (!tool.get("functionDeclarations")) continue;
         auto& functions = tool["functionDeclarations"].arr_val;
@@ -438,16 +594,47 @@ json::Value project_known_additions(json::Value fresh) {
                 props["app"]["description"] = json::Value::make_str("App display name or Android package name (for launch or close)");
                 fn["description"] = json::Value::make_str("List installed TV apps, launch an app, force-close an app, or open a URL on the connected TV.");
             }
+            if (name == "set_styles") {
+                remove_enum_id(fn["parameters"]["properties"]["clock_style"], "matrix_wide");
+            }
+            if (name == "manage_memory") {
+                auto& props = fn["parameters"]["properties"];
+                remove_enum_id(props["action"], "update");
+                remove_enum_id(props["action"], "compact");
+                assert(props.obj_val.erase("old_note") == 1);
+                assert(fn["description"].as_str().find("never store passwords/tokens/secrets") != std::string::npos);
+                assert(props["index"]["description"].as_str() == "1-based index when action='delete' or 'update'");
+                assert(props["note"]["description"].as_str() ==
+                       "Self-note, fact or preference to save (or substring to match when deleting)");
+                props["index"]["description"] = json::Value::make_str("1-based index to delete when action='delete'");
+                props["note"]["description"] = json::Value::make_str("Fact or preference to save (or substring to delete)");
+                fn["description"] = json::Value::make_str(
+                    "Save, list, or remove persistent facts/preferences remembered about the user and home.");
+            }
             if (name == "manage_timer") {
-                auto& action = fn["parameters"]["properties"]["action"];
-                remove_enum_id(action, "stop");
-                action["description"] = json::Value::make_str("Timer action");
+                auto& props = fn["parameters"]["properties"];
+                remove_enum_id(props["action"], "stop");
+                for (const char* field : {"at_time", "minutes", "mode", "plugin_action"}) {
+                    assert(props.obj_val.erase(field) == 1);
+                }
+                assert(fn["description"].as_str().find("mode='stop_music'") != std::string::npos);
+                assert(fn["description"].as_str().find("mode='sleep'") != std::string::npos);
+                assert(props["target"]["description"].as_str().find("only one timer") != std::string::npos);
+                assert(props["label"]["description"].as_str().find("Таймер сна") != std::string::npos);
+                props["label"]["description"] = json::Value::make_str("Optional timer label e.g. Пельмени, Чай");
+                props["target"]["description"] = json::Value::make_str("When action='cancel': timer id, label, or 'all'");
+                props["action"]["description"] = json::Value::make_str("Timer action");
+                fn["description"] = json::Value::make_str(
+                    "Set, list, or cancel audible + LED countdown timers/reminders on the speaker.");
             }
             if (name == "music_control") {
                 auto& props = fn["parameters"]["properties"];
-                for (const char* id : {"queue_query", "shuffle", "shuffle_on", "shuffle_off"})
+                for (const char* id : {"queue_query", "shuffle", "shuffle_on", "shuffle_off",
+                                       "repeat", "repeat_off", "repeat_track", "repeat_all"})
                     remove_enum_id(props["action"], id);
                 assert(props.obj_val.erase("position_sec") == 1);
+                assert(props["seed"]["description"].as_str().find("genre:jazz") != std::string::npos);
+                assert(props.obj_val.erase("seed") == 1);
                 props["seconds"]["description"] = json::Value::make_str("Seek position/offset in seconds when action=seek");
                 for (const char* field : {"kind", "podcast", "trackTitle", "artist"}) assert(props.obj_val.erase(field) == 1);
                 props["query"]["description"] = json::Value::make_str("Search query (track title, artist, album) when action='play_query'");
@@ -467,10 +654,10 @@ json::Value project_known_additions(json::Value fresh) {
             }
         }
         const auto before = functions.size();
-        functions.erase(std::remove_if(functions.begin(), functions.end(), [](const json::Value& fn) {
-            return kAddedToolNames.count(fn.get("name")->as_str()) != 0;
+        functions.erase(std::remove_if(functions.begin(), functions.end(), [&](const json::Value& fn) {
+            return additions.count(fn.get("name")->as_str()) != 0;
         }), functions.end());
-        assert(functions.size() + kAddedToolNames.size() == before);
+        assert(functions.size() + additions.size() == before);
     }
     return fresh;
 }
@@ -535,6 +722,14 @@ int main(int argc, char** argv) {
     empty_model.gemini_model.clear();
     variants.push_back({"empty Gemini model fallback", empty_model});
 
+    AssistantConfig previous_live = fixed;
+    previous_live.gemini_model = "gemini-3.8-live";
+    variants.push_back({"previous live model", previous_live});
+    AssistantConfig no_orchestrator = fixed;
+    no_orchestrator.agent_orchestrator = false;
+    no_orchestrator.gemini_proactive_audio = false;
+    variants.push_back({"no orchestrator or proactivity", no_orchestrator});
+
     int failures = 0;
     std::string golden;
     for (const Variant& v : variants) {
@@ -558,12 +753,18 @@ int main(int argc, char** argv) {
             }
         }
         const json::Value fresh = new_setup(v.cfg, v.announcement, v.manual_activity, plugin_tools);
-        std::string expected_model = v.cfg.gemini_model.empty() ? "gemini-3.8-live" : v.cfg.gemini_model;
+        std::string expected_model = v.cfg.gemini_model.empty() ? "gemini-4-live" : v.cfg.gemini_model;
         if (expected_model.rfind("models/", 0) != 0) expected_model = "models/" + expected_model;
         legacy["setup"]["model"] = json::Value::make_str(expected_model);
         const auto actual_catalog = build_tool_decls(v.cfg, "gemini", plugin_tools);
-        assert_catalog_contract(actual_catalog, v.cfg.agent_mode, "gemini", v.with_plugin_tool);
-        const json::Value projected = project_known_additions(fresh);
+        assert_catalog_contract(actual_catalog, v.cfg, "gemini", v.with_plugin_tool);
+        if (!v.announcement) {
+            const auto* tools = fresh.get("setup")->get("tools");
+            assert(tools && tools->is_arr() && !tools->arr_val.empty());
+            const auto* declarations = tools->arr_val.back().get("functionDeclarations");
+            assert(declarations && declarations->dump(-1) == actual_catalog.dump(-1));
+        }
+        const json::Value projected = project_known_additions(fresh, v);
         const std::string a = legacy.dump(-1);
         const std::string b = projected.dump(-1);
         if (a != b) {
@@ -594,12 +795,12 @@ int main(int argc, char** argv) {
         const json::Value fresh = new_setup(fixed, false, false, json::Value::make_arr());
         assert(fresh.is_obj() && fresh.obj_val.size() == 1 && fresh.get("setup") && fresh.get("setup")->is_obj());
         const json::Value* s = fresh.get("setup");
-        assert(s->get("model")->as_str() == "models/gemini-3.8-live");
+        assert(s->get("model")->as_str() == "models/gemini-4-live");
         assert(s->get("tools")->is_arr() && s->get("tools")->arr_val.size() == 2); // googleSearch + functionDeclarations
         assert(s->get("tools")->arr_val[0].get("googleSearch"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 46); // Legacy 35 + radio/HA/smart_home_scene/Zigbee/look_at_screen/new_year_mood/set_alarm/play_video
+        assert(names.size() == 59); // 35 legacy tools + 24 reviewed additions
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
         assert(has(names, "shell_exec") && has(names, "adb_exec") && has(names, "set_assistant_voice"));
         assert(has(names, "set_alarm") && has(names, "new_year_mood") && has(names, "smart_home_scene") && has(names, "play_video"));
@@ -626,20 +827,21 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 44 && !has(names2, "shell_exec") && !has(names2, "adb_exec"));
+        assert(names2.size() == 56 && !has(names2, "shell_exec") && !has(names2, "adb_exec") &&
+               !has(names2, "code_workspace") && has(names2, "run_agent"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 47 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == 60 && names3.back() == "plugin_my_tool");
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).
         const json::Value g_decls = build_tool_decls(fixed, "gemini", json::Value::make_arr());
         const json::Value o_decls = build_tool_decls(fixed, "openai", json::Value::make_arr());
         assert(g_decls.arr_val.size() == o_decls.arr_val.size());
-        assert_catalog_contract(g_decls, true, "gemini", false);
-        assert_catalog_contract(o_decls, true, "openai", false);
+        assert_catalog_contract(g_decls, fixed, "gemini", false);
+        assert_catalog_contract(o_decls, fixed, "openai", false);
         for (const char* provider : {"gemini", "openai"}) {
             auto c = fixed; c.mode = provider;
             const auto prompt = build_system_prompt_text(c, true, legacy_setup::kRuntimeCtx,
@@ -653,6 +855,8 @@ int main(int argc, char** argv) {
         assert(new_setup(prefixed_model, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
                == "models/gemini-2.5-flash-native-audio-preview");
         assert(new_setup(empty_model, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
+               == "models/gemini-4-live");
+        assert(new_setup(previous_live, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
                == "models/gemini-3.8-live");
         size_t voice_idx = g_decls.arr_val.size();
         for (size_t i = 0; i < g_decls.arr_val.size(); ++i) {
@@ -678,6 +882,10 @@ int main(int argc, char** argv) {
         assert(!is_male_voice("marin", nullptr));
     }
 
+    if (failures) {
+        std::printf("GOLDEN FAILED (%d mismatch)\n", failures);
+        return 1;
+    }
     if (golden_path) {
         FILE* f = std::fopen(golden_path, "wb");
         if (!f) {
@@ -690,10 +898,6 @@ int main(int argc, char** argv) {
         std::printf("wrote %s (%zu bytes + newline)\n", golden_path, golden.size());
     }
 
-    if (failures) {
-        std::printf("GOLDEN FAILED (%d mismatch)\n", failures);
-        return 1;
-    }
     std::printf("GOLDEN OK\n");
     return 0;
 }

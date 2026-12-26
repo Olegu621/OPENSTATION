@@ -133,16 +133,18 @@ int TimerManager::cancel_timer(const std::string& id_or_label) {
         return n;
     }
 
+    const bool latest = q.empty() || q == "последний" || q == "последний таймер";
     const bool generic_target =
-        q.empty() || q == "таймер" || q == "timer" || q == "мой таймер" ||
-        q == "последний" || q == "текущий" || q == "этот" || q == "активный" ||
+        q == "таймер" || q == "timer" || q == "мой таймер" ||
+        q == "текущий" || q == "этот" || q == "активный" ||
         q == "единственный";
-    if (generic_target) {
-        if (q.empty() || timers_.size() == 1) {
-            timers_.pop_back(); // cancel sole / most recent timer
-            cv_.notify_all();
-            return 1;
-        }
+    if (latest || generic_target) {
+        // A generic target must not fall through to substring matching,
+        // which would arbitrarily prefer the default label "Таймер #N".
+        if (!latest && timers_.size() != 1) return 0;
+        timers_.pop_back();
+        cv_.notify_all();
+        return 1;
     }
 
     const int removed = erase_unique_alert(timers_, [&](const TimerEntry& item) -> int {
@@ -171,9 +173,8 @@ int TimerManager::next_remaining_sec() {
         }
     }
     if (!found) return -1;
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(soonest - now).count();
-    if (ms <= 0) return 0;
-    return static_cast<int>((ms + 999) / 1000);
+    auto sec = std::chrono::ceil<std::chrono::seconds>(soonest - now).count();
+    return static_cast<int>(std::max<int64_t>(0, sec));
 }
 
 json::Value TimerManager::list_timers_json() {

@@ -4,13 +4,13 @@
 
 <img src="assets/openstation-avatar-256.png" alt="OpenStation Max" width="112" />
 
-# OpenStation Max
+# OpenStation
 
-### Свободная прошивка для Яндекс Станции Макс
+### Свободная прошивка для Яндекс Станций: Max (стабильно), Midi (бета) и One (бета)
 
 Превращает колонку в **открытый умный центр и 4K ТВ-приставку без обязательных подписок**:<br/>
 живой разговор с **Gemini, ChatGPT и любыми нейросетями**, музыка из любых сервисов,<br/>
-**YouTube и кино на телевизоре**, умный дом **Zigbee / Home Assistant** и удобный пульт на телефон.
+**YouTube и кино на телевизоре**, умный дом **Zigbee / Home Assistant / Tuya Wi-Fi**, **Интерком** между колонками и удобный пульт на телефон.
 
 <p>
   <a href="https://t.me/openstation_max"><img src="docs/images/btn_telegram_channel.svg" alt="Telegram-канал @openstation_max" height="48" /></a>
@@ -21,7 +21,7 @@
 </p>
 
 [![Актуальная версия](https://img.shields.io/github/v/release/Olegu621/OPENSTATION?label=%D0%90%D0%BA%D1%82%D1%83%D0%B0%D0%BB%D1%8C%D0%BD%D0%B0%D1%8F%20%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F&color=7c3aed&style=flat-square)](https://github.com/Olegu621/OPENSTATION/releases/latest)
-[![Совместимость](https://img.shields.io/badge/%D0%9F%D0%BE%D0%B4%D1%85%D0%BE%D0%B4%D0%B8%D1%82_%D0%B4%D0%BB%D1%8F_%D0%B2%D1%81%D0%B5%D1%85_%D1%80%D0%B5%D0%B2%D0%B8%D0%B7%D0%B8%D0%B9-0008_%7C_00052_%7C_00053-10b981?style=flat-square)](#)
+[![Совместимость](https://img.shields.io/badge/Max_%D0%A1%D0%A2%D0%90%D0%91%D0%98%D0%9B%D0%AC%D0%9D%D0%9E-Midi_%D0%B8_One_%D0%91%D0%95%D0%A2%D0%90-10b981?style=flat-square)](#поддерживаемые-станции-и-каналы-обновлений)
 
 </div>
 
@@ -32,47 +32,62 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>📱 1. Прошить колонку с телефона (без ПК)</h3>
-      <p><b>Самый простой способ — рекомендуется большинству.</b><br/>Позволяет установить прошивку прямо с Android-смартфона за несколько минут. Компьютер, провода и разборка колонки не нужны.</p>
+      <h3>📱 1. Единый установщик с телефона (без ПК)</h3>
+      <p><b>Самый простой способ — рекомендуется большинству.</b><br/>Один APK <b>OpenStationInstaller-2.0.36.apk</b> поддерживает сразу три модели: <b>Станция Макс</b> (стабильно), <b>Станция Миди</b> (бета) и <b>Станция 1</b> (бета). Прямая установка по Wi-Fi ADB (порт <code>5555</code>) также встроена прямо в установщик.</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationInstaller-2.0.32.apk"><img src="docs/images/btn_download_phone_installer.svg" alt="Скачать установщик прошивки на телефон (APK)" height="58" /></a><br/>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationInstaller-2.0.36.apk"><img src="docs/images/btn_download_phone_installer.svg" alt="Скачать единый установщик прошивки на телефон (APK)" height="58" /></a><br/>
         <a href="https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19"><img src="docs/images/btn_open_phone_guide.svg" alt="Открыть пошаговую инструкцию с фото" height="58" /></a>
       </p>
-      <p><sub>💡 <i>Если на станции уже открыт root ADB: <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationInstaller-2.0.32-direct.apk"><b>OpenStationInstaller-2.0.32-direct.apk</b></a></i></sub></p>
+      <p><sub>⚠️ <i>Полноценно и без проблем сейчас поддерживается <b>Станция Макс</b>. Сборка для <b>Миди</b> и <b>Станции 1</b> — открытый бета-тест.</i></sub></p>
     </td>
     <td width="50%" valign="top">
-      <h3>📲 2. Пульт управления на телефон</h3>
-      <p><b>Установите на Android-телефон после прошивки!</b><br/>Приложение <b>само находит колонку по Bluetooth</b> без ввода IP-адресов — работает даже сразу после прошивки без интернета. Через него вы подключите колонку к домашнему Wi-Fi и сможете управлять всеми функциями.</p>
+      <h3>📲 2. Пульт управления на телефон (v1.1.0)</h3>
+      <p><b>Установите на Android-телефон после прошивки!</b><br/>Приложение <b>само находит любую из трёх станций</b> (Max, Midi, One) в сети и по Bluetooth (на Максе — даже сразу после прошивки без Wi-Fi) и автоматически подстраивает кнопки и разделы под конкретную модель колонки.</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationMobile-1.0.6.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationMobile-1.1.0.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
       </p>
-      <p><sub>💡 <i>Обновляется прямо из приложения (с проверкой SHA-256). Если у вас iPhone или ПК: после подключения к Wi-Fi пульт также открывается в любом браузере по адресу <code>http://station-max.local:8080</code></i></sub></p>
+      <p><sub>💡 <i>Обновляется прямо из приложения (с проверкой SHA-256). В браузере: <code>http://station-max.local:8080</code>, <code>http://station-midi.local:8080</code> или <code>http://station-one.local:8080</code>.</i></sub></p>
     </td>
   </tr>
   <tr>
     <td colspan="2" valign="top">
-      <h3>💻 3. Установка или восстановление с компьютера (Windows 10 / 11)</h3>
-      <p>Если вы хотите прошить колонку с компьютера: используйте программу <b>OpenStationFlasher.exe</b> (для чистой прошивки и восстановления через USB-разъём) либо готовый скрипт <b>FLASH_OPENSTATION.bat</b> из ZIP-архива (если на колонке уже открыт доступ по ADB).</p>
+      <h3>💻 3. Установка или восстановление с компьютера (Windows 10 / 11, только Макс)</h3>
+      <p>Если вы хотите прошить Станцию Макс с компьютера: используйте программу <b>OpenStationFlasher.exe</b> (для чистой прошивки и восстановления через USB-разъём) либо готовый скрипт <b>FLASH_OPENSTATION.bat</b> из ZIP-архива (если на колонке уже открыт доступ по ADB).</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationFlasher.exe"><img src="docs/images/btn_download_pc_flasher.svg" alt="Скачать программу прошивки для Windows (.exe)" height="58" /></a>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/OpenStationFlasher.exe"><img src="docs/images/btn_download_pc_flasher.svg" alt="Скачать программу прошивки для Windows (.exe)" height="58" /></a>
         &nbsp;
         <a href="https://github.com/Olegu621/OPENSTATION/archive/refs/heads/main.zip"><img src="docs/images/btn_download_adb_zip.svg" alt="Скачать ZIP-архив со скриптом FLASH_OPENSTATION.bat" height="58" /></a>
       </p>
-      <p><sub>Все версии прошивок и список изменений доступны на <a href="https://github.com/Olegu621/OPENSTATION/releases/latest"><b>странице релизов GitHub (v2.0.32)</b></a>.</sub></p>
+      <p><sub>Все версии прошивок и список изменений доступны на <a href="https://github.com/Olegu621/OPENSTATION/releases/latest"><b>странице релизов GitHub</b></a>. Для <b>Станции Миди</b> и <b>Станции 1</b> смотрите также <a href="docs/STATION_MIDI.md">docs/STATION_MIDI.md</a> и <a href="docs/STATION_ONE.md">docs/STATION_ONE.md</a>.</sub></p>
     </td>
   </tr>
 </table>
 
 ---
 
+## Поддерживаемые станции и каналы обновлений
+
+У каждой модели свой бренд, локальный адрес mDNS и **строго изолированный канал OTA** (колонка проверяет поле `device` в манифесте и никогда не скачает чужую прошивку):
+
+| Модель | Бренд | Статус | Адрес в сети | Канал OTA | Инструкция |
+|---|---|---|---|---|---|
+| **Яндекс Станция Макс** (`yandexstation_2`: `0008`, `00052`, `00053`) | **OpenStation Max** | **СТАБИЛЬНО** | `station-max.local:8080` | `max` (`firmware/manifest.json`) | [фото-гайд](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) |
+| **Яндекс Станция Миди** (`YNDX-00054` / `cucumber`) | **OpenStation Midi** | **БЕТА** | `station-midi.local:8080` | `midi` (`firmware/midi/manifest.json`) | [docs/STATION_MIDI.md](docs/STATION_MIDI.md) |
+| **Яндекс Станция 1** (`YNDX-0001` / `tulip-d1`, Android 6.0.1) | **OpenStation One** | **БЕТА** | `station-one.local:8080` | `one` (`firmware/one/manifest.json`) | [docs/STATION_ONE.md](docs/STATION_ONE.md) |
+
+---
+
 ## 🚀 Как начать пользоваться за 3 простых шага
 
-1. **Прошейте станцию удобным способом**
-   Откройте **[пошаговую инструкцию с фото](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)** и установите прошивку с телефона через **`OpenStationInstaller-2.0.32.apk`** *(нужен Android 11+ с root или Shizuku на Android 13+, arm64; для станций с уже открытым ADB — `OpenStationInstaller-2.0.32-direct.apk`; либо ставьте с компьютера через **`OpenStationFlasher.exe`**)*.
-2. **Подключитесь по Bluetooth и настройте домашний Wi-Fi**
-   Установите на смартфон пульт **`OpenStationMobile-1.0.6.apk`** и включите Bluetooth. Приложение само обнаружит станцию рядом и предложит выбрать вашу сеть Wi-Fi (2.4 или 5 ГГц) и ввести пароль.
-3. **Обновитесь по воздуху и выберите голосового помощника**
-   В мобильном пульте (или на экране ТВ) зайдите в раздел **«Система» → «Проверить обновления»**, чтобы в один клик обновиться до свежей версии **`v2.0.32`**. Затем выберите часовой пояс, подключите нейросеть (Gemini, вход в аккаунт ChatGPT или свой сервис) и войдите в музыку.
+1. **Прошейте станцию с телефона (или по Wi-Fi ADB)**
+   Установите **`OpenStationInstaller-2.0.36.apk`** *(нужен Android 8+ для прямой установки по Wi-Fi ADB, либо Android 11+ с root / Shizuku на Android 13+ arm64 для полной автоустановки через точку доступа и Bluetooth)*. Вверху выберите свою модель: **Макс · СТАБИЛЬНО**, **Миди · БЕТА** или **Станция 1 · БЕТА**.
+   - **Станция Макс:** пошаговая **[инструкция с фото](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19)**. Если на колонке уже открыт ADB `5555` — раскройте блок *«Прямая установка по Wi-Fi ADB (без сброса)»*. *(Когда загрузка прошивки 0921 доходит до 100%, просто подождите 3–7 минут, пока колонка запишет систему во флеш — не нажимайте «Отмена» и не отключайте питание.)*
+   - **Станция Миди (БЕТА):** сбросьте колонку и запустите установку (или укажите IP при уже открытом ADB `5555`). Подробнее: [docs/STATION_MIDI.md](docs/STATION_MIDI.md).
+   - **Станция 1 (БЕТА):** телефон и колонка в одной Wi-Fi сети; установщик сам находит станцию (`:5555` или AliceBridge `:2323`), проверяет `tulip-d1` + root, ставит прошивку и даёт откат в 1 клик. Подробнее: [docs/STATION_ONE.md](docs/STATION_ONE.md).
+2. **Подключите пульт и настройте Wi-Fi**
+   Установите на смартфон пульт **`OpenStationMobile-1.1.0.apk`**. На Станции Макс он сам подключается по Bluetooth даже без Wi-Fi; Миди и Станцию 1 автоматически находит в домашней сети и подстраивает интерфейс под конкретную колонку (с бейджем `БЕТА` для Миди и One).
+3. **Обновляйтесь по воздуху и настройте помощника**
+   В мобильном пульте, браузере или на экране ТВ зайдите в **«Система» → «Проверить обновления»** — каждая колонка обновится из своего канала (`max` / `midi` / `one`). Затем выберите часовой пояс, нейросеть (Gemini Live, ChatGPT, Kimi и др.), музыку и умный дом (Zigbee / Home Assistant / Tuya Wi-Fi).
 
 <div align="center">
   <img src="docs/images/08_web_remote_leds.png" alt="Панель управления OpenStation Max" width="96%" />
@@ -178,16 +193,18 @@
 
 <br/>
 
-- **Подойдёт ли прошивка к моей Яндекс Станции Макс?**
-  Да. Поддерживаются все существующие ревизии Яндекс Станции Макс (`0008`, `00052`, `00053`), звук и микрофоны настраиваются автоматически под вашу плату.
+- **Подойдёт ли прошивка к моей Яндекс Станции?**
+  **Да, для трёх моделей:** полностью стабильно поддерживается **Станция Макс** (все ревизии `0008`, `00052`, `00053`), а в статусе открытого бета-теста — **Станция Миди** (`YNDX-00054` / `cucumber`) и **Станция 1** (`YNDX-0001` / `tulip-d1`, Android 6.0.1). Каждая модель получает только свой канал OTA (`max` / `midi` / `one`).
 - **Нужно ли разбирать колонку или паять провода?**
-  Нет! Если устанавливать прошивку с телефона по [фото-инструкции](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) через `OpenStationInstaller-2.0.32.apk`, разбирать колонку не требуется.
+  Нет! При установке с телефона через `OpenStationInstaller-2.0.36.apk` разбирать колонку не требуется.
+- **Ошибка Bluetooth `GATT status 147` при настройке Станции Макс после сброса?**
+  Откройте настройки Bluetooth на телефоне, найдите старую запись Яндекс Станции и нажмите **«Забыть / Разорвать пару»** (после сброса колонки старый ключ шифрования мешает подключению), затем выключите и включите Bluetooth и держите телефон рядом с колонкой. Начиная с **OpenStationInstaller 2.0.36** устаревшая пара сбрасывается автоматически.
 - **Как подключить прошитую станцию к новому Wi-Fi (например, сразу после прошивки или после переезда)?**
-  Откройте приложение **`OpenStation Mobile`** (`OpenStationMobile-1.0.6.apk`) на Android-смартфоне рядом с колонкой. Оно само подключится к станции напрямую по Bluetooth без интернета и откроет список доступных Wi-Fi сетей.
+  Откройте приложение **`OpenStation Mobile`** (`OpenStationMobile-1.1.0.apk`) на Android-смартфоне рядом с колонкой. На Станции Макс оно подключится напрямую по Bluetooth без интернета и откроет список доступных Wi-Fi сетей; на Миди и Станции 1 Wi-Fi можно перенастроить из веб-панели или установщика.
 - **Нужно ли при выходе новых версий снова прошивать колонку вручную?**
-  Нет. Все обновления приходят «по воздуху» (OTA): просто нажмите **«Система» → «Проверить обновления»** в мобильном пульте, браузере или на экране ТВ.
+  Нет. Все обновления приходят «по воздуху» (OTA) из канала вашей модели: просто нажмите **«Система» → «Проверить обновления»** в мобильном пульте, браузере или на экране ТВ.
 - **Что делать, если я изменил много настроек и хочу вернуть стандартные?**
-  В разделе **«Система» → «Сброс настроек»** можно сбросить любой отдельный раздел (например, только *Звук* или только *Голосового помощника*), не теряя подключение к Wi-Fi и сохранённые пароли.
+  В разделе **«Система» → «Сброс настроек»** можно сбросить любой отдельный раздел (например, только *Звук* или только *Голосового помощника*), не теряя подключение к Wi-Fi и сохранённые пароли. На Станции 1 доступен также полный откат на сток прямо из установщика (`apply.sh rollback`).
 
 </details>
 
@@ -204,7 +221,7 @@
 
 ### Способ Б — Чистая прошивка или восстановление через сервисный USB-порт (`OpenStationFlasher.exe`)
 Подходит для полной прошивки системных разделов через 7-контактный сервисный разъём под нижней резиновой накладкой (на устройствах с открытым USB Boot `1B8E:C003`):
-1. Скачайте **[`OpenStationFlasher.exe`](https://github.com/Olegu621/OPENSTATION/releases/latest/download/OpenStationFlasher.exe)** и запустите от имени администратора *(программа Amlogic USB Burning Tool должна быть закрыта)*.
+1. Скачайте **[`OpenStationFlasher.exe`](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.33/OpenStationFlasher.exe)** и запустите от имени администратора *(программа Amlogic USB Burning Tool должна быть закрыта)*.
 2. Замкните контакт `6` (`BOOT`) на `3` (`GND`) сервисного разъёма (питание `+5V` от USB подключать не нужно):
    ```text
    [AUX]   1     2     3     4     5     6     7
@@ -235,8 +252,10 @@
 - **Целевая платформа:** `yandexstation_2` (Amlogic S905X2, Android 9, ревизии `0008` с усилителями `TI TAS5825M` + `PCM1774`, а также `00052` / `00053` с `SY6045S` + `ES8156`), 7 PDM-микрофонов (`stock_vqe` / `AAudio VQE + WebRTC AEC3` / `sherpa-onnx`), 64-битный аудио-тракт `IEEE-754 f64`, экран `25×16` (`fb5`), кольцо 24 RGB LED (`fb4`), Zigbee 3.0 UART координатор, Bluetooth BLE GATT + Classic RFCOMM сервер (`BluetoothRemoteServer`).
 - **Сборка прошивки (`JDK 17`, `Android SDK 34`, `NDK 26.3.11579264`, `CMake 3.22+`, `Ninja`, `Python 3`, `Node.js 18+`):**
   ```powershell
-  # Полная сборка openstationd, bootlogod, OpenStationLauncher.apk и firmware/manifest.json
+  # Полная сборка OpenStation Max / Midi / One и генерация manifest.json
   powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_firmware.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_midi.ps1
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_one.ps1
 
   # Сборка мобильного Android-приложения OpenStation Mobile
   Set-Location mobile; ..\launcher\gradlew.bat assembleRelease

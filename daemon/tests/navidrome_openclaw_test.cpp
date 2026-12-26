@@ -68,7 +68,7 @@ int main() {
     assert(!OpenClawPlugin::is_command_allowed("shell_exec", true, true, true));
 
     const std::string frame = OpenClawPlugin::build_connect_frame(
-        "connect-1", "secret-tok", "os-node-12345678", "Гостиная", true, true, false);
+        "connect-1", "secret-tok", "os-node-12345678", "Гостиная", true, true, false, "9.8.7");
     json::Value parsed;
     assert(json::Parser::parse(frame, parsed) && parsed.is_obj());
     assert(parsed.get("type")->as_str() == "req");
@@ -76,6 +76,8 @@ int main() {
     const auto* params = parsed.get("params");
     assert(params && params->get("role")->as_str() == "node");
     assert(params->get("authToken")->as_str() == "secret-tok");
+    const auto* info = params->get("clientInfo");
+    assert(info && info->get("version") && info->get("version")->as_str() == "9.8.7");
     const auto* cmds = params->get("commands");
     assert(cmds && cmds->is_arr() && cmds->arr_val.size() == 5); // status, speak, notify, volume, music (no ha!)
 

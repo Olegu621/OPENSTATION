@@ -38,16 +38,21 @@ int main(){
  }
  Router r("/tmp/short-command-nonexistent.json","0",[&]{return services;});
  auto result=r.short_command("next",false,nullptr);assert(!success(result)&&str(result,"shortReply")=="Что продолжить?");
+ assert(allow_external_transport(result,"",nullptr));
  result=r.short_command("next",true,nullptr);assert(!field(result,"handled").as_bool());
  result=r.short_command("play",false,nullptr);assert(!success(result)&&calls[0]==0&&calls[1]==0);
  states[0]="playing";result=r.short_command("next",true,nullptr);assert(success(result)&&calls[0]==1&&field(result,"silent").as_bool());
  result=r.short_command("pause",false,nullptr);assert(success(result)&&states[0]=="paused");
  result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==2);
+ assert(!allow_external_transport(result,"",nullptr)); // already paused, not idle
  states[1]="playing";result=r.short_command("play",false,nullptr);assert(success(result)&&states[0]=="playing"&&calls[0]==3&&calls[1]==0);
  result=r.short_command("next",false,nullptr);assert(!success(result)&&calls[0]==3&&calls[1]==0);
+ assert(!allow_external_transport(result,"",nullptr)); // ambiguous
  states[1]="unknown";result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==3);
+ assert(!allow_external_transport(result,"",nullptr)); // unavailable
  states[1]="idle";stale=0;result=r.short_command("pause",false,nullptr);assert(!success(result)&&calls[0]==3&&str(result,"code")=="player_state_changed");
  std::atomic<bool> abort{true};result=r.short_command("play",false,&abort);assert(!success(result)&&calls[0]==3);
+ assert(!allow_external_transport(result,"",&abort));
  states={"paused","idle"};result=r.short_command("stop",false,nullptr);assert(!success(result)&&calls[0]==3);
  // Multi-player stop/pause silences ALL concurrently playing sources instead of failing with ambiguous_player.
  states={"playing","playing"};result=r.short_command("stop",false,nullptr);assert(success(result)&&calls[0]==4&&calls[1]==1&&states[0]=="idle"&&states[1]=="idle");

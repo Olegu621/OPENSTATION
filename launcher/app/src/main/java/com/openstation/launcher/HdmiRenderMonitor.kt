@@ -19,7 +19,7 @@ internal class HdmiRenderMonitor(
     private var registered = false
     private var lastDecision: Boolean? = null
     private var ioThread: HandlerThread? = null
-    private var ioHandler: Handler? = null
+    @Volatile private var ioHandler: Handler? = null
     private val poll = Runnable { refreshOnIo() }
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -63,22 +63,22 @@ internal class HdmiRenderMonitor(
     }
 
     private fun refreshOnIo() {
-        if (!started) return
         val io = ioHandler ?: return
+        if (!started || io.looper.thread !== Thread.currentThread()) return
         io.removeCallbacks(poll)
         val render = HdmiRenderPolicy.shouldRender(
             readState("/sys/class/amhdmitx/amhdmitx0/hpd_state"),
             readState("/sys/class/switch/hdmi/state")
         )
         handler.post {
-            if (!started) return@post
+            if (!started || io !== ioHandler) return@post
             if (render != lastDecision) {
                 lastDecision = render
                 onChanged(render)
             }
         }
         // Covers missed hotplug events. Unknown/unsupported hardware keeps its UI.
-        if (started) io.postDelayed(poll, 2000L)
+        if (started && io === ioHandler) io.postDelayed(poll, 2000L)
     }
 
     private fun readState(path: String): String? = try {

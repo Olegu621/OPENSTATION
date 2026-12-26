@@ -746,22 +746,24 @@ void test_send_tool_results() {
         assert(!f.sess.response_active());
     }
     {
-        // oversize output: capped with the marker, UTF-8 safe
+        // The cap applies to the string before JSON escaping, including the marker.
         Fixture f;
-        std::string big;
-        for (int i = 0; i < 9000; ++i) big += "\xD0\xB1";  // 18000 bytes of Cyrillic "б"
-        std::vector<std::pair<std::string, Value>> results = {{"call_1", Value::make_str(big)}};
+        constexpr auto limit = openstation::openai_rt::kMaxToolOutputBytes;
+        std::string exact(limit, '"');
+        const auto marker = "...[обрезано OpenStation, " + std::to_string(limit + 1) + " байт]";
+        // Force the cut through the second two-byte character.
+        const std::string prefix = std::string(limit - marker.size() - 3, 'a') + "б";
+        std::string big = prefix + "я";
+        big.resize(limit + 1, 'z');
+        std::vector<std::pair<std::string, Value>> results = {
+            {"call_1", Value::make_str(exact)}, {"call_2", Value::make_str(big)}
+        };
         f.sess.send_tool_results(results, false, f.tx);
-        assert(f.tx.size() == 1);
-        const std::string out = parse(f.tx[0]).get("item")->get("output")->as_str();
-        assert(out.size() <= openstation::openai_rt::kMaxToolOutputBytes);
-        assert(out.find("...[обрезано OpenStation, 18000 байт]") != std::string::npos);
-        assert(out.find("\xD0\xB1") != std::string::npos);
-        // the cut ends on a whole character: the last "б" before the marker is D0 B1
-        const size_t marker = out.find("...[обрезано");
-        assert(marker != std::string::npos);
-        assert(static_cast<unsigned char>(out[marker - 1]) == 0xB1 && static_cast<unsigned char>(out[marker - 2]) == 0xD0);
-        assert(out.compare(0, marker, big, 0, marker) == 0);  // prefix of the original, nothing else altered
+        assert(f.tx.size() == 2);
+        assert(parse(f.tx[0]).get("item")->get("output")->as_str() == exact);
+        const auto out = parse(f.tx[1]).get("item")->get("output")->as_str();
+        assert(out.size() <= limit);
+        assert(out == prefix + marker);
     }
 }
 

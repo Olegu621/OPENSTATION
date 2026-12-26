@@ -23,6 +23,14 @@ internal class StationWifiProvisioner(private val context: Context) {
     private fun wm(): WifiManager? =
         appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
 
+    private fun savedNetworks(wifi: WifiManager): List<WifiConfiguration> = try {
+        wifi.configuredNetworks.orEmpty().filterNotNull()
+    } catch (_: SecurityException) {
+        emptyList()
+    } catch (_: RuntimeException) {
+        emptyList()
+    }
+
     private fun stripQuotes(raw: String?): String {
         val t = raw?.trim().orEmpty()
         val unq = if (t.length >= 2 && t.startsWith("\"") && t.endsWith("\"")) {
@@ -58,9 +66,9 @@ internal class StationWifiProvisioner(private val context: Context) {
         val sup = info?.supplicantState
         val ip = if (enabled) LocalNetworkAddress.find(appCtx) else ""
 
-        val configs = try { wifi.configuredNetworks } catch (_: Throwable) { null }
-        if (ssid.isEmpty() && netId != -1 && configs != null) {
-            configs.firstOrNull { it != null && it.networkId == netId }?.let {
+        val configs = savedNetworks(wifi)
+        if (ssid.isEmpty() && netId != -1) {
+            configs.firstOrNull { it.networkId == netId }?.let {
                 ssid = stripQuotes(it.SSID)
             }
         }
@@ -82,22 +90,19 @@ internal class StationWifiProvisioner(private val context: Context) {
         out.put("ip", ip)
 
         val savedArr = JSONArray()
-        if (configs != null) {
-            val seen = HashSet<String>()
-            for (c in configs) {
-                if (c == null) continue
-                val cs = stripQuotes(c.SSID)
-                if (cs.isEmpty() || !seen.add(cs)) continue
-                val isOpen = c.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.NONE) &&
-                    (c.wepKeys == null || c.wepKeys[0].isNullOrEmpty())
-                savedArr.put(
-                    JSONObject()
-                        .put("networkId", c.networkId)
-                        .put("ssid", cs)
-                        .put("open", isOpen)
-                        .put("current", connected && cs == ssid)
-                )
-            }
+        val seen = HashSet<String>()
+        for (c in configs) {
+            val cs = stripQuotes(c.SSID)
+            if (cs.isEmpty() || !seen.add(cs)) continue
+            val isOpen = c.allowedKeyManagement.get(WifiConfiguration.KeyMgmt.NONE) &&
+                c.wepKeys?.getOrNull(0).isNullOrEmpty()
+            savedArr.put(
+                JSONObject()
+                    .put("networkId", c.networkId)
+                    .put("ssid", cs)
+                    .put("open", isOpen)
+                    .put("current", connected && cs == ssid)
+            )
         }
         out.put("saved", savedArr)
         return out
@@ -110,18 +115,20 @@ internal class StationWifiProvisioner(private val context: Context) {
             try { wifi.startScan() } catch (_: Throwable) {}
             SystemClock.sleep(1500L)
         }
-        val results: List<ScanResult> = try { wifi.scanResults ?: emptyList() } catch (_: Throwable) { emptyList() }
+        val results: List<ScanResult> = try {
+            wifi.scanResults.orEmpty()
+        } catch (_: SecurityException) {
+            return JSONObject().put("ok", false).put("error", "Нет разрешения на просмотр сетей Wi-Fi")
+        } catch (_: RuntimeException) {
+            emptyList()
+        }
         val status = getStatusJson()
         val curSsid = if (status.optBoolean("connected")) status.optString("ssid") else ""
         val savedMap = HashMap<String, Int>()
-        try {
-            wifi.configuredNetworks?.forEach { c ->
-                if (c != null) {
-                    val s = stripQuotes(c.SSID)
-                    if (s.isNotEmpty()) savedMap[s] = c.networkId
-                }
-            }
-        } catch (_: Throwable) {}
+        savedNetworks(wifi).forEach { c ->
+            val s = stripQuotes(c.SSID)
+            if (s.isNotEmpty()) savedMap[s] = c.networkId
+        }
 
         data class Entry(
             val ssid: String,
@@ -261,13 +268,21 @@ internal class StationWifiProvisioner(private val context: Context) {
             }
         }
 
-        try {
-            wifi.configuredNetworks?.filter { it != null && stripQuotes(it.SSID) == ssid }?.forEach {
-                try { wifi.removeNetwork(it.networkId) } catch (_: Throwable) {}
+        // Keep existing profiles (including other security types with the same SSID) if saving fails.
+        val saved = savedNetworks(wifi).firstOrNull {
+            stripQuotes(it.SSID) == ssid && it.allowedKeyManagement == cfg.allowedKeyManagement &&
+                (it.wepKeys?.getOrNull(0) != null) == (secRaw == "WEP")
+        }
+        val netId = try {
+            if (saved != null) {
+                cfg.networkId = saved.networkId
+                wifi.updateNetwork(cfg)
+            } else {
+                wifi.addNetwork(cfg)
             }
-        } catch (_: Throwable) {}
-
-        val netId = wifi.addNetwork(cfg)
+        } catch (_: SecurityException) {
+            return JSONObject().put("ok", false).put("error", "Нет разрешения на изменение сетей Wi-Fi")
+        }
         if (netId < 0) {
             return JSONObject().put("ok", false).put("error", "Не удалось добавить конфигурацию Wi-Fi «$ssid»")
         }

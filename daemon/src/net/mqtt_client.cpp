@@ -194,7 +194,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
     vh.push_back(30); // KeepAlive 30s
 
     std::vector<uint8_t> pl;
-    std::string client_id = "openstation_max";
+    std::string client_id = platform::current_profile().mqtt_node_id;
     if (FILE* mf = fopen("/sys/class/net/wlan0/address", "re")) {
         char mbuf[32] {};
         if (fgets(mbuf, sizeof(mbuf), mf)) {
@@ -303,18 +303,37 @@ bool MqttClient::subscribe_raw(const std::string& topic) {
 
 void MqttClient::publish_discovery(const MqttConfig& c) {
     using json::Value;
+    const auto& prof = platform::current_profile();
+    std::string node_id = prof.mqtt_node_id;
+    if (prof.kind != platform::DeviceKind::Max) {
+        if (FILE* mf = fopen("/sys/class/net/wlan0/address", "re")) {
+            char mbuf[32] {};
+            if (fgets(mbuf, sizeof(mbuf), mf)) {
+                std::string suffix;
+                for (const char* p = mbuf; *p; ++p) {
+                    if (std::isxdigit(static_cast<unsigned char>(*p))) {
+                        suffix.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+                    }
+                }
+                if (suffix.size() >= 6) {
+                    node_id += "_" + suffix.substr(suffix.size() - 6);
+                }
+            }
+            fclose(mf);
+        }
+    }
     Value dev = Value::make_obj();
     Value ids = Value::make_arr();
-    ids.push(Value::make_str("openstation_max"));
+    ids.push(Value::make_str(node_id));
     dev["identifiers"] = std::move(ids);
-    dev["name"] = Value::make_str("OpenStation Max");
-    dev["model"] = Value::make_str("Yandex Station Max (Open Firmware)");
+    dev["name"] = Value::make_str(prof.edition_name);
+    dev["model"] = Value::make_str(prof.display_name);
     dev["manufacturer"] = Value::make_str("OpenStation");
 
     auto pub_cfg = [&](const std::string& comp, const std::string& obj_id, Value payload) {
         payload["device"] = dev;
         payload["availability_topic"] = Value::make_str(c.base_topic + "/availability");
-        std::string topic = "homeassistant/" + comp + "/openstation_max/" + obj_id + "/config";
+        std::string topic = "homeassistant/" + comp + "/" + node_id + "/" + obj_id + "/config";
         publish_raw(topic, payload.dump(-1), true);
     };
 
@@ -322,7 +341,7 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     {
         Value l = Value::make_obj();
         l["name"] = Value::make_str("LED Ring");
-        l["unique_id"] = Value::make_str("openstation_max_ring");
+        l["unique_id"] = Value::make_str(node_id + "_ring");
         l["schema"] = Value::make_str("json");
         l["state_topic"] = Value::make_str(c.base_topic + "/ring/state");
         l["command_topic"] = Value::make_str(c.base_topic + "/ring/set");
@@ -344,7 +363,7 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     {
         Value s = Value::make_obj();
         s["name"] = Value::make_str("Microphone Mute");
-        s["unique_id"] = Value::make_str("openstation_max_mute");
+        s["unique_id"] = Value::make_str(node_id + "_mute");
         s["state_topic"] = Value::make_str(c.base_topic + "/mute/state");
         s["command_topic"] = Value::make_str(c.base_topic + "/mute/set");
         s["payload_on"] = Value::make_str("ON");
@@ -356,7 +375,7 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     {
         Value n = Value::make_obj();
         n["name"] = Value::make_str("Woofer Gain");
-        n["unique_id"] = Value::make_str("openstation_max_woofer_vol");
+        n["unique_id"] = Value::make_str(node_id + "_woofer_vol");
         n["state_topic"] = Value::make_str(c.base_topic + "/woofer_vol/state");
         n["command_topic"] = Value::make_str(c.base_topic + "/woofer_vol/set");
         n["min"] = Value::make_int(0);
@@ -365,10 +384,10 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     }
 
     // 4. Output Route Select
-    {
+    if (prof.has_hdmi) {
         Value sel = Value::make_obj();
         sel["name"] = Value::make_str("Audio Output Route");
-        sel["unique_id"] = Value::make_str("openstation_max_route");
+        sel["unique_id"] = Value::make_str(node_id + "_route");
         sel["state_topic"] = Value::make_str(c.base_topic + "/route/state");
         sel["command_topic"] = Value::make_str(c.base_topic + "/route/set");
         Value opts = Value::make_arr();
@@ -383,7 +402,7 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
     {
         Value lx = Value::make_obj();
         lx["name"] = Value::make_str("Ambient Light");
-        lx["unique_id"] = Value::make_str("openstation_max_lux");
+        lx["unique_id"] = Value::make_str(node_id + "_lux");
         lx["state_topic"] = Value::make_str(c.base_topic + "/lux/state");
         lx["device_class"] = Value::make_str("illuminance");
         lx["unit_of_measurement"] = Value::make_str("lx");
@@ -391,7 +410,7 @@ void MqttClient::publish_discovery(const MqttConfig& c) {
 
         Value tp = Value::make_obj();
         tp["name"] = Value::make_str("SoC Temperature");
-        tp["unique_id"] = Value::make_str("openstation_max_temp");
+        tp["unique_id"] = Value::make_str(node_id + "_temp");
         tp["state_topic"] = Value::make_str(c.base_topic + "/temp/state");
         tp["device_class"] = Value::make_str("temperature");
         tp["unit_of_measurement"] = Value::make_str("°C");

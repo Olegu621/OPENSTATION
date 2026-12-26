@@ -20,7 +20,9 @@
 #include <mbedtls/sha256.h>
 #include <sstream>
 #include <string_view>
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 28
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 #include <ctime>
 #include <unistd.h>
@@ -182,7 +184,19 @@ std::string base64url(const unsigned char* bytes, size_t count) {
 
 std::string random_string() {
     unsigned char bytes[32];
+#if !defined(__ANDROID__) || __ANDROID_API__ >= 28
     if (getrandom(bytes, sizeof(bytes), 0) != static_cast<ssize_t>(sizeof(bytes))) return {};
+#else
+    int ufd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (ufd < 0) return {};
+    size_t got = 0;
+    while (got < sizeof(bytes)) {
+        ssize_t n = ::read(ufd, bytes + got, sizeof(bytes) - got);
+        if (n <= 0) { ::close(ufd); return {}; }
+        got += static_cast<size_t>(n);
+    }
+    ::close(ufd);
+#endif
     return base64url(bytes, sizeof(bytes));
 }
 

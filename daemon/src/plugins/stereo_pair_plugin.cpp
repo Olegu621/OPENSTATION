@@ -14,6 +14,7 @@
 #include <deque>
 #include <fstream>
 #include <ifaddrs.h>
+#include "net/ifaddrs_compat.hpp"
 #include <net/if.h>
 #include <netinet/in.h>
 #include <poll.h>

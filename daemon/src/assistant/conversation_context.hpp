@@ -74,14 +74,15 @@ public:
 
     bool apply_llm_summary(uint64_t up_to_id, std::string new_summary, size_t covered_turns, uint64_t expected_clear_gen = UINT64_MAX) {
         if (expected_clear_gen != UINT64_MAX && expected_clear_gen != clear_gen_) return false;
-        while (!new_summary.empty() && (new_summary.front() == ' ' || new_summary.front() == '\n' || new_summary.front() == '\r'))
-            new_summary.erase(new_summary.begin());
-        while (!new_summary.empty() && (new_summary.back() == ' ' || new_summary.back() == '\n' || new_summary.back() == '\r'))
-            new_summary.pop_back();
-        if (up_to_id == 0 || new_summary.empty()) return false;
-        if (new_summary.size() > kMaxSummaryBytes) {
-            utf8_clip(new_summary, kMaxSummaryBytes);
-        }
+        const auto first = new_summary.find_first_not_of(" \t\r\n");
+        if (up_to_id == 0 || first == std::string::npos) return false;
+        new_summary.erase(new_summary.find_last_not_of(" \t\r\n") + 1);
+        new_summary.erase(0, first);
+        utf8_clip(new_summary, kMaxSummaryBytes - 1); // include the terminating newline in the budget
+        // A previous summary or a local prune may have replaced some of the
+        // submitted turns. Do not overwrite that newer memory with a stale reply.
+        if (!covered_turns || covered_turns > turns_.size() ||
+            turns_[covered_turns - 1].id != up_to_id) return false;
         size_t removed = 0;
         while (!turns_.empty() && turns_.front().id <= up_to_id) {
             const auto& front = turns_.front();
@@ -93,9 +94,10 @@ public:
         if (removed == 0) return false;
         summary_ = std::move(new_summary);
         if (!summary_.empty() && summary_.back() != '\n') summary_.push_back('\n');
-        compacted_turns_ += (removed > 0 ? removed : covered_turns);
+        compacted_turns_ += removed;
         ++compactions_;
         ++llm_compactions_;
+        prune();
         return true;
     }
 
@@ -289,11 +291,14 @@ private:
                 out.push_back(static_cast<char>(ch));
                 prev_sp = false;
             }
-            if (out.size() >= max_bytes) break;
+            // Read one byte past the budget: utf8_clip needs to see whether
+            // that byte continues the last character kept in the excerpt.
+            if (out.size() > max_bytes) break;
         }
-        if (out.size() > max_bytes) utf8_clip(out, max_bytes);
+        const bool truncated = out.size() > max_bytes;
+        if (truncated) utf8_clip(out, max_bytes);
         while (!out.empty() && out.back() == ' ') out.pop_back();
-        if (raw.size() > max_bytes) out += "...";
+        if (truncated) out += "...";
         return out;
     }
     void fold_into_summary(const Entry& e) {

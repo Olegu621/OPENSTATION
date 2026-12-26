@@ -1,5 +1,6 @@
 #include "hw/input_monitor.hpp"
 #include "hw/remote_keys.hpp"
+#include "platform/device_profile.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -137,6 +138,9 @@ void InputMonitor::scan_devices() {
         } else if (sname.find("Remote") != std::string::npos ||
                    sname.find("remote") != std::string::npos ||
                    sname.find("YNDX") != std::string::npos ||
+                   sname.find("awinic") != std::string::npos ||
+                   sname.find("vad_keypad") != std::string::npos ||
+                   sname.find("gpio-keys") != std::string::npos ||
                    is_cec_input(sname) ||
                    sname.find("meson-ir") != std::string::npos ||
                    sname.find("amlogic_ir") != std::string::npos ||
@@ -166,6 +170,13 @@ bool InputMonitor::start(Callback cb) {
     if (running_.load()) stop();
     cb_ = std::move(cb);
     mute_tracker_ = {};
+    if (platform::current_profile().kind == platform::DeviceKind::One) {
+        if (tulip_gpio_.open("/sys/class/gpio")) {
+            LOGI("InputMonitor", "Station 1 GPIO input ready (gpio235=action, gpio34=mute, gpio32/33=rotary)");
+        } else {
+            LOGW("InputMonitor", "Station 1 sysfs GPIOs not ready yet; will rely on evdev + retry");
+        }
+    }
     scan_devices();
     running_.store(true);
     worker_ = std::thread(&InputMonitor::poll_loop, this);
@@ -177,6 +188,7 @@ void InputMonitor::stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
+    tulip_gpio_.close();
     for (auto& w : fds_) {
         if (w.fd >= 0) {
             if (w.role == DevRole::Rotary) {
@@ -210,8 +222,51 @@ void InputMonitor::poll_loop() {
             pfd.events = POLLIN;
             pfds.push_back(pfd);
         }
-        int ret = pfds.empty() ? (usleep(60000), 0) : poll(pfds.data(), pfds.size(), 60);
+        const bool is_tulip = (platform::current_profile().kind == platform::DeviceKind::One);
+        if (is_tulip && !tulip_gpio_.ready() && (now - last_rescan_tp >= std::chrono::milliseconds(2400))) {
+            tulip_gpio_.open("/sys/class/gpio");
+        }
+        const int poll_ms = (is_tulip && tulip_gpio_.ready()) ? 6 : 60;
+        int ret = pfds.empty() ? (usleep(poll_ms * 1000), 0) : poll(pfds.data(), pfds.size(), poll_ms);
         now = clock::now();
+
+        if (is_tulip && tulip_gpio_.ready()) {
+            tulip_gpio_.poll_once(now, mute_tracker_, mute_latched_, [&](hw::TulipInputEvent tev) {
+                if (!cb_) return;
+                switch (tev) {
+                    case hw::TulipInputEvent::RotaryUp: cb_(HwEventType::RotaryUp); break;
+                    case hw::TulipInputEvent::RotaryDown: cb_(HwEventType::RotaryDown); break;
+                    case hw::TulipInputEvent::ActionShort:
+                        LOGI("InputMonitor", "Station 1 Action button short press");
+                        cb_(HwEventType::ActionShort);
+                        break;
+                    case hw::TulipInputEvent::ActionLong:
+                        LOGI("InputMonitor", "Station 1 Action button long press");
+                        cb_(HwEventType::ActionLong);
+                        break;
+                    case hw::TulipInputEvent::MuteSyncOn:
+                        LOGI("InputMonitor", "Station 1 physical Mute switch: latched");
+                        cb_(HwEventType::MuteSyncOn);
+                        break;
+                    case hw::TulipInputEvent::MuteSyncOff:
+                        LOGI("InputMonitor", "Station 1 physical Mute switch: released");
+                        cb_(HwEventType::MuteSyncOff);
+                        break;
+                    case hw::TulipInputEvent::MuteOn:
+                        LOGI("InputMonitor", "Station 1 Mute switch latched IN -> MuteOn");
+                        cb_(HwEventType::MuteOn);
+                        break;
+                    case hw::TulipInputEvent::MuteOff:
+                        LOGI("InputMonitor", "Station 1 Mute switch popped OUT -> MuteOff");
+                        cb_(HwEventType::MuteOff);
+                        break;
+                    case hw::TulipInputEvent::BluetoothToggle:
+                        LOGI("InputMonitor", "Station 1 Mute 5-tap detected -> BluetoothToggle!");
+                        cb_(HwEventType::BluetoothToggle);
+                        break;
+                }
+            });
+        }
 
         if (ret < 0) {
             if (errno == EINTR) continue;
@@ -274,10 +329,8 @@ void InputMonitor::poll_loop() {
                     }
                     continue;
                 }
-                // Concise raw event trace for Station Midi hardware bring-up (awinic_sar top
-                // touch keys, vad_keypad, mute slider): lets one diagnostic log show exactly
-                // which codes reach the daemon and whether gestures are classified.
-                if (ev.type == EV_KEY && ev.value <= 2 &&
+                // Concise raw event trace for button press/release (skipping value==2 autorepeat spam).
+                if (ev.type == EV_KEY && (ev.value == 0 || ev.value == 1) &&
                     (w.role == DevRole::RemoteControl || w.role == DevRole::Keypad ||
                      w.role == DevRole::MuteSwitch || w.role == DevRole::Rotary)) {
                     LOGI("InputMonitor", "EV_KEY %s code=%d value=%d", w.name.c_str(), ev.code, ev.value);
@@ -395,8 +448,11 @@ void InputMonitor::poll_loop() {
                             cb_(HwEventType::RemoteBackLong);
                         }
                     } else if (ev.code == KEY_PLAYPAUSE || ev.code == KEY_PLAYCD) {
-                        if (fds_[i].play_gesture.event(ev.value, ev_now, true, 650, 360) == RemoteGesture::Double && cb_) {
+                        const auto pg = fds_[i].play_gesture.event(ev.value, ev_now, true, 650, 360);
+                        if (pg == RemoteGesture::Double && cb_) {
                             cb_(HwEventType::RemotePlayDouble);
+                        } else if (pg == RemoteGesture::Short && !platform::current_profile().has_android && cb_) {
+                            cb_(HwEventType::RemotePlaySingle);
                         }
                     } else if (!is_cec_input(fds_[i].name) &&
                                (ev.code == KEY_VOLUMEUP || ev.code == KEY_VOLUMEDOWN) &&
@@ -460,7 +516,10 @@ void InputMonitor::poll_loop() {
                 if (w.left_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteLeftLong);
                 if (w.right_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteRightLong);
                 if (w.back_gesture.tick(tick_now, 650) == RemoteGesture::Long && cb_) cb_(HwEventType::RemoteBackLong);
-                w.play_gesture.tick(tick_now, 650, 360);
+                const auto pgt = w.play_gesture.tick(tick_now, 650, 360);
+                if (pgt == RemoteGesture::Short && !platform::current_profile().has_android && cb_) {
+                    cb_(HwEventType::RemotePlaySingle);
+                }
             }
         }
     }

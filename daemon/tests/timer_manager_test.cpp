@@ -42,6 +42,19 @@ int main() {
     assert(timers.cancel_timer("таймер 123") == 0);
     assert(timers.cancel_timer("ВСЕ") == 2 && timers.active_count() == 0);
 
+    // A generic request is not a substring query. Never pick an arbitrarily
+    // named "Таймер #..." from several unrelated timers.
+    timers.set_timer(70, "");
+    timers.set_timer(80, "Рис");
+    assert(timers.cancel_timer("таймер") == 0 && timers.active_count() == 2);
+    assert(timers.cancel_timer("последний") == 1 && timers.active_count() == 1);
+    assert(timers.list_timers_json().arr_val.front().get("totalSec")->as_int() == 70);
+    assert(timers.cancel_timer("таймер") == 1 && timers.active_count() == 0);
+    timers.set_timer(70, "Завтрак");
+    timers.set_timer(80, "Рис");
+    assert(timers.cancel_timer("последний таймер") == 1);
+    assert(timers.cancel_timer("завтрак") == 1);
+
     // Sleep timer modes: stop_music & sleep parse explicitly and from Russian labels,
     // do not clutter the kitchen-timer LED countdown, and fire with the exact TimerMode.
     assert(openstation::parse_timer_mode("stop_music") == openstation::TimerMode::StopMusic);

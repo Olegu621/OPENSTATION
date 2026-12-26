@@ -1590,12 +1590,13 @@
         state === "connected" ? "ok" : (state === "error" ? "err" : (pl.enabled ? "searching" : "off"))
       );
     }
+    const editionLabel = (typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max";
     if (titleEl && subEl) {
       if (!pl.enabled) {
         titleEl.textContent = "Выключена";
-        subEl.textContent = "Включите переключатель на обеих колонках OpenStation Max — они найдут друг друга и подключатся сами.";
+        subEl.textContent = `Включите переключатель на обеих колонках ${editionLabel} — они найдут друг друга и подключатся сами.`;
       } else if (state === "connected") {
-        const peerLabel = [rt.peerName || "OpenStation Max", rt.peerIp].filter(Boolean).join(" · ");
+        const peerLabel = [rt.peerName || editionLabel, rt.peerIp].filter(Boolean).join(" · ");
         titleEl.textContent = "Подключено: " + peerLabel;
         subEl.textContent = `${spRoleLabel(rt.effectiveRole)} · ${spChannelLabel(rt.effectiveChannel)}` +
           (rt.peerVersion ? ` · v${rt.peerVersion}` : "") +
@@ -1610,7 +1611,7 @@
         titleEl.textContent = "Поиск станций в локальной сети…";
         subEl.textContent = rt.configuredPeerIp
           ? `Ждём ответа от ${rt.configuredPeerIp}. Убедитесь, что «Стереопара» включена на второй колонке.`
-          : "Убедитесь, что «Стереопара» включена на второй колонке OpenStation Max в той же Wi-Fi сети.";
+          : `Убедитесь, что «Стереопара» включена на второй колонке ${editionLabel} в той же Wi-Fi сети.`;
       }
     }
 
@@ -1633,7 +1634,7 @@
         peersWrap.innerHTML = peers.map((p) => `
           <div class="sp-peer-row${p.connected ? " connected" : ""}">
             <div class="sp-peer-info">
-              <strong>${esc(p.name || "OpenStation Max")}</strong>
+              <strong>${esc(p.name || editionLabel)}</strong>
               <span>${esc(p.ip)}${p.version ? " · v" + esc(p.version) : ""} · ${esc(spRoleLabel(p.effectiveRole || p.role))}${Number(p.rttMs) >= 0 ? " · " + esc(p.rttMs) + " мс" : ""}</span>
             </div>
             ${p.connected
@@ -2173,7 +2174,7 @@
       <div class="stack" style="gap:8px;">
         <input type="text" class="js-oc-url" placeholder="ws://192.168.1.20:18789" value="${esc(st.gateway_url || "")}" autocomplete="off" />
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-          <input type="text" class="js-oc-name" placeholder="OpenStation Max" value="${esc(st.node_name || "OpenStation Max")}" />
+          <input type="text" class="js-oc-name" placeholder="${esc((typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" value="${esc(st.node_name || (typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" />
           <input type="password" class="js-oc-tok" placeholder="Auth Token (необязательно)" autocomplete="new-password" />
         </div>
         <div class="hint" style="margin:0;">Device ID: <code>${esc(rt.deviceId || "создастся при подключении")}</code>${rt.nodeId ? " · Node: <code>" + esc(rt.nodeId) + "</code>" : ""}</div>
@@ -2199,7 +2200,7 @@
     card.querySelector(".js-oc-save")?.addEventListener("click", async () => {
       const settings = {
         gateway_url: card.querySelector(".js-oc-url").value.trim(),
-        node_name: card.querySelector(".js-oc-name").value.trim() || "OpenStation Max",
+        node_name: card.querySelector(".js-oc-name").value.trim() || ((typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max"),
         allow_speak: card.querySelector(".js-oc-speak").checked,
         allow_control: card.querySelector(".js-oc-ctrl").checked,
         allow_ha: card.querySelector(".js-oc-ha").checked,

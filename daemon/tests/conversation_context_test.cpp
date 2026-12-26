@@ -65,7 +65,49 @@ static void test_action_receipts() {
     }
 }
 
+static void test_compaction_boundaries() {
+    using C = ConversationContext;
+    C c;
+    const std::string prefix(C::kCompactLineBytes - 1, 'a');
+    const auto turn = c.append("user", prefix + "я");
+    c.record_tool_receipt(turn, "tool", std::string(119, 'b') + "я");
+    for (size_t i = 0; i < C::kMaxTurns; ++i) c.append("user", "ok");
+    // Clip only at UTF-8 boundaries, including compact receipts and large summaries.
+    const auto compact = c.snapshot().front().text;
+    assert(compact.find(prefix + "...") != std::string::npos);
+    assert(compact.find(std::string(119, 'b') + "...") != std::string::npos);
+
+    C b;
+    const auto first = b.append("user", "действие");
+    b.record_tool_receipt(first, "one", std::string(239, 'a') + "ж");
+    for (size_t i = 0; i < C::kLlmCompactKeepRecentTurns; ++i) b.append("model", "ok");
+    const auto batch = b.build_compaction_batch();
+    assert(batch.transcript.find(std::string(239, 'a') + "...") != std::string::npos);
+    assert(!b.apply_llm_summary(batch.up_to_id, "\t\r\n ", batch.turn_count, batch.clear_gen));
+    assert(b.apply_llm_summary(batch.up_to_id, std::string(C::kMaxSummaryBytes, 'x'),
+                               batch.turn_count, batch.clear_gen));
+    assert(b.summary_bytes() <= C::kMaxSummaryBytes);
+
+    // In-flight compaction can finish after a large new turn has arrived.
+    // The total budget includes the newly generated summary.
+    C large;
+    const auto old = large.append("user", "old");
+    for (int i = 0; i < 12; ++i) large.append("model", std::string(20000, 'z'));
+    assert(large.apply_llm_summary(old, std::string(30000, 's'), 1));
+    assert(large.bytes() <= C::kMaxBytes);
+    assert(large.snapshot().back().text.size() == 20000);
+    C concurrent;
+    for (int i = 0; i < 50; ++i) concurrent.append("user", std::to_string(i));
+    const auto older = concurrent.build_compaction_batch();
+    concurrent.append("user", "new");
+    const auto later = concurrent.build_compaction_batch();
+    assert(concurrent.apply_llm_summary(older.up_to_id, "kept", older.turn_count, older.clear_gen));
+    assert(!concurrent.apply_llm_summary(later.up_to_id, "stale", later.turn_count, later.clear_gen));
+    assert(concurrent.snapshot().front().text.find("kept") != std::string::npos);
+}
+
 int main() {
+    test_compaction_boundaries();
     test_action_receipts();
     ConversationContext history;
     history.append("user", "Расскажи сказку про четыре фонаря.");

@@ -121,7 +121,7 @@ class StationAudioService : Service() {
         fun ensureStarted(context: Context) {
             try {
                 val i = Intent(context, StationAudioService::class.java)
-                context.startForegroundService(i)
+                context.startForegroundServiceCompat(i)
             } catch (t: Throwable) {
                 Log.w(TAG, "startForegroundService failed: ${t.message}")
             }
@@ -496,18 +496,11 @@ class StationAudioService : Service() {
                 val now = SystemClock.uptimeMillis()
                 audioManager.dispatchMediaKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
                 audioManager.dispatchMediaKeyEvent(KeyEvent(now, now + 15L, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE, 0))
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(attrs)
-                    .setOnAudioFocusChangeListener {}
-                    .build()
-                audioManager.requestAudioFocus(req)
+                val tmpListener = AudioManager.OnAudioFocusChangeListener {}
+                val (_, tok) = audioManager.requestMusicFocusCompat(null, tmpListener)
                 handler.postDelayed({
                     try {
-                        audioManager.abandonAudioFocusRequest(req)
+                        audioManager.abandonMusicFocusCompat(tok, tmpListener)
                     } catch (_: Throwable) {}
                 }, 400L)
             }
@@ -561,6 +554,7 @@ class StationAudioService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        ModernTlsCompat.installGlobal()
         instance = this
         audioManager = getSystemService(AudioManager::class.java)
         musicPlayer = YandexMusicPlayer(this)
@@ -751,15 +745,21 @@ class StationAudioService : Service() {
     }
 
     private fun startForegroundNotification() {
-        val nm = getSystemService(NotificationManager::class.java)
-        val ch = NotificationChannel(
-            CHANNEL_ID,
-            getString(R.string.service_notif_channel),
-            NotificationManager.IMPORTANCE_LOW
-        )
-        nm.createNotificationChannel(ch)
-        val notif = Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle(getString(R.string.service_notif_title))
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.service_notif_channel),
+                NotificationManager.IMPORTANCE_LOW
+            )
+            nm?.createNotificationChannel(ch)
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        val notif = builder
+            .setContentTitle("${StationCapabilities.editionName} активен")
             .setContentText(getString(R.string.service_notif_text))
             .setSmallIcon(R.drawable.ic_launcher_open)
             .setOngoing(true)
@@ -768,6 +768,11 @@ class StationAudioService : Service() {
     }
 
     private fun initEqualizer() {
+        if (StationCapabilities.isStationOne) {
+            eqBackend = "YST1-NativeDSP(32bit)"
+            Log.i(TAG, "Station 1 native 32-bit DSP active via libyst1route.so; skipping 16-bit Equalizer")
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && initDynamicsProcessing()) {
             return
         }
@@ -1360,9 +1365,13 @@ class StationAudioService : Service() {
                             (svcClean.isEmpty() && radioPlayer.isActiveOwner())
                         ) {
                             // External Android sessions and live radio do not support seek; never seek Yandex Music.
+                        } else if (MusicActionRouting.shouldForwardToStream(
+                                act, svcClean, if (directStreamPlayer.isActiveOwner()) directStreamPlayer.activeProvider() else ""
+                            )) {
+                            directStreamPlayer.handleAction(svcClean, act, obj)
                         } else {
                             val seekSc = svcClean == "soundcloud" ||
-                                (svcClean != "yandex" && soundCloudPlayer.isActiveOwner())
+                                (svcClean.isEmpty() && soundCloudPlayer.isActiveOwner())
                             if (isRelative) {
                                 val seconds = obj.optInt("seconds", 0)
                                 if (seconds in -600..600 && seconds != 0) {
@@ -1509,8 +1518,9 @@ class StationAudioService : Service() {
     private fun applyDiscoverableNow(adapter: BluetoothAdapter, durationSec: Int) {
         if (!checkBluetoothPermission()) return
         try {
-            if (adapter.name != "OpenStation Max") {
-                adapter.name = "OpenStation Max"
+            val targetName = StationCapabilities.editionName
+            if (adapter.name != targetName && !adapter.name.orEmpty().startsWith(targetName)) {
+                adapter.name = targetName
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Failed to set BT adapter name: ${e.message}")
@@ -1658,7 +1668,7 @@ class StationAudioService : Service() {
                     handler.post {
                         volumeOverlayManager?.showToastPill(
                             "BLUETOOTH КОЛОНКА",
-                            "Видима как OpenStation Max ($dur сек)",
+                            "Видима как ${StationCapabilities.editionName} ($dur сек)",
                             "#00D4FF",
                             3500L
                         )
@@ -2113,7 +2123,7 @@ class StationAudioService : Service() {
                     }
                     if (nonStartIdleNoOp) return
                 }
-                "qobuz", "tidal" -> {
+                "qobuz", "tidal", "navidrome" -> {
                     val stAct = when {
                         MusicActionRouting.isIdleStartAction(act) -> "play_wave"
                         act == "NEXT" || act == "MOVE_FORWARD" -> "next"
@@ -2122,7 +2132,11 @@ class StationAudioService : Service() {
                     }
                     if (stAct != null) {
                         thread(name = "StreamPreferredPlay", isDaemon = true) {
-                            postJsonToDaemon("/api/music/$pref/command", JSONObject().put("action", stAct))
+                            if (pref == "navidrome") {
+                                postJsonToDaemon("/api/plugins/action", JSONObject().put("id", pref).put("actionId", stAct))
+                            } else {
+                                postJsonToDaemon("/api/music/$pref/command", JSONObject().put("action", stAct))
+                            }
                         }
                         return
                     }

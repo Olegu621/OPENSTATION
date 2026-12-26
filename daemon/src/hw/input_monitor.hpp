@@ -6,6 +6,7 @@
 #include <thread>
 #include <vector>
 #include "hw/remote_keys.hpp"
+#include "hw/tulip_hw.hpp"
 
 namespace openstation {
 
@@ -31,6 +32,7 @@ enum class HwEventType {
     RemoteLeftLong,
     RemoteRightLong,
     RemoteBackLong,
+    RemotePlaySingle,
     RemotePlayDouble,
     RemotePower,
     RemoteCecPower,
@@ -87,6 +89,7 @@ private:
     std::atomic<bool> hp_plugged_{false};
     std::atomic<bool> mute_latched_{false};
     MuteButtonTracker mute_tracker_;
+    hw::TulipGpioInput tulip_gpio_;
     std::atomic<bool> remote_assistant_double_{true};
     std::thread worker_;
 };

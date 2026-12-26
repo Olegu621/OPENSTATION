@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <cstring>
@@ -288,6 +289,70 @@ inline void refresh_process_timezone(bool force = false) {
 #else
     (void)force;
 #endif
+}
+
+// Local UTC offset in seconds (e.g. +7200 for UTC+2) at UNIX timestamp t.
+inline int32_t local_utc_offset_sec(std::time_t t) {
+#if defined(_WIN32)
+    struct tm lt {};
+    if (localtime_s(&lt, &t) != 0) return 0;
+    const std::time_t as_utc = _mkgmtime(&lt);
+    if (as_utc == static_cast<std::time_t>(-1)) return 0;
+    return static_cast<int32_t>(as_utc - t);
+#else
+    refresh_process_timezone(false);
+    struct tm lt {};
+    if (!localtime_r(&t, &lt)) return 0;
+    return static_cast<int32_t>(lt.tm_gmtoff);
+#endif
+}
+
+// Resolve a station-local wall time using the DST rules for its date.
+inline int32_t local_utc_offset_for_wall_time(std::tm wall, int32_t fallback) {
+    refresh_process_timezone(false);
+    wall.tm_isdst = -1;
+    const std::time_t timestamp = std::mktime(&wall);
+    return timestamp == static_cast<std::time_t>(-1) ? fallback : local_utc_offset_sec(timestamp);
+}
+
+// Format signed UTC offset as ISO-8601 suffix: "+02:00", "-05:00", "+05:30", "+00:00".
+inline std::string format_iso_utc_offset(int32_t offset_sec) {
+    const char sign = (offset_sec < 0) ? '-' : '+';
+    int64_t abs_sec = static_cast<int64_t>(offset_sec);
+    if (abs_sec < 0) abs_sec = -abs_sec;
+    const int64_t total_min = abs_sec / 60;
+    const int hours = static_cast<int>(total_min / 60);
+    const int mins = static_cast<int>(total_min % 60);
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%c%02d:%02d", sign, hours, mins);
+    return buf;
+}
+
+// Format human-readable UTC offset: "UTC+2", "UTC-5", "UTC+5:30", "UTC+0".
+inline std::string format_human_utc_offset(int32_t offset_sec) {
+    const char sign = (offset_sec < 0) ? '-' : '+';
+    int64_t abs_sec = static_cast<int64_t>(offset_sec);
+    if (abs_sec < 0) abs_sec = -abs_sec;
+    const int64_t total_min = abs_sec / 60;
+    const int hours = static_cast<int>(total_min / 60);
+    const int mins = static_cast<int>(total_min % 60);
+    char buf[24];
+    if (mins == 0) {
+        std::snprintf(buf, sizeof(buf), "UTC%c%d", sign, hours);
+    } else {
+        std::snprintf(buf, sizeof(buf), "UTC%c%d:%02d", sign, hours, mins);
+    }
+    return buf;
+}
+
+// Combines human UTC offset with active IANA timezone name when available, e.g. "UTC+2 (Europe/Kaliningrad)".
+inline std::string format_station_timezone_label(std::time_t t) {
+    std::string label = format_human_utc_offset(local_utc_offset_sec(t));
+    const std::string tz = current_timezone_name();
+    if (!tz.empty() && tz.rfind("Etc/GMT", 0) != 0) {
+        label += " (" + tz + ")";
+    }
+    return label;
 }
 
 } // namespace openstation

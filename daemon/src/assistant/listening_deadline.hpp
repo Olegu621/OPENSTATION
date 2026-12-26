@@ -43,14 +43,14 @@ inline bool listening_deadline_expired(std::chrono::steady_clock::duration idle,
                                        bool user_speaking = false) {
     if (had_interaction && follow_up_sec <= 0) return true;
     const int wait_sec = had_interaction ? std::max(1, follow_up_sec) : std::max(8, follow_up_sec);
-    // Once a dialogue has started, keep speech grace bounded so room chatter never keeps the
-    // station listening and ducking music for 18-30 s after a reply finishes.
-    int unconfirmed_sec = had_interaction ? std::min(10, std::max(5, wait_sec + 2))
+    // Bound the extra time granted to noise without shortening a configured
+    // follow-up window. The idle and unconfirmed clocks start together.
+    int unconfirmed_sec = had_interaction ? std::max(5, wait_sec + 2)
                                           : std::max(12, wait_sec * 2);
     if (had_interaction && wait_sec <= 1) {
         unconfirmed_sec = user_speaking ? 4 : 2;
     } else if (user_speaking) {
-        unconfirmed_sec = had_interaction ? std::min(12, std::max(unconfirmed_sec, wait_sec + 4))
+        unconfirmed_sec = had_interaction ? wait_sec + 4
                                           : std::max(unconfirmed_sec, 20);
     }
     return idle >= std::chrono::seconds(wait_sec) ||

@@ -1,5 +1,6 @@
 #include "net/mdns_responder.hpp"
 #include "net/local_address.hpp"
+#include "platform/device_profile.hpp"
 #include "utils/logger.hpp"
 
 #include <arpa/inet.h>
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cstring>
 #include <ifaddrs.h>
+#include "net/ifaddrs_compat.hpp"
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -80,7 +82,7 @@ std::string sanitize_label(const std::string& s) {
     while (!out.empty() && out.back() == '-') out.pop_back();
     if (out.size() > 63) out.resize(63);
     while (!out.empty() && out.back() == '-') out.pop_back();
-    return (out.size() < 2) ? "station-max" : out;
+    return (out.size() < 2) ? platform::current_profile().default_hostname : out;
 }
 
 } // namespace
@@ -402,9 +404,12 @@ void MdnsResponder::send_announcement(uint32_t ttl_sec) {
     pkt.insert(pkt.end(), srv_http.begin(), srv_http.end());
 
     // 4. TXT _http
+    const auto& prof = platform::current_profile();
     std::vector<uint8_t> txt_http;
     append_txt_str(txt_http, "path=/");
-    append_txt_str(txt_http, "model=Yandex Station Max");
+    append_txt_str(txt_http, std::string("model=Yandex ") + prof.short_model);
+    append_txt_str(txt_http, std::string("edition=") + prof.edition_name);
+    append_txt_str(txt_http, std::string("platform=") + prof.platform_tag);
     append_rr_header(pkt, http_inst, 16, 0x8001, ttl_sec, static_cast<uint16_t>(txt_http.size()));
     pkt.insert(pkt.end(), txt_http.begin(), txt_http.end());
 
@@ -447,7 +452,7 @@ void MdnsResponder::send_announcement(uint32_t ttl_sec) {
 
         // 10. TXT _adb
         std::vector<uint8_t> txt_adb;
-        append_txt_str(txt_adb, "name=OpenStation Max");
+        append_txt_str(txt_adb, std::string("name=") + prof.edition_name);
         append_txt_str(txt_adb, "v=1");
         append_rr_header(pkt, adb_inst, 16, 0x8001, ttl_sec, static_cast<uint16_t>(txt_adb.size()));
         pkt.insert(pkt.end(), txt_adb.begin(), txt_adb.end());

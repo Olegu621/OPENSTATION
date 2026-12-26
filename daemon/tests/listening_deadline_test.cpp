@@ -46,9 +46,17 @@ int main() {
     assert(listening_deadline_expired(4s, 4s, 4, true));
     assert(!listening_deadline_expired(0s, 5s, 4, true));
     assert(listening_deadline_expired(0s, 6s, 4, true));
+    assert(!listening_deadline_expired(17999ms, 17999ms, 18, true));
+    assert(listening_deadline_expired(18s, 18s, 18, true));
+    assert(!listening_deadline_expired(29999ms, 29999ms, 30, true));
+    assert(listening_deadline_expired(30s, 30s, 30, true));
     assert(!listening_deadline_expired(0s, 31s, 30, true));
     assert(listening_deadline_expired(0s, 32s, 30, true));
-    assert(!listening_deadline_expired(0s, 10s, 4, true, true));
+    assert(!listening_deadline_expired(0s, 33999ms, 30, true, true));
+    assert(listening_deadline_expired(0s, 34s, 30, true, true));
+    assert(!listening_deadline_expired(0s, 7999ms, 4, true, true));
+    assert(listening_deadline_expired(0s, 8s, 4, true, true));
+    assert(listening_deadline_expired(0s, 10s, 4, true, true));
     assert(listening_deadline_expired(0s, 18s, 4, true, true));
     assert(!listening_deadline_expired(0s, 18s, 4, false, true));
     assert(listening_deadline_expired(0s, 24s, 4, false, true));
@@ -56,6 +64,10 @@ int main() {
     // Local/capture window extends from 3.5s up to 5.5s during active speech.
     using openstation::speech_window_expired;
     using openstation::listening_deadline_expired_with_speech_grace;
+    assert(listening_deadline_expired_with_speech_grace(0s, 0s, 0, true, true, 0));
+    assert(listening_deadline_expired_with_speech_grace(1s, 1s, 1, true, true, 0));
+    assert(!listening_deadline_expired_with_speech_grace(2499ms, 2499ms, 2, true, true, 0));
+    assert(listening_deadline_expired_with_speech_grace(2500ms, 2500ms, 2, true, true, 0));
     assert(!speech_window_expired(3400, -1, false, 3500, 5500, 1200));
     assert(speech_window_expired(3500, -1, false, 3500, 5500, 1200));
     assert(!speech_window_expired(4200, 500, false, 3500, 5500, 1200));

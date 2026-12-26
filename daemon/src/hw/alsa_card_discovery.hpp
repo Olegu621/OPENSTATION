@@ -105,6 +105,16 @@ inline bool is_preferred_amlogic_card(const AlsaCardInfo& c) {
            contains_ci(c.id, "MESON");
 }
 
+inline bool is_preferred_tulip_capture_card(const AlsaCardInfo& c) {
+    if (is_loopback_card_id(c.id) || is_loopback_card_id(c.name)) return false;
+    return contains_ci(c.id, "snddaudio0") || contains_ci(c.name, "snddaudio0");
+}
+
+inline bool is_preferred_tulip_speaker_card(const AlsaCardInfo& c) {
+    if (is_loopback_card_id(c.id) || is_loopback_card_id(c.name)) return false;
+    return contains_ci(c.id, "snddaudio1") || contains_ci(c.name, "snddaudio1");
+}
+
 /**
  * Finds the primary real audio hardware card, ignoring virtual ALSA Loopback cards.
  * Returns std::nullopt when only Loopback (or no card) is registered.
@@ -112,6 +122,12 @@ inline bool is_preferred_amlogic_card(const AlsaCardInfo& c) {
 inline std::optional<AlsaCardInfo> find_primary_hw_card(const std::vector<AlsaCardInfo>& cards) {
     for (const auto& c : cards) {
         if (is_preferred_amlogic_card(c)) return c;
+    }
+    for (const auto& c : cards) {
+        if (is_preferred_tulip_capture_card(c)) return c;
+    }
+    for (const auto& c : cards) {
+        if (is_preferred_tulip_speaker_card(c)) return c;
     }
     for (const auto& c : cards) {
         if (!is_loopback_card_id(c.id) && !is_loopback_card_id(c.name)) {
@@ -256,11 +272,11 @@ inline std::vector<AlsaPcmOpenCandidate> select_midi_capture_pcm_candidates(
         if (is_hdmi || is_spdif) continue;
         int rank = 3;
         if (contains_ci(e.name, "loopback") || e.device == 2) {
-            rank = 0;
+            rank = 0; // 4 mics + 4 reference channels in sync
+        } else if (contains_ci(e.name, "pdm")) {
+            rank = 1; // PDM microphones only (no AEC reference)
         } else if (contains_ci(e.name, "tdm") || contains_ci(e.name, "fs2105") ||
                    contains_ci(e.name, "multicodec")) {
-            rank = 1;
-        } else if (contains_ci(e.name, "pdm")) {
             rank = 2;
         }
         ranked.push_back(Ranked{rank, e.device, AlsaPcmOpenCandidate{e.dev_path(true), e.name}});
@@ -275,6 +291,34 @@ inline std::vector<AlsaPcmOpenCandidate> select_midi_capture_pcm_candidates(
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D2c", "midi-loopback");
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D1c", "midi-pdm");
     push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(hw_card) + "D0c", "midi-tdm");
+    return out;
+}
+
+// Station 1 (YNDX-0001 / tulip-d1 / Allwinner R18): Card 2 ("snddaudio0") carries 7 microphones
+// + 3 speaker loopback channels packed as 10 S16_LE channels inside 5 S32_LE TDM words @ 16 kHz.
+inline std::vector<AlsaPcmOpenCandidate> select_tulip_capture_pcm_candidates(
+    const std::vector<AlsaPcmEntry>& entries, const std::vector<AlsaCardInfo>& cards) {
+    std::vector<AlsaPcmOpenCandidate> out;
+    int cap_card = -1;
+    for (const auto& c : cards) {
+        if (is_preferred_tulip_capture_card(c)) {
+            cap_card = c.index;
+            break;
+        }
+    }
+    if (cap_card >= 0) {
+        for (const auto& e : entries) {
+            if (e.card == cap_card && e.has_capture) {
+                push_unique_candidate(out, e.dev_path(true), e.name);
+            }
+        }
+        push_unique_candidate(out, "/dev/snd/pcmC" + std::to_string(cap_card) + "D0c", "tulip-snddaudio0");
+    }
+    push_unique_candidate(out, "/dev/snd/pcmC2D0c", "tulip-c2d0c");
+    for (const auto& e : entries) {
+        if (!e.has_capture || contains_ci(e.name, "hdmi")) continue;
+        push_unique_candidate(out, e.dev_path(true), e.name);
+    }
     return out;
 }
 

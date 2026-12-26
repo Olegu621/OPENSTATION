@@ -51,6 +51,7 @@ class StationMediaClient(
         .build()
 
     private val http = baseHttp.newBuilder()
+        .retryOnConnectionFailure(false)
         .connectTimeout(5, TimeUnit.SECONDS)
         .readTimeout(8, TimeUnit.SECONDS)
         .callTimeout(12, TimeUnit.SECONDS)
@@ -82,11 +83,13 @@ class StationMediaClient(
 
     fun disconnect() {
         running = false
+        baseUrl = ""
+        knownAssistant = null
         generation++
         mainHandler.removeCallbacksAndMessages(null)
         closeSocket()
         cancelCalls()
-        notifyConnection(false)
+        listener.onConnectionChanged(false)
     }
 
     fun shutdown() {
@@ -244,7 +247,7 @@ class StationMediaClient(
     }
 
     private fun post(path: String, body: JSONObject, command: String) {
-        if (baseUrl.isEmpty()) {
+        if (!running || baseUrl.isEmpty()) {
             listener.onCommandResult(command, false)
             return
         }

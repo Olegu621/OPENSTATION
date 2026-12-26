@@ -4,7 +4,7 @@
     <string name="setup_title">OpenStation</string>
     <string name="setup_subtitle">Мобильный пульт станции</string>
     <string name="connect_card_title">Подключение к станции</string>
-    <string name="connect_card_hint">Станции находятся автоматически по Bluetooth (даже сразу после прошивки без Wi-Fi!) и в локальной сети. При необходимости можно ввести IP вручную.</string>
+    <string name="connect_card_hint">Макс и Станция 1 находятся по Bluetooth (даже без Wi-Fi!) и в сети, Миди — по Wi-Fi (station-midi.local или IP). Миди и Станция 1 сейчас в БЕТА-режиме.</string>
     <string name="label_host">АДРЕС СТАНЦИИ</string>
     <string name="label_port">ПОРТ</string>
     <string name="hint_port">8080</string>
@@ -54,7 +54,8 @@
     <string name="wifi_setup_menu">Wi-Fi станции</string>
     <string name="stations_button_label">Станции</string>
     <string name="auto_connect_title">Подключение к станции</string>
-    <string name="auto_connect_hint">Ищем OpenStation Max по Bluetooth и Wi-Fi. Работает даже сразу после прошивки без настроенного интернета.</string>
+    <string name="auto_connect_hint">Ищем OpenStation Max, Midi (БЕТА) и One (БЕТА) по Bluetooth и Wi-Fi. Для Миди убедитесь, что телефон в одной Wi-Fi сети со станцией.</string>
+    <string name="check_remote_update">Проверить обновление пульта</string>
     <string name="retry_bluetooth_scan">Найти по Bluetooth</string>
     <string name="search_found">Найдено: %1$d</string>
     <string name="unknown_device">OpenStation</string>

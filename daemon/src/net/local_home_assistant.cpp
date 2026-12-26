@@ -14,9 +14,12 @@
 #include <climits>
 #include <csignal>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <fstream>
+#if !defined(__ANDROID__) || (__ANDROID_API__ >= 28)
 #include <glob.h>
+#endif
 #include <grp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -387,8 +390,9 @@ std::string installed_version() {
     const auto recorded = version_from_file("/runtime/release.json");
     if (!recorded.empty()) return recorded;
     // The test installer predates the release metadata.
-    glob_t files{};
     std::string version;
+#if !defined(__ANDROID__) || (__ANDROID_API__ >= 28)
+    glob_t files{};
     const std::string pattern = location("/runtime/ha-root/usr/local/lib/python*/site-packages/homeassistant-*.dist-info/METADATA");
     if (glob(pattern.c_str(), 0, nullptr, &files) == 0 && files.gl_pathc == 1) {
         const std::string name = files.gl_pathv[0];
@@ -400,6 +404,33 @@ std::string installed_version() {
         }
     }
     globfree(&files);
+#else
+    const std::string lib_dir = location("/runtime/ha-root/usr/local/lib");
+    if (DIR* d1 = opendir(lib_dir.c_str())) {
+        std::vector<std::string> matches;
+        while (const dirent* e1 = readdir(d1)) {
+            if (std::strncmp(e1->d_name, "python", 6) != 0) continue;
+            const std::string sp = lib_dir + "/" + e1->d_name + "/site-packages";
+            if (DIR* d2 = opendir(sp.c_str())) {
+                while (const dirent* e2 = readdir(d2)) {
+                    const std::string dn(e2->d_name);
+                    constexpr char pfx[] = "homeassistant-";
+                    constexpr char sfx[] = ".dist-info";
+                    if (dn.rfind(pfx, 0) == 0 && dn.size() > sizeof(pfx) + sizeof(sfx) - 2 &&
+                        dn.compare(dn.size() - (sizeof(sfx) - 1), sizeof(sfx) - 1, sfx) == 0) {
+                        const std::string meta = sp + "/" + dn + "/METADATA";
+                        if (::access(meta.c_str(), F_OK) == 0) {
+                            matches.push_back(dn.substr(sizeof(pfx) - 1, dn.size() - (sizeof(pfx) - 1) - (sizeof(sfx) - 1)));
+                        }
+                    }
+                }
+                closedir(d2);
+            }
+        }
+        closedir(d1);
+        if (matches.size() == 1) version = matches.front();
+    }
+#endif
     return version;
 }
 

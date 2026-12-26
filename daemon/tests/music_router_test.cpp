@@ -6,7 +6,83 @@
 #endif
 using namespace openstation;using namespace openstation::music;
 Value state(const char* st,const char* id="a"){Value v=Value::make_obj();v["ok"]=Value::make_bool(true);v["state"]=Value::make_str(st);v["itemId"]=Value::make_str(id);return v;}
+static void check_external_transport() {
+ const auto idle=error("no_active_player","idle");
+ const auto missing=error("service_unavailable","missing");
+ std::atomic<bool> stop{false};
+ assert(allow_external_transport(idle,"",&stop));
+ assert(!allow_external_transport(idle,"spotify",nullptr));
+ assert(!allow_external_transport(missing,"spotify",nullptr));
+ for(const char* name:{"bluetooth","external","блютуз","телефон"}){
+  assert(allow_external_transport(missing,name,&stop));
+  assert(!allow_external_transport(state("playing"),name,nullptr));
+ }
+ auto attempted=idle;
+ attempted["service"]=Value::make_str("soundcloud");
+ assert(!allow_external_transport(attempted,"",nullptr));
+ for(auto code:{"cancelled","player_state_unknown","outcome_unconfirmed","ambiguous_player","music_busy"}){
+  const auto failure=error(code,"error");
+  assert(!allow_external_transport(failure,"",nullptr));
+  assert(!allow_external_transport(failure,"bluetooth",nullptr));
+ }
+ stop.store(true);
+ assert(!allow_external_transport(idle,"",&stop));
+ assert(!allow_external_transport(missing,"bluetooth",&stop));
+}
+static void check_voice_seek() {
+ Value v=Value::make_obj();
+ assert(!normalize_voice_seek(v));
+ for(double n:{-601., 601., 0., -0.5, 1.e40}){
+  v["seconds"]=Value::make_num(n);
+  assert(!normalize_voice_seek(v));
+ }
+ v["seconds"]=Value::make_int(-600);
+ assert(normalize_voice_seek(v)&&str(v,"mode")=="relative");
+ int64_t ms=-1;
+ assert(external_seek_position_ms(v,700000,1000,1.5,ms)&&ms==101500);
+ assert(external_seek_position_ms(v,30000,0,1,ms)&&ms==0);
+ assert(!external_seek_position_ms(v,INT64_MAX,1,1,ms));
+ assert(!external_seek_position_ms(v,1000,INT64_MAX,1.e40,ms));
+ v["seconds"]=Value::make_int(1);
+ assert(!external_seek_position_ms(v,INT64_MAX-999,0,1,ms));
+ v["position_sec"]=Value::make_int(0);
+ assert(!normalize_voice_seek(v)); // conflicting fields
+ v.obj_val.erase("seconds");
+ assert(!normalize_voice_seek(v)); // relative + position_sec
+ v.obj_val.erase("mode");
+ for(double n:{-1., 1.5, static_cast<double>(INT64_MAX/1000+1),1.e40}){
+  v["position_sec"]=Value::make_num(n);
+  assert(!normalize_voice_seek(v));
+ }
+ v["position_sec"]=Value::make_int(0);
+ assert(normalize_voice_seek(v)&&str(v,"mode")=="absolute"&&!v.get("position_sec"));
+ assert(external_seek_position_ms(v,30000,0,1,ms)&&ms==0);
+}
 int main(){
+ check_external_transport();
+ check_voice_seek();
+ {
+  // Cancellation can arrive while awaiting an explicitly named player's status.
+  std::atomic<bool> abort{false};
+  int executions=0;
+  Service s;s.id="plugin:x";s.actions={"pause","play","next"};
+  s.status=[&](auto){abort.store(true);return state("playing");};
+  s.execute=[&](const std::string&,const Value&,auto){++executions;return error("failed","offline");};
+  Router r("","plugin:x",[&]{return std::vector<Service>{s};});
+  Value args=Value::make_obj();args["service"]=Value::make_str(s.id);args["action"]=Value::make_str("next");
+  assert(str(r.execute(args,&abort),"code")=="cancelled"&&executions==0);
+  abort.store(false);
+  s.status=[](auto){return error("offline","offline");};
+  args["action"]=Value::make_str("play_pause");
+  assert(str(r.execute(args,&abort),"code")=="player_state_unknown"&&executions==0);
+  s.status=[](auto){return state("playing");};
+  s.execute=[&](const std::string& action,const Value& sent,auto){
+   ++executions;
+   assert(action=="pause"&&str(sent,"action")==action);
+   auto res=state("paused");res["confirmed"]=Value::make_bool(true);return res;
+  };
+  assert(success(r.execute(args,&abort))&&executions==1);
+ }
  {
   int polls=0;
   Service sc;sc.id="soundcloud";sc.actions={"play_query"};
@@ -21,6 +97,7 @@ int main(){
   Value play=Value::make_obj();play["action"]=Value::make_str("play_query");
   auto confirmed=pending.execute(play,nullptr);
   assert(success(confirmed)&&field(confirmed,"silent").as_bool()&&polls==3);
+  assert(field(confirmed,"confirmed").as_bool());
  }
  Value envelope=error("shell_failed","shell failed"),partial=error("partial","Дизлайк сохранён, но переход не подтверждён");
  partial["rating_confirmed"]=Value::make_bool(true);envelope["json"]=partial;

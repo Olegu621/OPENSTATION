@@ -313,6 +313,27 @@ class MusicTvActivity : Activity() {
         private val gold = 0xffffda25.toInt()
         private val soft = 0xffccc7d6.toInt()
         private val icons = mutableMapOf<Int,android.graphics.drawable.Drawable>()
+        private val controls = intArrayOf(0,R.drawable.ic_prev,0,R.drawable.ic_next,0)
+        private val boxRect = RectF()
+        private val coverRect = RectF()
+        private val coverClip = Path()
+        private val previewRect = Rect()
+        private val accentEvaluator = android.animation.ArgbEvaluator()
+        private var backdrop: RadialGradient? = null
+        private var backdropColor = 0
+
+        override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int) {
+            super.onSizeChanged(w,h,oldw,oldh)
+            backdrop=null
+        }
+
+        private fun gradient(color:Int): RadialGradient {
+            val cached=backdrop
+            if(cached!=null && backdropColor==color)return cached
+            backdropColor=color
+            return RadialGradient(400f,280f,1000f,color,0xff0d0d16.toInt(),Shader.TileMode.CLAMP).also { backdrop=it }
+        }
+
         private fun Canvas.label(value: String,x:Int,y:Int,size:Int,width:Int,color:Int=Color.WHITE,bold:Boolean=false,center:Boolean=false) {
             ink.textSize=size.toFloat()
             ink.color=color
@@ -322,7 +343,8 @@ class MusicTvActivity : Activity() {
         }
         private fun Canvas.box(x:Int,y:Int,w:Int,h:Int,selected:Boolean=false,bg:Int=0x18ffffff,r:Int=18) {
             ink.color=bg
-            val rect=RectF(x.toFloat(),y.toFloat(),(x+w).toFloat(),(y+h).toFloat())
+            val rect=boxRect
+            rect.set(x.toFloat(),y.toFloat(),(x+w).toFloat(),(y+h).toFloat())
             drawRoundRect(rect,r.toFloat(),r.toFloat(),ink)
             if(selected){
                 ink.color=Color.WHITE
@@ -335,9 +357,14 @@ class MusicTvActivity : Activity() {
             }
         }
         private fun Canvas.coverAt(x:Int,y:Int,size:Int) {
-            val dst=RectF(x.toFloat(),y.toFloat(),(x+size).toFloat(),(y+size).toFloat())
+            val dst=coverRect
+            if(dst.left!=x.toFloat() || dst.top!=y.toFloat() || dst.width()!=size.toFloat()){
+                dst.set(x.toFloat(),y.toFloat(),(x+size).toFloat(),(y+size).toFloat())
+                coverClip.rewind()
+                coverClip.addRoundRect(dst,25f,25f,Path.Direction.CW)
+            }
             save()
-            clipPath(Path().apply {addRoundRect(dst,25f,25f,Path.Direction.CW)})
+            clipPath(coverClip)
             val bmp=artwork ?: oldCover
             if(bmp!=null && !bmp.isRecycled) {
                 ink.color=Color.WHITE
@@ -360,8 +387,11 @@ class MusicTvActivity : Activity() {
             val t=s.currentTrack
             val now=SystemClock.elapsedRealtime()
             val fade=if(motion==0 && fadeStart>0)((now-fadeStart)/650f).coerceIn(0f,1f) else 1f
-            val base=if(settings.getBoolean("color",true))
-                android.animation.ArgbEvaluator().evaluate(fade,oldAccent,accent) as Int else 0xff252035.toInt()
+            val base=when {
+                !settings.getBoolean("color",true) -> 0xff252035.toInt()
+                fade>=1f || oldAccent==accent -> accent
+                else -> accentEvaluator.evaluate(fade,oldAccent,accent) as Int
+            }
             val pulse=if(motion==2)1f else ((now-focusStart)/160f).coerceIn(0f,1f)
             if(active && (fade<1f || pulse<1f))postInvalidateOnAnimation()
             else if(active && s.playing && motion==0)postInvalidateDelayed(100)
@@ -369,7 +399,7 @@ class MusicTvActivity : Activity() {
             save()
             translate((width-1440*scale)/2,(height-810*scale)/2)
             scale(scale,scale)
-            ink.shader=RadialGradient(400f,280f,1000f,base,0xff0d0d16.toInt(),Shader.TileMode.CLAMP)
+            ink.shader=gradient(base)
             ink.alpha=255
             drawRect(0f,0f,1440f,810f,ink)
             ink.shader=null
@@ -408,10 +438,10 @@ class MusicTvActivity : Activity() {
                 label(time(s.durationMs),1255,y+39,21,100,soft)
                 if(!quiet){
                     val wave=s.sourceType=="my_wave"
-                    val ids=listOf(if(t.liked)R.drawable.ic_heart_filled else R.drawable.ic_heart_outline,R.drawable.ic_prev,
-                        if(s.playing)R.drawable.ic_pause else R.drawable.ic_play,R.drawable.ic_next,
-                        if(wave)R.drawable.ic_dislike else R.drawable.ic_shuffle)
-                    ids.forEachIndexed { i,id ->
+                    controls[0]=if(t.liked)R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
+                    controls[2]=if(s.playing)R.drawable.ic_pause else R.drawable.ic_play
+                    controls[4]=if(wave)R.drawable.ic_dislike else R.drawable.ic_shuffle
+                    controls.forEachIndexed { i,id ->
                         val x=751+130*i
                         val r=if(i==2)40 else 32
                         box(x-r,455-r,r*2,r*2,focus==i,if(i==2)gold else Color.TRANSPARENT,r)
@@ -439,13 +469,15 @@ class MusicTvActivity : Activity() {
                     }
                     if(settings.getBoolean("preview",true)){
                     if(s.queuePreview.size>1)label("Дальше в очереди",108,652,27,580,Color.WHITE,true)
-                    s.queuePreview.drop(1).take(3).forEachIndexed { i,row ->
+                    for(i in previews.indices){
+                        val row=s.queuePreview.getOrNull(i+1) ?: break
                         val x=108+i*412
                         box(x,667,393,83,focus==13+i,bg=if(focus==13+i)0x20ffffff else Color.TRANSPARENT)
                         val art=previews[i]
                         if(art!=null && !art.isRecycled){
                             ink.color=Color.WHITE
-                            drawBitmap(art,null,Rect(x+10,676,x+75,741),ink)
+                            previewRect.set(x+10,676,x+75,741)
+                            drawBitmap(art,null,previewRect,ink)
                         }
                         val offset=if(art==null)15 else 87
                         label(row.displayTitle,x+offset,703,22,386-offset,Color.WHITE,true)

@@ -671,6 +671,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ModernTlsCompat.installGlobal()
         activeInstance = java.lang.ref.WeakReference(this)
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)
@@ -766,8 +767,8 @@ class MainActivity : Activity() {
         launcherResumed = true
         if (!wizardAutoOpenedThisRun && setupCompletedState == null) scheduleFreshInstallWizardFallback()
         scheduleScreensaver()
-        AnimatedSpriteHelper.syncAll(windowActive = true)
-        if (::screensaverOverlay.isInitialized) screensaverOverlay.onHostResume()
+        AnimatedSpriteHelper.syncAll(windowActive = hdmiRenderAllowed)
+        if (hdmiRenderAllowed && ::screensaverOverlay.isInitialized) screensaverOverlay.onHostResume()
         if (::newYearOverlay.isInitialized) {
             val uiPrefs = getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
             newYearOverlay.configure(
@@ -799,7 +800,7 @@ class MainActivity : Activity() {
         syncHomeWidgetsUi()
         if (::heroOrbView.isInitialized) {
             heroOrbView.setAnimationEnabled(
-                heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
+                hdmiRenderAllowed && heroOrbView.alpha > 0.01f && (!::screensaverOverlay.isInitialized || !screensaverOverlay.isOpen)
             )
         }
         handler.removeCallbacks(clockRunnable)
@@ -2737,7 +2738,7 @@ class MainActivity : Activity() {
                 gravity = Gravity.CENTER
             })
             panel.addView(TextView(this).apply {
-                text = "или http://station-max.local:8080"
+                text = "или http://${StationCapabilities.defaultHostname}.local:8080"
                 setTextColor(UiTokens.TEXT_SECONDARY)
                 textSize = 12f
                 gravity = Gravity.CENTER
@@ -2848,7 +2849,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         })
         panel.addView(TextView(this).apply {
-            text = "Отметьте разделы, которые нужно вернуть к стандартным настройкам OpenStation Max, не затрагивая остальные параметры."
+            text = "Отметьте разделы, которые нужно вернуть к стандартным настройкам ${StationCapabilities.editionName}, не затрагивая остальные параметры."
             setTextColor(Color.parseColor("#94A3B8"))
             textSize = 11.5f
             setPadding(0, dp(2), 0, dp(10))
@@ -5122,7 +5123,7 @@ class MainActivity : Activity() {
             return
         }
         try {
-            startForegroundService(Intent(this, StationAudioService::class.java).apply {
+            startForegroundServiceCompat(Intent(this, StationAudioService::class.java).apply {
                 action = StationAudioService.ACTION_MUSIC_CMD
                 putExtra("cmd", cmd)
                 if (extraAction.isNotEmpty()) putExtra("action", extraAction)
@@ -5487,7 +5488,7 @@ class MainActivity : Activity() {
         syncPills()
         syncHomeWidgetsUi()
         try {
-            startForegroundService(Intent(this, StationAudioService::class.java).apply {
+            startForegroundServiceCompat(Intent(this, StationAudioService::class.java).apply {
                 action = StationAudioService.ACTION_SET_EQ
                 putExtra(StationAudioService.EXTRA_PRESET, next)
             })
@@ -5608,7 +5609,7 @@ class MainActivity : Activity() {
             when {
                 btDiscoverableState -> {
                     vWidgetBtDotBg.setColor(Color.parseColor("#00D4FF"))
-                    tvWidgetBtState.text = "Поиск пары: OpenStation Max"
+                    tvWidgetBtState.text = "Поиск пары: ${StationCapabilities.editionName}"
                 }
                 btEnabledState -> {
                     vWidgetBtDotBg.setColor(Color.parseColor("#10D281"))
@@ -5759,8 +5760,13 @@ class MainActivity : Activity() {
         }, 320L)
 
         if (::tvHeroState.isInitialized && ::tvHeroReply.isInitialized) {
-            tvHeroState.text = "OPENSTATION MAX · ДОБРО ПОЖАЛОВАТЬ"
-            tvHeroReply.text = "Жидкое стекло, акустика и матричный дисплей активны."
+            val edUpper = StationCapabilities.editionName.uppercase(Locale.getDefault())
+            tvHeroState.text = "$edUpper · ДОБРО ПОЖАЛОВАТЬ"
+            tvHeroReply.text = if (StationCapabilities.isStationOne) {
+                "Жидкое стекло, 32-битный звук и LED-кольцо активны."
+            } else {
+                "Жидкое стекло, акустика и матричный дисплей активны."
+            }
         }
         handler.postDelayed({
             startupShowActive = false
@@ -7725,7 +7731,7 @@ class MainActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val tvPkg = TextView(this).apply {
-            text = if (app.isVirtual) "Встроенный модуль OpenStation Max" else app.pkg
+            text = if (app.isVirtual) "Встроенный модуль ${StationCapabilities.editionName}" else app.pkg
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 11.5f
         }

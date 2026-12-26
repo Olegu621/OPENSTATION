@@ -2,13 +2,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
-#include <fstream>
 #include <linux/fb.h>
 #include <string>
 #include <sys/ioctl.h>
@@ -77,11 +77,28 @@ inline MidiLedLayout discover_midi_leds(const std::string& base_dir = "/sys/clas
     return layout;
 }
 
+namespace midi_led_detail {
+
+enum class WriteResult { Written, Missing, Error };
+
+// Each sysfs attribute accepts one complete write. Never create an attribute
+// or retry a short write as a second command.
+inline WriteResult write_attribute(const char* path, const std::string& value) {
+    const int fd = ::open(path, O_WRONLY | O_CLOEXEC | O_TRUNC);
+    if (fd < 0) return errno == ENOENT ? WriteResult::Missing : WriteResult::Error;
+    ssize_t n;
+    do {
+        n = ::write(fd, value.data(), value.size());
+    } while (n < 0 && errno == EINTR);
+    const int closed = ::close(fd);
+    if (n < 0 || static_cast<size_t>(n) != value.size() || closed != 0) return WriteResult::Error;
+    return WriteResult::Written;
+}
+
+} // namespace midi_led_detail
+
 inline bool write_led_file(const std::string& path, const std::string& value) {
-    std::ofstream ofs(path, std::ios::out | std::ios::trunc);
-    if (!ofs) return false;
-    ofs << value;
-    return ofs.good();
+    return midi_led_detail::write_attribute(path.c_str(), value) == midi_led_detail::WriteResult::Written;
 }
 
 inline bool write_led_brightness(const std::string& node_dir, uint8_t brightness) {
@@ -90,8 +107,10 @@ inline bool write_led_brightness(const std::string& node_dir, uint8_t brightness
 
 inline bool write_led_rgb(const std::string& node_dir, const RgbColor& c) {
     // Support both Linux multi_intensity ("R G B") and single-channel brightness nodes.
-    if (write_led_file(node_dir + "/multi_intensity",
-                       std::to_string(c.r) + " " + std::to_string(c.g) + " " + std::to_string(c.b))) {
+    const auto rgb = midi_led_detail::write_attribute((node_dir + "/multi_intensity").c_str(),
+        std::to_string(c.r) + " " + std::to_string(c.g) + " " + std::to_string(c.b));
+    if (rgb == midi_led_detail::WriteResult::Error) return false;
+    if (rgb == midi_led_detail::WriteResult::Written) {
         const uint8_t peak = std::max({c.r, c.g, c.b});
         return write_led_brightness(node_dir, peak);
     }
@@ -142,6 +161,7 @@ public:
     static constexpr int kClockSegments = 45;
     static constexpr uint8_t kClockPwm = 120;
     static constexpr const char* kClockEnablePath = "/sys/bus/i2c/devices/3-0037/enable";
+    static constexpr const char* kClockEnablePathSecondary = "/sys/bus/i2c/devices/3-0021/enable";
     static constexpr const char* kClockLabelPrefix = "cucumber:white:clock-";
 
     MidiLedBackend() {
@@ -208,8 +228,9 @@ public:
         if (ring_cache_valid_ && pixels_equal(ring_cache_, pixels)) return;
         if (ring_fb_.present()) {
             if (!write_fb_pixels(ring_fb_, pixels)) return;  // cache stays invalid -> retried
-        } else {
-            write_sysfs_pixels(ring_fd_, ring_cache_, ring_cache_valid_, pixels);
+        } else if (!write_sysfs_pixels(ring_fd_, ring_cache_, ring_cache_valid_, pixels)) {
+            ring_cache_valid_ = false;
+            return;
         }
         store_cache(ring_cache_, pixels);
         ring_cache_valid_ = true;
@@ -220,8 +241,9 @@ public:
         if (logo_cache_valid_ && pixels_equal(logo_cache_, pixels)) return;
         if (logo_fb_.present()) {
             if (!write_fb_pixels(logo_fb_, pixels)) return;
-        } else {
-            write_sysfs_pixels(logo_fd_, logo_cache_, logo_cache_valid_, pixels);
+        } else if (!write_sysfs_pixels(logo_fd_, logo_cache_, logo_cache_valid_, pixels)) {
+            logo_cache_valid_ = false;
+            return;
         }
         store_cache(logo_cache_, pixels);
         logo_cache_valid_ = true;
@@ -341,11 +363,7 @@ private:
     }
 
     static bool write_sysfs_text(const char* path, const std::string& val) {
-        const int fd = ::open(path, O_WRONLY | O_CLOEXEC);
-        if (fd < 0) return false;
-        const ssize_t n = ::write(fd, val.data(), val.size());
-        ::close(fd);
-        return n == static_cast<ssize_t>(val.size());
+        return midi_led_detail::write_attribute(path, val) == midi_led_detail::WriteResult::Written;
     }
 
     static bool write_led_fd(int fd, uint8_t value) {
@@ -427,7 +445,9 @@ private:
     }
 
     static bool enable_clock_controller() {
-        return write_sysfs_text(kClockEnablePath, "177\n");
+        const bool a = write_sysfs_text(kClockEnablePath, "177\n");
+        const bool b = write_sysfs_text(kClockEnablePathSecondary, "177\n");
+        return a || b;
     }
 
     void open_clock() {
@@ -464,17 +484,19 @@ private:
     }
 
     template <size_t N>
-    static void write_sysfs_pixels(std::array<std::array<int, 3>, N>& fds,
-                                   const std::array<std::array<uint8_t, 3>, N>& cache,
-                                   bool cache_valid,
-                                   const std::array<RgbColor, N>& px) {
+    static bool write_sysfs_pixels(const std::array<std::array<int, 3>, N>& fds,
+                                    const std::array<std::array<uint8_t, 3>, N>& cache,
+                                    bool cache_valid,
+                                    const std::array<RgbColor, N>& px) {
+        bool ok = true;
         for (size_t i = 0; i < N; ++i) {
             const uint8_t v[3] = {px[i].r, px[i].g, px[i].b};
             for (int c = 0; c < 3; ++c) {
                 if (cache_valid && cache[i][c] == v[c]) continue;
-                write_led_fd(fds[i][c], v[c]);
+                if (fds[i][c] >= 0 && !write_led_fd(fds[i][c], v[c])) ok = false;
             }
         }
+        return ok;
     }
 
     // One pwrite(2) from offset 0, then FBIOPAN_DISPLAY: the ledfb driver

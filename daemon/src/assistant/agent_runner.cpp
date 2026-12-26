@@ -2,6 +2,7 @@
 
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/cloud_chat.hpp"
+#include "net/timezone_db.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -328,12 +329,13 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             false,
             {"ha_get_states", "ha_call_service", "ha_get_history", "ha_get_statistics",
              "zigbee_list_devices", "zigbee_control", "zigbee_rename_device", "zigbee_permit_join",
-             "yandex_iot_devices", "yandex_iot_control", "pc_power_on", "pc_power_off",
-             "pc_power_reboot", "pc_power_status", "mqtt_publish", "smart_home_scene",
+             "yandex_iot_devices", "yandex_iot_control", "tuya_devices", "tuya_control",
+             "intercom_stations", "intercom_send",
+             "pc_power_on", "pc_power_off", "pc_power_reboot", "pc_power_status",
              "mqtt_publish", "smart_home_scene", "http_request", "manage_timer", "set_alarm", "manage_memory"},
-            "Ты — автономный агент умного дома OpenStation Max (Home Assistant, встроенный Zigbee, Яндекс Умный дом, питание ПК, MQTT и локальные сценарии). "
+            "Ты — автономный агент умного дома OpenStation Max (Home Assistant, встроенный Zigbee, Яндекс Умный дом, Tuya / Smart Life Wi-Fi, домашний интерком между колонками, питание ПК, MQTT и локальные сценарии). "
             "Сначала параллельно проверяй реальные состояния устройств и датчиков (ha_get_states / zigbee_list_devices / yandex_iot_devices / pc_power_status). "
-            "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics. "
+            "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics (используй change/totalChange для расхода за период, а start_time/end_time передавай с локальным смещением часового пояса станции, НЕ Z). "
             "Для переименования/комнаты Zigbee используй zigbee_rename_device(device, name, room). "
             "Для отложенных команд умного дома или ПК («выключи свет через 15 минут», «выключи комп в 23:30») используй manage_timer(action='set', minutes/at_time, plugin_action='...'). "
             "После выполнения проверь результат и предупреди об аномалиях (открытое окно, оффлайн-датчик, высокая температура). "
@@ -516,7 +518,7 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             false,
             false,
             {"get_device_status", "system_info", "ha_get_states", "ha_get_history",
-             "ha_get_statistics", "zigbee_list_devices", "manage_apps", "pc_power_status", "a11y_status"},
+             "ha_get_statistics", "zigbee_list_devices", "tuya_devices", "intercom_stations", "manage_apps", "pc_power_status", "a11y_status"},
             "Ты — безопасный READ-ONLY диагност OpenStation Max (работает без опасного Режима Агента).\n"
             "ПРАВИЛА:\n"
             "1. Параллельно собери факты по вопросу пользователя: состояние станции (get_device_status, system_info), оффлайн-устройства Zigbee (zigbee_list_devices), ошибки или историю/статистику Home Assistant (ha_get_states, ha_get_history, ha_get_statistics), статус ПК (pc_power_status), спецвозможности (a11y_status).\n"
@@ -604,16 +606,20 @@ std::string compact_tool_result_for_model(json::Value res, std::string& out_img_
 
 std::string build_agent_date_context() {
     std::time_t now_t = std::time(nullptr);
+    refresh_process_timezone(false);
     std::tm tm_now{};
     localtime_r(&now_t, &tm_now);
     std::time_t tmr_t = now_t + 86400;
     std::tm tm_tmr{};
     localtime_r(&tmr_t, &tm_tmr);
-    char buf[160];
+    const std::string tz_label = format_station_timezone_label(now_t);
+    const std::string iso_off = format_iso_utc_offset(local_utc_offset_sec(now_t));
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
-                  "\nТекущие дата и время на станции: %04d-%02d-%02d %02d:%02d (%s). Завтра: %04d-%02d-%02d (%s).",
+                  "\nТекущие дата и время на станции: %04d-%02d-%02d %02d:%02d (%s). Часовой пояс: %s; для локальной полуночи и периодов используй смещение %s (НЕ Z/UTC). Завтра: %04d-%02d-%02d (%s).",
                   tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
                   tm_now.tm_hour, tm_now.tm_min, ru_weekday(tm_now.tm_wday),
+                  tz_label.c_str(), iso_off.c_str(),
                   tm_tmr.tm_year + 1900, tm_tmr.tm_mon + 1, tm_tmr.tm_mday, ru_weekday(tm_tmr.tm_wday));
     return buf;
 }
@@ -775,6 +781,8 @@ bool is_parallel_safe_agent_tool(std::string_view tool_name) {
            tool_name == "ha_get_statistics" ||
            tool_name == "zigbee_list_devices" ||
            tool_name == "yandex_iot_devices" ||
+           tool_name == "tuya_devices" ||
+           tool_name == "intercom_stations" ||
            tool_name == "pc_power_status" ||
            tool_name == "calendar_list_events" ||
            tool_name == "get_weather" ||

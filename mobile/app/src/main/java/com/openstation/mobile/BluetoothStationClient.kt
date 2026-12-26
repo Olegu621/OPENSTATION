@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
+import android.bluetooth.BluetoothStatusCodes
 import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
@@ -350,6 +351,7 @@ class BluetoothStationClient(context: Context) {
             connectedKind = session.kind
         }
         mainHandler.post {
+            if (synchronized(sessionLock) { activeSession !== session }) return@post
             listener?.onBtConnected(connectedAddress, connectedName, connectedKind)
         }
         return true
@@ -409,8 +411,12 @@ class BluetoothStationClient(context: Context) {
         body: String = "",
         isBase64: Boolean = false,
         timeoutMs: Long = 14_000L,
+        expectedAddress: String = connectedAddress,
     ): RpcResponse? {
-        val session = synchronized(sessionLock) { activeSession } ?: return null
+        val session = synchronized(sessionLock) {
+            if (expectedAddress != connectedAddress) return null
+            activeSession
+        } ?: return null
         if (!session.isAlive()) return null
 
         val id = reqIdGen.getAndIncrement()
@@ -434,6 +440,11 @@ class BluetoothStationClient(context: Context) {
             call.latch.await(timeoutMs, TimeUnit.MILLISECONDS)
             call.result.get()
         } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: SecurityException) {
+            // Permission may be revoked while a BLE write is queued.
+            onTransportDropped(session, "permission")
             null
         } finally {
             pending.remove(id)
@@ -542,26 +553,27 @@ class BluetoothStationClient(context: Context) {
         var maxChunkBytes = 20
         var reqChar: BluetoothGattCharacteristic? = null
         var gattRef: BluetoothGatt? = null
-        var servicesRequested = false
+        val servicesRequested = AtomicBoolean(false)
 
         lateinit var bleSession: BtSession
 
         val callback = object : BluetoothGattCallback() {
+            private fun discoverOnce(gatt: BluetoothGatt) {
+                if (closed.get() || !servicesRequested.compareAndSet(false, true)) return
+                if (!try { gatt.discoverServices() } catch (_: SecurityException) { false }) {
+                    readyLatch.countDown()
+                }
+            }
+
             override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
                 if (newState == BluetoothProfile.STATE_CONNECTED) {
                     try { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) } catch (_: Throwable) {}
                     val mtuStarted = try { gatt.requestMtu(512) } catch (_: Throwable) { false }
                     if (!mtuStarted) {
-                        servicesRequested = true
-                        gatt.discoverServices()
+                        discoverOnce(gatt)
                     } else {
                         // Safety timer if controller doesn't fire onMtuChanged
-                        mainHandler.postDelayed({
-                            if (!closed.get() && !servicesRequested) {
-                                servicesRequested = true
-                                try { gatt.discoverServices() } catch (_: Throwable) {}
-                            }
-                        }, 900L)
+                        mainHandler.postDelayed({ discoverOnce(gatt) }, 900L)
                     }
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     if (!readyOk.get()) {
@@ -577,10 +589,7 @@ class BluetoothStationClient(context: Context) {
                 if (status == BluetoothGatt.GATT_SUCCESS && mtu > 23) {
                     maxChunkBytes = (mtu - 3).coerceIn(20, 512)
                 }
-                if (!servicesRequested) {
-                    servicesRequested = true
-                    gatt.discoverServices()
-                }
+                discoverOnce(gatt)
             }
 
             override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
@@ -596,14 +605,18 @@ class BluetoothStationClient(context: Context) {
                     return
                 }
                 reqChar = tx
-                gatt.setCharacteristicNotification(rx, true)
                 val cccd = rx.getDescriptor(BluetoothRpcFraming.CCCD_UUID)
-                if (cccd != null) {
+                // Without a confirmed subscription no RPC response can reach us.
+                try {
+                    if (cccd == null || !gatt.setCharacteristicNotification(rx, true)) {
+                        readyLatch.countDown()
+                        return
+                    }
                     val wroteDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         gatt.writeDescriptor(
                             cccd,
                             BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                        ) == BluetoothGatt.GATT_SUCCESS
+                        ) == BluetoothStatusCodes.SUCCESS
                     } else {
                         @Suppress("DEPRECATION")
                         run {
@@ -611,12 +624,8 @@ class BluetoothStationClient(context: Context) {
                             gatt.writeDescriptor(cccd)
                         }
                     }
-                    if (!wroteDesc) {
-                        readyOk.set(true)
-                        readyLatch.countDown()
-                    }
-                } else {
-                    readyOk.set(true)
+                    if (!wroteDesc) readyLatch.countDown()
+                } catch (_: SecurityException) {
                     readyLatch.countDown()
                 }
             }
@@ -703,7 +712,7 @@ class BluetoothStationClient(context: Context) {
                                 ch,
                                 chunk,
                                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
-                            ) == BluetoothGatt.GATT_SUCCESS
+                            ) == BluetoothStatusCodes.SUCCESS
                         } else {
                             @Suppress("DEPRECATION")
                             run {
@@ -743,7 +752,7 @@ class BluetoothStationClient(context: Context) {
         } ?: return null
 
         val ok = try {
-            readyLatch.await(6500L, TimeUnit.MILLISECONDS) && readyOk.get()
+            readyLatch.await(6500L, TimeUnit.MILLISECONDS) && bleSession.isAlive()
         } catch (_: InterruptedException) {
             false
         }

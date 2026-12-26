@@ -17,10 +17,10 @@ android {
 
     defaultConfig {
         applicationId = "com.openstation.launcher"
-        minSdk = 26
+        minSdk = 23
         targetSdk = 28
-        versionCode = 124
-        versionName = "2.0.35"
+        versionCode = 125
+        versionName = "2.0.36"
     }
 
     buildFeatures {
@@ -28,7 +28,13 @@ android {
     }
 
     signingConfigs {
+        getByName("debug") {
+            enableV1Signing = true
+            enableV2Signing = true
+        }
         create("releaseOptional") {
+            enableV1Signing = true
+            enableV2Signing = true
             val ksPath = System.getenv("OPENSTATION_KEYSTORE_PATH")
                 ?: keystoreProps.getProperty("storeFile")
             val ksFile = if (!ksPath.isNullOrBlank()) rootProject.file(ksPath) else null
@@ -63,6 +69,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -75,6 +82,7 @@ android {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.0.4")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
 }

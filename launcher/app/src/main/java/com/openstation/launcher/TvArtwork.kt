@@ -41,18 +41,46 @@ internal class TvArtwork(private val api:YandexMusicApi) {
     }
 }
 
-/** Cache the ribbon geometry between frames on the station's GPU. */
+/** The path depends on size and animation time, the gradient on size and hue. */
 internal class WaveRibbon(context:Context,private val motion:Boolean):View(context){
-    private val brush=Paint(Paint.ANTI_ALIAS_FLAG)
+    constructor(context:Context):this(context,false)
+
+    private val brush=Paint(Paint.ANTI_ALIAS_FLAG).apply {style=Paint.Style.STROKE}
     private val curves=Path()
-    private var last=0L
+    private var last=-1L
     var hue=0
-        set(value){field=value;last=0;invalidate()}
+        set(value){
+            val next=Math.floorMod(value,HUES.size)
+            if(field==next)return
+            field=next
+            updateGradient(width,height)
+            invalidate()
+        }
+
+    override fun onSizeChanged(w:Int,h:Int,oldw:Int,oldh:Int){
+        super.onSizeChanged(w,h,oldw,oldh)
+        last=-1L
+        updateGradient(w,h)
+    }
+
+    private fun updateGradient(w:Int,h:Int){
+        brush.strokeWidth=w/1220f
+        brush.shader=if(w>0 && h>0)LinearGradient(.27f*w,0f,w.toFloat(),0f,
+            intArrayOf(0x003366ff,0xa0707bff.toInt(),0xc0ad8cff.toInt(),0xcaff8dda.toInt(),HUES[hue]),
+            null,Shader.TileMode.CLAMP) else null
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus:Boolean){
+        super.onWindowFocusChanged(hasWindowFocus)
+        if(motion && hasWindowFocus)invalidate()
+    }
+
     override fun onDraw(canvas:Canvas){
+        if(width<=0 || height<=0)return
         val w=width.toFloat()
         val h=height.toFloat()
         val now=SystemClock.elapsedRealtime()
-        if(last==0L || motion && now-last>=60){
+        if(last<0L || motion && now-last>=60){
             last=now
             val t=if(motion)now%140000L*0.00036 else 0.1
             curves.rewind()
@@ -68,11 +96,11 @@ internal class WaveRibbon(context:Context,private val motion:Boolean):View(conte
                 }
             }
         }
-        brush.style=Paint.Style.STROKE
-        brush.strokeWidth=w/1220
-        brush.shader=LinearGradient(.27f*w,0f,w,0f,intArrayOf(0x003366ff,0xa0707bff.toInt(),0xc0ad8cff.toInt(),
-            0xcaff8dda.toInt(),intArrayOf(0xcaFF9835.toInt(),0xcaFF5111.toInt(),0xcaFF64cc.toInt(),0xca4EDCFF.toInt(),0xca9966ff.toInt())[hue]),null,Shader.TileMode.CLAMP)
         canvas.drawPath(curves,brush)
         if(isShown && hasWindowFocus() && motion)postInvalidateDelayed(65)
+    }
+
+    private companion object {
+        val HUES=intArrayOf(0xcaFF9835.toInt(),0xcaFF5111.toInt(),0xcaFF64cc.toInt(),0xca4EDCFF.toInt(),0xca9966ff.toInt())
     }
 }

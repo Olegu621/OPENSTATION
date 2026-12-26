@@ -290,6 +290,31 @@ void FramebufferHw::start(const LedRingConfig& ring_cfg, const LedScreenConfig& 
         worker_ = std::thread(&FramebufferHw::worker_loop, this);
         return;
     }
+    // Station 1 (YNDX-0001 / tulip-d1 / Allwinner R18) drives a 24-LED top ring via dual SN3236
+    // controllers on /dev/i2c-0 (0x3f + 0x3c) after halting the front-panel STM32 via GPIO 135/133.
+    if (platform::current_profile().kind == platform::DeviceKind::One) {
+        tulip_mode_ = true;
+        int hfd = open("/dev/.openstation_boot_handoff", O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (hfd >= 0) ::close(hfd);
+        usleep(35000);
+        const bool ok = tulip_leds_.open("/dev/i2c-0", "/sys/class/gpio");
+        fb4_present_.store(ok);
+        fb5_present_.store(false);
+        if (ok) {
+            LOGI("Framebuffer", "Station 1 SN3236 LED ring ready on /dev/i2c-0 (0x3f=%d 0x3c=%d 0x3e=%d)",
+                 tulip_leds_.ring_a_ok() ? 1 : 0, tulip_leds_.ring_b_ok() ? 1 : 0,
+                 tulip_leds_.center_ok() ? 1 : 0);
+        } else {
+            LOGW("Framebuffer", "Station 1 SN3236 LED ring not detected on /dev/i2c-0");
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            update_needs_spectrum_locked();
+        }
+        running_.store(true);
+        worker_ = std::thread(&FramebufferHw::worker_loop, this);
+        return;
+    }
     // Disable SPI MCU canned boot animation so we own fb4/fb5 cleanly
     auto write_sysfs_opt = [](const char* p, const char* val) {
         int sfd = open(p, O_WRONLY | O_CLOEXEC);
@@ -376,6 +401,11 @@ void FramebufferHw::stop() {
     if (midi_mode_) {
         midi_leds_.clear();
         midi_leds_.close();
+        fb4_present_.store(false);
+    }
+    if (tulip_mode_) {
+        tulip_leds_.clear();
+        tulip_leds_.close();
         fb4_present_.store(false);
     }
     if (fb4_.fd >= 0) {
@@ -958,26 +988,30 @@ bool FramebufferHw::write_backlight(const std::string& bl_path, int value, int m
 
 void FramebufferHw::poll_sensors() {
     // IIO indices depend on probe order. Prefer the usual path, then look
-    // for the Max ambient light sensor if another device was registered first.
+    // for the ltr308als01 ambient light sensor across iio:device0..7.
     auto read_lux = [&](const std::string& dir) {
         std::string raw;
         double lux;
-        if (!read_trimmed_file(dir + "/in_intensity_input", raw) || !parse_ambient_lux(raw, lux))
-            return false;
-        last_lux_.store(lux);
-        return true;
+        if ((read_trimmed_file(dir + "/in_intensity_input", raw) ||
+             read_trimmed_file(dir + "/in_illuminance_input", raw)) &&
+            parse_ambient_lux(raw, lux)) {
+            last_lux_.store(lux);
+            return true;
+        }
+        return false;
     };
     const std::string base = "/sys/bus/iio/devices/iio:device";
-    bool measured = read_lux(base + "0");
-    if (!measured) {
-        for (int i = 1; i < 8; ++i) {
-            const auto dir = base + std::to_string(i);
-            std::string name;
-            if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) {
-                measured = true;
-                break;
-            }
+    bool measured = false;
+    for (int i = 0; i < 8; ++i) {
+        const auto dir = base + std::to_string(i);
+        std::string name;
+        if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) {
+            measured = true;
+            break;
         }
+    }
+    if (!measured) {
+        measured = read_lux(base + "0");
     }
     lux_valid_.store(measured);
     std::string temp_s;
@@ -4029,15 +4063,51 @@ void FramebufferHw::render_midi_leds(double /*t_sec*/, const LedRingConfig& cfg,
             static_cast<uint8_t>((c.b + avg_b) / 2)};
     }
     midi_leds_.set_logo(logo_out);
-    const bool clock_on = !sleep_mode_.load() && scfg.mode != "off";
+    const bool asleep = sleep_mode_.load();
+    const bool sleep_clock = asleep && scfg.sleep_show_clock && !cfg.sleep_off;
+    const bool clock_on = scfg.mode != "off" && (!asleep || sleep_clock);
     if (clock_on) {
+        openstation::refresh_process_timezone(false);
         const time_t now_t = std::time(nullptr);
         struct tm lt {};
         localtime_r(&now_t, &lt);
-        midi_leds_.set_clock(lt.tm_hour, lt.tm_min, true, hw::MidiLedBackend::kClockPwm);
+        int clk_bl = std::clamp(scfg.brightness * 255 / 100, 0, 255);
+        if (scfg.auto_brightness && lux_valid_.load()) {
+            const int min_bl = std::clamp(cfg.min_auto_brightness, 4, 255);
+            const int max_bl = std::max(min_bl, std::clamp(cfg.max_auto_brightness, 4, 255));
+            const double sens = std::clamp(scfg.auto_brightness_sensitivity, 25, 300) / 100.0;
+            const double lux = std::max(0.0, last_lux_.load() * sens);
+            const double norm = std::pow(std::clamp(std::log10(lux + 1.0) / 2.1, 0.0, 1.0), 1.2);
+            clk_bl = std::clamp(static_cast<int>(std::lround(min_bl + norm * (max_bl - min_bl))), min_bl, max_bl);
+        }
+        const int nlim = std::clamp(night_light_limit.load(), 0, 100);
+        if (nlim == 0) {
+            clk_bl = std::min(clk_bl, 16);
+        } else if (nlim < 100) {
+            clk_bl = std::min(clk_bl, std::max(8, nlim * 255 / 100));
+        }
+        if (sleep_clock) clk_bl = std::min(clk_bl, 18);
+        midi_leds_.set_clock(lt.tm_hour, lt.tm_min, clk_bl > 0, static_cast<uint8_t>(clk_bl));
     } else {
         midi_leds_.set_clock(0, 0, false);
     }
+}
+
+void FramebufferHw::render_tulip_leds(const LedRingConfig& cfg) {
+    if (!tulip_leds_.ready()) return;
+    std::array<Rgb, 24> logical{};
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int i = 0; i < 24; ++i) logical[i] = ring_pixels_[i];
+    }
+    std::array<hw::RgbColor, 24> ring_out{};
+    for (int phys = 0; phys < 24; ++phys) {
+        const int idx = ((cfg.clockwise ? (23 - phys - cfg.ring_offset) : (phys - cfg.ring_offset)) % 24 + 24) % 24;
+        const Rgb c = logical[idx];
+        ring_out[phys] = hw::RgbColor{c.r, c.g, c.b};
+    }
+    const uint8_t bl = static_cast<uint8_t>(std::clamp(eff_brightness_.load(), 0, 255));
+    tulip_leds_.set_ring(ring_out, bl);
 }
 
 void FramebufferHw::worker_loop() {
@@ -4075,7 +4145,7 @@ void FramebufferHw::worker_loop() {
             last_fb5_probe_tp = now - std::chrono::seconds(5);
         }
 
-        if (!midi_mode_ && fb5_.fd >= 0 && now - last_fb5_health_tp >= std::chrono::milliseconds(3500)) {
+        if (!midi_mode_ && !tulip_mode_ && fb5_.fd >= 0 && now - last_fb5_health_tp >= std::chrono::milliseconds(3500)) {
             struct fb_var_screeninfo vi{};
             if (ioctl(fb5_.fd, FBIOGET_VSCREENINFO, &vi) != 0) {
                 LOGW("Framebuffer", "fb5 ioctl health check failed; resetting LED screen");
@@ -4094,12 +4164,12 @@ void FramebufferHw::worker_loop() {
             last_fb5_health_tp = now;
         }
 
-        if (!midi_mode_ && fb5_.fd >= 0 && now - last_fb5_refresh_tp >= std::chrono::milliseconds(20000)) {
+        if (!midi_mode_ && !tulip_mode_ && fb5_.fd >= 0 && now - last_fb5_refresh_tp >= std::chrono::milliseconds(20000)) {
             fb5_.has_prev = false;
             last_fb5_refresh_tp = now;
         }
 
-        if (!midi_mode_ && fb4_.fd < 0 && now - last_fb4_probe_tp >= std::chrono::milliseconds(3000)) {
+        if (!midi_mode_ && !tulip_mode_ && fb4_.fd < 0 && now - last_fb4_probe_tp >= std::chrono::milliseconds(3000)) {
             FbDevice cand;
             if (open_fb_by_name("YNDX LED ring", "/dev/graphics/fb4", cand)) {
                 int max_bl = 255;
@@ -4124,7 +4194,7 @@ void FramebufferHw::worker_loop() {
             last_fb4_probe_tp = now;
         }
 
-        if (!midi_mode_ && fb5_.fd < 0 && now - last_fb5_probe_tp >= std::chrono::milliseconds(1200)) {
+        if (!midi_mode_ && !tulip_mode_ && fb5_.fd < 0 && now - last_fb5_probe_tp >= std::chrono::milliseconds(1200)) {
             FbDevice cand;
             if (open_fb_by_name("YNDX LED screen", "/dev/graphics/fb5", cand)) {
                 int max_bl = 255;
@@ -4180,6 +4250,7 @@ void FramebufferHw::worker_loop() {
         render_ring(t_sec, rcfg);
         render_screen(t_sec, scfg);
         if (midi_mode_) render_midi_leds(t_sec, rcfg, scfg);
+        if (tulip_mode_) render_tulip_leds(rcfg);
 
         {
             std::unique_lock<std::mutex> lk(mu_);
