@@ -26,7 +26,10 @@ internal class FkCensorManager(context: Context, private val fetch: (List<String
                 if (library !== snapshot || Thread.currentThread().isInterrupted) break
                 try {
                     fetch(ids).forEach(snapshot::remember)
-                } catch (_: Exception) { break }
+                    // Pace background catalog indexing so it does not compete with live track resolution.
+                    Thread.sleep(350L)
+                } catch (_: InterruptedException) { break }
+                catch (_: Exception) { break }
             }
         }
     }

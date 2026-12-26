@@ -39,6 +39,7 @@ struct MusicPlaybackState {
     int64_t position_ms = 0;
     bool liked = false;
     bool shuffle = false;
+    bool always_shuffle = false;
     std::string repeat_mode = "off"; // "off", "all", "track"
     bool has_auth = false;
     std::string user_login;

@@ -271,6 +271,7 @@ private:
     int last_fb5_bl_ = -1;
 
     std::atomic<bool> lux_valid_{false};
+    int cached_lux_idx_ = -1;
     std::atomic<double> last_lux_{10.0};
     std::atomic<double> soc_temp_c_{0.0};
     std::atomic<int> eff_brightness_{160};

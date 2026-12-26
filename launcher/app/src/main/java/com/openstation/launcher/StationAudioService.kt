@@ -2184,6 +2184,9 @@ class StationAudioService : Service() {
             "SHUFFLE", "SHUFFLE_TOGGLE" -> musicPlayer.toggleShuffle()
             "SHUFFLE_ON" -> musicPlayer.setShuffle(true)
             "SHUFFLE_OFF" -> musicPlayer.setShuffle(false)
+            "ALWAYS_SHUFFLE_ON" -> musicPlayer.setAlwaysShuffle(true)
+            "ALWAYS_SHUFFLE_OFF" -> musicPlayer.setAlwaysShuffle(false)
+            "ALWAYS_SHUFFLE_TOGGLE" -> musicPlayer.setAlwaysShuffle(!musicPlayer.alwaysShuffle)
             "REPEAT", "REPEAT_CYCLE", "REPEAT_TOGGLE" -> musicPlayer.cycleRepeatMode()
             "REPEAT_OFF" -> musicPlayer.setRepeatMode("off")
             "REPEAT_TRACK", "REPEAT_ONE" -> musicPlayer.setRepeatMode("track")
@@ -2501,8 +2504,9 @@ class StationAudioService : Service() {
             val base = dspBase ?: return
             val normalize = base.enabled && normalizeMix
             val rms = if (normalize) mediaRms() else null
-            val level = adaptive.meter(SystemClock.elapsedRealtime(), rms, normalize)
-            meterReductionQuarterDb = if (rms != null) (level * 4f).toInt() else -1
+            val trackKey = if (normalize) (runCatching { musicPlayer.getSnapshot().currentTrack?.id }.getOrNull().orEmpty()) else ""
+            val level = adaptive.meterBidirectional(SystemClock.elapsedRealtime(), rms, normalize, trackKey)
+            meterReductionQuarterDb = if (rms != null) (level.coerceAtLeast(0f) * 4f).toInt() else -1
             val volume = try {
                 100 * audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) /
                     max(1, audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC))

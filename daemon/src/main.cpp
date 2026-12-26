@@ -32,6 +32,7 @@
 #include "hw/face_styles.hpp"
 #include "utils/base64.hpp"
 #include "hw/hardvol_policy.hpp"
+#include "hw/hardvol_curves.hpp"
 #include "hw/input_monitor.hpp"
 #include "hw/hw_bus_probe.hpp"
 #include "hw/uinput_keys.hpp"
@@ -135,7 +136,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.39";
+constexpr const char* kFirmwareVersion = "2.0.40";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2924,10 +2925,13 @@ int main(int argc, char** argv) {
                                  "--ez", "manual", "true"})) {
                 LOGW("Main", "Could not start the setup wizard");
             }
-        } else if (act == "vol_up") {
-            step_android_volume_pct(6, true);
-        } else if (act == "vol_down") {
-            step_android_volume_pct(-6, true);
+        } else if (act == "vol_up" || act == "vol_down") {
+            int step = 5;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                step = std::clamp(cfg.audio.ui_volume_step, 1, 20);
+            }
+            step_android_volume_pct(act == "vol_up" ? step : -step, true);
         }
     };
     // Remote voice key while the OpenStation keyboard is on screen: dictate into the text field
@@ -4517,16 +4521,28 @@ int main(int argc, char** argv) {
         // Scale assistant TTS PCM gain directly instead of boosting system hardware volume
         // (prevents ducked music from screaming louder and stops volume spikes after dialog ends).
         if (vst == VoiceVisualState::Speaking) {
-            int target = 0;
+            int fixed_target = 0;
+            int min_floor = 0;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                target = std::clamp(cfg.audio.assistant_volume, 0, 100);
+                fixed_target = std::clamp(cfg.audio.assistant_volume, 0, 100);
+                min_floor = std::clamp(cfg.audio.assistant_min_volume, 0, 100);
             }
-            if (target > 0) {
-                const int sys_pct = std::max(1, volume_osd_pct.load());
-                const double gain = std::clamp(static_cast<double>(target) / static_cast<double>(sys_pct), 0.15, 4.0);
+            const int sys_pct = std::max(1, volume_osd_pct.load());
+            int effective_target = 0;
+            if (fixed_target > 0) {
+                effective_target = fixed_target;
+            } else if (min_floor > 0 && sys_pct < min_floor) {
+                effective_target = std::min(min_floor, std::max(sys_pct, night_cap.load()));
+            }
+            if (effective_target > 0) {
+                const openstation::QuietLowEnd no_curve{};
+                const double delta_db = openstation::speaker_level_db(effective_target, no_curve) -
+                                        openstation::speaker_level_db(sys_pct, no_curve);
+                const double gain = std::clamp(std::pow(10.0, delta_db / 20.0), 0.15, 5.6);
                 audio.set_tts_gain(gain);
-                LOGI("Assistant", "Applied per-TTS gain: %.2fx (target=%d%%, sys=%d%%)", gain, target, sys_pct);
+                LOGI("Assistant", "Applied per-TTS gain: %.2fx (%.1f dB, target=%d%%, sys=%d%%, mode=%s)",
+                     gain, delta_db, effective_target, sys_pct, fixed_target > 0 ? "fixed" : "floor");
             } else {
                 audio.set_tts_gain(1.0);
             }
@@ -6054,10 +6070,34 @@ int main(int argc, char** argv) {
                "; выход: " + c.audio.output_route +
                "; эквалайзер: " + c.audio.eq_preset +
                " (Bass Boost " + std::to_string(c.audio.bass_boost) + "%)\n";
+        const json::Value ast_j = audio.get_status_json();
+        const int cap_ch = ast_j.get("channels") ? ast_j.get("channels")->as_int(0) : 0;
+        const bool cap_en = ast_j.get("captureEnabled") ? ast_j.get("captureEnabled")->as_bool(true) : true;
+        const std::string cap_be = ast_j.get("backend") ? ast_j.get("backend")->as_str() : "";
+        const std::string cap_err = ast_j.get("captureError") ? ast_j.get("captureError")->as_str() : "";
+        const bool cap_gave_up = ast_j.get("halRecoveryGaveUp") ? ast_j.get("halRecoveryGaveUp")->as_bool(false) : false;
+        const int64_t last_cap_ms = audio.last_capture_ms();
+        const int64_t cap_age_s = (last_cap_ms > 0) ? std::max<int64_t>(0, (steady_ms_now() - last_cap_ms) / 1000) : -1;
+        const bool cap_live = cap_en && !c.audio.mic_muted && cap_ch > 0 && cap_age_s >= 0 && cap_age_s <= 5;
         ctx += "- LED-кольцо: " + c.led_ring.mode + " (" + c.led_ring.color + ")" +
                "; экран: " + c.led_screen.mode +
                "; микрофон: " + std::string(c.audio.mic_muted ? "выкл" : "вкл") +
-               " (чувствительность " + std::to_string(c.audio.mic_sensitivity) + "%)\n";
+               " (чувствительность " + std::to_string(c.audio.mic_sensitivity) + "%, захват: ";
+        if (c.audio.mic_muted) {
+            ctx += "приглушён";
+        } else if (!cap_en) {
+            ctx += "отключён";
+        } else if (cap_live) {
+            ctx += "OK, " + cap_be;
+        } else {
+            ctx += "НЕТ АУДИОКАДРОВ";
+            if (!cap_be.empty()) ctx += " (" + cap_be + ")";
+            if (cap_age_s >= 0) ctx += ", возраст " + std::to_string(cap_age_s) + "с";
+            if (!cap_err.empty()) ctx += ", ошибка: " + cap_err;
+            if (cap_gave_up) ctx += ", авто-восстановление аудио исчерпано";
+            ctx += " — честно сообщи пользователю, что сейчас НЕ слышишь микрофон станции";
+        }
+        ctx += ")\n";
         if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
             ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
         } else {
@@ -6321,6 +6361,11 @@ int main(int argc, char** argv) {
                 auto digest = latest_news_digest(abort);
                 if (digest.get("ok") || (abort && abort->load())) return digest;
             }
+            uint64_t prev_music_seq = 0;
+            if (ag == "yandex_music") {
+                std::lock_guard<std::mutex> lk(music_mu);
+                prev_music_seq = music_state.seq;
+            }
             const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort, /*fallback_to_live_on_exhaust=*/true);
             Value out = run_res.to_json();
             if (run_res.fallback_to_live) {
@@ -6330,6 +6375,14 @@ int main(int argc, char** argv) {
                     "(music_control, web_search, fetch_url, zigbee_control, zigbee_rename_device, ha_call_service, shell_exec, look_at_screen и т.д.) "
                     "и кратко ответь по-русски. Не упоминай ошибку агента.");
             } else if (ag == "yandex_music" && run_res.ok) {
+                bool started_music = false;
+                {
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    started_music = (music_state.seq != prev_music_seq && music_state.playing && !music_state.paused);
+                }
+                if (started_music) {
+                    out["silent"] = Value::make_bool(true);
+                }
                 out["stopSession"] = Value::make_bool(true);
             }
             return out;
@@ -8208,11 +8261,13 @@ int main(int argc, char** argv) {
                 // local radio player and amplifier volume instead of synthesising Android keys.
                 bool ok = false;
                 for (int r = 0; r < repeat; ++r) {
-                    if (act == "vol_up") {
-                        step_android_volume_pct(6, true);
-                        ok = true;
-                    } else if (act == "vol_down") {
-                        step_android_volume_pct(-6, true);
+                    if (act == "vol_up" || act == "vol_down") {
+                        int step = 5;
+                        {
+                            std::lock_guard<std::mutex> lk(cfg_mu);
+                            step = std::clamp(cfg.audio.ui_volume_step, 1, 20);
+                        }
+                        step_android_volume_pct(act == "vol_up" ? step : -step, true);
                         ok = true;
                     } else if (act == "mute") {
                         const int cur = volume_osd_pct.load();
@@ -8892,8 +8947,12 @@ int main(int argc, char** argv) {
             const std::string start_time = args.get("start_time") ? args.get("start_time")->as_str() : "";
             const std::string end_time = args.get("end_time") ? args.get("end_time")->as_str() : "";
             const std::string period = args.get("period") ? args.get("period")->as_str() : "hour";
+            const int win_start = (args.get("window_start_hour") && args.get("window_start_hour")->is_num())
+                ? std::clamp(args.get("window_start_hour")->as_int(-1), 0, 23) : -1;
+            const int win_end = (args.get("window_end_hour") && args.get("window_end_hour")->is_num())
+                ? std::clamp(args.get("window_end_hour")->as_int(-1), 0, 23) : -1;
             return openstation::ha_fetch_statistics_with(
-                ha, openstation::http_perform, entity_id, start_time, end_time, period, &g_stop).body;
+                ha, openstation::http_perform, entity_id, start_time, end_time, period, &g_stop, win_start, win_end).body;
         }
 
         if (name == "ha_call_service") {
@@ -12408,6 +12467,16 @@ fi
                 }
                 audio.set_capture_enabled(en);
                 return HttpResponse::json("{\"ok\":true}");
+            }
+            if (req.method == "POST" && req.path == "/api/audio/mic/toggle") {
+                if (inputs.mic_hardware_muted()) {
+                    return HttpResponse::json("{\"ok\":false,\"micHardwareMuted\":true,\"micMuted\":true}", 409);
+                }
+                const bool muted_now = toggle_mic_mute_state(false);
+                json::Value resp = json::Value::make_obj();
+                resp["ok"] = json::Value::make_bool(true);
+                resp["micMuted"] = json::Value::make_bool(muted_now);
+                return HttpResponse::json(resp.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/audio/spectrum") {
                 json::Value v;

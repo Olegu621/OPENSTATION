@@ -127,6 +127,7 @@ json::Value MusicPlaybackState::to_json() const {
     o["positionMs"] = Value::make_int(position_ms);
     o["liked"] = Value::make_bool(liked);
     o["shuffle"] = Value::make_bool(shuffle);
+    o["alwaysShuffle"] = Value::make_bool(always_shuffle);
     o["repeatMode"] = Value::make_str(repeat_mode);
     o["hasAuth"] = Value::make_bool(has_auth);
     o["userLogin"] = Value::make_str(user_login);
@@ -190,6 +191,7 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
     if (const auto* p = v.get("positionMs"); p && p->is_num()) position_ms = p->as_i64(position_ms);
     if (const auto* p = v.get("liked")) liked = p->as_bool(liked);
     if (const auto* p = v.get("shuffle")) shuffle = p->as_bool(shuffle);
+    if (const auto* p = v.get("alwaysShuffle")) always_shuffle = p->as_bool(always_shuffle);
     if (const auto* p = v.get("repeatMode"); p && p->is_str()) {
         const std::string rm = p->as_str();
         repeat_mode = (rm == "track" || rm == "one") ? "track" : (rm == "all" || rm == "context") ? "all" : "off";

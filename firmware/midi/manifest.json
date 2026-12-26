@@ -1,31 +1,31 @@
 {
-    "name":  "OpenStation Midi",
-    "edition":  "OpenStation Midi",
-    "channel":  "midi",
-    "device":  "cucumber",
-    "isBeta":  true,
-    "version":  "2.0.39",
-    "autonomous":  true,
-    "changelog":  "OpenStation Midi 2.0.39 BETA (YNDX-00054 / cucumber / Amlogic A5)",
-    "buildTimeUtc":  "2026-12-26T10:36:38Z",
-    "files":  {
-                  "daemon":  {
-                                 "fileName":  "openstationd",
-                                 "size":  12585688,
-                                 "sha256":  "a5ae2f42e23cb7c11d1db579f99ffe2423efbd49e24e0cd25cd9f5030a8dcee2",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.39-midi/openstationd"
-                             },
-                  "midi_alice_wake":  {
-                                          "fileName":  "midi_alice_wake",
-                                          "size":  49592,
-                                          "sha256":  "970b15ac5106f6c8b19e559fad5e1bdfcdcbcdbf15dcdf9f9ce89369589d06b8",
-                                          "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.39-midi/midi_alice_wake"
-                                      },
-                  "install_script":  {
-                                         "fileName":  "install_midi.sh",
-                                         "size":  14752,
-                                         "sha256":  "77e67c9d31e669c83f5aebfa834cb14db472edcb07016612e2c34ba8aa429a69",
-                                         "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.39-midi/install_midi.sh"
-                                     }
-              }
+  "name": "OpenStation Midi",
+  "edition": "OpenStation Midi",
+  "channel": "midi",
+  "device": "cucumber",
+  "isBeta": true,
+  "version": "2.0.40",
+  "autonomous": true,
+  "changelog": "OpenStation Midi 2.0.40 BETA (YNDX-00054 / cucumber / Amlogic A5)",
+  "buildTimeUtc": "2026-12-26T12:46:58Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 12606424,
+      "sha256": "5a43361e1c31afda6e3ddcdec64b596a2827a262b6428bd5a1f8132befbcacce",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/openstationd"
+    },
+    "midi_alice_wake": {
+      "fileName": "midi_alice_wake",
+      "size": 49592,
+      "sha256": "970b15ac5106f6c8b19e559fad5e1bdfcdcbcdbf15dcdf9f9ce89369589d06b8",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/midi_alice_wake"
+    },
+    "install_script": {
+      "fileName": "install_midi.sh",
+      "size": 14752,
+      "sha256": "77e67c9d31e669c83f5aebfa834cb14db472edcb07016612e2c34ba8aa429a69",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/install_midi.sh"
+    }
+  }
 }

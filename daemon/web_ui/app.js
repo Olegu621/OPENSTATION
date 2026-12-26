@@ -1304,7 +1304,9 @@
         startupMaxVolume: Math.max(1, Math.min(100, parseInt($("startupMaxVolume")?.value ?? "30", 10) || 30)),
         alarmVolume: Math.max(0, Math.min(100, parseInt($("alarmVolume")?.value ?? "0", 10) || 0)),
         timerVolume: Math.max(0, Math.min(100, parseInt($("timerVolume")?.value ?? "0", 10) || 0)),
-        assistantVolume: Math.max(0, Math.min(100, parseInt($("assistantVolume")?.value ?? "0", 10) || 0))
+        assistantVolume: Math.max(0, Math.min(100, parseInt($("assistantVolume")?.value ?? "0", 10) || 0)),
+        assistantMinVolume: Math.max(0, Math.min(100, parseInt($("assistantMinVolume")?.value ?? "0", 10) || 0)),
+        uiVolumeStep: Math.max(1, Math.min(20, parseInt($("uiVolumeStep")?.value ?? "5", 10) || 5))
       };
     }
 
@@ -1702,6 +1704,10 @@
       e.classList.toggle("active", shOn);
       e.setAttribute("aria-pressed", shOn ? "true" : "false");
     });
+    const ashChk = $("chkAlwaysShuffle");
+    if (ashChk && typeof m.alwaysShuffle === "boolean" && document.activeElement !== ashChk) {
+      ashChk.checked = m.alwaysShuffle;
+    }
     const noRepeat = isRadio || isSoundCloud || isSpotify || isExternal || (!hasActive && pref !== "yandex" && pref !== "qobuz" && pref !== "tidal" && pref !== "navidrome");
     const repMode = noRepeat ? "off" : (m.repeatMode === "track" || m.repeatMode === "all" ? m.repeatMode : "off");
     const repLabel = repMode === "track" ? "Повтор: один трек" : repMode === "all" ? "Повтор: очередь" : "Повтор: выкл";
@@ -2886,6 +2892,16 @@
         $("assistantVolume").value = String(asv);
         if ($("lblAssistantVolume")) $("lblAssistantVolume").textContent = asv > 0 ? `${asv}%` : "Общая";
       }
+      if ($("assistantMinVolume")) {
+        const amv = Math.max(0, Math.min(100, Number(cfg.audio?.assistantMinVolume ?? 0) || 0));
+        $("assistantMinVolume").value = String(amv);
+        if ($("lblAssistantMinVolume")) $("lblAssistantMinVolume").textContent = amv > 0 ? `${amv}%` : "Выкл";
+      }
+      if ($("uiVolumeStep")) {
+        const uvs = Math.max(1, Math.min(20, Number(cfg.audio?.uiVolumeStep ?? 5) || 5));
+        $("uiVolumeStep").value = String(uvs);
+        applyUiVolumeStep(uvs);
+      }
       if (Array.isArray(cfg.audio?.eqBands) && cfg.audio.eqBands.length >= 10) {
         currentEqBands = cfg.audio.eqBands.slice(0, 10);
         updateEqSliders();
@@ -3092,7 +3108,7 @@
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
     if (id.startsWith("night")) return "night";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume" || id === "assistantVolume") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume" || id === "assistantVolume" || id === "assistantMinVolume" || id === "uiVolumeStep") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -3257,9 +3273,23 @@
     rememberAudible(current);
     pushSystemVolume(current > 0 ? 0 : lastAudible,true);
   };
+  function getUiVolumeStep() {
+    const raw = parseInt($("uiVolumeStep")?.value ?? String(state?.config?.audio?.uiVolumeStep ?? 5), 10);
+    return Number.isFinite(raw) ? Math.max(1, Math.min(20, raw)) : 5;
+  }
+  function applyUiVolumeStep(step) {
+    const s = Math.max(1, Math.min(20, Number(step) || 5));
+    if ($("lblUiVolumeStep")) $("lblUiVolumeStep").textContent = `${s}%`;
+    if ($("btnVolDown")) $("btnVolDown").textContent = `−${s}%`;
+    if ($("btnVolUp")) $("btnVolUp").textContent = `+${s}%`;
+    document.querySelectorAll(".dash-fader [data-step]").forEach((b) => {
+      const sign = Number(b.dataset.step) < 0 ? -1 : 1;
+      b.dataset.step = String(sign * s);
+    });
+  }
   if ($("sysVol")) $("sysVol").addEventListener("input", () => pushSystemVolume(parseInt($("sysVol").value, 10) || 0));
-  if ($("btnVolDown")) $("btnVolDown").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) - 5));
-  if ($("btnVolUp")) $("btnVolUp").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) + 5));
+  if ($("btnVolDown")) $("btnVolDown").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) - getUiVolumeStep()));
+  if ($("btnVolUp")) $("btnVolUp").addEventListener("click", () => pushSystemVolume((parseInt($("sysVol")?.value ?? "50", 10) || 0) + getUiVolumeStep()));
 
   function pushEqDebounced() {
     clearTimeout(eqPushTimer);
@@ -3586,6 +3616,20 @@
         scheduleConfigPush("audio");
       });
     }
+    if ($("assistantMinVolume")) {
+      $("assistantMinVolume").addEventListener("input", () => {
+        const val = Math.max(0, Math.min(100, parseInt($("assistantMinVolume").value, 10) || 0));
+        if ($("lblAssistantMinVolume")) $("lblAssistantMinVolume").textContent = val > 0 ? `${val}%` : "Выкл";
+        scheduleConfigPush("audio");
+      });
+    }
+    if ($("uiVolumeStep")) {
+      $("uiVolumeStep").addEventListener("input", () => {
+        const val = Math.max(1, Math.min(20, parseInt($("uiVolumeStep").value, 10) || 5));
+        applyUiVolumeStep(val);
+        scheduleConfigPush("audio");
+      });
+    }
     if ($("scrAutoBriSens")) {
       $("scrAutoBriSens").addEventListener("input", () => {
         const val = Math.max(25, Math.min(300, parseInt($("scrAutoBriSens").value, 10) || 100));
@@ -3607,7 +3651,7 @@
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrAutoBriSens", "scrSleepClock", "scrTimerCountdown", "scrDisableReplyMarquee", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
-    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "assistantVolume", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "assistantVolume", "assistantMinVolume", "uiVolumeStep", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "astEnabled", "astMode", "astRouting", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel",
@@ -4304,6 +4348,34 @@
   if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => dispatchActiveMusicAction("NEXT"));
   if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => dispatchActiveMusicAction("LIKE"));
   if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
+  if ($("chkAlwaysShuffle")) {
+    $("chkAlwaysShuffle").addEventListener("change", (e) => {
+      sendMusicCmd({ cmd: "music_action", action: e.target.checked ? "ALWAYS_SHUFFLE_ON" : "ALWAYS_SHUFFLE_OFF" });
+    });
+  }
+  if ($("chkMusicAdaptiveVol")) {
+    const syncAdaptiveToggle = async () => {
+      try {
+        const d = await api("/api/plugins");
+        const dsp = (d?.plugins || []).find((p) => p.id === "dsp");
+        if (dsp && $("chkMusicAdaptiveVol")) {
+          $("chkMusicAdaptiveVol").checked = !!(dsp.enabled && dsp.settings?.normalizeMix);
+        }
+      } catch (_) {}
+    };
+    syncAdaptiveToggle();
+    $("chkMusicAdaptiveVol").addEventListener("change", async (e) => {
+      const want = !!e.target.checked;
+      try {
+        if (want) await api("/api/plugins/toggle", "POST", { id: "dsp", enabled: true });
+        await api("/api/plugins/settings", "POST", { id: "dsp", settings: { normalizeMix: want } });
+        showToast(want ? "Адаптивная громкость включена" : "Адаптивная громкость выключена");
+      } catch (err) {
+        e.target.checked = !want;
+        showToast("Ошибка: " + (err?.message || "не удалось сохранить"), true);
+      }
+    });
+  }
   if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", () => dispatchActiveMusicAction("REPEAT"));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 

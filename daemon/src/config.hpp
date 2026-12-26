@@ -105,6 +105,8 @@ struct AudioConfig {
     int alarm_volume = 0;              // 0 = follow system volume, 1..100% dedicated alarm volume
     int timer_volume = 0;              // 0 = follow system volume, 1..100% dedicated timer volume
     int assistant_volume = 0;          // 0 = follow system volume, 1..100% dedicated assistant speech volume
+    int assistant_min_volume = 0;      // 0 = off, 1..100% adaptive floor when media volume is quieter
+    int ui_volume_step = 5;            // 1..20% step for Web UI / remote / hardware volume buttons
     bool mic_muted = false;
     std::string capture_mode = "aaudio"; // aaudio, alsa_16ch, alsa_pcm1, stock_vqe
     bool native_vqe_enabled = false; // Preserve native input across legacy UI settings saves.
@@ -335,7 +337,7 @@ struct IntercomManualPeer {
 };
 
 struct IntercomConfig {
-    bool enabled = true;
+    bool enabled = false;
     std::string room;                 // Friendly room label; empty falls back to device_hostname
     std::string aliases;              // Comma-separated synonyms (e.g. "гостиная, большая комната")
     bool accept_messages = true;

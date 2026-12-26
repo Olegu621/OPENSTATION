@@ -1404,6 +1404,10 @@ internal class TvMusicBrowser(
                 p.repeatWindow=windows[(windows.indexOf(p.repeatWindow)+1)%windows.size]
                 options(rowFocus)
             },
+            Entry("Всегда перемешивать треки", if(p.alwaysShuffle)"Вкл" else "Выкл"){
+                p.setAlwaysShuffle(!p.alwaysShuffle)
+                options(rowFocus)
+            },
             Entry("F_ckCensor"){legacy("fkcensor")},
             Entry("Вернуть классический интерфейс","Обратно через кнопку «ТВ»"){
                 prefs.edit().putBoolean("classic",true).apply()

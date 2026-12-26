@@ -31,4 +31,4 @@ $env:JAVA_HOME = "C:\Users\admin\AppData\Local\Programs\jdk-17-openstation"
 .\gradlew.bat testDebugUnitTest assembleRelease
 ```
 
-Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (актуальный релиз GitHub: `OpenStationMobile-1.1.0.apk`).
+Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (актуальный релиз GitHub: `OpenStationMobile-1.1.1.apk`).

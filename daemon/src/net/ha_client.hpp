@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -663,7 +664,9 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                                          const std::string& start_time_iso = "",
                                          const std::string& end_time_iso = "",
                                          const std::string& period = "hour",
-                                         const std::atomic<bool>* abort_req = nullptr) {
+                                         const std::atomic<bool>* abort_req = nullptr,
+                                         int window_start_hour = -1,
+                                         int window_end_hour = -1) {
     HaResult cfg_err;
     if (!ha_validate_config(ha, cfg_err)) return cfg_err;
     if (!ha_valid_entity_id(entity_id)) {
@@ -682,8 +685,15 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
     int64_t start_epoch = 0, end_epoch = 0;
     const bool has_start_epoch = ha_parse_iso_epoch_sec(start_iso, start_epoch);
     const bool has_end_epoch = ha_parse_iso_epoch_sec(end_iso, end_epoch);
+    const bool use_daily_window =
+        (window_start_hour >= 0 && window_start_hour <= 23 &&
+         window_end_hour >= 0 && window_end_hour <= 23 &&
+         window_start_hour != window_end_hour);
     std::string p_norm = period;
     if (p_norm != "5minute" && p_norm != "hour" && p_norm != "day" && p_norm != "week" && p_norm != "month") {
+        p_norm = "hour";
+    }
+    if (use_daily_window && p_norm != "5minute") {
         p_norm = "hour";
     }
 
@@ -739,9 +749,15 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                     // end_time=2026-12-26T00:00:00+02:00 excludes the 2026-12-26 bucket.
                     json::Value filtered = json::Value::make_arr();
                     size_t excluded_by_bounds = 0;
+                    // Track per-window cumulative deltas when daily recurring window filtering is active.
+                    struct WindowAcc { double change = 0.0; bool valid = false; int buckets = 0; };
+                    std::map<std::string, WindowAcc> window_days;
+                    bool have_prev_sum = false;
+                    double prev_sum = 0.0;
                     for (const auto& item : buckets->arr_val) {
                         int64_t b_start = 0, b_end = 0;
-                        if (ha_parse_bucket_epoch_sec(item, "start", b_start)) {
+                        const bool has_bs = ha_parse_bucket_epoch_sec(item, "start", b_start);
+                        if (has_bs) {
                             if (has_end_epoch && b_start >= end_epoch) {
                                 ++excluded_by_bounds;
                                 continue;
@@ -752,6 +768,49 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                                 continue;
                             }
                         }
+                        const auto* sum_ptr = item.get("sum");
+                        const bool cur_has_sum = sum_ptr && sum_ptr->is_num() && std::isfinite(sum_ptr->as_double());
+                        const double cur_sum = cur_has_sum ? sum_ptr->as_double() : 0.0;
+                        if (use_daily_window && has_bs) {
+                            const int64_t local_sec = b_start + static_cast<int64_t>(tz_off);
+                            const int64_t day_idx = (local_sec >= 0) ? (local_sec / 86400) : ((local_sec - 86399) / 86400);
+                            const int local_hour = static_cast<int>((local_sec - day_idx * 86400) / 3600);
+                            const bool in_win = (window_start_hour < window_end_hour)
+                                ? (local_hour >= window_start_hour && local_hour < window_end_hour)
+                                : (local_hour >= window_start_hour || local_hour < window_end_hour);
+                            if (in_win) {
+                                // Label overnight windows (e.g. 23:00-05:00) by the evening start date.
+                                const int64_t win_day_sec = (window_start_hour > window_end_hour && local_hour < window_end_hour)
+                                    ? (day_idx - 1) * 86400 : day_idx * 86400;
+                                const std::time_t w_t = static_cast<std::time_t>(win_day_sec);
+                                struct tm w_tm {};
+#ifdef _WIN32
+                                gmtime_s(&w_tm, &w_t);
+#else
+                                gmtime_r(&w_t, &w_tm);
+#endif
+                                char date_buf[16];
+                                snprintf(date_buf, sizeof(date_buf), "%04d-%02d-%02d",
+                                         w_tm.tm_year + 1900, w_tm.tm_mon + 1, w_tm.tm_mday);
+                                const auto* ch_ptr = item.get("change");
+                                double b_delta = 0.0;
+                                bool has_delta = false;
+                                if (ch_ptr && ch_ptr->is_num() && std::isfinite(ch_ptr->as_double())) {
+                                    b_delta = ch_ptr->as_double();
+                                    has_delta = true;
+                                } else if (cur_has_sum && have_prev_sum) {
+                                    b_delta = cur_sum - prev_sum;
+                                    has_delta = std::isfinite(b_delta);
+                                }
+                                auto& acc = window_days[date_buf];
+                                ++acc.buckets;
+                                if (has_delta) { acc.change += b_delta; acc.valid = true; }
+                                filtered.push(item);
+                            }
+                            if (cur_has_sum) { prev_sum = cur_sum; have_prev_sum = true; }
+                            continue;
+                        }
+                        if (cur_has_sum) { prev_sum = cur_sum; have_prev_sum = true; }
                         filtered.push(item);
                     }
                     if (!filtered.arr_val.empty()) {
@@ -790,6 +849,41 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                             r.body["bucketCount"] = json::Value::make_int(static_cast<int64_t>(series.size()));
                             if (excluded_by_bounds > 0) {
                                 r.body["excludedBoundaryBuckets"] = json::Value::make_int(static_cast<int64_t>(excluded_by_bounds));
+                            }
+                            if (use_daily_window) {
+                                char win_lbl[32];
+                                snprintf(win_lbl, sizeof(win_lbl), "%02d:00-%02d:00", window_start_hour, window_end_hour);
+                                r.body["window"] = json::Value::make_str(win_lbl);
+                                json::Value days_arr = json::Value::make_arr();
+                                double w_sum = 0.0, w_min = 0.0, w_max = 0.0;
+                                int w_cnt = 0;
+                                for (const auto& kv : window_days) {
+                                    json::Value d_obj = json::Value::make_obj();
+                                    d_obj["date"] = json::Value::make_str(kv.first);
+                                    d_obj["buckets"] = json::Value::make_int(kv.second.buckets);
+                                    if (kv.second.valid) {
+                                        d_obj["change"] = json::Value::make_num(kv.second.change);
+                                        if (w_cnt == 0) { w_min = w_max = kv.second.change; }
+                                        else {
+                                            if (kv.second.change < w_min) w_min = kv.second.change;
+                                            if (kv.second.change > w_max) w_max = kv.second.change;
+                                        }
+                                        w_sum += kv.second.change;
+                                        ++w_cnt;
+                                    }
+                                    days_arr.push(std::move(d_obj));
+                                }
+                                r.body["windowCount"] = json::Value::make_int(w_cnt);
+                                r.body["windowDays"] = std::move(days_arr);
+                                if (w_cnt > 0) {
+                                    r.body["totalChange"] = json::Value::make_num(w_sum);
+                                    r.body["change"] = json::Value::make_num(w_sum);
+                                    r.body["avgWindowChange"] = json::Value::make_num(w_sum / w_cnt);
+                                    r.body["minWindowChange"] = json::Value::make_num(w_min);
+                                    r.body["maxWindowChange"] = json::Value::make_num(w_max);
+                                }
+                                // Omit potentially hundreds of raw hourly buckets to keep LLM context compact.
+                                return r;
                             }
                             bool has_total = false;
                             double completed_total = 0.0;

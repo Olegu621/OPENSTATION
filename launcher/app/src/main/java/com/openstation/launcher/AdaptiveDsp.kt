@@ -5,6 +5,10 @@ import kotlin.math.abs
 /** Stateful control of the global media mix. No application or stream volume writes. */
 internal class AdaptiveDsp {
     private var attenuation = 0f
+    private var biOffsetDb = 0f
+    private var lastTrackKey = ""
+    private var lastBiUpdate = -1L
+    private var lastBiMeterMs = -1L
     private var lastMeterMs = -1L
     private var lastUpdate = -1L
 
@@ -26,6 +30,32 @@ internal class AdaptiveDsp {
         val rate = if (desired > attenuation) 0.004f else 0.0012f
         attenuation += (desired - attenuation).coerceIn(-dt * rate, dt * rate)
         return kotlin.math.round(attenuation * 4f) / 4f
+    }
+
+    // Bidirectional track loudness normalizer (-5..+6 dB reduction; negative values boost quiet tracks).
+    // Ignores silence (< -48 dB) so quiet passages and gaps are never amplified, and adapts faster right after track changes.
+    fun meterBidirectional(now: Long, rmsMb: Int?, enabled: Boolean, trackKey: String): Float {
+        if (!enabled) {
+            biOffsetDb = 0f
+            lastTrackKey = ""
+            lastBiUpdate = -1L
+            lastBiMeterMs = -1L
+            return 0f
+        }
+        val trackChanged = trackKey.isNotEmpty() && trackKey != lastTrackKey
+        if (trackChanged) {
+            lastTrackKey = trackKey
+            biOffsetDb *= 0.35f
+        }
+        val dt = if (lastBiUpdate < 0L) 250L else (now - lastBiUpdate).coerceIn(0L, 500L)
+        lastBiUpdate = now
+        val desired = if (rmsMb != null && rmsMb in -4800..0) {
+            lastBiMeterMs = now
+            ((rmsMb / 100f + 19f) * 0.72f).coerceIn(-5f, 6f)
+        } else if (lastBiMeterMs >= 0 && now - lastBiMeterMs < 1500L) biOffsetDb else 0f
+        val rate = if (desired > biOffsetDb) 0.0045f else if (trackChanged) 0.004f else 0.0018f
+        biOffsetDb += (desired - biOffsetDb).coerceIn(-dt * rate, dt * rate)
+        return kotlin.math.round(biOffsetDb * 4f) / 4f
     }
 
     fun target(base: DspCommand, volume: Int, autoBass: Boolean, reduction: Float): DspCommand {
@@ -50,7 +80,7 @@ internal class AdaptiveDsp {
             }
         }
         return base.copy(
-            preGainDb = (base.preGainDb - reduction.coerceIn(0f, 6f) - lift * 0.4f).coerceAtLeast(-12f),
+            preGainDb = (base.preGainDb - reduction.coerceIn(-5f, 6f) - lift * 0.4f).coerceIn(-12f, 8f),
             postEqBands = bands
         )
     }

@@ -332,7 +332,9 @@ class YandexMusicApi(private val context: Context) {
         pathOrUrl: String,
         method: String = "GET",
         jsonBody: String? = null,
-        includeAuth: Boolean = true
+        includeAuth: Boolean = true,
+        connectTimeoutMs: Int = 10_000,
+        readTimeoutMs: Int = 15_000
     ): ApiResult {
         val fullUrl = if (pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")) {
             pathOrUrl
@@ -342,8 +344,8 @@ class YandexMusicApi(private val context: Context) {
         }
         val conn = (URL(fullUrl).openConnection() as HttpURLConnection).apply {
             requestMethod = method
-            connectTimeout = 10_000
-            readTimeout = 15_000
+            connectTimeout = connectTimeoutMs
+            readTimeout = readTimeoutMs
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", USER_AGENT)
             setRequestProperty("Accept", "application/json")
@@ -2120,25 +2122,36 @@ class YandexMusicApi(private val context: Context) {
         return r.code in 200..299
     }
 
-    fun resolveStream(trackId: String, @Suppress("UNUSED_PARAMETER") forceNormalQuality: Boolean = false): YmStreamInfo {
+    fun resolveStream(trackId: String, forceNormalQuality: Boolean = false): YmStreamInfo {
+        val t0 = android.os.SystemClock.elapsedRealtime()
         val qualityParam = getPreferredQuality()
         val codecs = codecsForAudioQuality(qualityParam)
 
-        // 1) Try get-file-info RAW first (direct HTTPS stream, lowest overhead)
-        if (hasToken()) {
-            tryFetchFileInfo(trackId, qualityParam, codecs, "raw", maxAttempts = 2)?.let { return it }
-            // 2) Fallback to get-file-info ENCRAW with Standard MP3/AAC codecs (AES-128-CTR decrypted via loopback proxy)
+        // On retry (forceNormalQuality=true), jump straight to classic download-info MP3
+        // instead of repeating identical get-file-info calls that just failed or timed out.
+        if (hasToken() && !forceNormalQuality) {
+            // 1) Try get-file-info RAW first (direct HTTPS stream, lowest overhead)
+            tryFetchFileInfo(trackId, qualityParam, codecs, "raw", maxAttempts = 2)?.let {
+                Log.i(TAG, "resolveStream($trackId) raw in ${android.os.SystemClock.elapsedRealtime() - t0}ms (${it.codec})")
+                return it
+            }
+            // 2) Fallback to get-file-info ENCRAW (AES-128-CTR decrypted via loopback proxy)
             tryFetchFileInfo(
                 trackId,
                 qualityParam,
                 codecs,
                 "encraw",
-                maxAttempts = 5
-            )?.let { return it }
+                maxAttempts = 2
+            )?.let {
+                Log.i(TAG, "resolveStream($trackId) encraw in ${android.os.SystemClock.elapsedRealtime() - t0}ms (${it.codec})")
+                return it
+            }
         }
 
         // 3) Fallback: classic /tracks/{id}/download-info
-        return resolveClassicDownloadInfo(trackId)
+        return resolveClassicDownloadInfo(trackId).also {
+            Log.i(TAG, "resolveStream($trackId) classic in ${android.os.SystemClock.elapsedRealtime() - t0}ms (${it.codec})")
+        }
     }
 
     private fun hmacSha256TruncB64(data: String): String {
@@ -2167,7 +2180,7 @@ class YandexMusicApi(private val context: Context) {
                 val sign = URLEncoder.encode(hmacSha256TruncB64(signData), "UTF-8")
                 val path = "/get-file-info?ts=$ts&trackId=${URLEncoder.encode(cleanId, "UTF-8")}" +
                     "&quality=$quality&codecs=$codecsCsv&transports=$transport&sign=$sign"
-                val r = request(path, "GET")
+                val r = request(path, "GET", connectTimeoutMs = 4_000, readTimeoutMs = 6_000)
                 if (r.code == 401 || r.code == 403) {
                     throw AuthException(r.code, "Ошибка авторизации потока (HTTP ${r.code})")
                 }
@@ -2220,7 +2233,7 @@ class YandexMusicApi(private val context: Context) {
 
     private fun resolveClassicDownloadInfo(trackId: String): YmStreamInfo {
         val cleanId = trackId.substringBefore(":")
-        val r = request("/tracks/$cleanId/download-info", "GET")
+        val r = request("/tracks/$cleanId/download-info", "GET", connectTimeoutMs = 4_000, readTimeoutMs = 6_000)
         if (r.code == 401 || r.code == 403) {
             throw AuthException(r.code, "Требуется авторизация для прослушивания (HTTP ${r.code})")
         }
@@ -2251,8 +2264,8 @@ class YandexMusicApi(private val context: Context) {
         val isPreview = sel.optBoolean("preview", false)
 
         val xmlConn = (URL(diUrl).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8_000
-            readTimeout = 10_000
+            connectTimeout = 4_000
+            readTimeout = 6_000
             setRequestProperty("User-Agent", USER_AGENT)
         }
         val xml = try {

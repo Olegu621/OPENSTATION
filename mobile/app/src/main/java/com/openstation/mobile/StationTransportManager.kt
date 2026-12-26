@@ -824,9 +824,41 @@ class StationTransportManager private constructor(context: Context) {
         btPollFuture = null
     }
 
-    fun sendWsText(text: String) {
-        synchronized(this) {
-            lanWebSocket?.send(text)
+    fun sendWsText(text: String): Boolean {
+        val sent = synchronized(this) {
+            lanWebSocket?.send(text) == true
+        }
+        if (sent) return true
+        // Fall back over BT/HTTP when LAN WebSocket is closed or unavailable (e.g. BT-only or station lag).
+        return try {
+            val obj = JSONObject(text)
+            when (obj.optString("cmd")) {
+                "mute_toggle" -> {
+                    executeApiAsync("POST", "/api/audio/mic/toggle", "application/json", "{}") { res ->
+                        if (res.status != 200) {
+                            // Compatibility fallback for older daemon builds without /api/audio/mic/toggle.
+                            executeApiAsync("GET", "/api/status") { st ->
+                                val mutedNow = try {
+                                    JSONObject(st.body).optJSONObject("audio")?.optBoolean("micMuted", false) ?: false
+                                } catch (_: Throwable) { false }
+                                val body = JSONObject().put("audio", JSONObject().put("micMuted", !mutedNow)).toString()
+                                executeApiAsync("POST", "/api/config", "application/json", body) {}
+                            }
+                        }
+                    }
+                    true
+                }
+                "key" -> {
+                    val action = obj.optString("action")
+                    if (action.isNotEmpty()) {
+                        sendRemoteKey(action)
+                        true
+                    } else false
+                }
+                else -> false
+            }
+        } catch (_: Throwable) {
+            false
         }
     }
 

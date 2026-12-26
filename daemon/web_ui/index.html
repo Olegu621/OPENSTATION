@@ -414,6 +414,16 @@
                 <button class="btn btn-sm" id="btnMusicLikedList"><img class="sp-ico" src="/sprites/heart_fill.svg" alt="" aria-hidden="true" /> Лайки</button>
                 <button class="btn btn-sm" id="btnLaunchMusic" style="margin-left: auto;">Экран ТВ</button>
               </div>
+              <div class="btn-row" style="margin-bottom: 10px; margin-top: 10px; align-items: center; gap: 14px; flex-wrap: wrap;">
+                <label class="hint" style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; margin: 0;">
+                  <input type="checkbox" id="chkAlwaysShuffle" />
+                  <span>Всегда перемешивать треки (Яндекс Музыка)</span>
+                </label>
+                <label class="hint" style="display: inline-flex; align-items: center; gap: 6px; cursor: pointer; margin: 0;">
+                  <input type="checkbox" id="chkMusicAdaptiveVol" />
+                  <span>Адаптивная громкость музыки (выравнивание треков)</span>
+                </label>
+              </div>
               <div class="input-send-row">
                 <input type="text" id="musicSearchInput" placeholder="Поиск треков, плейлистов, сказок..." />
                 <button class="btn btn-sm" id="btnMusicFindList" type="button">Найти</button>
@@ -1119,7 +1129,13 @@
                 <div class="form-row">
                   <label for="assistantVolume">Громкость голоса ассистента <span id="lblAssistantVolume">Общая</span></label>
                   <input type="range" id="assistantVolume" min="0" max="100" step="1" value="0" />
-                  <div class="hint">0% — как общая громкость. Усиливает или ослабляет только голос ассистента (без изменения общей громкости музыки).</div>
+                  <div class="hint">0% — как общая громкость. Задаёт фиксированную громкость голоса ассистента (без изменения громкости музыки).</div>
+                </div>
+
+                <div class="form-row">
+                  <label for="assistantMinVolume">Минимальная громкость голоса ассистента <span id="lblAssistantMinVolume">Выкл</span></label>
+                  <input type="range" id="assistantMinVolume" min="0" max="100" step="1" value="0" />
+                  <div class="hint">Если общая громкость ниже этого порога (например, 10% для фоновой музыки), ассистент говорит громче; выше порога — следует за общей громкостью. Работает при «Громкость голоса ассистента» = 0%.</div>
                 </div>
 
                 <div class="form-row">
@@ -1317,6 +1333,11 @@
                 <input type="range" id="sysVol" min="0" max="100" value="50" style="flex:1;" />
                 <button class="btn btn-sm" id="btnVolUp" type="button">+5%</button>
               </div>
+            </div>
+            <div class="form-row">
+              <label for="uiVolumeStep">Шаг кнопок громкости <span id="lblUiVolumeStep">5%</span></label>
+              <input type="range" id="uiVolumeStep" min="1" max="20" step="1" value="5" />
+              <div class="hint">Используется для кнопок −/+ в веб-панели, на главной и на пульте.</div>
             </div>
 
             <div class="form-row">

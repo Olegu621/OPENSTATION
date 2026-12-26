@@ -30,7 +30,6 @@ constexpr size_t kMaxHistory = 32;
 constexpr size_t kMaxMessageBytes = 600;
 constexpr size_t kMaxPlaybackQueue = 8;
 constexpr int64_t kBeaconIntervalMs = 15000;
-constexpr int64_t kSweepIntervalMs = 45000;
 constexpr int64_t kPeerOnlineTimeoutMs = 65000;
 constexpr int64_t kPeerPruneTimeoutMs = 180000;
 
@@ -464,27 +463,30 @@ void IntercomManager::handle_udp_packet(int udp_fd, int disc_port,
 
 void IntercomManager::discovery_loop(int udp_fd, int wake_fd, int disc_port) {
     int64_t last_beacon_ms = 0;
-    int64_t last_sweep_ms = 0;
+    int64_t last_ip_check_ms = 0;
+    std::string cached_local_ip;
 
     while (!stop_.load()) {
         const int64_t now = steady_ms();
         const bool want_scan = scan_requested_.exchange(false);
         const bool dirty = announce_dirty_.exchange(false);
         const IntercomConfig cfg_snap = snapshot().config;
-        const std::string local_ip = effective_local_ip(host_);
+        if (cached_local_ip.empty() || want_scan || dirty || (now - last_ip_check_ms) >= 10000) {
+            cached_local_ip = effective_local_ip(host_);
+            last_ip_check_ms = now;
+        }
+        const std::string& local_ip = cached_local_ip;
 
         if (cfg_snap.enabled) {
             if (want_scan) {
+                // Full /24 unicast sweep runs only on explicit user scan requests, never on a background timer.
                 const json::Value probe = make_udp_packet("probe", cfg_snap);
                 broadcast_and_sweep(udp_fd, disc_port, local_ip, probe, /*sweep=*/true);
                 last_beacon_ms = now;
-                last_sweep_ms = now;
             } else if (dirty || (now - last_beacon_ms) >= kBeaconIntervalMs) {
-                const bool do_sweep = ((now - last_sweep_ms) >= kSweepIntervalMs);
                 const json::Value hello = make_udp_packet("hello", cfg_snap);
-                broadcast_and_sweep(udp_fd, disc_port, local_ip, hello, do_sweep);
+                broadcast_and_sweep(udp_fd, disc_port, local_ip, hello, /*sweep=*/false);
                 last_beacon_ms = now;
-                if (do_sweep) last_sweep_ms = now;
             }
         } else if (dirty) {
             const json::Value bye = make_udp_packet("bye", cfg_snap);
@@ -516,6 +518,10 @@ void IntercomManager::discovery_loop(int udp_fd, int wake_fd, int disc_port) {
         if (pfds[1].revents & POLLIN) {
             uint64_t val = 0;
             while (::read(wake_fd, &val, sizeof(val)) > 0) {}
+        }
+        if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            continue;
         }
         if (pfds[0].revents & POLLIN) {
             for (int iter = 0; iter < 64; ++iter) {

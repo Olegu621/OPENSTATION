@@ -1002,12 +1002,19 @@ void FramebufferHw::poll_sensors() {
     };
     const std::string base = "/sys/bus/iio/devices/iio:device";
     bool measured = false;
-    for (int i = 0; i < 8; ++i) {
-        const auto dir = base + std::to_string(i);
-        std::string name;
-        if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) {
-            measured = true;
-            break;
+    if (cached_lux_idx_ >= 0) {
+        measured = read_lux(base + std::to_string(cached_lux_idx_));
+        if (!measured) cached_lux_idx_ = -1;
+    }
+    if (!measured) {
+        for (int i = 0; i < 8; ++i) {
+            const auto dir = base + std::to_string(i);
+            std::string name;
+            if (read_trimmed_file(dir + "/name", name) && name == "ltr308als01" && read_lux(dir)) {
+                cached_lux_idx_ = i;
+                measured = true;
+                break;
+            }
         }
     }
     if (!measured) {

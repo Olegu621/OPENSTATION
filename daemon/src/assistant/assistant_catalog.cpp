@@ -204,9 +204,9 @@ sp += "Системный контекст OpenStation Max:\n"
       "Если старая заметка устарела, стала неточной, противоречит новым словам пользователя или потеряла актуальность — сам обнови её (action='update', index=... или old_note=..., note='...') или удали (action='delete', index=... или note='...'). "
       "При накоплении дубликатов или бардака вызови manage_memory(action='compact'). "
       "Не записывай случайный шум, одноразовые мелкие вопросы, пароли, токены или секреты; не объявляй вслух каждую служебную запись, если пользователь сам не просил запомнить/забыть. "
-      "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
-      "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
-      "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. "
+      "- Адаптивный режим диалога: если пользователь дал конкретную исполнительную команду (музыка, радио, громкость, пауза, переключение трека, блютуз, выключение/включение ТВ, запуск приложения): "
+      "сначала обязательно вызови инструмент и при успешном выполнении НЕ произноси никаких вступлений и подтверждений — завершай ход молча (сессия микрофона закроется сама). "
+      "Короткое голосовое подтверждение (1 фраза, например «Таймер на 5 минут запущен» или причина ошибки) произноси только для таймеров/будильников/умного дома (если не попросили молча), лайка/дизлайка/повтора с confirmationText или при ошибке. "
       "Если же пользователь просто разговаривает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай развёрнуто, поддерживай беседу и продолжай живой диалог.\n"
       "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
       "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
@@ -230,7 +230,7 @@ if (c.agent_orchestrator) {
           "  * agent='web' — глубокий веб-ресерч по нескольким источникам (цены, характеристики, документация);\n"
           "  * agent='adb' — многошаговая диагностика, логи и настройка Android/Linux через ADB/shell (только при Режиме Агента);\n"
           "  * agent='coder' — написание, запуск и отладка своего кода (sh/bash/awk, а при наличии Termux — Python/Node/C/C++) в песочнице agent_workspace (только при Режиме Агента).\n"
-          "Для большинства задач передавай background=false и сразу озвучь итог. "
+          "Для большинства не-музыкальных задач передавай background=false и сразу озвучь итог. Для agent='yandex_music' при успешном запуске воспроизведения ничего не озвучивай (сессия закроется молча); озвучивай только ошибку или authRequired. "
           "Если run_agent вернул fallbackToLive=true (модель агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами, не говоря пользователю об ошибке агента. "
           "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи «Запустила агента, сообщу когда будет готово» и продолжай диалог. "
           "Статус/отмена: agent_status и agent_stop.\n";
@@ -990,9 +990,11 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["start_time"] = make_prop("STRING", "Optional ISO-8601 start time in station local timezone offset (e.g. 2026-12-24T00:00:00+02:00; naive local time also uses station timezone; do NOT use Z/UTC for local midnight; default: 24h ago)");
         p["end_time"] = make_prop("STRING", "Optional ISO-8601 end time in station local timezone offset (default: now)");
         p["period"] = make_prop("STRING", "Optional recorder period: 5minute, hour, day, week, month (default: hour)");
+        p["window_start_hour"] = make_prop("INTEGER", "Optional daily recurring window start hour in local timezone (0..23), e.g. 1 for 01:00-05:00 every night across a month. Returns compact per-day deltas in windowDays without dumping all raw buckets.");
+        p["window_end_hour"] = make_prop("INTEGER", "Optional daily recurring window end hour in local timezone (0..23, exclusive), e.g. 5 for 01:00-05:00 (supports overnight windows like 23 to 5).");
         decls.push(make_func_decl(
             "ha_get_statistics",
-            "Fetch long-term statistics (recorder.get_statistics with mean/min/max/sum/state/change and totalChange for energy/water/gas consumption over a period) or aggregated min/max/avg/delta/change/totalChange from history for a Home Assistant sensor.",
+            "Fetch long-term statistics (recorder.get_statistics with mean/min/max/sum/state/change and totalChange for energy/water/gas consumption over a period, or recurring daily time windows via window_start_hour/window_end_hour such as every night 01:00-05:00 over a month) or aggregated min/max/avg/delta/change/totalChange from history for a Home Assistant sensor.",
             std::move(p),
             {"entity_id"},
             false));

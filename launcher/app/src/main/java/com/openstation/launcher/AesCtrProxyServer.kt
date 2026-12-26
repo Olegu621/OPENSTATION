@@ -184,8 +184,8 @@ class AesCtrProxyServer {
 
             conn = (URL(target.upstreamUrl).openConnection() as HttpURLConnection).apply {
                 requestMethod = method
-                connectTimeout = 10_000
-                readTimeout = 20_000
+                connectTimeout = 5_000
+                readTimeout = 10_000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "Mozilla/5.0")
                 if (hasRange || alignedStart > 0L) {

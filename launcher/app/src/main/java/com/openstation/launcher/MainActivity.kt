@@ -2157,7 +2157,7 @@ class MainActivity : Activity() {
                 it.width = dp(if (size > 60) 26 else 20)
                 it.height = it.width
             }
-            applyFocusScale(b.root, 1.1f)
+            applyFocusScale(b.root, 1.05f)
             ctrlRow.addView(b.root)
         }
         ctrlRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(0, 1, 1f) })
@@ -2374,7 +2374,7 @@ class MainActivity : Activity() {
             prevFocus?.onFocusChange(v, has)
             v.alpha = if (has) 1f else 0.92f
         }
-        applyFocusScale(tile, 1.08f)
+        applyFocusScale(tile, 1.04f)
         return tile
     }
 
@@ -2394,7 +2394,8 @@ class MainActivity : Activity() {
         }.apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -2404,7 +2405,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(26), dp(4), dp(26), dp(48))
+            setPadding(dp(26), dp(10), dp(26), dp(48))
         }
 
         stationCardTop = buildStationCard()
@@ -2485,6 +2486,7 @@ class MainActivity : Activity() {
             )
             elevation = dp(6).toFloat()
             clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(184))
         }
         card.outlineProvider = object : ViewOutlineProvider() {
@@ -2504,6 +2506,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
+            clipToPadding = false
             setPadding(dp(14), dp(10), dp(20), dp(10))
         }
         card.addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
@@ -2542,6 +2545,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
         // Kept detached: the clock ticker still writes to them, the header shows time and date.
@@ -2570,6 +2574,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -2760,7 +2765,10 @@ class MainActivity : Activity() {
      * single entry at the end.
      */
     private fun buildOpenStationSettingsPanel(): LinearLayout {
+        val maxPanelWidthPx = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(320))
         val panel = makeModalGlassPanel(860)
+        panel.clipChildren = false
+        panel.clipToPadding = false
         panel.addView(TextView(this).apply {
             text = "Настройки OpenStation"
             setTextColor(UiTokens.TEXT_PRIMARY)
@@ -2777,17 +2785,51 @@ class MainActivity : Activity() {
         fun section(label: String, iconRes: Int) = makeSectionTitle(label, iconRes).apply {
             setPadding(dp(2), dp(14), 0, dp(8))
         }
+        val compactGrid = maxPanelWidthPx < dp(740)
         // One tile style for the whole window: icon badge, fixed title, live value underneath.
-        fun rowOf(views: List<View>): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            clipChildren = false
-            clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(SETTINGS_TILE_HEIGHT))
-            views.forEachIndexed { idx, v ->
-                v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    if (idx < views.lastIndex) marginEnd = dp(8)
+        fun rowOf(views: List<View>): LinearLayout {
+            if (!compactGrid) {
+                return LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    clipChildren = false
+                    clipToPadding = false
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(SETTINGS_TILE_HEIGHT))
+                    views.forEachIndexed { idx, v ->
+                        v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                            if (idx < views.lastIndex) marginEnd = dp(8)
+                        }
+                        addView(v)
+                    }
                 }
-                addView(v)
+            }
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                clipChildren = false
+                clipToPadding = false
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                views.chunked(3).forEachIndexed { rIdx, chunk ->
+                    addView(LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        clipChildren = false
+                        clipToPadding = false
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(SETTINGS_TILE_HEIGHT)).apply {
+                            if (rIdx > 0) topMargin = dp(8)
+                        }
+                        chunk.forEachIndexed { idx, v ->
+                            v.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                                if (idx < chunk.lastIndex) marginEnd = dp(8)
+                            }
+                            addView(v)
+                        }
+                        repeat(3 - chunk.size) {
+                            addView(View(this@MainActivity).apply {
+                                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                                    marginStart = dp(8)
+                                }
+                            })
+                        }
+                    })
+                }
             }
         }
 
@@ -6555,6 +6597,8 @@ class MainActivity : Activity() {
 
     private fun makeModalGlassPanel(widthDp: Int): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
+        clipChildren = false
+        clipToPadding = false
         setPadding(dp(22), dp(18), dp(22), dp(18))
         LiquidGlassKit.applyGlass(
             this,
@@ -6567,8 +6611,9 @@ class MainActivity : Activity() {
         )
         elevation = dp(28).toFloat()
         isClickable = true
+        val maxW = (resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(320))
         layoutParams = FrameLayout.LayoutParams(
-            dp(widthDp),
+            minOf(dp(widthDp), maxW),
             ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.CENTER
         )

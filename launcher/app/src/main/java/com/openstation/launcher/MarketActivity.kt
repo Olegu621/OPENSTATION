@@ -379,7 +379,7 @@ class MarketActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(4), dp(4), dp(4), dp(4))
+            setPadding(dp(5), dp(5), dp(5), dp(5))
             background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#D9151B24", "", 999)
         }
         val tabDefs = listOf(
@@ -415,8 +415,8 @@ class MarketActivity : Activity() {
             isHorizontalScrollBarEnabled = false
             isHorizontalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(24))
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -679,14 +679,14 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
+            clipChildren = true
+            clipToPadding = true
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(44), dp(8), dp(44), dp(28))
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
@@ -959,14 +959,14 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
+            clipChildren = true
+            clipToPadding = true
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(44), dp(8), dp(44), dp(28))
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val cat = catalog
@@ -1032,14 +1032,14 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
+            clipChildren = true
+            clipToPadding = true
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(44), dp(8), dp(44), dp(28))
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
@@ -1137,14 +1137,14 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
+            clipChildren = true
+            clipToPadding = true
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(44), dp(8), dp(44), dp(28))
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
@@ -1326,14 +1326,14 @@ class MarketActivity : Activity() {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
+            clipChildren = true
+            clipToPadding = true
         }
         val columns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(44), dp(8), dp(44), dp(28))
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
@@ -1563,8 +1563,8 @@ class MarketActivity : Activity() {
         }
         val innerScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            clipChildren = false
-            clipToPadding = false
+            clipChildren = true
+            clipToPadding = true
             addView(content)
         }
         card.addView(innerScroll)

@@ -30,6 +30,6 @@ object UiTokens {
 
     val ACCENT = Color.parseColor("#7DD3FC")
 
-    // Focused tiles grow slightly so the remote's position is obvious from the sofa.
-    const val FOCUS_SCALE = 1.04f
+    // Focused tiles grow subtly so the remote's position reads cleanly without edge clipping.
+    const val FOCUS_SCALE = 1.02f
 }

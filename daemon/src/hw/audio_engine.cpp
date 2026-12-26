@@ -1773,11 +1773,14 @@ void AudioEngine::capture_loop() {
             reset_capture_dsp();
             cap_warmup_frames_ = 8;
             bool emitted_any = false;
+            const auto vqe_started = std::chrono::steady_clock::now();
             try {
                 StockVqeCapture stock;
                 stock.run(keep, [&](const int16_t* data, size_t count, float feedback_rms) {
                     emitted_any = true;
-                    stock_vqe_startup_failures = 0;
+                    if (std::chrono::steady_clock::now() - vqe_started >= std::chrono::seconds(10)) {
+                        stock_vqe_startup_failures = 0;
+                    }
                     const bool sp_ready = stock.spotter_ready();
                     if (stock_spotter_ready_.exchange(sp_ready) != sp_ready && native_spotter_status_cb_) {
                         native_spotter_status_cb_(sp_ready);
@@ -1796,15 +1799,25 @@ void AudioEngine::capture_loop() {
                     stock_spotter_detections_.fetch_add(1);
                     if (keep() && native_wake_cb_) native_wake_cb_();
                 });
+                // Clean exit while still requested means capture stopped unexpectedly; treat as a failure
+                // after short runs so we fall back to AAudio VQE instead of looping forever with no frames.
+                if (keep() && std::chrono::steady_clock::now() - vqe_started < std::chrono::seconds(10)) {
+                    if (++stock_vqe_startup_failures >= 3) {
+                        stock_vqe_runtime_fallback = true;
+                        LOGW("AudioEngine", "Stock VQE exited early %d times; falling back to AAudio VQE so microphone stays live",
+                             stock_vqe_startup_failures);
+                    }
+                }
             } catch (const std::exception& e) {
                 LOGE("AudioEngine", "Native stock VQE: %s", e.what());
                 std::lock_guard<std::mutex> lk(stat_mu_);
                 capture_backend_ = "stock_vqe_error";
                 capture_error_ = "stock_vqe_failed";
                 capture_error_detail_ = e.what();
-                if (!emitted_any && ++stock_vqe_startup_failures >= 3) {
+                const bool short_run = (std::chrono::steady_clock::now() - vqe_started) < std::chrono::seconds(10);
+                if ((!emitted_any || short_run) && ++stock_vqe_startup_failures >= 3) {
                     stock_vqe_runtime_fallback = true;
-                    LOGW("AudioEngine", "Stock VQE failed %d times at startup; falling back to AAudio VQE so microphone stays live",
+                    LOGW("AudioEngine", "Stock VQE failed %d times; falling back to AAudio VQE so microphone stays live",
                          stock_vqe_startup_failures);
                 }
             }
