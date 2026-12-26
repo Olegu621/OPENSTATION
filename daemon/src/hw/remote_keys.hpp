@@ -242,6 +242,7 @@ public:
         : screen_awake_(initial_awake) {}
 
     bool is_awake() const { return screen_awake_; }
+    bool is_tv_standby_only() const { return tv_standby_only_; }
 
     void on_screen_state_reported(bool awake, int64_t now_ms) {
         if (!screen_awake_ && awake) {
@@ -250,15 +251,28 @@ public:
         } else if (screen_awake_ && !awake) {
             last_screen_off_ms_ = now_ms;
             last_screen_on_ms_ = 0;
+            tv_standby_only_ = false;
         }
         screen_awake_ = awake;
     }
 
     void note_other_wake(int64_t now_ms) {
         screen_awake_ = true;
+        tv_standby_only_ = false;
         last_screen_on_ms_ = 0;
         last_screen_off_ms_ = 0;
         (void)now_ms;
+    }
+
+    void note_tv_standby(int64_t now_ms) {
+        // Voice/web turned off only the TV via HDMI-CEC while keeping the station awake.
+        // The next remote Power press must wake the TV instead of sending Standby + KEY_SLEEP.
+        tv_standby_only_ = true;
+        last_cec_tx_ms_ = now_ms;
+    }
+
+    void clear_tv_standby() {
+        tv_standby_only_ = false;
     }
 
     void note_cec_power_tx(int64_t now_ms) {
@@ -279,20 +293,23 @@ public:
         if (!screen_awake_ &&
             last_screen_off_ms_ > 0 && (now_ms - last_screen_off_ms_) >= 0 && (now_ms - last_screen_off_ms_) < 900) {
             last_screen_off_ms_ = 0;
+            tv_standby_only_ = false;
             return Decision::EnterSleep;
         }
 
-        // If Android was asleep or literally just woke up (< 900ms ago) due to hardware KEY_POWER,
-        // complete the wakeup path instead of toggling back to sleep.
-        if (!screen_awake_ ||
+        // If the TV was turned off independently via voice/web CEC standby, or Android was asleep
+        // / literally just woke up (< 900ms ago) due to hardware KEY_POWER, complete the wakeup path.
+        if (tv_standby_only_ || !screen_awake_ ||
             (last_screen_on_ms_ > 0 && (now_ms - last_screen_on_ms_) >= 0 && (now_ms - last_screen_on_ms_) < 900)) {
             screen_awake_ = true;
+            tv_standby_only_ = false;
             last_screen_on_ms_ = 0;
             last_screen_off_ms_ = 0;
             return Decision::CompleteWake;
         }
 
         screen_awake_ = false;
+        tv_standby_only_ = false;
         last_screen_on_ms_ = 0;
         last_screen_off_ms_ = 0;
         return Decision::EnterSleep;
@@ -300,6 +317,7 @@ public:
 
     void set_explicit_awake(bool awake, int64_t now_ms) {
         screen_awake_ = awake;
+        tv_standby_only_ = false;
         last_toggle_ms_ = now_ms;
         last_screen_on_ms_ = 0;
         last_screen_off_ms_ = 0;
@@ -307,6 +325,7 @@ public:
 
 private:
     bool screen_awake_ = true;
+    bool tv_standby_only_ = false;
     int64_t last_toggle_ms_ = 0;
     int64_t last_screen_on_ms_ = 0;
     int64_t last_screen_off_ms_ = 0;

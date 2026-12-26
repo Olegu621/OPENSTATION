@@ -184,5 +184,25 @@ int main() {
     assert(!pwr.is_awake());
     // Subsequent genuine press >850ms later wakes normally
     assert(pwr.on_remote_power_press(false, 25500) == PowerTracker::Decision::CompleteWake);
+    // 6. Voice/web turned off only the TV via HDMI-CEC standby while station stays awake:
+    //    the very next physical/mobile remote Power press MUST wake the TV instead of sleeping!
+    pwr.note_tv_standby(30000);
+    assert(pwr.is_awake());
+    assert(pwr.is_tv_standby_only());
+    // Immediate CEC echo is still suppressed within 4.5s
+    assert(pwr.on_remote_power_press(true, 30500) == PowerTracker::Decision::Ignore);
+    // Physical Yandex remote / mobile Power press immediately wakes the TV (no 4.5s wait)
+    assert(pwr.on_remote_power_press(false, 31000) == PowerTracker::Decision::CompleteWake);
+    assert(pwr.is_awake());
+    assert(!pwr.is_tv_standby_only());
+    // And after TV wakes back up via its own IR remote, clear_tv_standby() restores normal sleep toggle
+    pwr.note_tv_standby(40000);
+    pwr.clear_tv_standby();
+    assert(pwr.on_remote_power_press(false, 42000) == PowerTracker::Decision::EnterSleep);
+    // If Android subsequently sleeps while tv_standby_only is set, screen-off clears the TV-only flag
+    pwr.set_explicit_awake(true, 50000);
+    pwr.note_tv_standby(51000);
+    pwr.on_screen_state_reported(false, 52000);
+    assert(!pwr.is_tv_standby_only());
     return 0;
 }

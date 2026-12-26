@@ -135,7 +135,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.38";
+constexpr const char* kFirmwareVersion = "2.0.39";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1456,8 +1456,10 @@ int main(int argc, char** argv) {
             }
             leds.set_sleep_mode(true);
             if (send_cec) {
-                // Send HDMI-CEC Standby / PowerOff before KEY_SLEEP suspends Amlogic HDMI/CEC.
+                // Send HDMI-CEC Standby / PowerOff before KEY_SLEEP suspends Amlogic HDMI/CEC,
+                // and let the final 0x44 0x6C / 0x45 frames finish clocking out on the CEC wire.
                 exec_hdmi_cec_action("standby");
+                usleep(180000);
                 tv_power_poke_at_ms.store(now_ms + 1400);
             }
             send_screen_key(true);
@@ -1540,7 +1542,7 @@ int main(int argc, char** argv) {
         if (act == "standby") {
             {
                 std::lock_guard<std::mutex> lk(power_mu);
-                power_tracker.note_cec_power_tx(now_ms);
+                power_tracker.note_tv_standby(now_ms);
             }
             tv_standby_requested.store(true);
             tv_standby_latch_seq.fetch_add(1);
@@ -15620,6 +15622,8 @@ fi
                     ++poll_count;
                     if (!policy.standby_latched && tv_standby_requested.load()) {
                         tv_standby_requested.store(false);
+                        std::lock_guard<std::mutex> lk(power_mu);
+                        power_tracker.clear_tv_standby();
                     }
                     poll_at = steady_ms_now() + 8000;
                 }
