@@ -1,4 +1,6 @@
 #include "assistant/room_light.hpp"
+#include <sstream>
+#include <set>
 #include "assistant/assistant_intents.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/assistant_catalog.hpp"
@@ -335,6 +337,25 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
 
 } // namespace
 
+static bool general_news_goal(const std::string& goal) {
+    const auto normalized = openstation::PluginManager::normalize_voice_phrase(goal);
+    std::istringstream words(normalized);
+    bool news = false;
+    static const std::set<std::string> allowed = {
+        "читай","прочитай","расскажи","подготовь","составь","дай","собери","найди","озвучь",
+        "главные","главных","важные","важных","общие","общая","актуальные","актуальных","последние",
+        "последних","самые","самых","топ","новостную","новостной","свежие","свежих","новости","новостей",
+        "сводку","сводка","дайджест","обзор","краткий","короткий","краткую","краткая","кратко",
+        "сегодня","сегодняшний","сегодняшнего","текущий","сутки","день","дня","за","на","и","в","по","мне",
+        "мире","мира","мировые","россии","российские","российских","мировых","события","событий"
+    };
+    for (std::string word; words >> word;) {
+        if (!allowed.count(word)) return false;
+        if (word == "новости" || word == "новостей" || word == "новостную" || word == "новостной") news = true;
+    }
+    return news;
+}
+
 int main(int argc, char** argv) {
     // Fast-path lightweight PCM ducking proxy for Spotify Connect (librespot -> audiosink).
     // Runs before any daemon initialization so startup latency and memory stay tiny.
@@ -493,6 +514,12 @@ int main(int argc, char** argv) {
             const std::string err_text = openai_rt::scrub_secrets(pr.dump(-1));
             printf("PROBE [openai]: %s\n", err_text.c_str());
             return pr.get("ok") && pr.get("ok")->as_bool(false) ? 0 : 1;
+        }
+        if (strcmp(argv[i], "--probe-news") == 0) {
+            if (i + 1 >= argc || !general_news_goal(argv[i+1])) return 2;
+            auto result = openstation::latest_news_digest(nullptr);
+            printf("%s\n", result.dump(-1).c_str());
+            return result.get("ok") ? 0 : 1;
         }
         if (strcmp(argv[i], "--probe-http") == 0) {
             using namespace openstation;
@@ -6066,6 +6093,10 @@ int main(int argc, char** argv) {
             }
             if (bg) {
                 return agent_orchestrator->start_background(ag, goal, exec_cfg);
+            }
+            if (ag == "news" && general_news_goal(goal)) {
+                auto digest = latest_news_digest(abort);
+                if (digest.get("ok") || (abort && abort->load())) return digest;
             }
             const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort, /*fallback_to_live_on_exhaust=*/true);
             Value out = run_res.to_json();
