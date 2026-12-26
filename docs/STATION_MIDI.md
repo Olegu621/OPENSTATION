@@ -1,7 +1,7 @@
 # OpenStation Midi — БЕТА (`YNDX-00054` / `cucumber`)
 
 > **Статус:** открытый **бета-тест**. Полноценно и без проблем сейчас поддерживается только **OpenStation Max**.
-> **Бренд:** `OpenStation Midi` · **Адрес в сети:** `http://station-midi.local:8080` · **Канал OTA:** `midi` (`firmware/midi/manifest.json`, тег `v2.0.36-midi`).
+> **Бренд:** `OpenStation Midi` · **Адрес в сети:** `http://station-midi.local:8080` · **Канал OTA:** `midi` (`firmware/midi/manifest.json`, тег `v2.0.38-midi`).
 
 ## Архитектурные отличия от Станции Макс (`yandexstation_2`)
 
@@ -27,9 +27,9 @@
 - **Wi-Fi и установка:** сохранение домашней сети в `/bkupgrade/data/wpa_supplicant.conf` (включая скрытые SSID `scan_ssid=1`), атомарная установка/удаление через `install_midi.sh` и `uninstall_midi.sh` без модификации `misc`/bootloader.
 - **Изолированный OTA:** проверяет `device == "cucumber"` и `channel == "midi"`, обновляет `openstationd` и `midi_alice_wake` из `firmware/midi/manifest.json` (`v2.0.36-midi`).
 
-## Установка через единый установщик `OpenStationInstaller-2.0.36.apk`
+## Установка через единый установщик `OpenStationInstaller-2.0.38.apk`
 
-1. Скачайте [**`OpenStationInstaller-2.0.36.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationInstaller-2.0.36.apk) и выберите сверху вкладку **«Миди · БЕТА»**.
+1. Скачайте [**`OpenStationInstaller-2.0.38.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationInstaller-2.0.38.apk) и выберите сверху вкладку **«Миди · БЕТА»**.
 2. Сбросьте Станцию Миди к заводским настройкам (или укажите IP вручную в блоке *«Прямое подключение по IP (ADB 5555)»*, если ADB уже открыт).
 3. Установщик поднимет точку доступа и DNS/Quasar-перехват (либо подключится напрямую), настроит домашний Wi-Fi, установит `openstationd`, `midi_alice_wake` и `/etc/init.d/S99openstation`, вернёт телефон в домашнюю сеть и откроет `http://station-midi.local:8080`.
 4. Для управления с телефона установите [**`OpenStationMobile-1.1.0.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationMobile-1.1.0.apk) — пульт сам скроет ТВ/HDMI-кнопки и покажет бейдж `БЕТА`.

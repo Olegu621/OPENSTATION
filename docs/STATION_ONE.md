@@ -1,7 +1,7 @@
 # OpenStation One — БЕТА (`YNDX-0001` / `tulip-d1`)
 
 > **Статус:** открытый **бета-тест** (на базе комьюнити-порта `OpenStation-YST1-v2.0.32-r2`, переработанного и интегрированного в основное дерево `2.0.36`). Полноценно и без проблем сейчас поддерживается только **OpenStation Max**.
-> **Бренд:** `OpenStation One` · **Адрес в сети:** `http://station-one.local:8080` · **Канал OTA:** `one` (`firmware/one/manifest.json`, тег `v2.0.36`).
+> **Бренд:** `OpenStation One` · **Адрес в сети:** `http://station-one.local:8080` · **Канал OTA:** `one` (`firmware/one/manifest.json`, тег `v2.0.38`).
 
 ## Характеристики и отличия
 
@@ -26,12 +26,12 @@
 - **Компактный пакет в установщике:** 4-байтовый `LIBC_N` ELF-патч `libonnxruntime.so` (`0x18C6`, `0x18EA`, `0x1A22`, `0x1A5C`) применяется на лету прямо во время установки (экономит ~22 МБ в APK), а `silence.wav` (2 с, 48 кГц стерео) генерируется локально.
 - **Изолированный OTA:** проверяет `device == "tulip-d1"` / `"yandexstation"` и `channel == "one"`, обновляет `one-openstationd`, `one-bootlogod`, `yst1_ampd`, `libyst1route.so`, `OpenStationLauncher.apk` и `OpenStationIME.apk` из `firmware/one/manifest.json`.
 
-## Установка через единый установщик `OpenStationInstaller-2.0.36.apk`
+## Установка через единый установщик `OpenStationInstaller-2.0.38.apk`
 
-1. Подключите телефон и Станцию 1 к одной Wi-Fi сети (на станции должен быть доступен root ADB `:5555` или AliceBridge `:2323`).
-2. Скачайте [**`OpenStationInstaller-2.0.36.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationInstaller-2.0.36.apk) и выберите сверху вкладку **«Станция 1 · БЕТА»**.
-3. Нажмите установку — установщик сам найдёт колонку (`station-one.local`, `:5555` или `:2323`), проверит `tulip-d1` + Android 6 + root, загрузит все компоненты с проверкой SHA-256 и выполнит атомарный `apply.sh install`.
-4. При необходимости вернуть стоковую оболочку нажмите кнопку **отката** в установщике (`apply.sh rollback`).
+1. **С нуля без ПК (по умолчанию):** нужен телефон с root (Android 11+) или Shizuku (Android 13+ arm64) и мобильный интернет. Скачайте [**`OpenStationInstaller-2.0.38.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.38/OpenStationInstaller-2.0.38.apk), выберите вкладку **«Станция 1 · БЕТА»** → **«С нуля (без ПК)»**.
+2. Установщик сам поднимет точку доступа «OpenStation» (с видимым паролем и кнопкой копирования), DNS/NTP/Quasar (`offerOta=false`), в «Доме с Алисой» подключите сброшенную Станцию 1 к этой сети.
+3. Установщик автоматически откроет ADB, сделает бэкап `mmcblk0p6` на телефон (с проверкой SHA-256), прошьёт проверенный `boot-root.img` (read-back SHA-256 + автооткат при расхождении), перезагрузит колонку в `uid=0`, установит OpenStation One `2.0.38` и сохранит ваш домашний Wi-Fi.
+4. **Если ADB уже открыт (`:5555` или AliceBridge `:2323`):** переключите режим на **«Уже есть ADB»** — root/Shizuku на телефоне не требуются. Для возврата стоковой оболочки нажмите кнопку **отката** в установщике (`apply.sh rollback`).
 5. Для управления с телефона установите [**`OpenStationMobile-1.1.0.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationMobile-1.1.0.apk) — пульт автоматически адаптирует кнопки под Станцию 1 и покажет бейдж `БЕТА`.
 
 ## Сборка
