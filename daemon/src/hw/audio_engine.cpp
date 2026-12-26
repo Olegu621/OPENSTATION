@@ -2940,6 +2940,9 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         std::lock_guard<std::mutex> lk(stat_mu_);
         playback_error_.clear();
         playback_error_detail_.clear();
+        playback_backend_ = "alsa_" + std::to_string(out_ch) + "ch_" + std::to_string(out_rate / 1000) + "k";
+        playback_rate_ = static_cast<int>(out_rate);
+        playback_channels_ = static_cast<int>(out_ch);
         aaudio_playback_error_ = aaudio_err;
         pcm_card_present_ = true;
         hw_card_index_ = hw_card;
@@ -3695,12 +3698,24 @@ json::Value AudioEngine::get_status_json() {
     obj["aecReference"] = Value::make_str(source == 3 ? "speaker_adc_C0D0c" : source == 2 ? "loopback" : source == 1 ? "playback" : "none");
     const bool is_midi_prof = !platform::current_profile().has_android;
     const bool midi_sp_ready = is_midi_prof && midi_wake_ && midi_wake_->ready();
+    const bool midi_sp_found = is_midi_prof && midi_wake_ && midi_wake_->helper_found();
+    const bool midi_sp_running = is_midi_prof && midi_wake_ && midi_wake_->running();
+    const std::string midi_sp_err = (is_midi_prof && midi_wake_) ? midi_wake_->last_error() : "";
     const int midi_sp_wakes = (is_midi_prof && midi_wake_) ? static_cast<int>(midi_wake_->wakes()) : 0;
     obj["stockFeedbackRms"] = Value::make_num(source == 3 ? stock_feedback_rms_.load() : 0.0f);
     obj["sourceMicChannels"] = Value::make_int(
         source == 3 ? 7 : (is_midi_prof ? std::min(4, active_channels_.load()) : active_channels_.load()));
     obj["stockSpotterReady"] = Value::make_bool(is_midi_prof ? midi_sp_ready : (source == 3 && stock_spotter_ready_.load()));
     obj["stockSpotterDetections"] = Value::make_int(is_midi_prof ? midi_sp_wakes : stock_spotter_detections_.load());
+    if (is_midi_prof) {
+        obj["midiWakeFound"] = Value::make_bool(midi_sp_found);
+        obj["midiWakeRunning"] = Value::make_bool(midi_sp_running);
+        obj["midiWakeReady"] = Value::make_bool(midi_sp_ready);
+        obj["midiWakeError"] = Value::make_str(midi_sp_err);
+        obj["midiWakeChunksSent"] = Value::make_int(midi_wake_ ? static_cast<int64_t>(midi_wake_->chunks_sent()) : 0);
+        obj["midiWakeChunksDropped"] = Value::make_int(midi_wake_ ? static_cast<int64_t>(midi_wake_->chunks_dropped()) : 0);
+        obj["midiWakeExitCode"] = Value::make_int(midi_wake_ ? midi_wake_->last_exit_code() : 0);
+    }
     obj["aecActive"] = Value::make_bool(active);
     obj["aecAligned"] = Value::make_bool(active && echo_reference_aligned());
     obj["aecDelayMs"] = Value::make_int(active ? aec_delay_ms_.load() : 0);
@@ -3717,6 +3732,9 @@ json::Value AudioEngine::get_status_json() {
         obj["captureBusyHolder"] = Value::make_str(capture_busy_holder_);
         obj["playbackError"] = Value::make_str(playback_error_);
         obj["playbackErrorDetail"] = Value::make_str(playback_error_detail_);
+        if (!playback_backend_.empty()) obj["playbackBackend"] = Value::make_str(playback_backend_);
+        if (playback_rate_ > 0) obj["playbackRate"] = Value::make_int(playback_rate_);
+        if (playback_channels_ > 0) obj["playbackChannels"] = Value::make_int(playback_channels_);
         obj["aaudioCaptureError"] = Value::make_str(aaudio_capture_error_);
         obj["aaudioPlaybackError"] = Value::make_str(aaudio_playback_error_);
         obj["hwCardIndex"] = Value::make_int(hw_card_index_);

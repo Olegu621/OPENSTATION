@@ -344,7 +344,8 @@ void DaemonConfig::sanitize_and_validate() {
         utf8_truncate(nm, 48);
         if (nm.empty()) nm = "\xD0\x90\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     }
-    if (!is_one_of(assistant.wake_phrase, {"alisa", "yandex"})) {
+    if (!is_one_of(assistant.wake_phrase, {"alisa", "yandex"}) ||
+        platform::current_profile().kind == platform::DeviceKind::Midi) {
         assistant.wake_phrase = "alisa";
     }
     if (assistant.gemini_api_key.size() > 256) assistant.gemini_api_key.resize(256);

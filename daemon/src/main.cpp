@@ -136,7 +136,11 @@
 
 namespace {
 
+#if defined(OPENSTATION_PLATFORM_MIDI)
+constexpr const char* kFirmwareVersion = "2.0.41";
+#else
 constexpr const char* kFirmwareVersion = "2.0.40";
+#endif
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -3070,11 +3074,11 @@ int main(int argc, char** argv) {
                 break;
             }
             case HwEventType::RemoteAssistantDown: {
-                if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load() &&
+                if (!is_midi && c.input.remote_long == "push_to_talk" && !remote_voice_held.load() &&
                     toggle_keyboard_dictation()) {
                     break;
                 }
-                if (c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
+                if (!is_midi && c.input.remote_long == "push_to_talk" && !remote_voice_held.load()) {
                     if (c.assistant.enabled && is_voice_mode(c.assistant.mode) && remote_voice_available.load() &&
                         ensure_launcher_service_udp(8086) && assistant.begin_remote_turn()) {
                         json::Value cmd = json::Value::make_obj();
@@ -3092,18 +3096,20 @@ int main(int argc, char** argv) {
                 break;
             }
             case HwEventType::RemoteAssistant: {
-                if (c.input.remote_long == "push_to_talk" || remote_voice_held.load()) break;
-                if (toggle_keyboard_dictation()) break;
-                execute_input_action(c.input.remote_short, c);
+                if (!is_midi && (c.input.remote_long == "push_to_talk" || remote_voice_held.load())) break;
+                if (!is_midi && toggle_keyboard_dictation()) break;
+                execute_input_action(is_midi ? std::string("assistant") : c.input.remote_short, c);
                 break;
             }
             case HwEventType::RemoteAssistantDouble: {
-                if (c.input.remote_long == "push_to_talk" || remote_voice_held.load()) break;
+                if (!is_midi && (c.input.remote_long == "push_to_talk" || remote_voice_held.load())) break;
                 execute_input_action(c.input.remote_double, c);
                 break;
             }
             case HwEventType::RemoteAssistantLong: {
-                if (c.input.remote_long != "push_to_talk") {
+                if (is_midi) {
+                    execute_input_action("assistant", c);
+                } else if (c.input.remote_long != "push_to_talk") {
                     execute_input_action(c.input.remote_long, c);
                 }
                 break;
@@ -3152,9 +3158,12 @@ int main(int argc, char** argv) {
                 // suppresses AudioService STREAM_MUSIC changes and VOLUME_CHANGED_ACTION).
                 last_hw_remote_vol_ms.store(steady_ms_now());
                 const bool up = (ev == HwEventType::RemoteVolumeUp);
-                // Default remote volume step = exactly 1 division (matches top dial on 100-step AudioService).
+                // Default remote volume step = exactly 1 division on Android; on Station Midi
+                // (android_vol_max=100, capacitive awinic_sar +/- buttons) step by ui_volume_step.
                 const int max_steps = std::max(1, android_vol_max.load());
-                const int delta_pct = std::max(1, (100 + max_steps / 2) / max_steps);
+                const int delta_pct = is_midi
+                    ? std::clamp(c.audio.ui_volume_step, 1, 20)
+                    : std::max(1, (100 + max_steps / 2) / max_steps);
                 const int cur = volume_osd_pct.load();
                 if (cur > 0) pre_mute_volume_pct.store(cur);
                 step_android_volume_pct(up ? delta_pct : -delta_pct, true, nullptr, nullptr, nullptr, true);
@@ -10469,6 +10478,35 @@ fi
         root["audio"] = std::move(au);
 
         root["assistant"] = assistant.get_status_json();
+        if (is_midi) {
+            // Expose exact Station Midi armhf VQE+spotter wake state (midi_alice_wake) instead
+            // of letting the disabled sherpa-onnx KWS stub mask errors as "выключен".
+            if (auto* ww_const = root["assistant"].get("wakeWord"); ww_const && ww_const->is_obj()) {
+                Value ww_obj = *ww_const;
+                const bool m_found = eng_json.get("midiWakeFound") ? eng_json.get("midiWakeFound")->as_bool(false) : false;
+                const bool m_ready = eng_json.get("midiWakeReady") ? eng_json.get("midiWakeReady")->as_bool(false) : false;
+                const std::string m_err = eng_json.get("midiWakeError") ? eng_json.get("midiWakeError")->as_str("") : "";
+                const int64_t m_wakes = eng_json.get("stockSpotterDetections") ? eng_json.get("stockSpotterDetections")->as_i64(0) : 0;
+                const bool muted_now = inputs.mic_hardware_muted() || c.audio.mic_muted;
+                ww_obj["engine"] = Value::make_str("stock");
+                ww_obj["enabled"] = Value::make_bool(c.assistant.wake_word_enabled);
+                ww_obj["stockFallback"] = Value::make_bool(false);
+                ww_obj["ready"] = Value::make_bool(m_ready && c.assistant.wake_word_enabled && !muted_now);
+                ww_obj["paused"] = Value::make_bool(muted_now);
+                ww_obj["detections"] = Value::make_int(m_wakes);
+                ww_obj["phrase"] = Value::make_str("\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0");
+                ww_obj["lastError"] = Value::make_str(m_err);
+                Value avail = Value::make_arr();
+                if (m_found || m_ready) avail.push(Value::make_str("\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0"));
+                ww_obj["availablePhrases"] = std::move(avail);
+                const char* st_str = !c.assistant.wake_word_enabled ? "disabled"
+                    : (muted_now ? "paused_muted"
+                    : (m_ready ? "stock_listening"
+                    : (!m_err.empty() ? "error" : "stock_waiting")));
+                ww_obj["status"] = Value::make_str(st_str);
+                root["assistant"]["wakeWord"] = std::move(ww_obj);
+            }
+        }
         root["assistant"]["chatgptOAuth"] = chatgpt_oauth.status_json();
         root["startupShownThisBoot"] = Value::make_bool(is_startup_shown_flag());
         {
@@ -10610,10 +10648,13 @@ fi
             }
             if (action == "vol_up" || action == "vol_down") {
                 const bool up = (action == "vol_up");
-                const int max_steps = std::max(1, android_vol_max.load());
-                const int delta_pct = std::max(1, (100 + max_steps / 2) / max_steps);
+                int step = 5;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    step = std::clamp(cfg.audio.ui_volume_step, 1, 20);
+                }
                 if (volume_osd_pct.load() > 0) pre_mute_volume_pct.store(volume_osd_pct.load());
-                step_android_volume_pct(up ? delta_pct : -delta_pct, true);
+                step_android_volume_pct(up ? step : -step, true);
                 return true;
             }
             if (action == "mute") {

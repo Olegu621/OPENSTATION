@@ -4049,12 +4049,23 @@ void FramebufferHw::render_midi_leds(double /*t_sec*/, const LedRingConfig& cfg,
         std::lock_guard<std::mutex> lk(mu_);
         for (int i = 0; i < 24; ++i) logical[i] = ring_pixels_[i];
     }
+    const uint8_t hw_bl = static_cast<uint8_t>(std::clamp(eff_brightness_.load(), 0, 255));
+    midi_leds_.set_strip_brightness(hw_bl);
+    auto scale_chan = [&](uint8_t v, bool use_sw) -> uint8_t {
+        if (!use_sw) return v;
+        return static_cast<uint8_t>((static_cast<unsigned>(v) * hw_bl + 127u) / 255u);
+    };
+    const bool sw_scale_ring = !midi_leds_.ring_bl_ok();
+    const bool sw_scale_logo = !midi_leds_.logo_bl_ok();
     std::array<hw::RgbColor, 24> ring_out{};
     uint32_t sum_r = 0, sum_g = 0, sum_b = 0;
     for (int phys = 0; phys < 24; ++phys) {
         const int idx = ((cfg.clockwise ? (23 - phys - cfg.ring_offset) : (phys - cfg.ring_offset)) % 24 + 24) % 24;
         const Rgb c = logical[idx];
-        ring_out[phys] = hw::RgbColor{c.r, c.g, c.b};
+        ring_out[phys] = hw::RgbColor{
+            scale_chan(c.r, sw_scale_ring),
+            scale_chan(c.g, sw_scale_ring),
+            scale_chan(c.b, sw_scale_ring)};
         sum_r += c.r; sum_g += c.g; sum_b += c.b;
     }
     midi_leds_.set_ring(ring_out);
@@ -4065,9 +4076,9 @@ void FramebufferHw::render_midi_leds(double /*t_sec*/, const LedRingConfig& cfg,
     for (int i = 0; i < 6; ++i) {
         const Rgb c = logical[(i * 4) % 24];
         logo_out[i] = hw::RgbColor{
-            static_cast<uint8_t>((c.r + avg_r) / 2),
-            static_cast<uint8_t>((c.g + avg_g) / 2),
-            static_cast<uint8_t>((c.b + avg_b) / 2)};
+            scale_chan(static_cast<uint8_t>((c.r + avg_r) / 2), sw_scale_logo),
+            scale_chan(static_cast<uint8_t>((c.g + avg_g) / 2), sw_scale_logo),
+            scale_chan(static_cast<uint8_t>((c.b + avg_b) / 2), sw_scale_logo)};
     }
     midi_leds_.set_logo(logo_out);
     const bool asleep = sleep_mode_.load();

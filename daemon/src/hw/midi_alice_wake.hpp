@@ -53,31 +53,59 @@ public:
 
     bool running() const { return running_.load(std::memory_order_relaxed); }
     bool ready() const { return ready_.load(std::memory_order_relaxed); }
+    bool helper_found() const { return helper_found_.load(std::memory_order_relaxed); }
     uint64_t wakes() const { return wakes_.load(std::memory_order_relaxed); }
     uint64_t chunks_sent() const { return chunks_sent_.load(std::memory_order_relaxed); }
     uint64_t chunks_dropped() const { return chunks_dropped_.load(std::memory_order_relaxed); }
+    int last_exit_code() const { return last_exit_code_.load(std::memory_order_relaxed); }
+    std::string last_error() const {
+        if (incompatible_stream_.load(std::memory_order_relaxed)) {
+            return "Несовместимый аудиопоток захвата (" +
+                   std::to_string(last_stream_rate_.load(std::memory_order_relaxed)) + " Гц / " +
+                   std::to_string(last_stream_ch_.load(std::memory_order_relaxed)) +
+                   " кан. вместо 96 кГц / 8 кан.)";
+        }
+        std::lock_guard<std::mutex> lk(err_mu_);
+        return last_error_;
+    }
 
     bool start(std::function<void(const std::string&)> on_wake,
                std::function<void(bool)> on_status = {}) {
-        saved_on_wake_ = on_wake;
-        saved_on_status_ = on_status;
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            saved_on_wake_ = on_wake;
+            saved_on_status_ = on_status;
+        }
         explicitly_stopped_.store(false, std::memory_order_relaxed);
+        fail_streak_ = 0;
+        last_respawn_tp_ = {};
         return spawn_internal(std::move(on_wake), std::move(on_status));
     }
 
     // Called periodically on the capture thread: if the external armhf helper died
-    // (e.g. replaced during OTA or killed by OOM), reap it and respawn with 5s backoff.
+    // (e.g. replaced during OTA or killed by OOM), reap it and respawn with backoff.
     void ensure_alive() {
         if (running_.load(std::memory_order_relaxed) || explicitly_stopped_.load(std::memory_order_relaxed)) {
             return;
         }
-        if (!saved_on_wake_) return;
+        std::function<void(const std::string&)> w;
+        std::function<void(bool)> s;
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            w = saved_on_wake_;
+            s = saved_on_status_;
+        }
+        if (!w) return;
         const auto now = std::chrono::steady_clock::now();
-        if (now - last_respawn_tp_ < std::chrono::seconds(5)) return;
+        const int backoff_sec = (fail_streak_ < 3) ? 5 : (fail_streak_ < 6 ? 15 : 60);
+        if (last_respawn_tp_.time_since_epoch().count() != 0 &&
+            now - last_respawn_tp_ < std::chrono::seconds(backoff_sec)) {
+            return;
+        }
         last_respawn_tp_ = now;
-        LOGW("MidiWake", "Wake helper is not running; respawning stock «Алиса» helper");
-        auto w = saved_on_wake_;
-        auto s = saved_on_status_;
+        ++fail_streak_;
+        LOGW("MidiWake", "Wake helper is not running; respawning stock «Алиса» helper (attempt %d, backoff %ds)",
+             fail_streak_, backoff_sec);
         spawn_internal(std::move(w), std::move(s));
     }
 
@@ -90,26 +118,38 @@ private:
         }
     }
 
+    void set_error(const std::string& msg) {
+        std::lock_guard<std::mutex> lk(err_mu_);
+        last_error_ = msg;
+    }
+
     bool spawn_internal(std::function<void(const std::string&)> on_wake,
                         std::function<void(bool)> on_status) {
         cleanup_process_only();
         if (!on_wake) return false;
         std::string helper = find_helper();
         if (helper.empty()) {
+            helper_found_.store(false, std::memory_order_relaxed);
+            set_error("Не найден бинарник /data/openstation/midi_alice_wake");
             LOGW("MidiWake", "Wake helper not found (expected /data/openstation/midi_alice_wake); voice wake disabled");
             return false;
         }
+        helper_found_.store(true, std::memory_order_relaxed);
         rotate_log_if_large("/data/openstation/midi_alice_wake.log");
         int in_pipe[2] = {-1, -1};
         int out_pipe[2] = {-1, -1};
         if (::pipe(in_pipe) != 0 || ::pipe(out_pipe) != 0) {
-            LOGW("MidiWake", "pipe() failed: %s", strerror(errno));
+            const std::string em = std::string("pipe() failed: ") + strerror(errno);
+            set_error(em);
+            LOGW("MidiWake", "%s", em.c_str());
             if (in_pipe[0] >= 0) { ::close(in_pipe[0]); ::close(in_pipe[1]); }
             return false;
         }
         const pid_t pid = ::fork();
         if (pid < 0) {
-            LOGW("MidiWake", "fork() failed: %s", strerror(errno));
+            const std::string em = std::string("fork() failed: ") + strerror(errno);
+            set_error(em);
+            LOGW("MidiWake", "%s", em.c_str());
             ::close(in_pipe[0]); ::close(in_pipe[1]);
             ::close(out_pipe[0]); ::close(out_pipe[1]);
             return false;
@@ -134,6 +174,11 @@ private:
                      1);
             char* const argv[] = {const_cast<char*>(helper.c_str()), nullptr};
             ::execv(helper.c_str(), argv);
+            const int e = errno;
+            char errline[256];
+            const int elen = ::snprintf(errline, sizeof(errline),
+                                        "ERR execv(%s) failed: %s\n", helper.c_str(), ::strerror(e));
+            if (elen > 0) (void)::write(STDOUT_FILENO, errline, static_cast<size_t>(elen));
             ::_exit(127);
         }
         // Parent.
@@ -142,8 +187,13 @@ private:
         in_fd_ = in_pipe[1];
         out_fd_ = out_pipe[0];
         pid_ = pid;
-        on_wake_ = std::move(on_wake);
-        on_status_ = std::move(on_status);
+        saw_helper_err_.store(false, std::memory_order_relaxed);
+        last_exit_code_.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            on_wake_ = std::move(on_wake);
+            on_status_ = std::move(on_status);
+        }
         {
             std::lock_guard<std::mutex> lk(q_mu_);
             queue_.clear();
@@ -160,8 +210,11 @@ private:
 public:
     void stop() {
         explicitly_stopped_.store(true, std::memory_order_relaxed);
-        saved_on_wake_ = nullptr;
-        saved_on_status_ = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            saved_on_wake_ = nullptr;
+            saved_on_status_ = nullptr;
+        }
         cleanup_process_only();
     }
 
@@ -193,9 +246,13 @@ private:
             acc_frames_ = 0;
         }
         const bool was_ready = ready_.exchange(false, std::memory_order_relaxed);
-        auto status_cb = on_status_;
-        on_wake_ = nullptr;
-        on_status_ = nullptr;
+        std::function<void(bool)> status_cb;
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            status_cb = on_status_;
+            on_wake_ = nullptr;
+            on_status_ = nullptr;
+        }
         if (status_cb && (was_ready || was_running)) {
             try { status_cb(false); } catch (...) {}
         }
@@ -207,14 +264,26 @@ public:
     void reset_stream() {
         std::lock_guard<std::mutex> lk(q_mu_);
         acc_frames_ = 0;
+        incompatible_stream_.store(false, std::memory_order_relaxed);
+        fail_streak_ = 0;
     }
 
     // Called on the capture thread. `interleaved` is S16 interleaved:
     //   ch==8, rate==96000: hw:0,2 layout (mics 0..3, reference 4..7)
     //   ch==4, rate==96000: hw:0,1 PDM fallback (mics 0..3, reference zero-filled)
     void feed(const int16_t* interleaved, size_t frames, int ch, int rate) {
-        if (!running_.load(std::memory_order_relaxed) || !interleaved || frames == 0) return;
-        if (rate != 96000 || (ch != 8 && ch != 4)) return;
+        if (!interleaved || frames == 0) return;
+        last_stream_rate_.store(rate, std::memory_order_relaxed);
+        last_stream_ch_.store(ch, std::memory_order_relaxed);
+        if (rate != 96000 || (ch != 8 && ch != 4)) {
+            if (!incompatible_stream_.exchange(true, std::memory_order_relaxed)) {
+                LOGW("MidiWake", "Capture stream is %d Hz/%dch (helper expects 96000 Hz/8ch or 4ch); wake paused",
+                     rate, ch);
+            }
+            return;
+        }
+        incompatible_stream_.store(false, std::memory_order_relaxed);
+        if (!running_.load(std::memory_order_relaxed)) return;
         size_t off = 0;
         while (off < frames) {
             size_t take = std::min(frames - off, static_cast<size_t>(kFrames) - acc_frames_);
@@ -255,6 +324,14 @@ private:
         candidates.emplace_back("/data/local/openstation/midi_alice_wake");
         for (const auto& p : candidates) {
             if (::access(p.c_str(), X_OK) == 0) return p;
+            struct stat st {};
+            if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+                ::chmod(p.c_str(), 0755);
+                if (::access(p.c_str(), X_OK) == 0) {
+                    LOGI("MidiWake", "Fixed executable permission on %s", p.c_str());
+                    return p;
+                }
+            }
         }
         return "";
     }
@@ -311,8 +388,35 @@ private:
             }
             if (n < 0 && errno == EINTR) continue;
             if (running_.load(std::memory_order_relaxed)) {
-                LOGW("MidiWake", "Helper stdout closed; voice wake inactive");
+                int exit_desc_code = 0;
+                std::string exit_desc;
+                if (pid_ > 0) {
+                    int status = 0;
+                    for (int i = 0; i < 10; ++i) {
+                        const pid_t r = ::waitpid(pid_, &status, WNOHANG);
+                        if (r == pid_) {
+                            if (WIFEXITED(status)) {
+                                exit_desc_code = WEXITSTATUS(status);
+                                exit_desc = "midi_alice_wake завершился с кодом " + std::to_string(exit_desc_code);
+                            } else if (WIFSIGNALED(status)) {
+                                exit_desc_code = -WTERMSIG(status);
+                                exit_desc = "midi_alice_wake убит сигналом " + std::to_string(WTERMSIG(status));
+                            }
+                            break;
+                        }
+                        if (r < 0) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                }
+                if (exit_desc_code != 0) last_exit_code_.store(exit_desc_code, std::memory_order_relaxed);
+                if (!saw_helper_err_.load(std::memory_order_relaxed)) {
+                    set_error(exit_desc.empty() ? "midi_alice_wake неожиданно остановился" : exit_desc);
+                }
+                LOGW("MidiWake", "Helper stdout closed (%s); voice wake inactive",
+                     exit_desc.empty() ? "eof" : exit_desc.c_str());
                 running_.store(false, std::memory_order_relaxed);
+                ready_.store(false, std::memory_order_relaxed);
+                q_cv_.notify_all();
             }
             notify_status(false);
             break;
@@ -320,7 +424,11 @@ private:
     }
 
     void notify_status(bool ready) {
-        auto cb = on_status_;
+        std::function<void(bool)> cb;
+        {
+            std::lock_guard<std::mutex> lk(cb_mu_);
+            cb = on_status_;
+        }
         if (cb) {
             try { cb(ready); } catch (...) {}
         }
@@ -330,7 +438,11 @@ private:
         if (line.rfind("WAKE", 0) == 0) {
             wakes_.fetch_add(1, std::memory_order_relaxed);
             LOGI("MidiWake", "Stock «Алиса» wake: %s", line.c_str());
-            auto cb = on_wake_;
+            std::function<void(const std::string&)> cb;
+            {
+                std::lock_guard<std::mutex> lk(cb_mu_);
+                cb = on_wake_;
+            }
             if (cb) {
                 try {
                     cb("alisa");
@@ -339,20 +451,37 @@ private:
                 }
             }
         } else if (line.rfind("READY", 0) == 0) {
+            fail_streak_ = 0;
+            saw_helper_err_.store(false, std::memory_order_relaxed);
+            last_exit_code_.store(0, std::memory_order_relaxed);
+            set_error("");
             ready_.store(true, std::memory_order_relaxed);
             LOGI("MidiWake", "Helper ready: %s", line.c_str());
             notify_status(true);
         } else if (line.rfind("ERR", 0) == 0) {
+            saw_helper_err_.store(true, std::memory_order_relaxed);
+            std::string detail = line.size() > 4 ? line.substr(4) : line;
+            set_error(detail);
             LOGE("MidiWake", "Helper error: %s", line.c_str());
         } else {
             LOGI("MidiWake", "helper: %s", line.c_str());
         }
     }
 
+    mutable std::mutex cb_mu_;
     std::function<void(const std::string&)> on_wake_;
     std::function<void(bool)> on_status_;
     std::function<void(const std::string&)> saved_on_wake_;
     std::function<void(bool)> saved_on_status_;
+    mutable std::mutex err_mu_;
+    std::string last_error_;
+    std::atomic<bool> saw_helper_err_{false};
+    std::atomic<bool> helper_found_{false};
+    std::atomic<bool> incompatible_stream_{false};
+    std::atomic<int> last_stream_rate_{0};
+    std::atomic<int> last_stream_ch_{0};
+    std::atomic<int> last_exit_code_{0};
+    int fail_streak_ = 0;
     std::atomic<bool> explicitly_stopped_{false};
     std::chrono::steady_clock::time_point last_respawn_tp_{};
     pid_t pid_ = -1;

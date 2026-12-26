@@ -142,9 +142,9 @@
     const dnsLabel = [...document.querySelectorAll("#tab-system label")]
       .find((l) => l.textContent.trim() === "Защищённый DNS");
     if (dnsLabel) dnsLabel.closest(".form-row")?.classList.add("midi-hide");
-    // Assistant tab: local wake word / GigaAM / GigaEzh (Midi uses stock Yandex VQE+NPU midi_alice_wake)
+    // Assistant tab: hide Max-only wake engines; keep astWakeEn visible so users can
+    // see/toggle stock «Алиса» activation (midi_alice_wake), which is ON by default.
     hide("astWakePhraseRow");
-    hideClosest("astWakeEn", ".form-row");
     hideClosest("astWakeGuard", ".form-row");
     hideClosest("astGigaEzhEn", ".form-row");
     hide("astGigaEzhThrRow");
@@ -2028,11 +2028,22 @@
     if ($("tmVoiceHint")) $("tmVoiceHint").textContent = `Или голосом: «${phraseName}, разбуди меня в 7:30 по будням».`;
     if ($("haVoiceHint")) $("haVoiceHint").textContent = `Устройства синхронизируются с Home Assistant. Можно сказать: «${phraseName}, выключи свет в гостиной».`;
     if ($("astNameHint")) {
-      const engNote = stockActive
-        ? `Используется штатный Yandex-споттер («${phraseName}»).`
-        : (stockFallback
-          ? "Штатный споттер недоступен — включён резервный OpenStation KWS."
-          : "Используется OpenStation KWS.");
+      let engNote;
+      if (isMidi) {
+        engNote = wwState.ready
+          ? "Используется штатный Yandex-споттер («Алиса»)."
+          : (wwState.lastError
+            ? `Штатный споттер не готов: ${wwState.lastError}`
+            : (wwState.status === "disabled"
+              ? "Отклик на имя «Алиса» выключен в настройках."
+              : "Используется штатный Yandex-споттер («Алиса», запускается…)."));
+      } else {
+        engNote = stockActive
+          ? `Используется штатный Yandex-споттер («${phraseName}»).`
+          : (stockFallback
+            ? "Штатный споттер недоступен — включён резервный OpenStation KWS."
+            : "Используется OpenStation KWS.");
+      }
       $("astNameHint").textContent = `Ассистент откликается на имя «${clean}» и автоматически подбирает стиль и голос. ${engNote}`;
     }
     document.querySelectorAll("#astNamePresets .seg, #wizNamePresets .seg").forEach((b) => {
@@ -2356,9 +2367,13 @@
     });
     const wakeStats = $("astWakeStats");
     if (wakeStats) {
-      wakeStats.textContent = ww.ready && ww.idleGuard
-        ? `С запуска отфильтровано упоминаний — ${ww.ignoredMentions || 0}, шумов — ${ww.ignoredNoise || 0}, повторов из динамика — ${ww.ignoredPlayback || 0}.`
-        : "";
+      if (ww.lastError && !ww.ready) {
+        wakeStats.textContent = `Ошибка отклика: ${ww.lastError}`;
+      } else {
+        wakeStats.textContent = ww.ready && ww.idleGuard
+          ? `С запуска отфильтровано упоминаний — ${ww.ignoredMentions || 0}, шумов — ${ww.ignoredNoise || 0}, повторов из динамика — ${ww.ignoredPlayback || 0}.`
+          : "";
+      }
     }
     const ezhStats = $("astGigaEzhStats");
     if (ezhStats && ww.gigaEzh) {
@@ -2378,10 +2393,35 @@
     }
     const bww = $("badgeWakeWord");
     if (bww) {
-      bww.textContent = ww.ready
-        ? (ww.stockFallback ? "Резервный отклик" : "Отклик на имя включён")
-        : "Отклик на имя выключен";
-      bww.className = "badge " + (ww.ready ? (ww.stockFallback ? "warn" : "ok") : "warn");
+      const wwCfgOff = (cfgAst?.wakeWordEnabled === false) || (ww.enabled === false) || (ww.status === "disabled");
+      const wwMuted = !!ww.paused || (ww.status === "paused_muted");
+      const wwErr = (ww.status === "error") || (!!ww.lastError && !ww.ready && !wwCfgOff && !wwMuted);
+      const wwWaiting = !ww.ready && !wwCfgOff && !wwMuted && !wwErr && (ww.status === "stock_waiting");
+      if (ww.ready) {
+        bww.textContent = ww.stockFallback ? "Резервный отклик" : "Отклик на имя включён";
+        bww.className = "badge " + (ww.stockFallback ? "warn" : "ok");
+        bww.title = "";
+      } else if (wwMuted) {
+        bww.textContent = "Микрофон заглушён";
+        bww.className = "badge warn";
+        bww.title = "Снимите отключение микрофона, чтобы колонка слушала имя";
+      } else if (wwCfgOff) {
+        bww.textContent = "Отклик на имя выключен";
+        bww.className = "badge warn";
+        bww.title = "Включите «Откликаться на Алиса» в настройках ассистента";
+      } else if (wwErr) {
+        bww.textContent = "Отклик недоступен";
+        bww.className = "badge err";
+        bww.title = ww.lastError || "Помощник отклика не запустился";
+      } else if (wwWaiting) {
+        bww.textContent = "Запуск отклика…";
+        bww.className = "badge warn";
+        bww.title = "Инициализация штатного споттера «Алиса»";
+      } else {
+        bww.textContent = "Отклик на имя выключен";
+        bww.className = "badge warn";
+        bww.title = ww.lastError || "";
+      }
     }
     const agentOn = (ast && typeof ast.agentMode === "boolean") ? ast.agentMode : !!cfgAst?.agentMode;
     const bag = $("badgeAgentMode");

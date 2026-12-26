@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <dirent.h>
@@ -187,6 +188,8 @@ public:
 
         ring_ready_ = ring_fb_.present() || ring_sysfs_ok > 0;
         logo_ready_ = logo_fb_.present() || logo_sysfs_ok > 0;
+        open_strip_backlight(ring_bl_, "/sys/class/backlight/fb0");
+        open_strip_backlight(logo_bl_, "/sys/class/backlight/fb1");
 
         open_clock();
         return ring_ready_ || logo_ready_ || clock_ready_;
@@ -195,6 +198,8 @@ public:
     void close() {
         ring_fb_.close_dev();
         logo_fb_.close_dev();
+        ring_bl_.close();
+        logo_bl_.close();
         for (auto& r : ring_fd_)
             for (int& fd : r) { if (fd >= 0) ::close(fd); fd = -1; }
         for (auto& l : logo_fd_)
@@ -220,8 +225,17 @@ public:
     bool ready() const { return ring_ready_ || logo_ready_ || clock_ready_; }
     bool ring_via_fb() const { return ring_fb_.present(); }
     bool logo_via_fb() const { return logo_fb_.present(); }
+    bool ring_bl_ok() const { return ring_bl_.ok(); }
+    bool logo_bl_ok() const { return logo_bl_.ok(); }
     // True when the AW21036 GCR go-ahead write (177) succeeded during open().
     bool clock_gcr_ok() const { return clock_gcr_ok_; }
+
+    // Drives /sys/class/backlight/fb{0,1}/brightness (0..255 scaled to max_brightness).
+    // Throttles intermediate writes to >=2 units to avoid flooding dmesg on Midi kernels.
+    void set_strip_brightness(uint8_t level) {
+        write_strip_backlight(ring_bl_, level);
+        write_strip_backlight(logo_bl_, level);
+    }
 
     void set_ring(const std::array<RgbColor, kRingCount>& pixels) {
         if (!ring_ready_) return;
@@ -526,9 +540,53 @@ private:
         return w == static_cast<ssize_t>(len);
     }
 
+    struct BacklightDev {
+        std::string path;
+        int max_bl = 255;
+        int last_bl = -1;
+        bool writable = false;
+        bool ok() const { return writable; }
+        void close() {
+            path.clear();
+            max_bl = 255;
+            last_bl = -1;
+            writable = false;
+        }
+    };
+
+    static void open_strip_backlight(BacklightDev& bl, const char* dir) {
+        bl.close();
+        const std::string p = std::string(dir) + "/brightness";
+        if (::access(p.c_str(), W_OK) != 0) return;
+        std::string ms;
+        if (read_file_trimmed(std::string(dir) + "/max_brightness", ms)) {
+            const int m = std::atoi(ms.c_str());
+            if (m > 0) bl.max_bl = m;
+        }
+        bl.path = p;
+        bl.writable = true;
+    }
+
+    static void write_strip_backlight(BacklightDev& bl, uint8_t level) {
+        if (!bl.writable) return;
+        const int scaled = std::clamp(static_cast<int>(level) * bl.max_bl / 255, 0, bl.max_bl);
+        if (bl.last_bl >= 0) {
+            if (scaled == bl.last_bl) return;
+            const int diff = (scaled > bl.last_bl) ? (scaled - bl.last_bl) : (bl.last_bl - scaled);
+            if (scaled > 0 && scaled < bl.max_bl && diff < 2) return;
+        }
+        if (write_sysfs_text(bl.path.c_str(), std::to_string(scaled) + "\n")) {
+            bl.last_bl = scaled;
+        } else {
+            bl.writable = false;
+        }
+    }
+
     std::string base_;
     FbDev ring_fb_;
     FbDev logo_fb_;
+    BacklightDev ring_bl_;
+    BacklightDev logo_bl_;
     std::array<std::array<int, 3>, kRingCount> ring_fd_{};
     std::array<std::array<int, 3>, kLogoCount> logo_fd_{};
     std::array<int, kClockSegments> clock_fd_{};

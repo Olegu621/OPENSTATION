@@ -104,21 +104,40 @@ static const char *kDefaultVqeModels = "/system/vendor/quasar/vqe_models";
 static const char *kDefaultAlisaModel = "/system/vendor/quasar/spotter_models/activation/alisa";
 static const char *kDefaultMultiPreset = "Yandex cucumber";
 
+static int is_dir(const char *path) {
+    struct stat st;
+    return path && *path && stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+static const char *pick_first_dir(const char *env_val, const char *const *cands, size_t n,
+                                  const char *fallback) {
+    if (env_val && *env_val && is_dir(env_val)) return env_val;
+    for (size_t i = 0; i < n; ++i) {
+        if (is_dir(cands[i])) return cands[i];
+    }
+    return (env_val && *env_val) ? env_val : fallback;
+}
+
+static void sanitize_single_line(char *s) {
+    if (!s) return;
+    for (; *s; ++s) {
+        if (*s == '\r' || *s == '\n') *s = ' ';
+    }
+}
+
 static double now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
-static void say_err(const char *msg) {
-    fprintf(stderr, "[midi_alice_wake] ERROR: %s\n", msg ? msg : "(null)");
-    fflush(stderr);
-}
-
 static void say_out_err(const char *msg) {
-    fprintf(stderr, "[midi_alice_wake] ERROR: %s\n", msg ? msg : "(null)");
+    char buf[512];
+    snprintf(buf, sizeof(buf), "%s", msg ? msg : "unknown");
+    sanitize_single_line(buf);
+    fprintf(stderr, "[midi_alice_wake] ERROR: %s\n", buf);
     fflush(stderr);
-    printf("ERR %s\n", msg ? msg : "unknown");
+    printf("ERR %s\n", buf);
     fflush(stdout);
 }
 
@@ -135,14 +154,23 @@ static const char *sp_error_text(struct api *a, spotter_error *e) {
 }
 
 static int resolve_api(struct api *a, const char *libs_dir) {
+    static const char *const kPreloads[] = {
+        "libnnsdk.so",
+        "libtflite.so",
+        "libtensorflowlite_c.so",
+        "libopenblas.so",
+        "libblas.so",
+    };
     char path[512];
     char tf[600];
-    snprintf(tf, sizeof(tf), "%s/libtflite.so", libs_dir);
-    /* libyandex_evil.so has DT_NEEDED libtflite.so without RUNPATH: preload it by hand. */
-    if (access(tf, R_OK) == 0) {
-        void *th = dlopen(tf, RTLD_NOW | RTLD_GLOBAL);
-        if (!th) {
-            fprintf(stderr, "[midi_alice_wake] preload libtflite failed: %s\n", dlerror());
+    /* libyandex_evil.so may carry DT_NEEDED companion libs without RUNPATH: preload them globally. */
+    for (size_t i = 0; i < sizeof(kPreloads) / sizeof(kPreloads[0]); ++i) {
+        snprintf(tf, sizeof(tf), "%s/%s", libs_dir, kPreloads[i]);
+        if (access(tf, R_OK) == 0) {
+            void *th = dlopen(tf, RTLD_NOW | RTLD_GLOBAL);
+            if (!th) {
+                fprintf(stderr, "[midi_alice_wake] preload %s failed: %s\n", kPreloads[i], dlerror());
+            }
         }
     }
     snprintf(path, sizeof(path), "%s/libyandex_evil.so", libs_dir);
@@ -234,28 +262,49 @@ static int read_full(int fd, void *buf, size_t len) {
 #define SKIP_CHUNKS 16 /* ~512 ms: first PDM transient after opening the capture stream */
 
 int main(int argc, char **argv) {
+    int check_only = 0;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
             printf("midi_alice_wake (OpenStation Midi armhf VQE+spotter)\n");
             return 0;
+        }
+        if (strcmp(argv[i], "--check") == 0) {
+            check_only = 1;
         }
     }
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
     signal(SIGPIPE, SIG_IGN);
 
-    const char *libs_dir = getenv("OPENSTATION_YEVIL_DIR");
-    if (!libs_dir || !*libs_dir) libs_dir = kDefaultLibsDir;
-    const char *vqe_models = getenv("OPENSTATION_VQE_MODELS");
-    if (!vqe_models || !*vqe_models) vqe_models = kDefaultVqeModels;
-    const char *alisa_model = getenv("OPENSTATION_ALISA_MODEL");
-    if (!alisa_model || !*alisa_model) alisa_model = kDefaultAlisaModel;
+    static const char *const kLibsCands[] = {
+        "/system/vendor/quasar/libs",
+        "/vendor/quasar/libs",
+    };
+    static const char *const kVqeCands[] = {
+        "/system/vendor/quasar/vqe_models",
+        "/data/quasar/vqe_models",
+        "/system/vendor/quasar/models/vqe",
+    };
+    static const char *const kAlisaCands[] = {
+        "/system/vendor/quasar/spotter_models/activation/alisa",
+        "/data/quasar/data/spotter_model/activation/alisa",
+        "/data/quasar/data/spotter_model/alisa",
+        "/system/vendor/quasar/spotter_models/alisa",
+        "/data/quasar/data/spotter_model",
+    };
+    const char *libs_dir = pick_first_dir(
+        getenv("OPENSTATION_YEVIL_DIR"), kLibsCands, sizeof(kLibsCands) / sizeof(kLibsCands[0]), kDefaultLibsDir);
+    const char *vqe_models = pick_first_dir(
+        getenv("OPENSTATION_VQE_MODELS"), kVqeCands, sizeof(kVqeCands) / sizeof(kVqeCands[0]), kDefaultVqeModels);
+    const char *alisa_model = pick_first_dir(
+        getenv("OPENSTATION_ALISA_MODEL"), kAlisaCands, sizeof(kAlisaCands) / sizeof(kAlisaCands[0]), kDefaultAlisaModel);
     const char *multi_preset = getenv("OPENSTATION_SPOTTER_PRESET");
     if (!multi_preset || !*multi_preset) multi_preset = kDefaultMultiPreset;
 
-    struct stat st;
-    if (stat("/system/vendor/quasar/libs", &st) != 0) {
-        fprintf(stderr, "[midi_alice_wake] warning: /system/vendor/quasar/libs not found\n");
+    fprintf(stderr, "[midi_alice_wake] libs=%s vqe_models=%s alisa_model=%s preset='%s'\n",
+            libs_dir, vqe_models, alisa_model, multi_preset);
+    if (!is_dir(libs_dir)) {
+        fprintf(stderr, "[midi_alice_wake] warning: libs dir %s not found\n", libs_dir);
     }
 
     struct api a;
@@ -320,9 +369,11 @@ int main(int argc, char **argv) {
         say_out_err(msg);
         return 9;
     }
-    fprintf(stderr, "[midi_alice_wake] spotter ready (alisa, channels {0,3,4}, preset '%s')\n", multi_preset);
-    printf("READY chunk=%d in=%d out=%d\n", chunk, in_rate, out_rate);
+    fprintf(stderr, "[midi_alice_wake] spotter ready (alisa, channels {0,3,4}, preset '%s', model '%s')\n",
+            multi_preset, alisa_model);
+    printf("READY chunk=%d in=%d out=%d model=%s\n", chunk, in_rate, out_rate, alisa_model);
     fflush(stdout);
+    if (check_only) return 0;
 
     static int16_t raw[CHUNK_FRAMES * CAP_CHANNELS];
     static float mics[MICS_N * CHUNK_FRAMES];

@@ -4,28 +4,28 @@
   "channel": "midi",
   "device": "cucumber",
   "isBeta": true,
-  "version": "2.0.40",
+  "version": "2.0.41",
   "autonomous": true,
-  "changelog": "OpenStation Midi 2.0.40 BETA (YNDX-00054 / cucumber / Amlogic A5)",
-  "buildTimeUtc": "2026-12-26T12:46:58Z",
+  "changelog": "OpenStation Midi 2.0.41 BETA: отклик на «Алиса» включён по стоку и виден в веб-панели, честный статус/причина ошибки midi_alice_wake, предзагрузка библиотек и поиск моделей, шаг громкости awinic_sar по uiVolumeStep (5%), фикс сенсорной кнопки ассистента, яркость кольца/логотипа через fb0/fb1 backlight, стабильный webPort и расширенная диагностика.",
+  "buildTimeUtc": "2026-12-26T17:20:11Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 12606424,
-      "sha256": "5a43361e1c31afda6e3ddcdec64b596a2827a262b6428bd5a1f8132befbcacce",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/openstationd"
+      "size": 12631816,
+      "sha256": "883608f1f7dc3ae2c707eb6135b735a26e39047271492d12f3cdd6ae053290d2",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.41-midi/openstationd"
     },
     "midi_alice_wake": {
       "fileName": "midi_alice_wake",
-      "size": 49592,
-      "sha256": "970b15ac5106f6c8b19e559fad5e1bdfcdcbcdbf15dcdf9f9ce89369589d06b8",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/midi_alice_wake"
+      "size": 51444,
+      "sha256": "6b565cddad151a77afd45f91169f77f9f23e94c5be6c9fd8ed2570f8da73dbdf",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.41-midi/midi_alice_wake"
     },
     "install_script": {
       "fileName": "install_midi.sh",
-      "size": 14752,
-      "sha256": "77e67c9d31e669c83f5aebfa834cb14db472edcb07016612e2c34ba8aa429a69",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40-midi/install_midi.sh"
+      "size": 15178,
+      "sha256": "53f6a707967ff5c35a0ee350a8dffc6de21f9a6ed6d8ab3d9ce2d48da077cd1d",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.41-midi/install_midi.sh"
     }
   }
 }

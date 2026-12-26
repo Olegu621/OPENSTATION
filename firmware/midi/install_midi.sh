@@ -103,11 +103,16 @@ else
 fi
 sync
 
-# Write default Midi config if absent (never overwrite user config on reinstall)
+# Write default Midi config if absent (never overwrite user config on reinstall).
+# Stock «Алиса» wake word is explicitly enabled by default.
 if [ ! -f "$DATA_DIR/config.json" ]; then
     cat > "$DATA_DIR/config.json" <<EOF
 {
   "webPort": $WEB_PORT,
+  "assistant": {
+    "wakeWordEnabled": true,
+    "wakePhrase": "alisa"
+  },
   "zigbee": {
     "enabled": true,
     "channel": 15
@@ -115,11 +120,16 @@ if [ ! -f "$DATA_DIR/config.json" ]; then
 }
 EOF
     chmod 0600 "$DATA_DIR/config.json"
-    say "Created default config at $DATA_DIR/config.json (webPort=$WEB_PORT)"
+    say "Created default config at $DATA_DIR/config.json (webPort=$WEB_PORT, wakeWordEnabled=true)"
 elif grep -q '"webPort"' "$DATA_DIR/config.json" 2>/dev/null; then
-    # Keep an existing config, but make sure its web port is not the busy stock port.
-    sed -i "s/\"webPort\"[[:space:]]*:[[:space:]]*[0-9][0-9]*/\"webPort\": $WEB_PORT/" "$DATA_DIR/config.json" 2>/dev/null || true
-    say "Updated webPort in existing config to $WEB_PORT"
+    EXISTING_PORT=$(sed -n 's/.*"webPort"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$DATA_DIR/config.json" 2>/dev/null | head -n 1)
+    if [ -n "$EXISTING_PORT" ] && ! netstat -ltn 2>/dev/null | grep -q ":$EXISTING_PORT "; then
+        WEB_PORT=$EXISTING_PORT
+        say "Keeping existing free webPort=$WEB_PORT"
+    else
+        sed -i "s/\"webPort\"[[:space:]]*:[[:space:]]*[0-9][0-9]*/\"webPort\": $WEB_PORT/" "$DATA_DIR/config.json" 2>/dev/null || true
+        say "Updated webPort in existing config to $WEB_PORT"
+    fi
 fi
 
 # Remount rootfs rw only if needed to install /etc/init.d/S99openstation and

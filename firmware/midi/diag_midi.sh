@@ -236,9 +236,13 @@ dump_file() {
     echo "ota script content: $(cat /system/vendor/quasar/device_ota_update.sh 2>/dev/null | head -n 5 | tr '\n' '|')"
 
     section "STOCK YANDEX SPOTTER LIBS (for armhf midi_alice_wake helper)"
-    ls -l /lib/ld-linux-armhf.so.3 /lib/arm-linux-gnueabihf/libc.so.6 2>&1 || true
+    ls -l /lib/ld-linux-armhf.so.3 /lib/arm-linux-gnueabihf/libc.so.6 /usr/lib/arm-linux-gnueabihf/libstdc++.so.6 2>&1 || true
+    readlink -f /lib/ld-linux-armhf.so.3 2>&1 || true
     ls -la /system/vendor/quasar/libs 2>&1 | head -n 40 || true
+    ls -la /system/vendor/quasar/vqe_models 2>&1 | head -n 20 || true
     ls -la /system/vendor/quasar/spotter_models/activation/alisa 2>&1 | head -n 20 || true
+    ls -la /data/quasar/data/spotter_model 2>&1 | head -n 20 || true
+    cat /data/quasar/data/spotter.json 2>&1 || true
     for p in midi_alice_wake; do
         pid=$(pidof "$p" 2>/dev/null || true)
         [ -n "$pid" ] && echo "RUNNING $p: $pid" || echo "not running: $p"

@@ -298,6 +298,9 @@ private:
     std::string capture_error_;
     std::string capture_error_detail_;
     std::string capture_busy_holder_;
+    std::string playback_backend_;
+    int playback_rate_ = 0;
+    int playback_channels_ = 0;
     std::string playback_error_;
     std::string playback_error_detail_;
     std::string aaudio_capture_error_;
