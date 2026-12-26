@@ -4,6 +4,10 @@
 #include "assistant/agent_runner.hpp"
 #include "assistant/deepseek_voice.hpp"
 #include "assistant/giga_am_asr.hpp"
+#include "assistant/offline_asr.hpp"
+#include "assistant/room_light.hpp"
+#include "assistant/fast_wake.hpp"
+#include <sys/resource.h>
 #include "assistant/short_music_command.hpp"
 #include "assistant/artist_request.hpp"
 #include "assistant/volume_command.hpp"
@@ -376,6 +380,13 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     running_.store(true);
     set_state(AssistantState::Idle);
 
+    if (cb_.switch_room_lights) {
+        std::thread([]{
+            std::string error;
+            const bool ok=OfflineAsr::shared().initialize(error);
+            LOGI("RoomLight","Offline recognizer ready=%d",ok);
+        }).detach();
+    }
     wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load()), [this](const std::string& kw, uint64_t detected_end) {
         if (!running_.load() || mic_muted_.load()) return;
 
@@ -3078,6 +3089,93 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         set_state(AssistantState::Idle);
     };
 
+    // Keep local light control, allowing ordinary questions to stream early.
+    bool quiet_timeout=false;
+    if(src==TriggerSource::WakeWord && style==SessionStyle::Normal && !announcement &&
+       cb_.switch_room_lights && OfflineAsr::shared().is_ready() && cfg_snap.routing=="live" && !openai) {
+        auto listen = [&]() -> room_light::Request {
+            std::string error;
+            auto stream=OfflineAsr::shared().open_stream(error);
+            if(!stream) return {};
+            struct Priority {
+                int old=getpriority(PRIO_PROCESS,0);
+                Priority(){ if(old>-8) setpriority(PRIO_PROCESS,0,-8); }
+                ~Priority(){ setpriority(PRIO_PROCESS,0,old); }
+            } priority;
+            size_t pos=0;
+            auto start=steady_now_ms();
+            bool waiting=false;
+            auto last=last_speech_ms_.load();
+            while(running_ && !mic_muted_ && !session_abort_) {
+                std::vector<int16_t> batch;
+                {
+                    std::unique_lock<std::mutex> lk(tx_mu_);
+                    tx_cv_.wait_for(lk,std::chrono::milliseconds(45),[&]{
+                        return tx_pcm_.size()>=pos+1440 || session_abort_ || mic_muted_;
+                    });
+                    if(pos>tx_pcm_.size() || !tx_texts_.empty()) return {};
+                    if(waiting && last_speech_ms_.load()<=last) {
+                        if(steady_now_ms()-start>=fast_wake::wait_ms) {
+                            quiet_timeout=true;
+                            return {};
+                        }
+                        pos=tx_pcm_.size();
+                        continue;
+                    }
+                    if(waiting) {
+                        // Keep the leading consonant, even if VAD triggered late.
+                        if(pos>fast_wake::overlap)
+                            tx_pcm_.erase(tx_pcm_.begin(),tx_pcm_.begin()+pos-fast_wake::overlap);
+                        waiting=false;
+                        start=steady_now_ms();
+                        pos=0;
+                    }
+                    batch.assign(tx_pcm_.begin()+pos,tx_pcm_.end());
+                    pos=tx_pcm_.size();
+                }
+                if(!batch.empty()) stream->accept(batch.data(),batch.size());
+                const auto now=steady_now_ms();
+                last=last_speech_ms_.load();
+                auto partial=utf8_to_lower_ru(stream->text());
+                if(fast_wake::question(partial)) return {};
+                if(now-start>2200 && !fast_wake::name_only(partial) && !fast_wake::possible_light(partial)) return {};
+                if(now-start<fast_wake::pause_ms || now-last<fast_wake::pause_ms) {
+                    if(now-start>fast_wake::wait_ms) {quiet_timeout=true;return {};}
+                    continue;
+                }
+                {
+                    std::lock_guard<std::mutex> lk(tx_mu_);
+                    if(tx_pcm_.size()>pos+2400) continue;
+                }
+                auto text=utf8_to_lower_ru(stream->finish());
+                if(fast_wake::name_only(text)) {
+                    // Never give the wake name alone to Live. Audio arriving while
+                    // finish() runs stays queued, ready for a fresh decoder.
+                    stream=OfflineAsr::shared().open_stream(error);
+                    if(!stream) {quiet_timeout=true;return {};}
+                    waiting=true;
+                    continue;
+                }
+                if(last_speech_ms_.load()>last || mic_muted_ || session_abort_) return {};
+                return room_light::parse(text);
+            }
+            return {};
+        };
+        const auto req=listen();
+        if(quiet_timeout) { finish_routed_turn(); return; }
+        if(!running_ || session_abort_ || mic_muted_) { finish_routed_turn(); return; }
+        if(req.mask) {
+            const bool ok=cb_.switch_room_lights(req.mask,req.on);
+            LOGI("RoomLight","Local mask=%u on=%d sent=%d",req.mask,req.on,ok);
+            { std::lock_guard<std::mutex> lock(hist_mu_); last_route_="local_zigbee"; }
+            if(cfg_snap.chime_enabled && !mic_muted_) {
+                if(ok && cb_.play_quick_chime) cb_.play_quick_chime();
+                if(!ok && cb_.play_error_chime) cb_.play_error_chime();
+            }
+            finish_routed_turn();
+            return;
+        }
+    }
     const bool routed_text = !openai && cfg_snap.routing != "live" && !announcement && style == SessionStyle::Normal;
     if (!openai_oauth_realtime && route_turn(sid, src, initial_text, cfg_snap, announcement, style)) {
         finish_routed_turn();

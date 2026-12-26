@@ -90,6 +90,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
+        src/assistant/offline_asr.cpp
         src/wyoming/wyoming_server.cpp
         src/pulsar/pulsar_lan.cpp
         src/pulsar/pulsar_wake.cpp
@@ -350,6 +351,7 @@ if(OPENSTATION_BUILD_TESTS)
         tiny_jpeg_test
         voice_gain_policy_test
         wake_word_policy_test
+        fast_wake_test
         wake_word_tokens_test
         zigbee_mqtt_test
         zigbee_probe_policy_test

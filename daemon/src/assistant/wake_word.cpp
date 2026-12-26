@@ -18,6 +18,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 namespace openstation {
 
@@ -362,8 +363,8 @@ json::Value WakeWordEngine::get_status_json() {
         const bool calibrated = use_idle_calibration(settings_.idle_guard, settings_.threshold, settings_.score);
         obj["idleGuard"] = Value::make_bool(settings_.idle_guard);
         obj["effectiveThreshold"] = Value::make_num(wake_threshold(
-            calibrated ? .3065f : settings_.threshold, settings_.mic_sensitivity));
-        obj["idleScore"] = Value::make_num(calibrated ? idle_name_score(settings_.keywords, settings_.mic_sensitivity) : settings_.score);
+            calibrated ? .20f : settings_.threshold, settings_.mic_sensitivity));
+        obj["idleScore"] = Value::make_num(calibrated ? std::max(.60f,idle_name_score(settings_.keywords, settings_.mic_sensitivity)) : settings_.score);
     }
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
@@ -374,6 +375,8 @@ json::Value WakeWordEngine::get_status_json() {
 }
 
 void WakeWordEngine::worker_loop() {
+    // Below the capture thread (-16), above background rendering.
+    setpriority(PRIO_PROCESS,0,-10);
     auto set_status = [&](const std::string& st) {
         std::lock_guard<std::mutex> lk(stat_mu_);
         status_str_ = st;
@@ -542,9 +545,9 @@ void WakeWordEngine::worker_loop() {
                     if (line.find_first_of(":#") == std::string::npos) {
                         const bool is_stock_alisa = (line.find("@алиса") != std::string::npos) ||
                                                     (line.find("▁а ли са") == 0);
-                        const float kw_score = is_stock_alisa ? std::max(name_score, 0.35f) : 1.25f;
+                        const float kw_score = is_stock_alisa ? std::max(name_score, 0.60f) : 1.25f;
                         const float kw_thr = is_stock_alisa
-                            ? wake_threshold(0.24f, cur.mic_sensitivity)
+                            ? wake_threshold(0.20f, cur.mic_sensitivity)
                             : wake_threshold(0.20f, cur.mic_sensitivity);
                         char modifiers[64];
                         std::snprintf(modifiers,sizeof(modifiers)," :%.2f #%.4f",kw_score,kw_thr);

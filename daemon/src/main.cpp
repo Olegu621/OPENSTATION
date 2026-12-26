@@ -1,3 +1,4 @@
+#include "assistant/room_light.hpp"
 #include "assistant/assistant_intents.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/assistant_catalog.hpp"
@@ -4304,6 +4305,14 @@ int main(int argc, char** argv) {
         }
         if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
+    };
+    if (!room_light::mapping().lines.empty()) acb.switch_room_lights = [&](unsigned mask,bool on) {
+        int sent=0;
+        return room_light::dispatch({mask,on},zigbee.list_devices(),[&](uint64_t id,bool state){
+            if(sent++) std::this_thread::sleep_for(std::chrono::milliseconds(85));
+            std::string error;
+            return zigbee.control_device(zigbee::ieee_to_hex(id),state?"on":"off",-1,&error);
+        });
     };
     acb.play_quick_chime = [&]() {
         audio.play_quick_command_chime();
