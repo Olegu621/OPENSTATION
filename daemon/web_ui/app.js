@@ -1588,12 +1588,18 @@
       if (svc && svc.name) return svc.name;
       if (id === "spotify") return "Spotify";
       if (id === "soundcloud") return "SoundCloud";
+      if (id === "qobuz") return "Qobuz";
+      if (id === "tidal") return "Tidal";
+      if (id === "navidrome") return "Navidrome";
       if (id === "radio") return "Интернет-радио";
       return (typeof isMidi !== "undefined" && isMidi) ? "Интернет-радио" : "Яндекс Музыка";
     };
     const prefTitle = (id) => {
       if (id === "spotify") return "Spotify";
       if (id === "soundcloud") return "SoundCloud";
+      if (id === "qobuz") return "Qobuz";
+      if (id === "tidal") return "Tidal";
+      if (id === "navidrome") return "Navidrome";
       if (id === "radio") return "Интернет-радио";
       if (id === "yandex") return "Моя волна";
       return prefLabel(id);
@@ -1602,6 +1608,10 @@
     const isRadio = src === "radio";
     const isSpotify = src === "spotify";
     const isSoundCloud = src === "soundcloud";
+    const isQobuz = src === "qobuz";
+    const isTidal = src === "tidal";
+    const isNavidrome = src === "navidrome";
+    const isDirectStream = isQobuz || isTidal || isNavidrome;
     const isExternal = src === "external";
     const hasActive = Boolean(m.playing || m.paused || m.buffering || m.title);
     const qb = $("btnQuickMusic");
@@ -1679,7 +1689,7 @@
       lk.disabled = noLike;
       lk.classList.toggle("liked", !noLike && !!m.liked);
     }
-    const noShuffle = isRadio || isSoundCloud || isSpotify || isExternal || (!hasActive && pref !== "yandex");
+    const noShuffle = isRadio || isSoundCloud || isDirectStream || isSpotify || isExternal || (!hasActive && pref !== "yandex");
     const shOn = !noShuffle && !!m.shuffle;
     const shuf = $("btnMusicShuffle");
     if (shuf) {
@@ -1752,7 +1762,7 @@
     });
     document.body.classList.toggle("no-track", !m.title && !(isRadio && m.playing) && !((isSpotify || isExternal) && (m.playing || m.paused)));
 
-    const isYandex = !(typeof isMidi !== "undefined" && isMidi) && !isRadio && !isSoundCloud && !isSpotify && !isExternal;
+    const isYandex = !(typeof isMidi !== "undefined" && isMidi) && !isRadio && !isSoundCloud && !isDirectStream && !isSpotify && !isExternal;
     if (isYandex && "hasAuth" in m) {
       if ($("musicLoginCard")) $("musicLoginCard").hidden = !!m.hasAuth;
       if ($("musicMain")) $("musicMain").hidden = !m.hasAuth;
@@ -4174,7 +4184,7 @@
         } else if (m.sourceType === "soundcloud") {
           api("/api/music/soundcloud/command", "POST", { action: "play_pause" })
             .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
-        } else if (m.sourceType === "qobuz" || m.sourceType === "tidal") {
+        } else if (m.sourceType === "qobuz" || m.sourceType === "tidal" || m.sourceType === "navidrome") {
           api(`/api/music/${m.sourceType}/command`, "POST", { action: "play_pause" })
             .catch((e) => showToast("Ошибка плеера: " + e.message, true));
         } else if (m.sourceType === "spotify" || (typeof m.sourceType === "string" && m.sourceType.startsWith("plugin:"))) {
@@ -4191,9 +4201,10 @@
         api("/api/music/soundcloud/command", "POST", { action: "play_wave" })
           .then(() => showToast("Включаем SoundCloud..."))
           .catch((e) => showToast("Ошибка SoundCloud: " + e.message, true));
-      } else if (pref === "qobuz" || pref === "tidal") {
+      } else if (pref === "qobuz" || pref === "tidal" || pref === "navidrome") {
+        const lbl = pref === "qobuz" ? "Qobuz" : (pref === "tidal" ? "Tidal" : "Navidrome");
         api(`/api/music/${pref}/command`, "POST", { action: "play_wave" })
-          .then(() => showToast(`Включаем ${pref === "qobuz" ? "Qobuz" : "Tidal"}...`))
+          .then(() => showToast(`Включаем ${lbl}...`))
           .catch((e) => showToast("Ошибка плеера: " + e.message, true));
       } else if (pref === "spotify" || (pref && pref.startsWith("plugin:"))) {
         const startAct = pref.startsWith("plugin:") ? "play_my_wave" : "play";
@@ -4250,13 +4261,14 @@
       }
       return;
     }
-    if ((active && (src === "qobuz" || src === "tidal")) || (!active && (pref === "qobuz" || pref === "tidal"))) {
+    if ((active && (src === "qobuz" || src === "tidal" || src === "navidrome")) || (!active && (pref === "qobuz" || pref === "tidal" || pref === "navidrome"))) {
       const stProv = active ? src : pref;
       const stAct = {
         PLAY_PAUSE: active ? "play_pause" : "play_wave",
         NEXT: "next",
         PREV: "prev",
-        LIKE: m.liked ? "unlike" : "like"
+        LIKE: m.liked ? "unlike" : "like",
+        REPEAT: "repeat"
       }[action];
       if (stAct) {
         const body = { action: stAct };
@@ -4291,7 +4303,7 @@
   if ($("btnMusicNext")) $("btnMusicNext").addEventListener("click", () => dispatchActiveMusicAction("NEXT"));
   if ($("btnMusicLike")) $("btnMusicLike").addEventListener("click", () => dispatchActiveMusicAction("LIKE"));
   if ($("btnMusicShuffle")) $("btnMusicShuffle").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "SHUFFLE" }));
-  if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "REPEAT" }));
+  if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", () => dispatchActiveMusicAction("REPEAT"));
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
   document.querySelectorAll('[data-mini="seek"]').forEach((el) => {
@@ -4307,8 +4319,9 @@
       const dur = Number(el.dataset.durationMs || state?.music?.durationMs || 0);
       if (dur <= 0) return;
       const targetMs = Math.round((Number(el.value || 0) / 1000) * dur);
-      if (state?.music?.sourceType === "spotify") {
-        api("/api/music/spotify/command", "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
+      const mSrc = state?.music?.sourceType;
+      if (mSrc === "spotify" || mSrc === "soundcloud" || mSrc === "qobuz" || mSrc === "tidal" || mSrc === "navidrome") {
+        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
       } else {
         sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
       }
@@ -4322,8 +4335,9 @@
       if (rect.width <= 0) return;
       const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
       const targetMs = Math.round(frac * dur);
-      if (state?.music?.sourceType === "spotify") {
-        api("/api/music/spotify/command", "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
+      const mSrc = state?.music?.sourceType;
+      if (mSrc === "spotify" || mSrc === "soundcloud" || mSrc === "qobuz" || mSrc === "tidal" || mSrc === "navidrome") {
+        api(`/api/music/${mSrc}/command`, "POST", { action: "seek", positionMs: targetMs }).catch(() => {});
       } else {
         sendMusicCmd({ cmd: "music_action", action: "SEEK_TO", positionMs: targetMs });
       }
@@ -8724,8 +8738,9 @@
     const soundcloud = !isMidi && currentMusicProvider === "soundcloud";
     const qobuz = !isMidi && currentMusicProvider === "qobuz";
     const tidal = !isMidi && currentMusicProvider === "tidal";
+    const navidrome = currentMusicProvider === "navidrome";
     const radio = currentMusicProvider === "radio";
-    $("tab-music").classList.toggle("spotify-selected", spotify || qobuz || tidal || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
+    $("tab-music").classList.toggle("spotify-selected", spotify || qobuz || tidal || navidrome || (currentMusicProvider !== "yandex" && !soundcloud && !radio));
     $("tab-music").classList.toggle("soundcloud-selected", soundcloud);
     $("tab-music").classList.toggle("radio-selected", radio || isMidi);
     $("musicYandexLogin").hidden = isMidi || currentMusicProvider !== "yandex";
@@ -8748,6 +8763,13 @@
     mountFrame("musicTidal", tidal, "/tidal.html");
     if ($("musicRadio")) $("musicRadio").hidden = !radio;
     if (radio && !radioLoaded) loadRadioState();
+    if (navidrome) {
+      const mount = $("musicExtrasMount");
+      const naviCard = mount && mount.querySelector('[data-plugin-id="navidrome"], .plugin-card[data-id="navidrome"]');
+      if (naviCard && typeof naviCard.scrollIntoView === "function") {
+        naviCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
+    }
     $("musicProvider").querySelectorAll("[data-provider]").forEach((btn) => {
       const active = btn.dataset.provider === currentMusicProvider;
       btn.classList.toggle("active", active);
@@ -8853,7 +8875,7 @@
   });
   function renderPluginMusic() {
     const panel = $("musicPlugin"); if (!panel) return;
-    panel.hidden = ["yandex", "spotify", "soundcloud", "qobuz", "tidal", "radio"].includes(currentMusicProvider);
+    panel.hidden = ["yandex", "spotify", "soundcloud", "qobuz", "tidal", "navidrome", "radio"].includes(currentMusicProvider);
     if (panel.hidden) return;
     panel.replaceChildren();
     const service = musicServices.find(s => s.id === currentMusicProvider);

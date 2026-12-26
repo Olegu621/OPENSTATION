@@ -543,9 +543,119 @@ inline HaResult ha_fetch_history_with(const HomeAssistantConfig& ha,
     return r;
 }
 
+inline int64_t ha_days_from_civil(int y, unsigned m, unsigned d) {
+    y -= (m <= 2) ? 1 : 0;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
+}
+
+inline bool ha_parse_iso_epoch_sec(const std::string& raw, int64_t& out_sec) {
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto two = [&](size_t i) { return (raw[i] - '0') * 10 + (raw[i + 1] - '0'); };
+    if (raw.size() < 19 ||
+        !is_digit(raw[0]) || !is_digit(raw[1]) || !is_digit(raw[2]) || !is_digit(raw[3]) || raw[4] != '-' ||
+        !is_digit(raw[5]) || !is_digit(raw[6]) || raw[7] != '-' ||
+        !is_digit(raw[8]) || !is_digit(raw[9]) || (raw[10] != 'T' && raw[10] != 't' && raw[10] != ' ') ||
+        !is_digit(raw[11]) || !is_digit(raw[12]) || raw[13] != ':' ||
+        !is_digit(raw[14]) || !is_digit(raw[15]) || raw[16] != ':' ||
+        !is_digit(raw[17]) || !is_digit(raw[18])) {
+        return false;
+    }
+    const int y = two(0) * 100 + two(2);
+    const int mo = two(5);
+    const int d = two(8);
+    const int h = two(11);
+    const int mi = two(14);
+    const int se = two(17);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) {
+        return false;
+    }
+    size_t pos = 19;
+    if (pos < raw.size() && raw[pos] == '.') {
+        ++pos;
+        while (pos < raw.size() && is_digit(raw[pos])) ++pos;
+    }
+    int64_t off_sec = 0;
+    if (pos < raw.size()) {
+        if (raw[pos] == 'Z' || raw[pos] == 'z') {
+            off_sec = 0;
+        } else if (raw[pos] == '+' || raw[pos] == '-') {
+            const int sign = (raw[pos] == '-') ? -1 : 1;
+            ++pos;
+            if (pos + 2 > raw.size() || !is_digit(raw[pos]) || !is_digit(raw[pos + 1])) return false;
+            const int oh = two(pos);
+            pos += 2;
+            int om = 0;
+            if (pos < raw.size() && raw[pos] == ':') ++pos;
+            if (pos + 2 <= raw.size() && is_digit(raw[pos]) && is_digit(raw[pos + 1])) {
+                om = two(pos);
+                pos += 2;
+            }
+            if (oh > 18 || om > 59) return false;
+            off_sec = sign * (oh * 3600 + om * 60);
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    const int64_t days = ha_days_from_civil(y, static_cast<unsigned>(mo), static_cast<unsigned>(d));
+    out_sec = days * 86400LL + h * 3600LL + mi * 60LL + se - off_sec;
+    return true;
+}
+
+inline bool ha_parse_bucket_epoch_sec(const json::Value& bucket, const char* key, int64_t& out_sec) {
+    const auto* v = bucket.get(key);
+    if (!v || v->is_null()) return false;
+    if (v->is_str()) return ha_parse_iso_epoch_sec(v->as_str(), out_sec);
+    if (v->is_num()) {
+        const double d = v->as_double(0.0);
+        if (!std::isfinite(d) || d <= 0.0) return false;
+        // Home Assistant WebSocket uses ms, REST recorder.get_statistics uses ISO strings or seconds.
+        out_sec = static_cast<int64_t>(d > 1e12 ? (d / 1000.0) : d);
+        return true;
+    }
+    return false;
+}
+
+inline int64_t ha_period_seconds(const std::string& p_norm) {
+    if (p_norm == "5minute") return 300;
+    if (p_norm == "hour") return 3600;
+    if (p_norm == "day") return 86400;
+    if (p_norm == "week") return 7 * 86400;
+    if (p_norm == "month") return 30 * 86400;
+    return 3600;
+}
+
+inline bool ha_parse_strict_double(const json::Value* sv, double& out_val) {
+    if (!sv) return false;
+    if (sv->is_num()) {
+        const double v = sv->as_double(0.0);
+        if (!std::isfinite(v)) return false;
+        out_val = v;
+        return true;
+    }
+    if (!sv->is_str()) return false;
+    const std::string& st = sv->as_str();
+    if (st.empty() || st == "unknown" || st == "unavailable") return false;
+    char* endp = nullptr;
+    const double val = std::strtod(st.c_str(), &endp);
+    if (endp == st.c_str() || !std::isfinite(val)) return false;
+    const char* end = st.c_str() + st.size();
+    while (endp < end && std::isspace(static_cast<unsigned char>(*endp))) ++endp;
+    if (endp != end) return false;
+    out_val = val;
+    return true;
+}
+
 // Fetch statistics from Home Assistant: tries recorder/get_statistics?return_response=true
-// first (long-term recorder statistics when supported), and falls back cleanly to aggregating
-// /api/history/period/ (min/max/avg/first/last/delta/change/count) for any HA version.
+// first (long-term recorder statistics when supported), enforces half-open [start_time, end_time)
+// bucket filtering so a 00:00 next-day end_time never pulls in the following day, optionally
+// includes the live incomplete current hour/period delta from /api/states for monotonic meters,
+// and falls back cleanly to aggregating /api/history/period/ for any HA version.
 template <typename HttpFn>
 inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                                          HttpFn&& http_fn,
@@ -569,6 +679,9 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
     const std::string end_iso = end_time_iso.empty()
         ? ha_iso_local_offset(0)
         : ha_normalize_timestamp_impl(end_time_iso, tz_off, true);
+    int64_t start_epoch = 0, end_epoch = 0;
+    const bool has_start_epoch = ha_parse_iso_epoch_sec(start_iso, start_epoch);
+    const bool has_end_epoch = ha_parse_iso_epoch_sec(end_iso, end_epoch);
     std::string p_norm = period;
     if (p_norm != "5minute" && p_norm != "hour" && p_norm != "day" && p_norm != "week" && p_norm != "month") {
         p_norm = "hour";
@@ -616,56 +729,158 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
             json::Parser::parse(hres.body, parsed) && parsed.is_obj()) {
             const auto* sresp = parsed.get("service_response");
             if (sresp && sresp->is_obj()) {
-                const json::Value* buckets = nullptr;
-                if (const auto* st_obj = sresp->get("statistics"); st_obj && st_obj->is_obj()) {
-                    buckets = st_obj->get(entity_id);
-                } else {
-                    buckets = sresp->get(entity_id);
-                }
+                const bool wrapped_in_statistics =
+                    (sresp->get("statistics") && sresp->get("statistics")->is_obj());
+                const json::Value* buckets = wrapped_in_statistics
+                    ? sresp->get("statistics")->get(entity_id)
+                    : sresp->get(entity_id);
                 if (buckets && buckets->is_arr() && !buckets->arr_val.empty()) {
-                    auto numeric = [](const json::Value* value) {
-                        return value && value->is_num() && std::isfinite(value->as_double());
-                    };
-                    bool valid = true, complete_change = true;
-                    double change_sum = 0.0;
+                    // Enforce half-open [start_time, end_time) interval so e.g. period=day with
+                    // end_time=2026-12-26T00:00:00+02:00 excludes the 2026-12-26 bucket.
+                    json::Value filtered = json::Value::make_arr();
+                    size_t excluded_by_bounds = 0;
                     for (const auto& item : buckets->arr_val) {
-                        const auto* change = item.get("change");
-                        if (numeric(change)) {
-                            change_sum += change->as_double();
-                        } else {
-                            complete_change = false;
-                            if (!numeric(item.get("sum")) && !numeric(item.get("mean")) &&
-                                !numeric(item.get("min")) && !numeric(item.get("max")) &&
-                                !numeric(item.get("state"))) {
-                                valid = false;
-                                break;
+                        int64_t b_start = 0, b_end = 0;
+                        if (ha_parse_bucket_epoch_sec(item, "start", b_start)) {
+                            if (has_end_epoch && b_start >= end_epoch) {
+                                ++excluded_by_bounds;
+                                continue;
+                            }
+                            if (has_start_epoch && has_end_epoch && start_epoch < end_epoch &&
+                                ha_parse_bucket_epoch_sec(item, "end", b_end) && b_end <= start_epoch) {
+                                ++excluded_by_bounds;
+                                continue;
                             }
                         }
+                        filtered.push(item);
                     }
-                    if (valid) {
-                        HaResult r;
-                        r.http_status = 200;
-                        r.body["ok"] = json::Value::make_bool(true);
-                        r.body["source"] = json::Value::make_str("recorder.get_statistics");
-                        r.body["entity_id"] = json::Value::make_str(entity_id);
-                        r.body["period"] = json::Value::make_str(p_norm);
-                        r.body["start_time"] = json::Value::make_str(start_iso);
-                        r.body["end_time"] = json::Value::make_str(end_iso);
-                        r.body["timezone"] = json::Value::make_str(tz_label);
-                        r.body["utc_offset"] = json::Value::make_str(utc_off_str);
-
-                        const auto& series = buckets->arr_val;
-                        r.body["bucketCount"] = json::Value::make_int(static_cast<int64_t>(series.size()));
-                        if (complete_change && std::isfinite(change_sum)) {
-                            r.body["totalChange"] = json::Value::make_num(change_sum);
-                        } else if (series.size() >= 2 && numeric(series.front().get("sum")) &&
-                                   numeric(series.back().get("sum"))) {
-                            const double diff = series.back().get("sum")->as_double() -
-                                                series.front().get("sum")->as_double();
-                            if (std::isfinite(diff)) r.body["totalChange"] = json::Value::make_num(diff);
+                    if (!filtered.arr_val.empty()) {
+                        auto numeric = [](const json::Value* value) {
+                            return value && value->is_num() && std::isfinite(value->as_double());
+                        };
+                        bool valid = true, complete_change = true;
+                        double change_sum = 0.0;
+                        for (const auto& item : filtered.arr_val) {
+                            const auto* change = item.get("change");
+                            if (numeric(change)) {
+                                change_sum += change->as_double();
+                            } else {
+                                complete_change = false;
+                                if (!numeric(item.get("sum")) && !numeric(item.get("mean")) &&
+                                    !numeric(item.get("min")) && !numeric(item.get("max")) &&
+                                    !numeric(item.get("state"))) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
                         }
-                        r.body["statistics"] = *sresp;
-                        return r;
+                        if (valid) {
+                            HaResult r;
+                            r.http_status = 200;
+                            r.body["ok"] = json::Value::make_bool(true);
+                            r.body["source"] = json::Value::make_str("recorder.get_statistics");
+                            r.body["entity_id"] = json::Value::make_str(entity_id);
+                            r.body["period"] = json::Value::make_str(p_norm);
+                            r.body["start_time"] = json::Value::make_str(start_iso);
+                            r.body["end_time"] = json::Value::make_str(end_iso);
+                            r.body["timezone"] = json::Value::make_str(tz_label);
+                            r.body["utc_offset"] = json::Value::make_str(utc_off_str);
+
+                            const auto& series = filtered.arr_val;
+                            r.body["bucketCount"] = json::Value::make_int(static_cast<int64_t>(series.size()));
+                            if (excluded_by_bounds > 0) {
+                                r.body["excludedBoundaryBuckets"] = json::Value::make_int(static_cast<int64_t>(excluded_by_bounds));
+                            }
+                            bool has_total = false;
+                            double completed_total = 0.0;
+                            if (complete_change && std::isfinite(change_sum)) {
+                                completed_total = change_sum;
+                                has_total = true;
+                            } else if (series.size() >= 2 && numeric(series.front().get("sum")) &&
+                                       numeric(series.back().get("sum"))) {
+                                const double diff = series.back().get("sum")->as_double() -
+                                                    series.front().get("sum")->as_double();
+                                if (std::isfinite(diff)) {
+                                    completed_total = diff;
+                                    has_total = true;
+                                }
+                            }
+
+                            // When querying a live range covering "today"/"now", HA Recorder omits the
+                            // incomplete current hour/period. For monotonic meters (total_increasing /
+                            // total), add the live delta from /api/states/<entity_id> cleanly.
+                            bool tail_included = false;
+                            double tail_change = 0.0;
+                            double last_state_val = 0.0;
+                            int64_t last_end = 0;
+                            const bool have_last_end =
+                                ha_parse_bucket_epoch_sec(series.back(), "end", last_end) ||
+                                ([&]() {
+                                    int64_t ls = 0;
+                                    if (ha_parse_bucket_epoch_sec(series.back(), "start", ls)) {
+                                        last_end = ls + ha_period_seconds(p_norm);
+                                        return true;
+                                    }
+                                    return false;
+                                })();
+                            const bool covers_now = has_end_epoch && end_epoch >= static_cast<int64_t>(now_ts) - 60;
+                            if (has_total && covers_now && have_last_end &&
+                                last_end < static_cast<int64_t>(now_ts) - 30 &&
+                                (p_norm == "hour" || p_norm == "5minute" || p_norm == "day") &&
+                                numeric(series.back().get("state"))) {
+                                last_state_val = series.back().get("state")->as_double();
+                                HttpClientRequest sreq;
+                                sreq.method = "GET";
+                                sreq.url = ha_normalized_base_url(ha.url) + "/api/states/" + ha_url_encode(entity_id);
+                                sreq.timeout_ms = 5000;
+                                sreq.max_redirects = 0;
+                                sreq.max_body_bytes = 256 * 1024;
+                                sreq.abort_req = abort_req;
+                                sreq.headers["Authorization"] = "Bearer " + ha.token;
+                                sreq.headers["Accept"] = "application/json";
+                                HttpClientResponse sres = http_fn(sreq);
+                                json::Value sj;
+                                if (sres.ok && !sres.truncated && sres.status_code == 200 &&
+                                    json::Parser::parse(sres.body, sj) && sj.is_obj()) {
+                                    std::string state_class;
+                                    if (const auto* attrs = sj.get("attributes"); attrs && attrs->is_obj()) {
+                                        if (const auto* sc = attrs->get("state_class"); sc && sc->is_str()) {
+                                            state_class = sc->as_str();
+                                        }
+                                    }
+                                    double cur_val = 0.0;
+                                    if ((state_class == "total_increasing" || state_class == "total") &&
+                                        ha_parse_strict_double(sj.get("state"), cur_val) &&
+                                        cur_val >= last_state_val) {
+                                        tail_change = cur_val - last_state_val;
+                                        if (std::isfinite(tail_change)) {
+                                            tail_included = true;
+                                            r.body["currentState"] = json::Value::make_num(cur_val);
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (has_total) {
+                                const double total = tail_included ? (completed_total + tail_change) : completed_total;
+                                if (tail_included) {
+                                    r.body["partialTailIncluded"] = json::Value::make_bool(true);
+                                    r.body["completedTotalChange"] = json::Value::make_num(completed_total);
+                                    r.body["partialTailChange"] = json::Value::make_num(tail_change);
+                                }
+                                r.body["totalChange"] = json::Value::make_num(total);
+                                r.body["change"] = json::Value::make_num(total);
+                            }
+
+                            json::Value out_sresp = *sresp;
+                            if (wrapped_in_statistics) {
+                                out_sresp["statistics"][entity_id] = std::move(filtered);
+                            } else {
+                                out_sresp[entity_id] = std::move(filtered);
+                            }
+                            r.body["statistics"] = std::move(out_sresp);
+                            return r;
+                        }
                     }
                 }
             }

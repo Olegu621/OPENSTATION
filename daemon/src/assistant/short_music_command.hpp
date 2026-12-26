@@ -5,7 +5,7 @@
 #include <vector>
 
 namespace openstation {
-enum class ShortMusicCommand { None, Next, Prev, Pause, Resume, Stop };
+enum class ShortMusicCommand { None, Next, Prev, Pause, Resume, Stop, RepeatTrack, RepeatAll, RepeatOff, RepeatToggle };
 // Normalization strips digits and quotation marks. Don't turn a qualified
 // request or a quoted title into a one-word player control.
 inline bool has_short_command_qualifier(const std::string& raw) {
@@ -43,6 +43,17 @@ inline ShortMusicCommand short_music_command(const std::string& raw, const std::
     if (text == "пауза" || text == "на паузу" || text == "поставь на паузу") return ShortMusicCommand::Pause;
     if (text == "продолжить" || text == "продолжи" || text == "продолжай" ||
         text == "возобнови" || text == "сними с паузы") return ShortMusicCommand::Resume;
+    if (text == "одну песню на репит" || text == "песню на репит" || text == "трек на репит" ||
+        text == "этот трек на репит" || text == "эту песню на репит" || text == "на репит" ||
+        text == "поставь на репит" || text == "включи репит" || text == "включи повтор трека" ||
+        text == "повтор одного трека" || text == "повтор трека" || text == "повторяй этот трек" ||
+        text == "повторяй эту песню" || text == "повторяй трек" || text == "повторяй песню" ||
+        text == "на повтор" || text == "поставь на повтор" || text == "зацикли трек" ||
+        text == "зацикли песню" || text == "закрути на репит") return ShortMusicCommand::RepeatTrack;
+    if (text == "повторяй очередь" || text == "повторяй плейлист" || text == "повтор очереди" ||
+        text == "повтор плейлиста" || text == "повторяй всё" || text == "повторяй все") return ShortMusicCommand::RepeatAll;
+    if (text == "выключи повтор" || text == "убери повтор" || text == "отключи повтор" ||
+        text == "выключи репит" || text == "убери репит" || text == "без повтора") return ShortMusicCommand::RepeatOff;
     return ShortMusicCommand::None;
 }
 inline bool short_voice_stop(const std::string& raw,const std::string& names) {
@@ -60,6 +71,10 @@ inline const char* short_music_action(ShortMusicCommand command) {
     case ShortMusicCommand::Stop: return "stop";
     case ShortMusicCommand::Pause: return "pause";
     case ShortMusicCommand::Resume: return "play";
+    case ShortMusicCommand::RepeatTrack: return "repeat_track";
+    case ShortMusicCommand::RepeatAll: return "repeat_all";
+    case ShortMusicCommand::RepeatOff: return "repeat_off";
+    case ShortMusicCommand::RepeatToggle: return "repeat";
     default: return "";
     }
 }
@@ -86,8 +101,15 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
            (state->as_str()!="playing" && state->as_str()!="paused" && state->as_str()!="idle")) {unknown=true;continue;}
         paused |= state->as_str()=="paused";
         playing |= state->as_str()=="playing";
-        const auto required=command==ShortMusicCommand::Resume?"paused":"playing";
-        if(state->as_str()==required) candidates.push_back(id->as_str());
+        const bool is_repeat = command == ShortMusicCommand::RepeatTrack ||
+                               command == ShortMusicCommand::RepeatAll ||
+                               command == ShortMusicCommand::RepeatOff ||
+                               command == ShortMusicCommand::RepeatToggle;
+        const bool state_ok = (command == ShortMusicCommand::Resume)
+            ? (state->as_str() == "paused")
+            : (is_repeat ? (state->as_str() == "playing" || state->as_str() == "paused")
+                         : (state->as_str() == "playing"));
+        if (state_ok) candidates.push_back(id->as_str());
     }
     if(unknown) return {true,{},"Не удалось определить проигрыватель. Уточни сервис."};
     // Pausing or stopping when multiple services are playing simultaneously must silence all of them
@@ -99,6 +121,9 @@ inline ShortMusicDecision choose_short_music(ShortMusicCommand command,
     const bool idle = !paused && !playing;
     if(command==ShortMusicCommand::Next) return dialogue_context?ShortMusicDecision{false,{},{},idle}:ShortMusicDecision{true,{},"Что продолжить?",idle};
     if(command==ShortMusicCommand::Prev || command==ShortMusicCommand::Stop) return {true,{},"Сейчас ничего не играет.",idle};
+    if(command==ShortMusicCommand::RepeatTrack || command==ShortMusicCommand::RepeatAll ||
+       command==ShortMusicCommand::RepeatOff || command==ShortMusicCommand::RepeatToggle)
+        return {true,{},"Сейчас ничего не играет.",idle};
     if(command==ShortMusicCommand::Resume) return {true,{},"Нет музыки на паузе.",idle};
     return {true,{},paused?"Музыка уже на паузе.":"Сейчас ничего не играет.",idle};
 }

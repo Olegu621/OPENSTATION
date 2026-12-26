@@ -275,11 +275,27 @@ bool AlertsPlugin::fetch_json(const std::string& url, json::Value& out, std::str
     }
     HttpClientRequest req;
     req.url = url;
-    req.timeout_ms = 9000;
+    req.timeout_ms = 14000;
     req.max_body_bytes = max_bytes;
     HttpClientResponse r = host_.http(req);
     if (!r.ok || r.status_code < 200 || r.status_code >= 300) {
         status = r.error.empty() ? ("HTTP " + std::to_string(r.status_code)) : r.error;
+        static std::mutex s_http_err_mu;
+        static std::string s_last_http_err;
+        static int64_t s_last_http_log_ms = 0;
+        const int64_t now = now_ms();
+        bool do_log = false;
+        {
+            std::lock_guard<std::mutex> lk(s_http_err_mu);
+            if (status != s_last_http_err || now - s_last_http_log_ms > 300000) {
+                s_last_http_err = status;
+                s_last_http_log_ms = now;
+                do_log = true;
+            }
+        }
+        if (do_log) {
+            LOGW("Alerts", "Fetch %s failed: %s (HTTP %d)", url.c_str(), status.c_str(), r.status_code);
+        }
         return false;
     }
     std::string body = r.body;
@@ -400,8 +416,18 @@ void AlertsPlugin::poll_once() {
     // radar-map's aggregated state includes recent_messages and can exceed the 1 MiB
     // default. Without extra room it is truncated and JSON parsing fails.
     const bool radar_ok = fetch_json(kRadarUrl, radar_state, radar_status, 8 * 1024 * 1024);
+    size_t radar_regions_count = 0;
+    size_t radar_cities_count = 0;
+    std::string radar_matched_place;
     if (radar_ok) {
+        if (const auto* regs = radar_state.get("regions"); regs && regs->is_obj()) {
+            radar_regions_count = regs->obj_val.size();
+        }
+        if (const auto* cts = radar_state.get("cities"); cts && cts->is_arr()) {
+            radar_cities_count = cts->arr_val.size();
+        }
         radar_eval = alerts::evaluate_radar(radar_state, s);
+        radar_matched_place = radar_eval.kind.empty() ? "" : radar_eval.place;
         // Take coordinates from the matched city when geocoding was not possible.
         if ((s.lat == 0.0 || s.lon == 0.0) && !s.city.empty()) {
             if (const auto* cities = radar_state.get("cities"); cities && cities->is_arr()) {
@@ -425,6 +451,11 @@ void AlertsPlugin::poll_once() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         radar_status_ = radar_status;
+        if (radar_ok) {
+            radar_regions_count_ = radar_regions_count;
+            radar_cities_count_ = radar_cities_count;
+            radar_matched_place_ = radar_matched_place;
+        }
     }
 
     if (stop_.load()) return;
@@ -654,6 +685,9 @@ json::Value AlertsPlugin::get_runtime_json() const {
     rt["lat"] = Value::make_num(s_.lat);
     rt["lon"] = Value::make_num(s_.lon);
     rt["radarStatus"] = Value::make_str(radar_status_);
+    rt["radarRegionsCount"] = Value::make_int(static_cast<int64_t>(radar_regions_count_));
+    rt["radarCitiesCount"] = Value::make_int(static_cast<int64_t>(radar_cities_count_));
+    if (!radar_matched_place_.empty()) rt["radarMatchedPlace"] = Value::make_str(radar_matched_place_);
     rt["weatherStatus"] = Value::make_str(weather_status_);
     rt["marineStatus"] = Value::make_str(marine_status_);
     rt["lastPollSec"] = Value::make_int(last_poll_ms_.load() > 0 ? (now_ms() - last_poll_ms_.load()) / 1000 : 0);

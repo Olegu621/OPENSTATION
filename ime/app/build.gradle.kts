@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.ime"
         minSdk = 23
         targetSdk = 28
-        versionCode = 14
-        versionName = "2.0.36"
+        versionCode = 15
+        versionName = "2.0.37"
     }
 
     signingConfigs {

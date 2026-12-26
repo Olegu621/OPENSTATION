@@ -143,7 +143,20 @@ inline double haversine_km(double lat1, double lon1, double lat2, double lon2) {
 inline bool has_flag(const json::Value& o, const char* key) {
     if (!o.is_obj()) return false;
     const auto* v = o.get(key);
-    return v && v->as_bool(false);
+    if (!v || v->is_null()) return false;
+    if (v->is_bool()) return v->bool_val;
+    if (v->is_num()) return v->as_double(0.0) != 0.0;
+    if (v->is_str()) {
+        std::string s = lower_utf8(v->as_str());
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.pop_back();
+        if (s.empty() || s == "0" || s == "false" || s == "none" || s == "null" ||
+            s == "off" || s == "no" || s == "ok" || s == "inactive" || s == "clear") {
+            return false;
+        }
+        return true;
+    }
+    return false;
 }
 
 inline Eval eval_flags(const json::Value& o, const std::string& place, const Settings& s) {

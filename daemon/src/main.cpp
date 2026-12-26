@@ -1,3 +1,6 @@
+#include "assistant/room_light.hpp"
+#include <sstream>
+#include <set>
 #include "assistant/assistant_intents.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/assistant_catalog.hpp"
@@ -131,7 +134,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.36";
+constexpr const char* kFirmwareVersion = "2.0.37";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -338,6 +341,25 @@ openstation::json::Value probe_openai_realtime_json(const std::string& api_key_i
 
 } // namespace
 
+static bool general_news_goal(const std::string& goal) {
+    const auto normalized = openstation::PluginManager::normalize_voice_phrase(goal);
+    std::istringstream words(normalized);
+    bool news = false;
+    static const std::set<std::string> allowed = {
+        "читай","прочитай","расскажи","подготовь","составь","дай","собери","найди","озвучь",
+        "главные","главных","важные","важных","общие","общая","актуальные","актуальных","последние",
+        "последних","самые","самых","топ","новостную","новостной","свежие","свежих","новости","новостей",
+        "сводку","сводка","дайджест","обзор","краткий","короткий","краткую","краткая","кратко",
+        "сегодня","сегодняшний","сегодняшнего","текущий","сутки","день","дня","за","на","и","в","по","мне",
+        "мире","мира","мировые","россии","российские","российских","мировых","события","событий"
+    };
+    for (std::string word; words >> word;) {
+        if (!allowed.count(word)) return false;
+        if (word == "новости" || word == "новостей" || word == "новостную" || word == "новостной") news = true;
+    }
+    return news;
+}
+
 int main(int argc, char** argv) {
     // Fast-path lightweight PCM ducking proxy for Spotify Connect (librespot -> audiosink).
     // Runs before any daemon initialization so startup latency and memory stay tiny.
@@ -496,6 +518,12 @@ int main(int argc, char** argv) {
             const std::string err_text = openai_rt::scrub_secrets(pr.dump(-1));
             printf("PROBE [openai]: %s\n", err_text.c_str());
             return pr.get("ok") && pr.get("ok")->as_bool(false) ? 0 : 1;
+        }
+        if (strcmp(argv[i], "--probe-news") == 0) {
+            if (i + 1 >= argc || !general_news_goal(argv[i+1])) return 2;
+            auto result = openstation::latest_news_digest(nullptr);
+            printf("%s\n", result.dump(-1).c_str());
+            return result.get("ok") ? 0 : 1;
         }
         if (strcmp(argv[i], "--probe-http") == 0) {
             using namespace openstation;
@@ -4156,6 +4184,8 @@ int main(int argc, char** argv) {
     SoundCloudMusic soundcloud_music(g_stop);
     QobuzMusic qobuz_music(g_stop);
     TidalMusic tidal_music(g_stop);
+    auto navidrome_plugin = std::make_shared<openstation::NavidromePlugin>(g_stop);
+    navidrome_plugin->set_on_play_started_cb([&]() { spotify_music.pause_if_playing(); });
     InternetRadio internet_radio(g_stop);
     {
         std::lock_guard<std::mutex> lk(power_mu);
@@ -4450,6 +4480,14 @@ int main(int argc, char** argv) {
         if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
     };
+    if (!room_light::mapping().lines.empty()) acb.switch_room_lights = [&](unsigned mask,bool on) {
+        int sent=0;
+        return room_light::dispatch({mask,on},zigbee.list_devices(),[&](uint64_t id,bool state){
+            if(sent++) std::this_thread::sleep_for(std::chrono::milliseconds(85));
+            std::string error;
+            return zigbee.control_device(zigbee::ieee_to_hex(id),state?"on":"off",-1,&error);
+        });
+    };
     acb.play_quick_chime = [&]() {
         audio.play_quick_command_chime();
     };
@@ -4641,7 +4679,7 @@ int main(int argc, char** argv) {
                     while (!err_clean.empty() && err_clean.front() == ' ') err_clean.erase(err_clean.begin());
                 }
                 // An old track / missing status update is not proof that this request succeeded.
-                const bool confirmed = cur.seq > prev_seq && cur.source != "radio" && cur.source != "soundcloud" &&
+                const bool confirmed = cur.seq > prev_seq && cur.source == "yandex" &&
                     cur.playing && !cur.paused && !cur.buffering;
                 res["confirmed"] = Value::make_bool(confirmed);
                 if (err_clean.empty() && !confirmed) err_clean = "Не удалось подтвердить запуск музыки";
@@ -4686,7 +4724,7 @@ int main(int argc, char** argv) {
                 const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(2);
                 const int64_t expected=std::max<int64_t>(0,(relative ? before.position_ms : 0)+value*1000LL);
                 do{MusicPlaybackState after;{std::lock_guard<std::mutex> lk(music_mu);after=music_state;}
-                    if(after.seq>before.seq && after.source!="radio" && after.source!="soundcloud" && after.error.empty() && after.track_id==before.track_id && std::abs(after.position_ms-expected)<2500){res["ok"]=Value::make_bool(true);res["confirmed"]=Value::make_bool(true);return res;}
+                    if(after.seq>before.seq && after.source!="radio" && after.source!="soundcloud" && after.source!="qobuz" && after.source!="tidal" && after.source!="navidrome" && after.error.empty() && after.track_id==before.track_id && std::abs(after.position_ms-expected)<2500){res["ok"]=Value::make_bool(true);res["confirmed"]=Value::make_bool(true);return res;}
                     if(abort&&abort->load())break;std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }while(std::chrono::steady_clock::now()<end);
                 return music::error("outcome_unconfirmed","Плеер не подтвердил перемотку");
@@ -4727,12 +4765,14 @@ int main(int argc, char** argv) {
                 uint64_t prev_seq = 0;
                 std::string prev_track_id;
                 bool prev_liked = false, prev_shuffle = false;
+                std::string prev_repeat_mode = "off";
                 {
                     std::lock_guard<std::mutex> lk(music_mu);
                     prev_seq = music_state.seq;
                     prev_track_id = music_state.track_id;
                     prev_liked = music_state.liked;
                     prev_shuffle = music_state.shuffle;
+                    prev_repeat_mode = music_state.repeat_mode;
                 }
                 Value payload = Value::make_obj();
                 payload["cmd"] = Value::make_str("music_action");
@@ -4745,6 +4785,10 @@ int main(int argc, char** argv) {
                 }
 
                 const bool target_shuffle = act == "shuffle" ? !prev_shuffle : act == "shuffle_on";
+                const std::string target_repeat =
+                    act == "repeat_off" ? "off" :
+                    act == "repeat_track" ? "track" :
+                    act == "repeat_all" ? "all" : "";
                 if (act == "next" || act == "prev" || act == "dislike" || act == "like" || shuffle_action || repeat_action) {
                     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1600);
                     MusicPlaybackState cur;
@@ -4755,7 +4799,10 @@ int main(int argc, char** argv) {
                         }
                         if (cur.seq > prev_seq) {
                             if (repeat_action) {
-                                break;
+                                const bool repeat_ok = target_repeat.empty()
+                                    ? (cur.repeat_mode != prev_repeat_mode)
+                                    : (cur.repeat_mode == target_repeat);
+                                if (repeat_ok || !cur.error.empty()) break;
                             } else if (shuffle_action) {
                                 if (cur.shuffle == target_shuffle || !cur.error.empty()) break;
                             } else if (act == "like") {
@@ -4785,10 +4832,18 @@ int main(int argc, char** argv) {
                 res["shuffle"] = Value::make_bool(snap.shuffle);
                 res["repeatMode"] = Value::make_str(snap.repeat_mode);
                 res["positionMs"] = Value::make_int(snap.position_ms);
-                if (repeat_action) res["confirmed"] = Value::make_bool(snap.seq > prev_seq && snap.error.empty());
-                if (shuffle_action) res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.source != "soundcloud" && snap.seq > prev_seq &&
+                const bool is_ym_source = snap.source != "radio" && snap.source != "soundcloud" &&
+                                          snap.source != "qobuz" && snap.source != "tidal" &&
+                                          snap.source != "navidrome";
+                if (repeat_action) {
+                    const bool repeat_ok = target_repeat.empty()
+                        ? (snap.repeat_mode != prev_repeat_mode)
+                        : (snap.repeat_mode == target_repeat);
+                    res["confirmed"] = Value::make_bool(is_ym_source && snap.seq > prev_seq && repeat_ok && snap.error.empty());
+                }
+                if (shuffle_action) res["confirmed"] = Value::make_bool(is_ym_source && snap.seq > prev_seq &&
                     snap.shuffle == target_shuffle && snap.error.empty());
-                if (act == "like") res["confirmed"] = Value::make_bool(snap.source != "radio" && snap.source != "soundcloud" && snap.seq > prev_seq && snap.liked && snap.error.empty());
+                if (act == "like") res["confirmed"] = Value::make_bool(is_ym_source && snap.seq > prev_seq && snap.liked && snap.error.empty());
                 res["authRequired"] = Value::make_bool(auth_req);
                 if (!snap.error.empty()) res["error"] = Value::make_str(snap.error);
                 return finalize_music_reply(std::move(res));
@@ -4809,10 +4864,23 @@ int main(int argc, char** argv) {
         out["ok"] = Value::make_bool(true);
         const bool is_radio = (expected_source == "radio");
         const bool is_sc = (expected_source == "soundcloud");
-        out["available"] = Value::make_bool(is_radio || is_sc || snap.has_auth);
-        out["playerId"] = Value::make_str(is_radio ? "station-radio" : (is_sc ? "station-soundcloud" : "station-yandex"));
+        const bool is_qob = (expected_source == "qobuz");
+        const bool is_tid = (expected_source == "tidal");
+        const bool is_navi = (expected_source == "navidrome");
+        const bool avail = is_radio || is_sc
+            ? true
+            : is_qob ? qobuz_music.is_logged_in()
+            : is_tid ? tidal_music.is_logged_in()
+            : is_navi ? (navidrome_plugin && navidrome_plugin->is_enabled_and_configured())
+            : snap.has_auth;
+        out["available"] = Value::make_bool(avail);
+        out["playerId"] = Value::make_str("station-" + expected_source);
         out["state"] = Value::make_str("idle");
-        const std::string cur_src = (snap.source == "radio") ? "radio" : (snap.source == "soundcloud") ? "soundcloud" : "yandex";
+        const std::string cur_src =
+            (snap.source == "radio" || snap.source == "soundcloud" ||
+             snap.source == "qobuz" || snap.source == "tidal" || snap.source == "navidrome")
+                ? snap.source
+                : "yandex";
         if (cur_src != expected_source) return out;
         // Treat active buffering as playing (with buffering=true) so transport commands
         // like pause/stop/next remain responsive and choose() does not trip unknown.
@@ -4922,7 +4990,7 @@ int main(int argc, char** argv) {
         music::Service qob;
         qob.id = "qobuz"; qob.name = "Qobuz";
         qob.aliases = {"қобуз", "кобуз", "Кобуз", "qobuz", "кубуз", "Кубуз"};
-        qob.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek"};
+        qob.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek", "repeat", "repeat_off", "repeat_track", "repeat_all"};
         qob.status = [&](const std::atomic<bool>* abort) { return station_music_status("qobuz", abort); };
         qob.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
             if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
@@ -4959,7 +5027,7 @@ int main(int argc, char** argv) {
         music::Service tid;
         tid.id = "tidal"; tid.name = "Tidal";
         tid.aliases = {"тайдал", "Тайдал", "тидал", "Тидал", "tidal"};
-        tid.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek"};
+        tid.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "open", "seek", "repeat", "repeat_off", "repeat_track", "repeat_all"};
         tid.status = [&](const std::atomic<bool>* abort) { return station_music_status("tidal", abort); };
         tid.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
             if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
@@ -4993,6 +5061,33 @@ int main(int argc, char** argv) {
             return result;
         };
         all.push_back(tid);
+        music::Service navi;
+        navi.id = "navidrome"; navi.name = "Navidrome";
+        navi.aliases = {"навидроме", "навидром", "Навидром", "navidrome", "subsonic", "сабсоник", "Сабсоник"};
+        navi.actions = {"play_my_wave", "play_query", "play_liked", "play", "play_pause", "pause", "stop", "next", "prev", "like", "dislike", "seek", "repeat", "repeat_off", "repeat_track", "repeat_all"};
+        navi.status = [&](const std::atomic<bool>* abort) { return station_music_status("navidrome", abort); };
+        navi.execute = [&](const std::string& action, const Value& args, const std::atomic<bool>* abort) -> Value {
+            if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+            if (!navidrome_plugin || !navidrome_plugin->is_enabled()) {
+                return music::error("disabled", "Сначала включите плагин Navidrome");
+            }
+            std::map<std::string, Value> empty_settings;
+            if (action == "play_my_wave" || action == "play_query" || action == "play_liked") {
+                Value pa = Value::make_obj();
+                pa["kind"] = Value::make_str(action == "play_liked" ? "starred" : (action == "play_my_wave" ? "random" : "search"));
+                if (action == "play_query") pa["query"] = Value::make_str(music::str(args, "query"));
+                return navidrome_plugin->on_tool("navidrome_play", pa, empty_settings);
+            }
+            MusicPlaybackState before;
+            { std::lock_guard<std::mutex> lk(music_mu); before = music_state; }
+            Value exec_args = args;
+            if ((action == "like" || action == "dislike") && before.source == "navidrome" && !before.track_id.empty() &&
+                !exec_args.get("trackId") && !exec_args.get("id")) {
+                exec_args["trackId"] = Value::make_str(before.track_id);
+            }
+            return navidrome_plugin->on_action(action, exec_args, empty_settings);
+        };
+        all.push_back(navi);
         music::Service radio;
         radio.id = "radio"; radio.name = "Интернет-радио"; radio.aliases = {"радио", "Радио", "интернет-радио"};
         radio.actions = {"play_my_wave", "play_query", "play", "play_pause", "pause", "stop", "next", "prev", "open"};
@@ -5192,6 +5287,8 @@ int main(int argc, char** argv) {
         j["spotifyLinked"] = json::Value::make_bool(spotify_music.is_linked());
         j["qobuzLinked"] = json::Value::make_bool(qobuz_music.is_logged_in());
         j["tidalLinked"] = json::Value::make_bool(tidal_music.is_logged_in());
+        j["navidromeEnabled"] = json::Value::make_bool(navidrome_plugin && navidrome_plugin->is_enabled());
+        j["navidromeConfigured"] = json::Value::make_bool(navidrome_plugin && navidrome_plugin->is_enabled_and_configured());
         // Station Midi: stock Yandex/Spotify/external-media overlays do not exist; keep the
         // local radio state (including paused/stopped) as-is.
         if (is_midi) return;
@@ -6216,6 +6313,10 @@ int main(int argc, char** argv) {
             }
             if (bg) {
                 return agent_orchestrator->start_background(ag, goal, exec_cfg);
+            }
+            if (ag == "news" && general_news_goal(goal)) {
+                auto digest = latest_news_digest(abort);
+                if (digest.get("ok") || (abort && abort->load())) return digest;
             }
             const auto run_res = agent_orchestrator->run_sync(ag, goal, exec_cfg, abort, /*fallback_to_live_on_exhaust=*/true);
             Value out = run_res.to_json();
@@ -9191,7 +9292,6 @@ int main(int argc, char** argv) {
     plugins.register_native_plugin(new_year_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
     plugins.register_native_plugin(std::make_shared<openstation::GoogleCalendarPlugin>());
-    auto navidrome_plugin = std::make_shared<openstation::NavidromePlugin>(g_stop);
     plugins.register_native_plugin(navidrome_plugin);
     plugins.register_native_plugin(std::make_shared<openstation::OpenClawPlugin>(
         g_stop,
@@ -11041,6 +11141,43 @@ fi
                     }
                 }
                 return response;
+            }
+            if (req.method == "POST" && req.path == "/api/music/navidrome/like") {
+                const bool is_local_host = req.host.rfind("127.0.0.1", 0) == 0 || req.host.rfind("localhost", 0) == 0 ||
+                                           req.host.rfind("[::1]", 0) == 0;
+                if (!is_local_host) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"loopback only\"}", 403);
+                }
+                json::Value input;
+                if (!json::Parser::parse(req.body, input) || !input.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string tid = input.get("trackId") ? input.get("trackId")->as_str("") : "";
+                const bool liked = input.get("liked") ? input.get("liked")->as_bool(true) : true;
+                int code = 200;
+                auto body = navidrome_plugin->post_like_direct(tid, liked, code);
+                return HttpResponse::json(body.dump(-1), code);
+            }
+            if (req.method == "POST" && req.path == "/api/music/navidrome/command") {
+                json::Value input;
+                if (!json::Parser::parse(req.body, input) || !input.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                const std::string a = input.get("action") ? input.get("action")->as_str("") : "";
+                std::map<std::string, json::Value> empty_settings;
+                auto result = navidrome_plugin->on_action(a, input, empty_settings);
+                const bool ok = result.get("ok") && result.get("ok")->as_bool(false);
+                if (ok && (a == "play" || a == "resume" || a == "play_pause" || a == "play_wave" ||
+                           a == "play_my_wave" || a == "play_query" || a == "play_liked" ||
+                           a == "play_queue" || a == "play_track")) {
+                    if (!music_router.is_locked()) {
+                        spotify_music.set_provider("navidrome");
+                        music_router.select("navidrome");
+                        push_music_provider_to_launcher();
+                    }
+                    spotify_music.pause_if_playing();
+                }
+                return HttpResponse::json(result.dump(-1), ok ? 200 : 400);
             }
             if (req.method == "GET" && req.path == "/api/music/navidrome/resolve") {
                 const bool is_local_host = req.host.rfind("127.0.0.1", 0) == 0 || req.host.rfind("localhost", 0) == 0 ||
@@ -13338,6 +13475,10 @@ fi
                     }
                 }
                 if (suppressed) {
+                    LOGI("Audio", "volume_state suppressed (source=%s, hw_echo=%d, stale=%d, showOsd=%d)",
+                         source && source->is_str() ? source->as_str().c_str() : "",
+                         resync_android_pct >= 0 ? 1 : 0,
+                         show_osd ? 1 : 0, show_osd ? 1 : 0);
                     if (resync_android_pct >= 0) {
                         set_android_volume_pct(resync_android_pct, false, nullptr, nullptr, nullptr,
                                                AndroidVolumeWrite::SyncAndroid);

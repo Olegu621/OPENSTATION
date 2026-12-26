@@ -4,46 +4,46 @@
     "channel":  "one",
     "device":  "tulip-d1",
     "isBeta":  true,
-    "version":  "2.0.36",
+    "version":  "2.0.37",
     "autonomous":  true,
     "changelog":  "OpenStation One (Beta): нативная поддержка Яндекс Станции 1 (YNDX-0001 / tulip-d1), 32-битный звук TAS5751M, 24-LED кольцо SN3236, энкодер громкости и свой канал OTA.",
-    "buildTimeUtc":  "2026-12-26T08:34:38Z",
+    "buildTimeUtc":  "2026-12-26T09:26:34Z",
     "files":  {
                   "daemon":  {
                                  "fileName":  "openstationd",
-                                 "size":  17312680,
-                                 "sha256":  "1ad3c8d95586014de295415b0816fc2ebe55a332324566131e493e4c760256e0",
-                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/one-openstationd"
+                                 "size":  17389664,
+                                 "sha256":  "a449545f4e22754da3ad0ce428ea1ce8dcbe624fc7cd9f3c973cbcbd905012de",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/one-openstationd"
                              },
                   "bootlogod":  {
                                     "fileName":  "bootlogod",
                                     "size":  672000,
                                     "sha256":  "53501ce6340a547a4b9c8baef5773fde2fe7dfd209b16d0ca601a8151d563e8a",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/one-bootlogod"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/one-bootlogod"
                                 },
                   "launcher":  {
                                    "fileName":  "OpenStationLauncher.apk",
-                                   "size":  30956559,
-                                   "sha256":  "578ae4ac0e8a9fe1313062257493c256a23222476d5129ec96f1519293ffc64b",
-                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationLauncher.apk"
+                                   "size":  30956859,
+                                   "sha256":  "4ee44006dad0027487dc69355d8f1993e3ee7b9a31bb21b93303318826f44d2c",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationLauncher.apk"
                                },
                   "ime":  {
                               "fileName":  "OpenStationIME.apk",
-                              "size":  686007,
-                              "sha256":  "12ec4f7dae0c07836c175941c1dcdbe24a60f8c43b19f8952857ba95ecfc1ed4",
-                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/OpenStationIME.apk"
+                              "size":  685999,
+                              "sha256":  "ca8ee61a0757cb9a43abe0c93874cf8356ac483bedf02dc9a1766e867367157b",
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/OpenStationIME.apk"
                           },
                   "yst1_ampd":  {
                                     "fileName":  "yst1_ampd",
                                     "size":  13160,
                                     "sha256":  "f1b72c3d58967b8ca6f95ae8f7f0c55dfa8b7f92891e0afd8756b80e4d66b01c",
-                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/yst1_ampd"
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/yst1_ampd"
                                 },
                   "libyst1route":  {
                                        "fileName":  "libyst1route.so",
                                        "size":  18800,
                                        "sha256":  "28fda1e8fdf42ead3ad9d71ee7c4d2ad3f1af8c65668b26f1242df6e782ffbf4",
-                                       "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.36/libyst1route.so"
+                                       "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.37/libyst1route.so"
                                    }
               }
 }

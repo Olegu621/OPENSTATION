@@ -49,6 +49,8 @@ private:
     std::string installing_receiver_;
     std::string busy_receiver_;
     bool spotify_runtime_synced_ = false;
+    bool airplay_autostart_done_ = false;
+    int airplay_autostart_attempts_ = 0;
     std::map<std::string, std::string> errors_;
     std::thread job_;
 };

@@ -1567,6 +1567,22 @@ class YandexMusicPlayer(private val context: Context) {
                         }
                         val rep = synchronized(lock) { repeatMode }
                         if (rep == "track") {
+                            val replayed = runCatching {
+                                completed.seekTo(0)
+                                completed.start()
+                                true
+                            }.getOrDefault(false)
+                            if (replayed) {
+                                synchronized(lock) {
+                                    if (playTokenGen.get() == tok && !released && mediaPlayer === completed) {
+                                        currentTrackStartElapsed = SystemClock.elapsedRealtime()
+                                        isPlaying = true
+                                        isPaused = false
+                                        emitSnapshot(true)
+                                        return@setOnCompletionListener
+                                    }
+                                }
+                            }
                             submitWorker {
                                 synchronized(lock) {
                                     if (playTokenGen.get() == tok && !released && !yieldedToExternal && currentIndex in queue.indices) {

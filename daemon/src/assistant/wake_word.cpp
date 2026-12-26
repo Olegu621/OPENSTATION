@@ -18,6 +18,7 @@
 #include <cstring>
 #include <dlfcn.h>
 #include <unistd.h>
+#include <sys/resource.h>
 
 namespace openstation {
 
@@ -374,6 +375,8 @@ json::Value WakeWordEngine::get_status_json() {
 }
 
 void WakeWordEngine::worker_loop() {
+    // Below the capture thread (-16), above background rendering.
+    setpriority(PRIO_PROCESS,0,-10);
     auto set_status = [&](const std::string& st) {
         std::lock_guard<std::mutex> lk(stat_mu_);
         status_str_ = st;

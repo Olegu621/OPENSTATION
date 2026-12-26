@@ -54,6 +54,7 @@ struct AssistantCallbacks {
     std::function<bool()> is_alarm_ringing;
     std::function<size_t()> active_timer_count;
     std::function<void()> play_wake_chime;
+    std::function<bool(unsigned,bool)> switch_room_lights;
     std::function<void()> play_quick_chime;
     std::function<void()> play_error_chime;
     std::function<void(VoiceVisualState)> set_visual_state;

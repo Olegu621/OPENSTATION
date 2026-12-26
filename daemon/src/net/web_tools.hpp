@@ -8,6 +8,8 @@
 
 namespace openstation {
 
+json::Value latest_news_digest(const std::atomic<bool>* abort_req);
+
 struct GeoLocationResult {
     bool ok = false;
     std::string city;

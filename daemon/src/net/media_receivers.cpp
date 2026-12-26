@@ -27,6 +27,8 @@ namespace openstation {
 namespace {
 
 constexpr char kReceiverDir[] = "/data/local/openstation/receivers";
+constexpr char kAirPlayAutostartPath[] = "/data/local/openstation/receivers/.airplay_autostart";
+constexpr int kAirPlayMaxAutostartAttempts = 5;
 constexpr char kReceiverBaseUrl[] =
     "https://github.com/Olegu621/OPENSTATION/releases/download/v1.6.31/";
 
@@ -360,7 +362,9 @@ void MediaReceiverManager::sync_dns_and_runtime() {
     // Only patch/sync Spotify runtime once per process boot (and on install/start),
     // avoiding re-reading the ~19 MB librespot binary from flash every 5 seconds.
     MediaReceiverSpec to_sync {};
+    MediaReceiverSpec airplay_to_start {};
     bool need_sync = false;
+    bool need_airplay_start = false;
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (!spotify_runtime_synced_ && installing_receiver_.empty() && busy_receiver_.empty()) {
@@ -373,10 +377,54 @@ void MediaReceiverManager::sync_dns_and_runtime() {
                 }
             }
         }
+        if (!airplay_autostart_done_ && installing_receiver_.empty() && busy_receiver_.empty()) {
+            char boot_done[PROP_VALUE_MAX] {};
+            __system_property_get("sys.boot_completed", boot_done);
+            if (strcmp(boot_done, "1") == 0) {
+                std::string marker;
+                if (read_file_exact(kAirPlayAutostartPath, marker, 32) &&
+                    marker.find('1') != std::string::npos) {
+                    for (const auto& receiver : kReceivers) {
+                        if (is_airplay(receiver) && trusted_receiver(receiver)) {
+                            airplay_to_start = receiver;
+                            need_airplay_start = true;
+                            ++airplay_autostart_attempts_;
+                            if (airplay_autostart_attempts_ >= kAirPlayMaxAutostartAttempts) {
+                                airplay_autostart_done_ = true;
+                            }
+                            break;
+                        }
+                    }
+                    if (!need_airplay_start) airplay_autostart_done_ = true;
+                } else {
+                    airplay_autostart_done_ = true;
+                }
+            }
+        }
     }
     if (need_sync) {
         std::lock_guard<std::mutex> rlk(spotify_runtime_mu_);
         prepare_spotify_runtime(to_sync, true);
+    }
+    if (need_airplay_start) {
+        const auto cur = build_receiver_status(airplay_to_start, false, "");
+        const auto* st = cur.get("state");
+        if (st && st->as_str() == "running") {
+            std::lock_guard<std::mutex> lock(mu_);
+            airplay_autostart_done_ = true;
+        } else {
+            const auto res = receiver_command(airplay_to_start, "start");
+            const auto after = build_receiver_status(airplay_to_start, false, "");
+            const auto* ast = after.get("state");
+            if (ast && ast->as_str() == "running") {
+                std::lock_guard<std::mutex> lock(mu_);
+                airplay_autostart_done_ = true;
+                LOGI("Receivers", "AirPlay 2 auto-started on boot");
+            } else {
+                LOGW("Receivers", "AirPlay 2 auto-start attempt %d failed (rc=%d)",
+                     airplay_autostart_attempts_, res.exit_code);
+            }
+        }
     }
 }
 
@@ -509,12 +557,26 @@ HttpResponse MediaReceiverManager::handle_post(const HttpRequest& req,
     value["ok"] = json::Value::make_bool(changed);
     if (!changed) value["error"] = json::Value::make_str(
         result.timed_out ? "Приёмник не ответил вовремя" : "Не удалось переключить приёмник");
-    if (changed && action == "start" && !is_airplay(spec_copy)) {
-        write_file_mode_atomic(std::string(spec_copy.root) + "/.autostart", "1\n", 0600);
-        if (on_spotify_started) on_spotify_started();
-    } else if (changed && action == "stop" && !is_airplay(spec_copy)) {
-        ::unlink((std::string(spec_copy.root) + "/.autostart").c_str());
-        if (on_spotify_stopped) on_spotify_stopped();
+    if (changed && action == "start") {
+        if (is_airplay(spec_copy)) {
+            std::error_code dir_ec;
+            std::filesystem::create_directories(kReceiverDir, dir_ec);
+            write_file_mode_atomic(kAirPlayAutostartPath, "1\n", 0600);
+            std::lock_guard<std::mutex> lock(mu_);
+            airplay_autostart_done_ = true;
+        } else {
+            write_file_mode_atomic(std::string(spec_copy.root) + "/.autostart", "1\n", 0600);
+            if (on_spotify_started) on_spotify_started();
+        }
+    } else if (changed && action == "stop") {
+        if (is_airplay(spec_copy)) {
+            ::unlink(kAirPlayAutostartPath);
+            std::lock_guard<std::mutex> lock(mu_);
+            airplay_autostart_done_ = true;
+        } else {
+            ::unlink((std::string(spec_copy.root) + "/.autostart").c_str());
+            if (on_spotify_stopped) on_spotify_stopped();
+        }
     }
     return HttpResponse::json(value.dump(-1), changed ? 200 : 500);
 }

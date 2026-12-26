@@ -92,10 +92,6 @@ class MusicTvActivity : Activity() {
                         }
                     }
                 }
-                if(titleId!=s.currentTrack?.id){
-                    titleId=s.currentTrack?.id.orEmpty()
-                    titleSince=SystemClock.elapsedRealtime()
-                }
                 val uri = s.currentTrack?.coverUri.orEmpty()
                 if (uri != cover) {
                     cover = uri
@@ -387,14 +383,19 @@ class MusicTvActivity : Activity() {
             val t=s.currentTrack
             val now=SystemClock.elapsedRealtime()
             val fade=if(motion==0 && fadeStart>0)((now-fadeStart)/650f).coerceIn(0f,1f) else 1f
+            val titleNow=(if(s.codecLabel=="F_ckCensor" && t?.restored==false)"★ " else "")+(t?.displayTitle.orEmpty())
+            val titleKey=(t?.id.orEmpty())+"|"+titleNow
+            if(titleKey!=titleId){titleId=titleKey;titleSince=now}
+            ink.textSize=54f;ink.typeface=Typeface.DEFAULT_BOLD
+            val titleOverflow=t!=null && ink.measureText(titleNow)>638f
             val base=when {
                 !settings.getBoolean("color",true) -> 0xff252035.toInt()
                 fade>=1f || oldAccent==accent -> accent
                 else -> accentEvaluator.evaluate(fade,oldAccent,accent) as Int
             }
             val pulse=if(motion==2)1f else ((now-focusStart)/160f).coerceIn(0f,1f)
-            if(active && (fade<1f || pulse<1f))postInvalidateOnAnimation()
-            else if(active && s.playing && motion==0)postInvalidateDelayed(100)
+            if(active && (fade<1f || pulse<1f || (s.playing && motion==0 && titleOverflow)))postInvalidateOnAnimation()
+            else if(active && s.playing && motion==0)postInvalidateDelayed(250)
             val scale=min(width/1440f,height/810f)
             save()
             translate((width-1440*scale)/2,(height-810*scale)/2)
@@ -411,25 +412,50 @@ class MusicTvActivity : Activity() {
                 label(if(s.buffering)"Загрузка…" else "Выберите музыку",500,334,55,860,Color.WHITE,true)
                 label(s.lastError.ifBlank{"ОК   Поиск      •      ←   Меню"},500,404,28,860,soft)
             } else {
-                if(quiet)translate((if(settings.getBoolean("oled",true))8f else 0f)*sin(SystemClock.elapsedRealtime()/26000.0).toFloat(),90f)
-                coverAt(108,105,if(quiet)516 else 492)
+                // Keep cover/title/seekbar anchored in place so listening mode never jumps abruptly.
+                val drift=if(quiet && motion==0 && settings.getBoolean("oled",false))3f*sin(SystemClock.elapsedRealtime()/45000.0).toFloat() else 0f
+                if(drift!=0f)translate(drift,0f)
+                coverAt(108,105,492)
                 label(when{ s.buffering->"ЗАГРУЗКА"; !s.playing->"НА ПАУЗЕ"; s.sourceType=="my_wave"->"МОЯ ВОЛНА"; else->"СЕЙЧАС ИГРАЕТ" },700,170,22,620,gold,true)
-                val title=(if(s.codecLabel=="F_ckCensor" && !t.restored)"★ " else "")+t.displayTitle
-                ink.textSize=if(title.length>20)43f else 58f
+                val title=titleNow
                 ink.typeface=Typeface.DEFAULT_BOLD
                 ink.color=Color.WHITE
                 ink.textAlign=Paint.Align.LEFT
+                ink.textSize=54f
+                if(ink.measureText(title)>638f)ink.textSize=42f
                 val overflow=(ink.measureText(title)-638f).coerceAtLeast(0f)
-                val phase=((now-titleSince)%16000L)/8000f
-                val dx=if(motion==2)0f else overflow*((1-abs(phase-1f))*1.6f-.3f).coerceIn(0f,1f)
                 save()
                 clipRect(700,183,1340,274)
-                if(motion==0)ink.alpha=((now-titleSince)*255/400).coerceIn(0,255).toInt()
-                drawText(title,700f-dx,252f,ink)
+                if(motion==0 && overflow>0f){
+                    // Smooth constant-velocity marquee (42 px/s) with calm dwell at both ends.
+                    val speed=42f
+                    val travelMs=((overflow/speed)*1000f).toLong().coerceAtLeast(1500L)
+                    val dwellMs=2600L
+                    val cycleMs=dwellMs+travelMs+dwellMs+travelMs
+                    val tCycle=((now-titleSince).coerceAtLeast(0L))%cycleMs
+                    val frac=when{
+                        tCycle<dwellMs -> 0f
+                        tCycle<dwellMs+travelMs -> {
+                            val u=(tCycle-dwellMs).toFloat()/travelMs
+                            u*u*(3f-2f*u)
+                        }
+                        tCycle<dwellMs+travelMs+dwellMs -> 1f
+                        else -> {
+                            val u=(tCycle-dwellMs-travelMs-dwellMs).toFloat()/travelMs
+                            1f-(u*u*(3f-2f*u))
+                        }
+                    }
+                    ink.alpha=255
+                    drawText(title,700f-overflow*frac,252f,ink)
+                }else{
+                    val shown=if(overflow>0f)TextUtils.ellipsize(title,TextPaint(ink),638f,TextUtils.TruncateAt.END).toString() else title
+                    ink.alpha=255
+                    drawText(shown,700f,252f,ink)
+                }
                 restore()
                 label(t.artists,700,301,34,630,soft)
                 label(t.album,700,340,23,620,soft)
-                val y=if(quiet)413 else 368
+                val y=368
                 box(702,y,620,7,!quiet && focus==5,0x44ffffff,4)
                 val progress=(620f*(s.positionMs+if(s.playing && !s.buffering)(now-sampled).coerceIn(0L,500L) else 0L)/s.durationMs.coerceAtLeast(1)).toInt().coerceIn(0,620)
                 box(702,y,progress,7,false,gold,4)

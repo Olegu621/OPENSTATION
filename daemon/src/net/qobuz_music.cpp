@@ -733,6 +733,10 @@ HttpResponse QobuzMusic::post_command(const Value& input) {
     else if (act_up == "stop") act_up = "STOP";
     else if (act_up == "next") act_up = "NEXT";
     else if (act_up == "prev" || act_up == "previous") act_up = "PREV";
+    else if (act_up == "repeat") act_up = "REPEAT";
+    else if (act_up == "repeat_off") act_up = "REPEAT_OFF";
+    else if (act_up == "repeat_track" || act_up == "repeat_one") act_up = "REPEAT_TRACK";
+    else if (act_up == "repeat_all") act_up = "REPEAT_ALL";
     else if (act_up == "like" || act_up == "unlike") {
         const std::string tid = str_field(input, "trackId");
         if (!is_logged_in()) return error_json("Войдите в аккаунт Qobuz.", 401);

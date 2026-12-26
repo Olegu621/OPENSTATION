@@ -33,6 +33,10 @@ public:
 
     // Loopback-only resolver called by DirectStreamPlayer.kt (GET /api/music/navidrome/resolve?id=...).
     json::Value resolve_stream(const std::string& track_id, int& out_http_status) const;
+    bool is_enabled_and_configured() const;
+    bool is_enabled() const;
+    void set_on_play_started_cb(std::function<void()> cb) { on_play_started_cb_ = std::move(cb); }
+    json::Value post_like_direct(const std::string& track_id, bool liked, int& out_http_status) const;
 
     // Pure helpers (unit-tested directly).
     static std::string sanitize_server_url(const std::string& raw);
@@ -72,9 +76,10 @@ private:
                              const json::Value& tracks_arr,
                              size_t start_idx,
                              std::string& out_err) const;
-    json::Value forward_stream_action(const std::string& action) const;
+    json::Value forward_stream_action(const std::string& action, const json::Value& args = json::Value::make_obj()) const;
 
     const std::atomic<bool>& shutdown_;
+    std::function<void()> on_play_started_cb_;
     mutable std::mutex mu_;
     Snapshot cfg_;
     bool last_ok_ = false;

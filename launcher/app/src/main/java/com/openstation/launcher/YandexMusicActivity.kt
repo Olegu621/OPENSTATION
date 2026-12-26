@@ -773,7 +773,7 @@ class YandexMusicActivity : Activity() {
             gravity = Gravity.CENTER
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             setTextColor(Color.parseColor("#38BDF8"))
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD

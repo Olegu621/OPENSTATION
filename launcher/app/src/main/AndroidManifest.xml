@@ -60,7 +60,11 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".MusicTvActivity" android:exported="false" android:screenOrientation="landscape" />
+        <activity
+            android:name=".MusicTvActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false"
+            android:screenOrientation="landscape" />
 
         <activity
             android:name=".YandexMusicActivity"

@@ -67,7 +67,7 @@ bool OfflineAsr::initialize(std::string& error) {
     c.model_config.transducer.decoder = "/data/local/openstation/models/ru-vosk-small/decoder.onnx";
     c.model_config.transducer.joiner = "/data/local/openstation/models/ru-vosk-small/joiner.int8.onnx";
     c.model_config.tokens = "/data/local/openstation/models/ru-vosk-small/tokens.txt";
-    c.model_config.num_threads = 2;
+    c.model_config.num_threads = 1;
     c.model_config.provider = "cpu";
     c.decoding_method = "greedy_search";
     next->recognizer = next->create(&c);

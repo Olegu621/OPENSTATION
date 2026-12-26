@@ -55,6 +55,7 @@ struct ZigbeeDevice {
     bool hobeian_switch() const {
         return model == "ZG-302Z1" && manufacturer == "HOBEIAN";
     }
+    int64_t next_health_read_ms = 0;
     bool is_ts0013() const {
         return model == "TS0013" && manufacturer == "_TZ3000_teuxbx4c";
     }

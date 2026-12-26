@@ -77,7 +77,7 @@ public:
         // playback/media commands stay held until the chosen tool is known.
         bool command = false;
         for (const char* c : {"включ", "выключ", "переключ", "постав", "добав", "убери", "удал",
-                              "созда", "сохран", "перемота", "останов", "продолж", "лайк", "повтори"})
+                              "созда", "сохран", "перемота", "останов", "продолж", "лайк", "повтори", "повтор", "репит", "зацикл"})
             if (s.find(c)!=std::string::npos) command=true;
         // Polite questions can still be commands: "Как насчёт следующего трека?".
         for (const char* m : {"музык", "трек", "песн", "плейлист", "очеред", "дальше", "назад", "пауз", "следующ", "предыдущ"})

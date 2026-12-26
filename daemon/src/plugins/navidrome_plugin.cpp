@@ -407,6 +407,40 @@ json::Value NavidromePlugin::resolve_stream(const std::string& track_id, int& ou
     return out;
 }
 
+bool NavidromePlugin::is_enabled() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cfg_.enabled;
+}
+
+bool NavidromePlugin::is_enabled_and_configured() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cfg_.enabled && !cfg_.server_url.empty() && !cfg_.username.empty() && !cfg_.password.empty();
+}
+
+json::Value NavidromePlugin::post_like_direct(const std::string& track_id, bool liked, int& out_http_status) const {
+    const Snapshot cfg = snapshot();
+    if (!cfg.enabled) {
+        out_http_status = 409;
+        return err_obj("Сначала включите плагин Navidrome.", "disabled");
+    }
+    if (!valid_subsonic_id(track_id)) {
+        out_http_status = 400;
+        return err_obj("Некорректный ID трека.");
+    }
+    json::Value sr;
+    std::string err;
+    if (!call_subsonic(cfg, liked ? "star" : "unstar", "id=" + url_encode(track_id), sr, err)) {
+        out_http_status = 502;
+        return err_obj(err);
+    }
+    out_http_status = 200;
+    json::Value out = json::Value::make_obj();
+    out["ok"] = json::Value::make_bool(true);
+    out["trackId"] = json::Value::make_str(track_id);
+    out["liked"] = json::Value::make_bool(liked);
+    return out;
+}
+
 bool NavidromePlugin::dispatch_play_queue(const Snapshot&,
                                           const json::Value& tracks_arr,
                                           size_t start_idx,
@@ -439,14 +473,18 @@ bool NavidromePlugin::dispatch_play_queue(const Snapshot&,
         out_err = "Не удалось передать команду плееру Navidrome.";
         return false;
     }
+    if (on_play_started_cb_) on_play_started_cb_();
     return true;
 }
 
-json::Value NavidromePlugin::forward_stream_action(const std::string& action) const {
+json::Value NavidromePlugin::forward_stream_action(const std::string& action, const json::Value& args) const {
     std::string act;
+    int64_t seek_pos_ms = -1;
+    int64_t seek_rel_sec = 0;
+    bool has_seek_rel = false;
     if (action == "pause") act = "PAUSE";
     else if (action == "resume" || action == "play") act = "RESUME";
-    else if (action == "play_pause") act = "PLAY_PAUSE";
+    else if (action == "play_pause" || action == "toggle") act = "PLAY_PAUSE";
     else if (action == "stop") act = "STOP";
     else if (action == "next") act = "NEXT";
     else if (action == "prev" || action == "previous") act = "PREV";
@@ -454,13 +492,35 @@ json::Value NavidromePlugin::forward_stream_action(const std::string& action) co
     else if (action == "repeat_track" || action == "repeat_one") act = "REPEAT_TRACK";
     else if (action == "repeat_all") act = "REPEAT_ALL";
     else if (action == "repeat_off") act = "REPEAT_OFF";
-    else return err_obj("Неизвестная команда Navidrome.");
+    else if (action == "seek") {
+        if (const auto* pms = args.get("positionMs"); pms && pms->is_num()) {
+            seek_pos_ms = std::max<int64_t>(0, pms->as_i64(0));
+            act = "SEEK_TO";
+        } else if (const auto* psec = args.get("position_sec"); psec && psec->is_num()) {
+            seek_pos_ms = std::max<int64_t>(0, psec->as_i64(0) * 1000LL);
+            act = "SEEK_TO";
+        } else if (const auto* sec = args.get("seconds"); sec && sec->is_num()) {
+            if (str_arg(args, "mode") == "relative") {
+                seek_rel_sec = sec->as_i64(0);
+                has_seek_rel = true;
+                act = "SEEK_BY";
+            } else {
+                seek_pos_ms = std::max<int64_t>(0, sec->as_i64(0) * 1000LL);
+                act = "SEEK_TO";
+            }
+        } else {
+            return err_obj("Не указана позиция перемотки.");
+        }
+    } else return err_obj("Неизвестная команда Navidrome.");
     if (!ensure_launcher_service_udp(8086)) return err_obj("Аудиослужба станции недоступна.");
     json::Value udp = json::Value::make_obj();
     udp["cmd"] = json::Value::make_str("stream_action");
     udp["provider"] = json::Value::make_str("navidrome");
     udp["action"] = json::Value::make_str(act);
+    if (seek_pos_ms >= 0) udp["positionMs"] = json::Value::make_int(seek_pos_ms);
+    if (has_seek_rel) udp["seconds"] = json::Value::make_int(seek_rel_sec);
     if (!send_udp_json(8086, udp.dump(-1))) return err_obj("Не удалось отправить команду плееру.");
+    if ((act == "RESUME" || act == "PLAY_PAUSE") && on_play_started_cb_) on_play_started_cb_();
     json::Value out = json::Value::make_obj();
     out["ok"] = json::Value::make_bool(true);
     out["action"] = json::Value::make_str(action);
@@ -477,14 +537,28 @@ json::Value NavidromePlugin::on_action(const std::string& action_id,
     const Snapshot cfg = snapshot();
     if (!cfg.enabled) return err_obj("Сначала включите плагин Navidrome.", "disabled");
 
-    if (action_id == "pause" || action_id == "resume" || action_id == "stop" ||
-        action_id == "next" || action_id == "prev" || action_id == "play_pause" ||
-        action_id == "repeat" || action_id == "repeat_track" || action_id == "repeat_all" ||
-        action_id == "repeat_off") {
-        return forward_stream_action(action_id);
+    if (action_id == "pause" || action_id == "resume" || action_id == "play" || action_id == "stop" ||
+        action_id == "next" || action_id == "prev" || action_id == "previous" || action_id == "play_pause" ||
+        action_id == "toggle" || action_id == "seek" || action_id == "repeat" || action_id == "repeat_track" ||
+        action_id == "repeat_one" || action_id == "repeat_all" || action_id == "repeat_off") {
+        return forward_stream_action(action_id, args);
+    }
+    if (action_id == "like" || action_id == "unlike" || action_id == "dislike") {
+        const std::string tid = str_arg(args, "trackId").empty() ? str_arg(args, "id") : str_arg(args, "trackId");
+        const bool liked = (action_id == "like");
+        int code = 200;
+        auto lres = post_like_direct(tid, liked, code);
+        if (code == 200 && ensure_launcher_service_udp(8086)) {
+            json::Value udp = json::Value::make_obj();
+            udp["cmd"] = json::Value::make_str("stream_action");
+            udp["provider"] = json::Value::make_str("navidrome");
+            udp["action"] = json::Value::make_str(liked ? "LIKE" : "UNLIKE");
+            send_udp_json(8086, udp.dump(-1));
+        }
+        return lres;
     }
     if (action_id == "player_cmd") {
-        return forward_stream_action(str_arg(args, "action"));
+        return forward_stream_action(str_arg(args, "action"), args);
     }
 
     if (action_id == "ping") {

@@ -127,6 +127,7 @@ std::string sp =
     "Отвечай по-русски, если пользователь явно не попросил другой язык.\n\n";
 
 sp += personalize_assistant_system_prompt(c.system_prompt, asst_name, is_male_voice);
+sp += "\nНе подтверждай обращение по имени голосом. Если услышала только своё имя, молча жди продолжения. На вопрос сразу отвечай по существу без приветствия и вводных фраз.\n";
 
 std::time_t now_t = now;
 struct tm tm_now {};

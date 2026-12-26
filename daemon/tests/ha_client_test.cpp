@@ -164,8 +164,71 @@ int main() {
         assert(req_j.get("end_time")->as_str() == "2026-12-25T02:00:00+02:00");
         assert(res.body.get("bucketCount")->as_int(-1) == 2);
         assert(std::fabs(res.body.get("totalChange")->as_double(0.0) - 4.0) < 1e-9);
+        assert(std::fabs(res.body.get("change")->as_double(0.0) - 4.0) < 1e-9);
         assert(res.body.get("timezone") && !res.body.get("timezone")->as_str().empty());
         assert(res.body.get("utc_offset") && !res.body.get("utc_offset")->as_str().empty());
+    }
+
+    // 5b. Half-open [start_time, end_time) excludes next-day 00:00 bucket (Vlabus energy meter report)
+    {
+        HomeAssistantConfig cfg{"http://ha.local:8123", "tok_stat"};
+        auto res = ha_fetch_statistics_with(
+            cfg,
+            [](const HttpClientRequest&) -> HttpClientResponse {
+                HttpClientResponse r;
+                r.ok = true;
+                r.status_code = 200;
+                r.body = R"JSON({"service_response":{"statistics":{"sensor.meter":[
+                    {"start":"2026-12-25T00:00:00+02:00","end":"2026-12-26T00:00:00+02:00","change":4.2,"state":104.2},
+                    {"start":"2026-12-26T00:00:00+02:00","end":"2026-12-27T00:00:00+02:00","change":1.1,"state":105.3}
+                ]}}})JSON";
+                return r;
+            },
+            "sensor.meter",
+            "2026-12-25T00:00:00+02:00",
+            "2026-12-26T00:00:00+02:00",
+            "day");
+        assert(res.http_status == 200);
+        assert(res.body.get("bucketCount")->as_int(-1) == 1);
+        assert(res.body.get("excludedBoundaryBuckets")->as_int(-1) == 1);
+        assert(std::fabs(res.body.get("totalChange")->as_double(0.0) - 4.2) < 1e-9);
+        assert(std::fabs(res.body.get("change")->as_double(0.0) - 4.2) < 1e-9);
+    }
+
+    // 5c. Live range covering "now" includes incomplete current hour delta from /api/states
+    {
+        const std::time_t now_t = std::time(nullptr);
+        const std::string s_iso = ha_iso_local_offset(-7200);
+        const std::string b_end = ha_iso_local_offset(-1800);
+        const std::string e_iso = ha_iso_local_offset(0);
+        (void)now_t;
+        HomeAssistantConfig cfg{"http://ha.local:8123", "tok_stat"};
+        auto res = ha_fetch_statistics_with(
+            cfg,
+            [&](const HttpClientRequest& req) -> HttpClientResponse {
+                HttpClientResponse r;
+                r.ok = true;
+                r.status_code = 200;
+                if (req.method == "POST") {
+                    r.body = std::string(R"JSON({"service_response":{"statistics":{"sensor.meter":[{"start":")JSON") +
+                             s_iso + R"JSON(","end":")JSON" + b_end +
+                             R"JSON(","change":2.5,"state":102.5}]}}})JSON";
+                } else {
+                    assert(req.url.find("/api/states/sensor.meter") != std::string::npos);
+                    r.body = R"JSON({"entity_id":"sensor.meter","state":"103.3","attributes":{"state_class":"total_increasing"}})JSON";
+                }
+                return r;
+            },
+            "sensor.meter",
+            s_iso,
+            e_iso,
+            "hour");
+        assert(res.http_status == 200);
+        assert(res.body.get("partialTailIncluded")->as_bool(false));
+        assert(std::fabs(res.body.get("completedTotalChange")->as_double(0.0) - 2.5) < 1e-9);
+        assert(std::fabs(res.body.get("partialTailChange")->as_double(0.0) - 0.8) < 1e-9);
+        assert(std::fabs(res.body.get("totalChange")->as_double(0.0) - 3.3) < 1e-9);
+        assert(std::fabs(res.body.get("change")->as_double(0.0) - 3.3) < 1e-9);
     }
 
     // 6. ha_fetch_statistics_with retries without "change" on HTTP 400 and falls back to sum diff

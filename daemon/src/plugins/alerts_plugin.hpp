@@ -72,6 +72,9 @@ private:
     int64_t last_geocode_s_ = -1;
 
     std::string radar_status_ = "не опрошен";
+    size_t radar_regions_count_ = 0;
+    size_t radar_cities_count_ = 0;
+    std::string radar_matched_place_;
     std::string weather_status_ = "не опрошен";
     std::string marine_status_ = "не опрошен";
     std::string last_event_;
