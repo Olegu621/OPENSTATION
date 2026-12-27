@@ -10,11 +10,11 @@ internal data class StationStep(
     val id: Long, val tool: String, val label: String, val role: PixelCast.Role,
     val start: Long, val x: Float? = null, val y: Float? = null,
     val rows: List<String> = emptyList(), val drone: Boolean = false,
-    val end: Long = 0, val failed: Boolean = false
+    val end: Long = 0, val failed: Boolean = false, val pendingMs: Long = 30_000L
 ) {
     val art get() = role == PixelCast.Role.ARTIST && (rows.isNotEmpty() || drone)
     fun expires(): Long = when {
-        end == 0L -> start + 30_000L
+        end == 0L -> start + pendingMs.coerceIn(1L, 120_000L)
         failed -> max(start + 2600L, end + 2700L)
         art -> max(start + 8000L, end + 4200L)
         else -> max(start + 2250L, end + 1450L)
@@ -62,8 +62,9 @@ internal class ActionLedger {
         // If a slow verification has outlived its tap, keep its result briefly so the
         // next operation can take over without a second exit and entrance.
         val current = last
-        val resumed = current != null && now >= current.expires() && pending.isEmpty()
-        if (resumed || current?.id == id || (failed && pending.isEmpty() && current?.failed != true)) {
+        val noActive = pending.values.none { now < it.expires() }
+        val resumed = current != null && now >= current.expires() && noActive
+        if (resumed || current?.id == id || (failed && noActive && current?.failed != true)) {
             last = step.copy(end = now, failed = failed)
         }
     }
@@ -73,6 +74,9 @@ internal class ActionLedger {
         if (pending.isEmpty()) return null
         return pending.values.lastOrNull { now < it.expires() }
     }
+    /** A nested action giving control back to its parent must not run off screen first. */
+    fun hasContinuation(step: StationStep, now: Long): Boolean =
+        pending.isNotEmpty() && pending.values.any { it.id != step.id && now < it.expires() }
     fun reset() {
         pending.clear()
         recent.clear()
@@ -105,6 +109,15 @@ internal class CompanionPath {
     private var round = 0
     private var page = 0
     private var speaking = false
+    private var pageAt = 0L
+    private var startHeight = 94f
+    /** Anchor the agent's portal to the destination, never to a passing sprite. */
+    val dockX get() = goalX
+    fun height(now: Long, reduced: Boolean): Float {
+        val target = if (page == 0) 94f else 70.5f
+        if (reduced || target == startHeight || now >= pageAt + 360L) return target
+        return startHeight + (target - startHeight) * ease((now - pageAt) / 360f)
+    }
     var pose = PixelCast.Pose.IDLE
         private set
     private fun go(now: Long, action: PixelCast.Pose, dx: Float, dy: Float, ms: Long) {
@@ -123,6 +136,8 @@ internal class CompanionPath {
     fun pageChanged(next: Int, now: Long) {
         if (next == page) return
         val toRight = next == 2 || page == 1
+        startHeight = height(now, false)
+        pageAt = now
         page = next
         round = 0
         speaking = false
@@ -133,9 +148,10 @@ internal class CompanionPath {
         y = floor
         go(now,PixelCast.Pose.RUN, if (right) .84f else .16f, floor, 430)
     }
-    fun tick(now: Long, busy: Boolean, ledgeX: Float, ledgeY: Float, reduce: Boolean, board: Boolean = false) {
+    fun tick(now: Long, busy: Boolean, ledgeX: Float, ledgeY: Float, reduce: Boolean,
+             board: Boolean = false, settings: Boolean = false) {
         if (reduce) {
-            x = .16f
+            x = if (settings) .357f else .16f
             y = floor
             pose = PixelCast.Pose.IDLE
             facingRight = true
@@ -148,10 +164,14 @@ internal class CompanionPath {
             duration = 0
             return
         }
-        if (busy != speaking || (board && busy && goalX > .5f)) {
+        if (busy != speaking || (board && busy && goalX > .5f) || (settings && busy && goalX != .357f)) {
             speaking = busy
             if (busy) {
-                val target = if (!board && page != 2 && x>.5f) .81f else .18f
+                val target = when {
+                    settings -> .357f // clear the label and arrow of the bottom settings row
+                    !board && page != 2 && x>.5f -> .81f
+                    else -> .18f
+                }
                 go(now, if (y<.85f) PixelCast.Pose.JUMP else PixelCast.Pose.RUN, target,floor,420)
             } else {
                 round = 0

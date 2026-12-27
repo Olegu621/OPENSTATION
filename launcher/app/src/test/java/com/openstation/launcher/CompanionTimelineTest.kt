@@ -96,6 +96,36 @@ class CompanionTimelineTest {
         assertEquals(9001L, ledger.visible(9001)?.start)
     }
 
+    @Test fun expiredUnrelatedActionDoesNotSuppressTheParentResult() {
+        for (failed in listOf(false, true)) {
+            val ledger = ActionLedger()
+            ledger.begin(step(1, 1))
+            ledger.begin(step(2, 31_000, "run_agent"))
+            ledger.begin(step(3, 31_250, "remote_control"))
+            ledger.finish(3, 31_500, false)
+            assertTrue(ledger.hasContinuation(checkNotNull(ledger.visible(32_000)), 32_000))
+            assertEquals(2L, ledger.visible(34_000)?.id)
+            ledger.finish(2, 35_000, failed)
+            val result = checkNotNull(ledger.visible(35_100))
+            assertEquals(35_000L, result.end)
+            assertEquals(failed, result.failed)
+            assertNull(ledger.visible(38_000))
+        }
+    }
+
+    @Test fun reversingPageMidJumpPreservesTheCurrentScale() {
+        val path = CompanionPath()
+        path.pageChanged(2, 100L)
+        assertEquals(94f, path.height(100L, false), .001f)
+        assertEquals(70.5f, path.height(100L, true), .001f)
+        val middle = path.height(280L, false)
+        assertEquals(82.25f, middle, .001f)
+        path.pageChanged(0, 280L)
+        assertEquals(middle, path.height(280L, false), .001f)
+        assertEquals(94f, path.height(280L, true), .001f)
+        assertEquals(94f, path.height(640L, false), .001f)
+    }
+
     @Test fun steppingBetweenPagesDuringAJumpDoesNotTeleport() {
         val path = CompanionPath()
         path.pageChanged(2, 100L)
@@ -164,6 +194,17 @@ class CompanionTimelineTest {
         for (ms in 0L..54000L step 32L) {
             path.tick(ms,ms in 7300L..10900L,.51f,.53f,false)
             assertTrue(path.x <= .55f)
+        }
+    }
+
+    @Test fun settingsHelperLeavesRoomForTheLastRowAndItsChevron() {
+        for (reduced in listOf(false, true)) {
+            val path = CompanionPath()
+            path.pageChanged(2, 0)
+            path.tick(500, true, .5f, .5f, reduced, settings = true)
+            path.tick(1000, true, .5f, .5f, reduced, settings = true)
+            assertTrue(path.x in .33f.. .38f)
+            assertEquals(.962f, path.y, .001f)
         }
     }
 

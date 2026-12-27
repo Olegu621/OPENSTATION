@@ -219,13 +219,27 @@ object MarketRepository {
         }
     }
 
-    fun queryInstalledApps(context: Context, includeSystem: Boolean): List<InstalledAppEntry> {
+    internal class InstalledVersion(val code: Long, val name: String)
+
+    // The installed tab can hide system apps, but their versions still count
+    // when the catalog decides whether an update is available.
+    internal class InstalledSnapshot(
+        val entries: List<InstalledAppEntry>,
+        val versions: Map<String, InstalledVersion>
+    ) {
+        val byPackage = entries.associateBy { it.packageName }
+    }
+
+    internal fun queryInstalledApps(context: Context, includeSystem: Boolean): InstalledSnapshot {
         val pm = context.packageManager
         val pkgs = pm.getInstalledPackages(0)
         val out = ArrayList<InstalledAppEntry>(pkgs.size)
+        val versions = HashMap<String, InstalledVersion>(pkgs.size)
         for (pi in pkgs) {
-            val ai = pi.applicationInfo ?: continue
             val pkg = pi.packageName ?: continue
+            val version = InstalledVersion(packageVersionCode(pi), pi.versionName.orEmpty())
+            versions[pkg] = version
+            val ai = pi.applicationInfo ?: continue
             val sysFlag = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
             val updatedSys = (ai.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
             if (!includeSystem && ((sysFlag && !updatedSys) || PROTECTED_PACKAGES.contains(pkg))) {
@@ -235,8 +249,7 @@ object MarketRepository {
                 continue
             }
             val leanback = pm.getLeanbackLaunchIntentForPackage(pkg)
-            val normal = pm.getLaunchIntentForPackage(pkg)
-            val launch = leanback ?: normal
+            val launch = leanback ?: pm.getLaunchIntentForPackage(pkg)
             // When showing only user apps, still keep launchable / user-installed tools clean
             val label = try {
                 ai.loadLabel(pm).toString().ifEmpty { pkg }
@@ -252,8 +265,8 @@ object MarketRepository {
                 InstalledAppEntry(
                     packageName = pkg,
                     label = label,
-                    versionName = pi.versionName ?: "",
-                    versionCode = packageVersionCode(pi),
+                    versionName = version.name,
+                    versionCode = version.code,
                     isSystem = sysFlag,
                     isUpdatedSystem = updatedSys,
                     isProtected = PROTECTED_PACKAGES.contains(pkg) || (sysFlag && !updatedSys),
@@ -263,10 +276,11 @@ object MarketRepository {
                 )
             )
         }
-        return out.sortedWith(
+        out.sortWith(
             compareBy<InstalledAppEntry> { it.isSystem && !it.isUpdatedSystem }
                 .thenBy { it.label.lowercase(Locale.getDefault()) }
         )
+        return InstalledSnapshot(out, versions)
     }
 
     @Suppress("DEPRECATION")

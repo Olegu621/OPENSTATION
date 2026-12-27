@@ -146,7 +146,19 @@ int main() {
     assert(packets[0].get("id")->as_i64() < packets[1].get("id")->as_i64());
     assert(packets[0].get("id")->as_i64() == packets[2].get("id")->as_i64());
     assert(get(packets[2],"phase") == "done" && get(packets[3],"phase") == "error");
-    for (auto tool : {"launch_app", "shell_exec", "run_agent", "music_control", "manage_apps"}) {
+    // Admission of a background task is not completion. Its worker sends a
+    // single matched pair of events with no goal, agent arguments or result.
+    Event wrapper(collect, describe("run_agent",opts));
+    assert(!wrapper.start(opts));
+    Event agent(collect, task("artist", 90000));
+    assert(agent.start());
+    assert(get(packets.back(),"tool") == "run_agent");
+    assert(get(packets.back(),"role") == "ARTIST");
+    assert(packets.back().get("pendingMs")->as_int() == 95000);
+    agent.finish(false, true);
+    assert(packets.back().get("cancelled")->as_bool());
+    assert(task("home", 1000000).pending_ms == 120000);
+    for (auto tool : {"launch_app", "shell_exec", "music_control", "manage_apps"}) {
         Event e(collect, describe(tool,opts));
         assert(e.start(opts));
         e.finish(true);

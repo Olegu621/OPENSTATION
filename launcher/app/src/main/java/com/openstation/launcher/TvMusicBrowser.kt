@@ -92,6 +92,7 @@ internal class TvMusicBrowser(
     fun suspendPage(){ hideIme();cancel() }
     fun dispose() { authDialog?.dismiss();art.close();cancel(); bg.shutdownNow() }
     private fun hideIme() {
+        if (!isAttachedToWindow || windowToken == null) return
         (host.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(windowToken,0)
     }
@@ -322,6 +323,8 @@ internal class TvMusicBrowser(
     val canStartListening get() = homeHero?.hasFocus() == true && !fromPlayer
 
     private fun page(title:String){
+        val animate = isLaidOut && body.childCount > 0 && duration > 0
+        body.animate().cancel()
         homeHero=null
         renderPlugin=null
         nextPluginCheck=0L
@@ -334,9 +337,12 @@ internal class TvMusicBrowser(
         result=null
         lastContent=null
         if(title.isNotEmpty())body.addView(text(title,36).apply{setTypeface(null,Typeface.BOLD)},fill,px(66))
-        body.alpha=.4f
-        body.translationX=px(24).toFloat()
-        body.animate().alpha(1f).translationX(0f).setDuration(duration).start()
+        // The window is already sliding in. A second full-screen alpha layer
+        // would force a complete off-screen composition on every entry frame.
+        body.alpha = 1f
+        body.translationX = if (animate) px(26).toFloat() else 0f
+        if (animate) body.animate().translationX(0f).setDuration(duration)
+            .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
     }
     private fun list(){
         val l=ListView(host).apply{
@@ -879,7 +885,7 @@ internal class TvMusicBrowser(
         }
         body.addView(scroller,fill,fill)
         val hero = MusicStageHero(
-            host, unit, p, service = service,
+            host, unit, p, initialSnapshot = host.snapshot, service = service,
             command = { if (isPlugin) pluginCommand(it) else host.sendToService(it) }, artwork = art,
             openMoods = {
                 when {
@@ -899,6 +905,29 @@ internal class TvMusicBrowser(
         // The player fills the first screen. Don't queue dozens of cover requests
         // before the listener has even opened the shelves.
         val shelfImages = mutableListOf<(Int) -> Unit>()
+        // Fetch the data immediately so that previous/next can preview it.
+        // Build off-screen tile rows only when the user moves towards them.
+        val deferredRows = java.util.ArrayDeque<() -> Unit>()
+        var shelvesRequested = returnCard.isNotEmpty()
+        val buildNextRow = object : Runnable {
+            private var scheduled = false
+            fun schedule() {
+                if (!scheduled && shelvesRequested && deferredRows.isNotEmpty()) {
+                    scheduled = true
+                    stack.postOnAnimation(this)
+                }
+            }
+            override fun run() {
+                scheduled = false
+                if (homeHero !== hero || !stack.isAttachedToWindow || deferredRows.isEmpty()) return
+                deferredRows.removeFirst().invoke()
+                schedule()
+            }
+            fun ensureAvailable() {
+                if (scheduled) stack.removeCallbacks(this)
+                run()
+            }
+        }
         var activeShelf = -1
         fun prepareShelves(index: Int, column: Int) {
             activeShelf = index
@@ -920,6 +949,13 @@ internal class TvMusicBrowser(
                     }
                     KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
                         val next = row + if (code == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                        if (next == 1 && row == 0 && !shelvesRequested) {
+                            shelvesRequested = true
+                            buildNextRow.schedule()
+                        } else if (next >= 2 && next >= rows.size) {
+                            shelvesRequested = true
+                            buildNextRow.ensureAvailable()
+                        }
                         val choices = rows.getOrNull(next)
                         if (next < 0) focusTabs(view)
                         else if (!choices.isNullOrEmpty()) {
@@ -977,82 +1013,90 @@ internal class TvMusicBrowser(
         hero.play.requestFocus()
         if (!isYandex) return
         val token=version
-        val ids=previous("recent")
-        val uid=account
+        val uid = host.snapshot?.account?.uid.orEmpty().ifBlank { account }
+        val ids = previous("recent", uid)
         val wait=text("Загружаем музыку…",23)
         stack.fixed(wait,800,102)
+        fun buildShelf(title:String,data:List<YmTrack>,history:Boolean){
+            stack.removeView(wait)
+            val heading=text(title,31).apply{
+                setPadding(0,px(10),0,0);setTypeface(null,Typeface.BOLD)
+            }
+            // Two shelves fit below the header. Reserve that space even if only
+            // one request succeeds so the player is not left half visible.
+            stack.setPadding(0, 0, 0, if (rows.size == 2) px(342) else 0)
+            stack.fixed(heading, 1100, 67)
+            val belt=LinearLayout(host).apply{clipChildren=false;setPadding(0,px(6),0,px(8))}
+            val strip=HorizontalScrollView(host).apply{
+                isHorizontalScrollBarEnabled=false
+                isFocusable=false
+                addView(belt,wrap,fill)
+            }
+            stack.addView(strip,fill,px(275))
+            val tiles=mutableListOf<View>()
+            val pictures = mutableListOf<ImageView>()
+            val row=rows.size
+            rows.add(tiles)
+            data.take(14).forEachIndexed{i,t->
+                val tile=LinearLayout(host).apply{
+                    orientation=VERTICAL
+                    isFocusable=true
+                    setPadding(px(5),0,0,0)
+                    val pic=coverView()
+                    fixed(pic,186,186)
+                    pictures.add(pic)
+                    val primary=text(t.displayTitle,22).apply{
+                        setPadding(0,px(7),0,0);setTypeface(null,Typeface.BOLD)
+                        marqueeRepeatLimit=-1
+                    }
+                    fixed(primary,186,38)
+                    fixed(text(t.artists,19).apply{setPadding(0,0,0,0);setTextColor(UiTokens.TEXT_MUTED)},186,28)
+                    setOnFocusChangeListener{_,f->
+                        primary.highlightTitle(f)
+                        primary.setTextColor(if(f)controlAccent else Color.WHITE)
+                        pic.foreground=if(f)android.graphics.drawable.LayerDrawable(arrayOf(
+                            shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(8),UiTokens.BACKGROUND)},
+                            shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(5),UiTokens.TEXT_PRIMARY)}
+                        ))else null
+                        if (f) {
+                            prepareShelves(row - 2, i)
+                            if (heading.isLaidOut) reveal(heading.top)
+                            else heading.post { if (hasFocus() && homeHero === hero) reveal(heading.top) }
+                        }
+                    }
+                    tag=Entry(t.title,hold={actions(t)}){}
+                    setOnClickListener{
+                        returnCard=title+t.id
+                        if(history)p.playRecent(t) else p.playTrackList(data,i,"playlist",title)
+                        exit(2)
+                    }
+                    setOnLongClickListener{actions(t);true}
+                }
+                tiles.add(tile)
+                navigate(tile,row,i)
+                // Six whole cards even when the TV scales dp to fractional pixels.
+                val width = px(1280)
+                belt.addView(tile, width * (i + 1) / 6 - width * i / 6, px(257))
+                if(returnCard==title+t.id){returnCard="";tile.post{if(tile.isShown && !railTouched)tile.requestFocus()}}
+            }
+            shelfImages.add { position ->
+                val center = if (position == 0) tiles.indexOfFirst { it.hasFocus() }.coerceAtLeast(0) else position
+                for (i in maxOf(0, center - 6)..minOf(pictures.lastIndex, center + 6)) {
+                    art.bind(pictures[i], data[i].coverUri, true)
+                }
+            }
+            if (activeShelf >= 0) prepareShelves(activeShelf, 0)
+        }
         fun shelf(title:String,data:List<YmTrack>,history:Boolean){
             if(data.isEmpty())return
             ui.post{
                 if(token!=version || !isAttachedToWindow)return@post
-                stack.removeView(wait)
                 hero.addShelf(title, data) {
                     if (history) p.playRecent(data.first())
                     else p.playTrackList(data, 0, "playlist", title)
                 }
-                val heading=text(title,31).apply{
-                    setPadding(0,px(10),0,0);setTypeface(null,Typeface.BOLD)
-                }
-                // Two shelves fit below the header. Reserve that space even if only
-                // one request succeeds so the player is not left half visible.
-                stack.setPadding(0, 0, 0, if (rows.size == 2) px(342) else 0)
-                stack.fixed(heading, 1100, 67)
-                val belt=LinearLayout(host).apply{clipChildren=false;setPadding(px(5),px(6),0,px(8))}
-                val strip=HorizontalScrollView(host).apply{
-                    isHorizontalScrollBarEnabled=false
-                    isFocusable=false
-                    addView(belt,wrap,fill)
-                }
-                stack.addView(strip,fill,px(275))
-                val tiles=mutableListOf<View>()
-                val pictures = mutableListOf<ImageView>()
-                val row=rows.size
-                rows.add(tiles)
-                data.take(14).forEachIndexed{i,t->
-                    val tile=LinearLayout(host).apply{
-                        orientation=VERTICAL
-                        isFocusable=true
-                        val pic=coverView()
-                        fixed(pic,186,186)
-                        pictures.add(pic)
-                        val primary=text(t.displayTitle,22).apply{
-                            setPadding(0,px(7),0,0);setTypeface(null,Typeface.BOLD)
-                            marqueeRepeatLimit=-1
-                        }
-                        fixed(primary,186,38)
-                        fixed(text(t.artists,19).apply{setPadding(0,0,0,0);setTextColor(UiTokens.TEXT_MUTED)},186,28)
-                        setOnFocusChangeListener{_,f->
-                            primary.highlightTitle(f)
-                            primary.setTextColor(if(f)controlAccent else Color.WHITE)
-                            pic.foreground=if(f)android.graphics.drawable.LayerDrawable(arrayOf(
-                                shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(8),UiTokens.BACKGROUND)},
-                                shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(5),UiTokens.TEXT_PRIMARY)}
-                            ))else null
-                            if (f) {
-                                prepareShelves(row - 2, i)
-                                reveal(heading.top)
-                            }
-                        }
-                        tag=Entry(t.title,hold={actions(t)}){}
-                        setOnClickListener{
-                            returnCard=title+t.id
-                            if(history)p.playRecent(t) else p.playTrackList(data,i,"playlist",title)
-                            exit(2)
-                        }
-                        setOnLongClickListener{actions(t);true}
-                    }
-                    tiles.add(tile)
-                    navigate(tile,row,i)
-                    belt.fixed(tile,210,257)
-                    if(returnCard==title+t.id){returnCard="";tile.post{if(tile.isShown && !railTouched)tile.requestFocus()}}
-                }
-                shelfImages.add { position ->
-                    val center = if (position == 0) tiles.indexOfFirst { it.hasFocus() }.coerceAtLeast(0) else position
-                    for (i in maxOf(0, center - 6)..minOf(pictures.lastIndex, center + 6)) {
-                        art.bind(pictures[i], data[i].coverUri, true)
-                    }
-                }
-                if (activeShelf >= 0) prepareShelves(activeShelf, 0)
+                deferredRows.addLast { buildShelf(title, data, history) }
+                buildNextRow.schedule()
             }
         }
         task=bg.submit{
@@ -1066,8 +1110,8 @@ internal class TvMusicBrowser(
         }
     }
 
-    private fun previous(key:String):List<String> {
-        val arr=JSONArray(prefs.getString(key+account,"[]"))
+    private fun previous(key:String, uid: String = account):List<String> {
+        val arr=runCatching { JSONArray(prefs.getString(key+uid,"[]")) }.getOrNull() ?: return emptyList()
         return List(arr.length()){arr.optString(it)}
     }
     private fun historyTracks(ids:List<String>):List<YmTrack>{

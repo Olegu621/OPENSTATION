@@ -36,9 +36,9 @@ class MusicTvActivity : Activity() {
             ?: YmPlayerSnapshot(sourceType = serviceId, sourceLabel = TvMusicServices.title(serviceId))
     }
 
-    private fun selectScreen(id: String) {
+    private fun selectScreen(id: String, owner: String? = activeOwner()) {
         serviceId = id
-        lastOwner = activeOwner()
+        lastOwner = owner
         focus = 2
         okPending = false
         main.removeCallbacks(longOk)
@@ -99,7 +99,8 @@ class MusicTvActivity : Activity() {
     private val settings by lazy { getSharedPreferences("music_tv", MODE_PRIVATE) }
     private val monitor by lazy { HdmiRenderMonitor(this, main) { if (!it) finish() } }
     private lateinit var screen: Panel
-    private var snapshot: YmPlayerSnapshot? = null
+    internal var snapshot: YmPlayerSnapshot? = null
+        private set
     private var artwork: Bitmap? = null
     private var cover = ""
     private var previewUris=emptyList<String>()
@@ -157,7 +158,7 @@ class MusicTvActivity : Activity() {
             // Follow an actual new playback session, never an old paused queue.
             if (owner != null && owner != lastOwner && owner != serviceId && !saver &&
                 browser?.isPlayerPage == true && !choosing && hasWindowFocus()) {
-                selectScreen(owner)
+                selectScreen(owner, owner)
                 openBrowser(1)
             }
             lastOwner = owner
@@ -218,7 +219,7 @@ class MusicTvActivity : Activity() {
                 // Buffering, automatic track changes and pause preserve listening mode.
                 if (focus in 13..15 && s.queuePreview.size <= focus - 12) focus = 2
             }
-            screen.invalidate()
+            if (screen.visibility == View.VISIBLE) screen.invalidate()
             main.postDelayed(this, 500)
         }
     }
@@ -245,9 +246,10 @@ class MusicTvActivity : Activity() {
         choosing = false
         saver = request.getBooleanExtra("saver", false)
         val account = request.getBooleanExtra("tv_account", false)
+        val owner = activeOwner()
         val id = if (account) "yandex" else TvMusicServices.target(request.getStringExtra("provider"),
-            activeOwner(), StationAudioService.preferredMusicProvider)
-        selectScreen(id)
+            owner, StationAudioService.preferredMusicProvider)
+        selectScreen(id, owner)
         if (account) {
             openBrowser(TvMusicBrowser.ACCOUNT)
             if (request.getBooleanExtra("open_login", false)) browser?.startAccountQr()
@@ -257,7 +259,7 @@ class MusicTvActivity : Activity() {
             screen.visibility = View.VISIBLE
         } else if (request.getBooleanExtra("choose_provider", false)) {
             openBrowser(16)
-        } else if (serviceId == "yandex" && player?.getSnapshot()?.playing == true && player?.api?.hasToken() == false) {
+        } else if (serviceId == "yandex" && snapshot?.playing == true && player?.api?.hasToken() == false) {
             // Local playback does not require the user to sign in to a music service.
             browser?.suspendPage()
             browser?.visibility = View.GONE

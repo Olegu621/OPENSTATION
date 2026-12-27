@@ -118,10 +118,17 @@ struct Action {
     const char* tool;
     const char* role;
     const char* label;
+    int pending_ms = 0;
 };
 
+// The worker owns this cue. A background request returns as soon as the worker
+// is accepted, which must not make the TV announce completion at that point.
+inline Action task(const std::string& profile, int budget_ms) {
+    return {"run_agent", role_for(profile), "Задача агента", std::clamp(budget_ms, 0, 115000) + 5000};
+}
+
 inline Action describe(const std::string& name, const Value& args) {
-    if (name == "run_agent") return {"run_agent", role_for(get(args, "agent")), "Вызов агента"};
+    if (name == "run_agent") return {}; // execute_loop emits the accepted task using its canonical profile
     if (name == "manage_apps") {
         const auto action = get(args, "action");
         if (action == "launch" || action == "open") return {"launch_app","SYSTEM","Открыть приложение"};
@@ -174,6 +181,7 @@ public:
         packet_["tool"] = Value::make_str(action.tool);
         packet_["role"] = Value::make_str(action.role);
         packet_["label"] = Value::make_str(action.label);
+        if (action.pending_ms) packet_["pendingMs"] = Value::make_int(action.pending_ms);
     }
     void target(int x,int y,int width,int height) {
         if (!packet_.is_obj() || x < 0 || y < 0 || x >= width || y >= height) return;
@@ -216,9 +224,11 @@ public:
         packet_.obj_val.erase("rows");
         return started_;
     }
-    void finish(bool ok) {
+    void finish(bool ok, bool cancelled = false) {
         if (!started_) return;
-        packet_["phase"] = Value::make_str(ok ? "done" : "error");
+        // Older launchers still need a terminal phase to release their overlay.
+        packet_["phase"] = Value::make_str(ok || cancelled ? "done" : "error");
+        if (cancelled) packet_["cancelled"] = Value::make_bool(true);
         started_ = false;
         sink_(packet_);
     }

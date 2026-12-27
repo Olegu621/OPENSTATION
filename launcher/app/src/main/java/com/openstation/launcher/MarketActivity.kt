@@ -99,7 +99,8 @@ class MarketActivity : Activity() {
     private var showSystemInstalled = false
     private var daemonRootAlive = false
     private var catalog: MarketCatalog? = null
-    private var installedApps: List<InstalledAppEntry> = emptyList()
+    private var installed: MarketRepository.InstalledSnapshot? = null
+    private val extraIcons = HashMap<String, Drawable?>()
     private var currentBrowseDir: File = resolveDefaultApkDir()
     private val installedRefreshSeq = AtomicInteger(0)
     private val catalogLoadSeq = AtomicInteger(0)
@@ -127,13 +128,16 @@ class MarketActivity : Activity() {
         buildRootUi()
         switchTab(MarketTab.CATALOG)
         tabButtons[currentTab]?.requestFocus()
-        probeDaemonAndLoadCatalog(forceNetwork = MarketPrefs.getAutoCheckUpdates(this), showLocalFirst = true)
     }
 
     override fun onResume() {
         super.onResume()
         StationAudioService.ensureStarted(this)
-        refreshInstalledListAsync()
+        if (catalogLoadSeq.get() == 0) {
+            probeDaemonAndLoadCatalog(forceNetwork = MarketPrefs.getAutoCheckUpdates(this), showLocalFirst = true)
+        } else {
+            refreshInstalledListAsync()
+        }
         if (currentTab == MarketTab.LOCAL_APK || currentTab == MarketTab.SETTINGS) {
             renderActiveTabIfNoModal()
         }
@@ -337,7 +341,7 @@ class MarketActivity : Activity() {
         }
         tabButtons[MarketTab.CATALOG] = tab("Все") { filterCatalog() }
         tabButtons[MarketTab.INSTALLED] = tab("На станции") { switchTab(MarketTab.INSTALLED) }
-        tabButtons[MarketTab.UPDATES] = tab("Обновления · 0") { switchTab(MarketTab.UPDATES) }
+        tabButtons[MarketTab.UPDATES] = tab("Обновления") { switchTab(MarketTab.UPDATES) }
         categoryTab = tab("Категории") { openCategories() }
         searchTab = tab("Поиск") { openSearch() }
         val more = tab("Ещё") { openMore() }
@@ -503,8 +507,7 @@ class MarketActivity : Activity() {
     private fun probeDaemonAndLoadCatalog(forceNetwork: Boolean, showLocalFirst: Boolean = false) {
         val customUrl = MarketPrefs.getCatalogUrl(this)
         val loadSeq = catalogLoadSeq.incrementAndGet()
-        val instSeq = installedRefreshSeq.incrementAndGet()
-        val includeSys = showSystemInstalled
+        refreshInstalledListAsync()
         thread(name = "MarketBootstrap") {
             if (showLocalFirst && forceNetwork && customUrl.isNotEmpty()) {
                 val local = MarketRepository.loadCatalog(applicationContext, customUrl, false)
@@ -515,16 +518,10 @@ class MarketActivity : Activity() {
                     if (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES) renderActiveTabIfNoModal()
                 }
             }
-            val alive = MarketInstaller.checkDaemonOnline()
             val cat = MarketRepository.loadCatalog(applicationContext, customUrl, forceNetwork)
-            val apps = MarketRepository.queryInstalledApps(applicationContext, includeSys)
             mainHandler.post {
                 if (isFinishing || isDestroyed || loadSeq != catalogLoadSeq.get()) return@post
-                daemonRootAlive = alive
                 catalog = cat
-                if (instSeq == installedRefreshSeq.get()) {
-                    installedApps = apps
-                }
                 updateHeaderBadges()
                 // A background response must not recreate the URL editor while the user is typing.
                 if (currentTab != MarketTab.SETTINGS && currentTab != MarketTab.LOCAL_APK) renderActiveTabIfNoModal()
@@ -540,10 +537,12 @@ class MarketActivity : Activity() {
             val alive = MarketInstaller.checkDaemonOnline()
             mainHandler.post {
                 if (isFinishing || isDestroyed || seq != installedRefreshSeq.get()) return@post
-                installedApps = apps
+                installed = apps
+                extraIcons.clear()
                 daemonRootAlive = alive
                 updateHeaderBadges()
-                if (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES || currentTab == MarketTab.INSTALLED) {
+                if (currentTab == MarketTab.INSTALLED ||
+                    (catalog != null && (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES))) {
                     renderActiveTabIfNoModal()
                 }
             }
@@ -572,7 +571,8 @@ class MarketActivity : Activity() {
             tvDaemonPill.setTextColor(UiTokens.TEXT_MUTED)
         }
 
-        tabButtons[MarketTab.UPDATES]?.text = "Обновления · ${computeAvailableUpdates().size}"
+        tabButtons[MarketTab.UPDATES]?.text = if (installed == null || catalog == null) "Обновления"
+            else "Обновления · ${computeAvailableUpdates().size}"
 
         val cat = catalog
         tvCatalogSourceHint.text = when (cat?.source) {
@@ -584,10 +584,23 @@ class MarketActivity : Activity() {
 
     private fun computeAvailableUpdates(): List<MarketApp> {
         val cat = catalog ?: return emptyList()
+        val versions = installed?.versions ?: return emptyList()
         return cat.apps.filter { app ->
-            val cur = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
+            val cur = versions[app.packageName]?.code ?: return@filter false
             catalogState(app, cur) == "update"
         }
+    }
+
+    private fun catalogIcon(pkg: String): Drawable? {
+        val snapshot = installed ?: return null
+        if (pkg !in snapshot.versions) return null
+        // Only a filtered system app or a failed icon load needs a separate lookup.
+        // Keep misses too, and discard this cache on every successful package scan.
+        val icon = snapshot.byPackage[pkg]?.icon ?: run {
+            if (pkg !in extraIcons) extraIcons[pkg] = safePackageIcon(pkg)
+            extraIcons[pkg] ?: return null
+        }
+        return icon.constantState?.newDrawable(resources)?.mutate() ?: icon
     }
 
     private fun catalogState(app: MarketApp, installedCode: Long) =
@@ -688,14 +701,14 @@ class MarketActivity : Activity() {
             initialPackage = catalogSelection,
             warning = cat.warning,
             status = { app ->
-                val installed = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
-                when (catalogState(app, installed)) {
+                val code = installed?.versions?.get(app.packageName)?.code ?: -1L
+                when (catalogState(app, code)) {
                     "blocked" -> "Недоступно"
                     "update" -> "Есть обновление"
-                    else -> if (installed >= 0L) "Установлено" else ""
+                    else -> if (code >= 0L) "Установлено" else ""
                 }
             },
-            installedIcon = ::safePackageIcon,
+            installedIcon = ::catalogIcon,
             onPreview = { app, slot ->
                 catalogSelection = app.packageName
                 registerFocusKey(slot, "catalog-selection")
@@ -720,7 +733,8 @@ class MarketActivity : Activity() {
             layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val cat = catalog
-        if (cat == null) {
+        val versions = installed?.versions
+        if (cat == null || versions == null) {
             col.addView(buildCenteredGlassCard("Загрузка каталога...", "Проверяем список приложений.", null, null))
             scroll.addView(col)
             return scroll
@@ -753,9 +767,9 @@ class MarketActivity : Activity() {
         col.addView(updateAllBar)
 
         for (app in updates) {
-            val curName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
+            val curName = versions[app.packageName]?.name.orEmpty()
             val refs = makeGlassListRowWithRefs(
-                icon = safePackageIcon(app.packageName) ?: MarketImageLoader.createMonogramDrawable(app.name, app.accentColorOrDefault(), resources.displayMetrics.density),
+                icon = catalogIcon(app.packageName) ?: MarketImageLoader.createMonogramDrawable(app.name, app.accentColorOrDefault(), resources.displayMetrics.density),
                 title = app.name,
                 subtitle = "${app.packageName} · v$curName → v${app.versionName} (${MarketRepository.formatBytes(app.sizeBytes)})",
                 detail = app.changelog.ifEmpty { app.description },
@@ -779,6 +793,9 @@ class MarketActivity : Activity() {
     // TAB 3: INSTALLED APPS
     // -----------------------------------------------------------------------------------------
     private fun buildInstalledTab(): View {
+        val installedApps = installed?.entries ?: return buildCenteredGlassCard(
+            "На станции", "Проверяем список приложений.", null, null
+        )
         val scroll = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false

@@ -29,6 +29,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         color = 0xffc7d7e9.toInt()
     }
     private var enabledForHost = !external
+    private var holdPatrol = false
     private var idleVisible = !external
     private var ledge: View? = null
     private val bounds = Rect()
@@ -49,6 +50,10 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
     private var name = ""
     private var state = "idle"
     private var changed = 0L
+    private var replyAt = 0L
+    private var lastStep: StationStep? = null
+    private var voiceAt = 0L
+    private var voiceLevel = 0f
     private var reduced = false
     private var demoIndex = 0
     private var demoStart = 0L
@@ -145,21 +150,30 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
     }
     override fun onWindowVisibilityChanged(visibility: Int) {
         super.onWindowVisibilityChanged(visibility)
-        if (visibility == VISIBLE) invalidate() else cancelWake()
+        if (visibility == VISIBLE) invalidate() else {
+            holdPatrol = false
+            cancelWake()
+        }
     }
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         if (visibility != VISIBLE) cancelWake()
         else if (enabledForHost) invalidate()
     }
-    fun activate(active: Boolean) {
+    fun activate(active: Boolean, keepLastFrame: Boolean = false) {
         if (enabledForHost == active) return
         enabledForHost = active
+        // Android pauses the launcher before it slides the outgoing window.
+        // Keep only an idle sprite on that window, never a reply or agent UI.
+        holdPatrol = !active && keepLastFrame && idleVisible && patrol?.visibility == VISIBLE
         if (active) {
             leaving = 0
             entered = SystemClock.elapsedRealtime()
             if (!tutorial) refresh()
-        } else cancelWake()
+        } else {
+            cancelWake()
+            if (holdPatrol) return
+        }
         invalidate()
     }
     fun transition(index: Int, anchor: View?) {
@@ -198,12 +212,10 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
     fun refresh() {
         val now = SystemClock.elapsedRealtime()
         val newState = LiveOrbState.assistantState
-        if (newState!=state) {
-            changed = now
-            state = newState
-        }
-        name = LiveOrbState.effectiveName().take(24)
-        line = when (state) {
+        val step = StationActions.live.visible(now)
+        val newName = LiveOrbState.effectiveName().take(24)
+        val newReply = LiveOrbState.lastReplyAtMs
+        val nextLine = when (newState) {
             "connecting" -> "Подключаюсь…"
             "listening" -> LiveOrbState.liveUserText.trim().takeLast(220).ifBlank { "Слушаю…" }
             "thinking" -> "Думаю…"
@@ -211,7 +223,30 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
             "error" -> LiveOrbState.bestDisplayText().ifBlank { "Не получилось. Попробуем ещё раз?" }
             else -> LiveOrbState.bestDisplayText()
         }
+        // LiveOrbState also publishes unrelated weather, style and network updates.
+        // Leave the small patrol sprite's display list alone for identical snapshots.
+        if (state == newState && line == nextLine && name == newName && step === lastStep && replyAt == newReply) return
+        lastStep = step
+        replyAt = newReply
+        name = newName
+        line = nextLine
+        if (newState!=state) {
+            changed = now
+            state = newState
+            voiceLevel = 0f
+            voiceAt = 0L
+        }
         invalidate()
+    }
+
+    private fun voice(now: Long, rms: Float): Float {
+        val target = if (rms.isFinite()) rms.coerceIn(0f,1f) else 0f
+        val dt = (now - voiceAt).coerceIn(0L, 200L)
+        voiceAt = now
+        // Fast attack, slower release keeps the mouth and listening bars from flickering.
+        val tau = if (target > voiceLevel) 38f else 105f
+        voiceLevel += (target - voiceLevel) * (1f - exp(-dt / tau))
+        return voiceLevel
     }
 
     private fun startDemo(index: Int) {
@@ -288,6 +323,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
 
     private fun drawStage(canvas: Canvas?) {
         cancelWake()
+        if (holdPatrol && !enabledForHost) return
         if (!enabledForHost || width<=0 || height<=0 || windowVisibility!=VISIBLE || !isShown ||
             display?.state==Display.STATE_OFF) {
             patrol?.visibility = INVISIBLE
@@ -316,11 +352,13 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
             else -> (bounds.left+bounds.width()*.22f)/width
         }
         val py = if (visible) bounds.top.toFloat()/height else .82f
-        travel.tick(now,active,px,py,reduced,step?.art == true)
+        val settings = !external && !tutorial && step?.tool == "press station.settings"
+        travel.tick(now,active,px,py,reduced,step?.art == true,settings)
         val reveal = if (external) reveal(now) else 1f
         val solo = tutorial && demoStep==null
         val x = when {
-            external -> -74f + 224f * reveal
+            // Stay in the left safe margin of the player and other TV apps.
+            external -> -74f + 108f * reveal
             solo -> 445f
             tutorial -> 150f
             else -> travel.x*960
@@ -333,21 +371,22 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         val heroHeight = when {
             solo -> 141f
-            external -> 77f
-            tutorial || page==0 -> 94f
-            else -> 70.5f
+            external -> 68f
+            tutorial -> 94f
+            else -> travel.height(now, reduced)
         }
         val level = when {
             reduced -> 0f
             tutorial -> .32f+.3f*sin(((now-demoStart)%1800L)*.014f)
-            state=="speaking" -> LiveOrbState.ttsRms
-            else -> LiveOrbState.micRms
-        }.let { if (it.isFinite()) it.coerceIn(0f,1f) else 0f }
+            state=="speaking" -> voice(now, LiveOrbState.ttsRms)
+            state=="listening" -> voice(now, LiveOrbState.micRms)
+            else -> 0f
+        }
         val next = when {
             external && reveal < 1f -> Pose.RUN
             !external && !tutorial && active && (travel.pose==Pose.RUN || travel.pose==Pose.JUMP) -> travel.pose
+            step!=null && !step.failed && !reduced && now-began<1030L -> Pose.SUMMON
             !tutorial && state=="speaking" -> Pose.SPEAK
-            step!=null && !reduced && now-began<1030L -> Pose.SUMMON
             step!=null -> if(step.failed) Pose.ERROR else Pose.WATCH
             speech.isEmpty() -> if (tutorial) Pose.IDLE else travel.pose
             state=="listening" || state=="connecting" -> Pose.LISTEN
@@ -358,8 +397,9 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         if (pose!=next) { pose=next; since=now }
         val right = when {
-            external -> leaving==0L
-            tutorial -> true
+            external && reveal < 1f -> leaving==0L
+            pose == Pose.WATCH && step?.x != null -> step.x*960f > x
+            external || tutorial -> true
             pose==Pose.RUN || pose==Pose.JUMP -> travel.facingRight
             active -> x<480f
             else -> travel.facingRight
@@ -395,10 +435,13 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
             }
         }
         if (step!=null) {
-            agents.draw(canvas,cast,step,if(tutorial) null else StationActions.live.previous,began,now,reduced,x,name,tutorial)
+            val dock = if (tutorial || external) 150f else travel.dockX * 960f
+            agents.draw(canvas,cast,step,if(tutorial) null else StationActions.live.previous,began,now,reduced,
+                dock,name,tutorial,external,x,feet,heroHeight)
         }
         val msg = when {
             leaving>0L || reveal<.85f || feet-heroHeight<210f -> ""
+            step != null && !external && !tutorial && (pose == Pose.RUN || pose == Pose.JUMP) -> ""
             !tutorial && state=="speaking" -> speech
             step==null -> speech
             step.failed -> "Не получилось выполнить команду"
@@ -409,11 +452,13 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         val edge = when {
             step == null || x>=480 -> 934f
+            external && msg == agents.summon -> 246f
             step.art -> 284f
             step.x!=null -> 351f
             else -> 510f
         }
-        bubble.draw(canvas,msg,now,x,feet-heroHeight,reduced,edge,pose==Pose.LISTEN || pose==Pose.THINK)
+        if (settings && step?.end != 0L && msg.isEmpty()) bubble.clear()
+        else bubble.draw(canvas,msg,now,x,feet-heroHeight,reduced,edge,pose==Pose.LISTEN || pose==Pose.THINK)
         canvas.restore()
         if (reduced) {
             if (!tutorial && active) {

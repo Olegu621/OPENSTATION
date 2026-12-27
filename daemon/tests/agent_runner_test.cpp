@@ -190,6 +190,8 @@ int main() {
 
     openstation::AgentExecConfig ecfg;
     ecfg.assistant = acfg;
+    std::vector<Value> display;
+    ecfg.display_action = [&](const Value& packet) { display.push_back(packet); return true; };
     const auto res = orch.run_sync("screen", "Посмотри что сейчас на экране ТВ", ecfg);
     assert(res.ok);
     assert(!res.stopped);
@@ -199,6 +201,14 @@ int main() {
     assert(res.model_used == "gemini-3.5-flash-lite");
     assert(res.summary.find("Кинопоиск") != std::string::npos);
     assert(!event_kinds.empty() && event_kinds.front() == "start" && event_kinds.back() == "done");
+    assert(display.size() == 2);
+    assert(display[0].get("phase")->as_str() == "start" && display[1].get("phase")->as_str() == "done");
+    assert(display[0].get("id")->as_i64() == display[1].get("id")->as_i64());
+    assert(display[0].get("pendingMs")->as_int() == 47000);
+    for (const auto& packet : display) {
+        assert(packet.dump().find("Посмотри") == std::string::npos);
+        assert(packet.dump().find("Кинопоиск") == std::string::npos);
+    }
 
     // 5. ADB and coder agents reject when agent_mode == false
     ecfg.assistant.agent_mode = false;
@@ -208,6 +218,23 @@ int main() {
     const auto denied_coder = orch.run_sync("coder", "Напиши скрипт", ecfg);
     assert(!denied_coder.ok);
     assert(denied_coder.error.find("Режим Агента") != std::string::npos);
+    assert(display.size() == 2);
+    {
+        // A missing key deterministically finishes the worker without HTTP.
+        openstation::AgentOrchestrator background(stop, mock_tool, nullptr, mock_http);
+        auto cfg = ecfg;
+        cfg.assistant.gemini_api_key.clear();
+        const auto accepted = background.start_background("художник", "private-goal", cfg);
+        assert(accepted.get("ok")->as_bool());
+        background.shutdown();
+        assert(display.size() == 4);
+        assert(display[2].get("phase")->as_str() == "start");
+        assert(display[2].get("role")->as_str() == "ARTIST");
+        assert(display[2].get("pendingMs")->as_int() == 95000);
+        assert(display[3].get("phase")->as_str() == "error");
+        assert(display[2].get("id")->as_i64() == display[3].get("id")->as_i64());
+        assert(display[2].dump().find("private-goal") == std::string::npos);
+    }
 
     // 6. Status JSON includes all 17 profiles and recent history
     const Value st = orch.status_json(true);

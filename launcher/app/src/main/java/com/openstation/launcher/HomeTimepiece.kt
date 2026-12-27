@@ -212,13 +212,13 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
             option(box,title) { choose(f); onDone() }
             strip.addView(box, LinearLayout.LayoutParams(0,-1,1f).apply { setMargins(dp(5),0,dp(5),0) })
         }
-        val actions = LinearLayout(ctx)
+        val actions = LinearLayout(ctx).apply { gravity = Gravity.CENTER_HORIZONTAL }
         for ((name, click) in listOf("Обои и виджеты" to onWallpaper,"Алиса и помощники" to onPreview)) {
             val item = label(name,16f)
             option(item,item,click)
             actions.addView(item,LinearLayout.LayoutParams(dp(223),dp(56)).apply {setMargins(dp(6),0,dp(6),0)})
         }
-        panel.addView(actions)
+        panel.addView(actions, -1, dp(56))
         return host to initial
     }
 }

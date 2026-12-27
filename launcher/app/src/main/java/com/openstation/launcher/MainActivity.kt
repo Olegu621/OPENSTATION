@@ -888,7 +888,6 @@ class MainActivity : Activity() {
         }
         settleFromExternalAppIfNeeded()
         updateNetworkHeader()
-        updateClock()
         refreshMusicSnapshotFromService()
         syncHomeWidgetsUi()
         consumeStationSettings(intent)
@@ -896,7 +895,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(clockRunnable)
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(widgetEqTickRunnable)
-        handler.post(clockRunnable)
+        clockRunnable.run()
         handler.post(pollRunnable)
         handler.post(widgetEqTickRunnable)
         menuAccessibility?.addAccessibilityStateChangeListener(menuAccessListener)
@@ -1669,6 +1668,7 @@ class MainActivity : Activity() {
         rootFrame.addView(companionStage, FrameLayout.LayoutParams(-1, -1))
         rootFrame.viewTreeObserver.addOnGlobalLayoutListener { syncCompanion() }
         setContentView(rootFrame)
+        rootFrame.post { StationWaveCover.preload(applicationContext) }
 
         syncLayerFocusability()
         setPage(0, animate = false)
@@ -5196,34 +5196,45 @@ class MainActivity : Activity() {
         if (::homeTimepiece.isInitialized) homeTimepiece.compact = showEq || showBt || showWeather || showRemote
     }
 
+    private var remoteStatusPending = false
+
     private fun syncHomeWidgetsUi() {
+        fun TextView.show(value: String) {
+            if (!value.contentEquals(text)) text = value
+        }
         if (::tvWidgetBtState.isInitialized && ::vWidgetBtDotBg.isInitialized) {
-            when {
-                btDiscoverableState -> {
-                vWidgetBtDotBg.setColor(UiTokens.ACTIVE)
-                    tvWidgetBtState.text = "Поиск пары: ${StationCapabilities.editionName}"
-                }
-                btEnabledState -> {
-                    vWidgetBtDotBg.setColor(Color.parseColor("#10D281"))
-                    tvWidgetBtState.text = "Включена · Готова к музыке"
-                }
-                else -> {
-                    vWidgetBtDotBg.setColor(UiTokens.TEXT_MUTED)
-                    tvWidgetBtState.text = "Выключена · Нажмите"
-                }
+            val color = when {
+                btDiscoverableState -> UiTokens.ACTIVE
+                btEnabledState -> 0xff10d281.toInt()
+                else -> UiTokens.TEXT_MUTED
             }
+            if (Build.VERSION.SDK_INT < 24 || vWidgetBtDotBg.color?.defaultColor != color) {
+                vWidgetBtDotBg.setColor(color)
+            }
+            tvWidgetBtState.show(when {
+                btDiscoverableState -> "Поиск пары: ${StationCapabilities.editionName}"
+                btEnabledState -> "Включена · Готова к музыке"
+                else -> "Выключена · Нажмите"
+            })
         }
         if (::tvWidgetWeatherTemp.isInitialized && LiveOrbState.weatherValid) {
             val sign = if (LiveOrbState.weatherTemp > 0) "+" else ""
-            tvWidgetWeatherCity.text = LiveOrbState.weatherCity.ifBlank { "ПОГОДА" }.uppercase(Locale.getDefault())
-            tvWidgetWeatherTemp.text = "$sign${LiveOrbState.weatherTemp}°"
-            tvWidgetWeatherDesc.text = LiveOrbState.weatherConditionText.ifBlank { "Обновлено" }
+            tvWidgetWeatherCity.show(LiveOrbState.weatherCity.ifBlank { "ПОГОДА" }.uppercase(Locale.getDefault()))
+            tvWidgetWeatherTemp.show("$sign${LiveOrbState.weatherTemp}°")
+            tvWidgetWeatherDesc.show(LiveOrbState.weatherConditionText.ifBlank { "Обновлено" })
         }
-        if (::tvWidgetRemoteState.isInitialized) {
-            val st = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
-            if (st != null && st.bonded) {
-                val bat = if (st.batteryPct >= 0) " · ${st.batteryPct}%" else ""
-                tvWidgetRemoteState.text = "${st.name}$bat · Нажмите (Зуммер)"
+        // Resolving a paired remote makes several synchronous Bluetooth binder calls.
+        if (::tvWidgetRemoteState.isInitialized && !remoteStatusPending && !appLoadExecutor.isShutdown) {
+            remoteStatusPending = true
+            appLoadExecutor.execute {
+                val st = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
+                handler.post {
+                    remoteStatusPending = false
+                    if (isFinishing || isDestroyed || st == null) return@post
+                    val bat = if (st.batteryPct >= 0) " · ${st.batteryPct}%" else ""
+                    tvWidgetRemoteState.show(if (st.bonded) "${st.name}$bat · Нажмите (Зуммер)"
+                        else "Пульт не подключён")
+                }
             }
         }
     }
@@ -5418,19 +5429,22 @@ class MainActivity : Activity() {
     }
 
     private fun refreshWallpaperViews() {
-        if (::ivBg.isInitialized) {
-            LiquidGlassKit.sharpWallpaper?.let { ivBg.setImageBitmap(it) }
+        fun bind(view: ImageView, bitmap: android.graphics.Bitmap?) {
+            if (bitmap != null && (view.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap !== bitmap)
+                view.setImageBitmap(bitmap)
         }
-        if (::ivBlurCurtain.isInitialized) {
-            LiquidGlassKit.blurredWallpaper?.let { ivBlurCurtain.setImageBitmap(it) }
-        }
-        ivDrawerBlurBg?.let { iv ->
-            LiquidGlassKit.blurredWallpaper?.let { iv.setImageBitmap(it) }
-        }
-        if (::rootFrame.isInitialized) {
-            LiquidGlassKit.refreshGlassTree(rootFrame)
-        }
+        val sharp = LiquidGlassKit.sharpWallpaper
+        val blurred = LiquidGlassKit.blurredWallpaper
+        if (::ivBg.isInitialized) bind(ivBg, sharp)
+        if (::ivBlurCurtain.isInitialized) bind(ivBlurCurtain, blurred)
+        ivDrawerBlurBg?.let { bind(it, blurred) }
+        if (!::rootFrame.isInitialized || (lastGlassSharp?.get() === sharp && lastGlassBlur?.get() === blurred)) return
+        LiquidGlassKit.refreshGlassTree(rootFrame)
+        lastGlassSharp = sharp?.let { java.lang.ref.WeakReference(it) }
+        lastGlassBlur = blurred?.let { java.lang.ref.WeakReference(it) }
     }
+    private var lastGlassSharp: java.lang.ref.WeakReference<android.graphics.Bitmap>? = null
+    private var lastGlassBlur: java.lang.ref.WeakReference<android.graphics.Bitmap>? = null
 
     private fun applyWallpaperTheme(themeId: String, persist: Boolean = true) {
         LiquidGlassKit.setWallpaper(this, themeId, persist)
@@ -5623,7 +5637,7 @@ class MainActivity : Activity() {
     private fun syncCompanion() {
         if (!::companionStage.isInitialized) return
         val render = launcherResumed && hdmiRenderAllowed
-        companionStage.activate(render)
+        companionStage.activate(render, keepLastFrame = !launcherResumed)
         demoStage?.activate(render)
         companionStage.allowPatrol(!homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
             weatherOverlay.visibility != View.VISIBLE && !screensaverOverlay.isOpen)

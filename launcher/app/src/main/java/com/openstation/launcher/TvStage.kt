@@ -86,11 +86,24 @@ internal object TvStage {
         root.background = Atmosphere(style)
     }
 
+    // At most four 480×270 textures (~2 MiB). Keys include the original
+    // bounds because the radial lights are sized by viewport width.
+    private data class BackdropKey(val style: Style, val width: Int, val height: Int)
+    private val backdropCache = android.util.LruCache<BackdropKey, Bitmap>(4)
+
+    /** Worker thread. Only the finished, immutable-in-use bitmap crosses threads. */
+    fun prepareBackdrop(style: Style, width: Int, height: Int) {
+        if (width <= 0 || height <= 0 || backdropCache.get(BackdropKey(style, width, height)) != null) return
+        val background = Atmosphere(style)
+        background.setBounds(0, 0, width, height)
+        background.raster(width.toFloat(), height.toFloat()).prepareToDraw()
+    }
+
     private class Atmosphere(private val style: Style) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.DITHER_FLAG)
         private class Light(val shader: Shader, val area: RectF)
         private val lights = ArrayList<Light>(3)
-        private val contours = Path()
+        private val contours = ArrayList<RectF>()
         private val texturePaint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
         private val target = RectF()
         private var texture: Bitmap? = null
@@ -100,7 +113,9 @@ internal object TvStage {
             if (w <= 0f || h <= 0f) return
             texture = null
             lights.clear()
-            contours.reset()
+            contours.clear()
+            texture = backdropCache.get(BackdropKey(style, bounds.width(), bounds.height()))
+            if (texture != null && style != Style.MARKET) return
             fun glow(x: Float, y: Float, r: Float, color: Int) {
                 val cx = w*x
                 val cy = h*y
@@ -126,7 +141,7 @@ internal object TvStage {
                         val rx = w*(.151f+i*.0066f)
                         val ry = h*(.238f+i*.0067f)
                         val cx = w*(.795f-i*.001f)
-                        contours.addOval(cx-rx,.40f*h-ry,cx+rx,.40f*h+ry,Path.Direction.CW)
+                        contours.add(RectF(cx-rx,.40f*h-ry,cx+rx,.40f*h+ry))
                     }
                 }
                 Style.RADIO -> {
@@ -147,42 +162,45 @@ internal object TvStage {
                 }
             }
         }
+        // Only low-frequency light is rasterized. Thin market rings stay at TV resolution.
+        fun raster(w: Float, h: Float): Bitmap = texture ?: run {
+            val key = BackdropKey(style, bounds.width(), bounds.height())
+            // An invisible page may receive its bounds before preloading completes.
+            backdropCache.get(key)?.let { texture = it; return@run it }
+            val tw = (w / 4).roundToInt().coerceIn(1, 480)
+            val th = (h / 4).roundToInt().coerceIn(1, 270)
+            val bitmap = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
+            bitmap.setHasAlpha(false)
+            val buf = Canvas(bitmap)
+            buf.drawColor(INK)
+            buf.scale(tw / w, th / h)
+            paint.style = Paint.Style.FILL
+            paint.color = INK
+            for (light in lights) {
+                paint.shader = light.shader
+                buf.drawRect(light.area, paint)
+            }
+            paint.shader = null
+            texture = bitmap
+            backdropCache.put(key, bitmap)
+            bitmap
+        }
         override fun draw(canvas: Canvas) {
-            val count = canvas.save()
-            canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
             val w = bounds.width().toFloat()
             val h = bounds.height().toFloat()
-            if (w <= 0f || h <= 0f) {
-                canvas.restoreToCount(count)
-                return
-            }
-            // Only low-frequency light is rasterized. Thin market rings stay at TV resolution.
-            val back = texture ?: run {
-                val tw = (w / 4).roundToInt().coerceIn(1, 480)
-                val th = (h / 4).roundToInt().coerceIn(1, 270)
-                val bitmap = Bitmap.createBitmap(tw, th, Bitmap.Config.ARGB_8888)
-                bitmap.setHasAlpha(false)
-                val buf = Canvas(bitmap)
-                buf.drawColor(INK)
-                buf.scale(tw / w, th / h)
-                paint.style = Paint.Style.FILL
-                paint.color = INK
-                for (light in lights) {
-                    paint.shader = light.shader
-                    buf.drawRect(light.area, paint)
-                }
-                paint.shader = null
-                texture = bitmap
-                bitmap
-            }
+            if (w <= 0f || h <= 0f) return
+            val count = canvas.save()
+            canvas.translate(bounds.left.toFloat(), bounds.top.toFloat())
+            val back = raster(w, h)
             target.set(0f, 0f, w, h)
             canvas.drawBitmap(back, null, target, texturePaint)
-            if (!contours.isEmpty) {
+            if (contours.isNotEmpty()) {
                 canvas.rotate(-27f,.786f*w,.40f*h)
                 paint.style = Paint.Style.STROKE
                 paint.strokeWidth = w / 1430f
                 paint.color = 0x1291dbff
-                canvas.drawPath(contours,paint)
+                // A compound path creates a screen-sized software mask on older TV GPUs.
+                for (i in contours.indices) canvas.drawOval(contours[i], paint)
             }
             canvas.restoreToCount(count)
         }

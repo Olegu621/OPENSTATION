@@ -1414,6 +1414,8 @@ AgentRunResult AgentOrchestrator::execute_loop(const AgentProfile& profile,
                                                const std::atomic<bool>* external_abort,
                                                bool fallback_to_live_on_exhaust) {
     const int64_t t0_ms = steady_now_ms();
+    agent_action::Event display(exec_cfg.display_action, agent_action::task(profile.id, exec_cfg.max_total_ms));
+    display.start();
     LOGI("AgentRunner", "Start task=%s agent=%s bg=%d goal=%s",
          task_id.c_str(), profile.id.c_str(), background ? 1 : 0, goal.c_str());
     emit_agent_event("start", task_id, profile.id, profile.title + ": " + goal, 0, profile.max_steps);
@@ -1442,6 +1444,7 @@ AgentRunResult AgentOrchestrator::execute_loop(const AgentProfile& profile,
     if (res.summary.empty() && !res.error.empty()) {
         res.summary = res.error;
     }
+    display.finish(res.ok && !res.needs_user_action, res.stopped || res.fallback_to_live);
     record_finished(res);
 
     LOGI("AgentRunner", "Finish task=%s agent=%s ok=%d stopped=%d model=%s steps=%d elapsed_ms=%lld",

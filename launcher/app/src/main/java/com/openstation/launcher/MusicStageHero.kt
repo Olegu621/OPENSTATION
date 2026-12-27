@@ -19,6 +19,7 @@ internal class MusicStageHero(
     context: Context,
     private val unit: Float,
     private val player: YandexMusicPlayer,
+    initialSnapshot: YmPlayerSnapshot?,
     private val service: String,
     private val command: (String) -> Unit,
     private val artwork: TvArtwork,
@@ -70,11 +71,12 @@ internal class MusicStageHero(
     }
     private val byline = label(30, TvStage.MUTED)
     private val hint = label(24, TvStage.MUTED)
+    private val wave = StationWaveCover(context, service)
     private val square = FrameLayout(context).apply {
         background = rounded(0xff0a1021.toInt(), 36)
         clipToOutline = true
         elevation = px(10).toFloat()
-        addView(StationWaveCover(context, service), MATCH_PARENT, MATCH_PARENT)
+        addView(wave, MATCH_PARENT, MATCH_PARENT)
     }
     private val photo = ImageView(context).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
@@ -172,7 +174,7 @@ internal class MusicStageHero(
             if (t != null) openActions(t) else openMoods()
             true
         }
-        render(if (native) player.getSnapshot() else YmPlayerSnapshot(sourceType = service), null)
+        render(if (native) initialSnapshot ?: player.getSnapshot() else YmPlayerSnapshot(sourceType = service), null)
     }
 
     fun addShelf(title: String, tracks: List<YmTrack>, play: () -> Unit) {
@@ -269,6 +271,8 @@ internal class MusicStageHero(
         for (v in listOf(track, progress, elapsed, remaining)) v.visibility = if (timed) VISIBLE else GONE
         val preview = shelf?.tracks?.firstOrNull()?.coverUri.orEmpty()
         if (t != null && bitmap != null && !bitmap.isRecycled) {
+            photo.animate().cancel()
+            photo.alpha = 1f
             photo.tag = null
             photo.setImageBitmap(bitmap)
             photo.visibility = VISIBLE
@@ -276,10 +280,13 @@ internal class MusicStageHero(
             if (preview != shownPreview) artwork.bind(photo, preview, poster = true)
             photo.visibility = VISIBLE
         } else {
+            photo.animate().cancel()
+            photo.alpha = 1f
             photo.tag = null
             photo.setImageDrawable(null)
             photo.visibility = GONE
         }
+        wave.visibility = if (photo.visibility == VISIBLE) INVISIBLE else VISIBLE
         shownPreview = preview
     }
 }

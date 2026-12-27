@@ -67,6 +67,7 @@ struct AgentExecConfig {
     json::Value plugin_tools;
     int step_timeout_ms = 22000;
     int max_total_ms = 42000;
+    std::function<bool(const json::Value&)> display_action;
 };
 
 using AgentHttpTransportFn = std::function<HttpClientResponse(const HttpClientRequest&)>;

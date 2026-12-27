@@ -6369,6 +6369,7 @@ int main(int argc, char** argv) {
     };
     auto build_agent_exec_cfg = [&]() -> openstation::AgentExecConfig {
         openstation::AgentExecConfig ac;
+        ac.display_action = display_action;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
             ac.assistant = cfg.assistant;
