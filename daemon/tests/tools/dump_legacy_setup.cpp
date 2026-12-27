@@ -613,6 +613,7 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
             }
             if (name == "set_styles") {
                 remove_enum_id(fn["parameters"]["properties"]["clock_style"], "matrix_wide");
+                remove_enum_id(fn["parameters"]["properties"]["visualizer_style"], "stock_bars");
             }
             if (name == "manage_memory") {
                 auto& props = fn["parameters"]["properties"];

@@ -221,7 +221,7 @@ int main() {
     // Supported visualizer styles survive validation; unknown styles fall back.
     const std::vector<std::string> valid_vis = {
         "pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title",
-        "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"
+        "stock_wave", "stock_bars", "stock_pads", "stock_bricks", "stock_fluid"
     };
     for (const auto& style : valid_vis) {
         DaemonConfig vc;

@@ -327,7 +327,8 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     }else if(mode==="spectrum"){
       const style=$("visualizerStyle").value;
       for(let x=0;x<25;x+=2){
-        const h=Math.round(2+11*Math.abs(Math.sin(.3*x+i*.13)*Math.cos(.5*x+i*.03)));
+        const level=Math.abs(Math.sin(.3*x+i*.13)*Math.cos(.5*x+i*.03));
+        const h=style==="stock_bars"?1+Math.round(15*level):Math.round(2+11*level);
         buf.fillRect(x,/wave|mirror/.test(style)?8-h/2:16-h,1,h);
       }
     }else if(mode==="snake"){

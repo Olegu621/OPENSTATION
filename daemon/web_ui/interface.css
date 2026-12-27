@@ -67,6 +67,7 @@ button:not(:disabled), .btn:not(:disabled), summary { cursor:pointer; }
 .btn:not(:disabled):active { transform:scale(.97); }
 input[type=checkbox] { width:20px; height:20px; margin:0; flex-shrink:0; }
 input[type=range] { min-height:30px; margin-inline:0; }
+#dashVol { --volume-thumb:21px; }
 .ring-svg { display:block; }
 .face-checks { grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr)); }
 .face-checks label { overflow-wrap:anywhere; }
@@ -145,7 +146,7 @@ input::placeholder, textarea::placeholder { color:var(--faint); }
 .remote-console .dpad {
   display:block; position:relative; margin:var(--space) auto;
   width:var(--disc); max-width:100%; aspect-ratio:1; padding:0;
-  background:linear-gradient(155deg,#303e57,#212b3f); border:1px solid #53617b; border-radius:50%;
+  background:#273349; border:1px solid #53617b; border-radius:50%;
   box-shadow:0 1px 0 5px #0c111d,0 2px 0 5px #38455e,0 9px 14px #0003,inset 0 1px #ffffff0d;
 }
 .remote-console .dpad::before {
@@ -230,7 +231,7 @@ input::placeholder, textarea::placeholder { color:var(--faint); }
   #remoteInputMode svg { display:none; }
   .remote-toolbar { gap:6px; }
   .remote-toolbar .remote-btn { flex-basis:44px; min-height:44px; }
-  .remote-console { --disc:min(66vw,34vh); --disc:min(66vw,34dvh); }
+  .remote-console { --disc:min(66vw,34vh); --disc:min(66vw,34svh); }
 }
 @media(max-width:360px) {
   #remoteInputMode .seg { font-size:.78rem; padding:0 1px; }
@@ -548,6 +549,10 @@ body.no-track #dashGrid .dash-meta #dashSource { display:none; }
 .player-time { color:var(--muted); font-variant-numeric:tabular-nums; }
 .player-seek-row { min-width:0; gap:8px; }
 .player-seek-row input[type=range] { min-width:0; }
+.toast.err {
+  max-width:min(420px,calc(100vw - 48px)); border-radius:14px;
+  line-height:1.45; overflow-wrap:anywhere;
+}
 body.no-track #musicMain .player-seek-row { display:none; }
 #musicMain .music-query { display:grid; gap:8px; grid-template-columns:minmax(0,1fr) auto auto; }
 .music-query button { font-size:.88rem; padding-inline:15px; }
@@ -655,7 +660,7 @@ html[data-osm-theme="light"]:not(.os-new-year) #dashVol {
 }
 html[data-osm-theme="light"]:not(.os-new-year) #dashVol::-webkit-slider-thumb { background:var(--accent); box-shadow:0 0 0 3px #fff,0 1px 5px #0004; }
 html[data-osm-theme="light"]:not(.os-new-year) .remote-console .dpad {
-  background:linear-gradient(155deg,#fff,#eaf0f9); border-color:var(--border);
+  background:#f3f6fb; border-color:var(--border);
   box-shadow:0 1px 0 5px #dce5f0,0 2px 0 5px #fff,0 8px 10px #1c211719;
 }
 html[data-osm-theme="light"]:not(.os-new-year) #remoteInputMode .seg.active { background:none; color:var(--text); }
@@ -881,6 +886,7 @@ body.no-track #musicMain .player { gap:16px; }
   .content .card h2 { font-size:1.12rem; font-weight:620; }
   .content .card :is(.hint,.form-row label) { line-height:1.45; }
   .content .card .form-row > input[type=range], .content .card #sysVol {
+    --volume-thumb:18px;
     background:linear-gradient(var(--border),var(--border)) center / 100% 6px no-repeat;
     box-shadow:none; border:none;
   }
@@ -906,7 +912,7 @@ body.no-track #musicMain .player { gap:16px; }
   #dashGrid .dash-tile { background:var(--card); border:1px solid var(--stroke); }
   #dashGrid .dash-music {
     padding:var(--pad); gap:clamp(20px,2.3vw,36px);
-    background:linear-gradient(112deg,#5454ae2c,#9b578017 58%,transparent),var(--card);
+    background:var(--card);
   }
   #dashGrid #dashCover { border-radius:12px; max-width:clamp(166px,21vh,234px); width:32%; }
   #dashGrid #dashCover:has(#dashArt[hidden]) {
@@ -1190,7 +1196,7 @@ body:not(.simple-panel) #stationNetwork .settings-fold > .form-row:has(#sysDnsCh
   #tab-sound .output-card #audioRoutes { gap:3px; }
   #tab-sound .output-card #audioRoutes .seg { padding-inline:7px; }
   .content .card .hint { overflow-wrap:anywhere; }
-  #tab-remote .remote-console { --disc:clamp(210px,32dvh,278px); }
+  #tab-remote .remote-console { --disc:clamp(210px,32vh,278px); --disc:clamp(210px,32svh,278px); }
   #tab-remote .remote-options .btn-row { gap:8px; }
 }
 @media(min-width:990px) {

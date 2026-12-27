@@ -45,10 +45,8 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.concurrent.thread
-import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.sqrt
 
 class StationAudioService : Service() {
 
@@ -675,16 +673,10 @@ class StationAudioService : Service() {
             if (!running) return@post
             synchronized(dspGuard) {
                 initEqualizer()
+                // The UDP receiver is already listening. Keep a newer preset
+                // from being overwritten by a stale startup snapshot.
+                applyEq(currentPreset, lastCustomBands, lastBassBoostPct)
             }
-            val initPreset: String
-            val initBands: FloatArray?
-            val initBass: Int
-            synchronized(dspGuard) {
-                initPreset = currentPreset
-                initBands = lastCustomBands?.copyOf()
-                initBass = lastBassBoostPct
-            }
-            applyEq(initPreset, initBands, initBass)
         }
         startVisualizerLoop()
         startVolumeSyncLoop()
@@ -1024,6 +1016,9 @@ class StationAudioService : Service() {
                     applyDspCommand(obj)
                 }
                 "style_sync" -> {
+                    if (obj.has(CompanionMode.KEY)) handler.post {
+                        if (running) updateCompanionMode(CompanionMode.parse(obj.optString(CompanionMode.KEY)))
+                    }
                     val clk = obj.optString("clockStyle", "")
                     val vis = obj.optString("visualizerStyle", "")
                     val autoVis = if (obj.has("autoMusicVisualizer")) obj.optBoolean("autoMusicVisualizer") else null
@@ -2315,6 +2310,14 @@ class StationAudioService : Service() {
         }
     }
 
+    internal fun updateCompanionMode(mode: CompanionMode) {
+        val prefs = getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
+        if (prefs.getString(CompanionMode.KEY, null) == mode.id) return
+        prefs.edit().putString(CompanionMode.KEY, mode.id).apply()
+        MainActivity.refreshCompanionMode()
+        overlayManager?.evaluateVisibility()
+    }
+
     fun setLauncherForeground(fg: Boolean) {
         overlayManager?.setLauncherForeground(fg)
     }
@@ -2634,7 +2637,7 @@ class StationAudioService : Service() {
             val base = dspBase ?: return
             val normalize = base.enabled && normalizeMix
             val rms = if (normalize) mediaRms() else null
-            val trackKey = if (normalize) (runCatching { musicPlayer.getSnapshot().currentTrack?.id }.getOrNull().orEmpty()) else ""
+            val trackKey = if (normalize) musicPlayer.currentTrackId() else ""
             val level = adaptive.meterBidirectional(SystemClock.elapsedRealtime(), rms, normalize, trackKey)
             meterReductionQuarterDb = if (rms != null) (level.coerceAtLeast(0f) * 4f).toInt() else -1
             val volume = try {
@@ -2765,17 +2768,18 @@ class StationAudioService : Service() {
 
     private fun startVisualizerLoop() {
         thread(name = "VisualizerSpectrum", isDaemon = true) {
-            val smooth = FloatArray(24)
-            val bands = FloatArray(24)
-            val zeroBands = FloatArray(24)
-            val binStarts = IntArray(24)
-            val binEnds = IntArray(24)
-            val specBytes = ByteArray(24 * 4)
+            val bands = FloatArray(MatrixSpectrum.BANDS)
+            val specBytes = ByteArray(bands.size * 4)
             val specBuf = ByteBuffer.wrap(specBytes).order(ByteOrder.LITTLE_ENDIAN)
             val specAddr = InetAddress.getByName("127.0.0.1")
             val specPkt = DatagramPacket(specBytes, specBytes.size, specAddr, 8087)
 
-            var silentTicks = 100
+            var spectrum: MatrixSpectrum? = null
+            var retryAfter = 0L
+            var lastMixCheck = -1000L
+            var mixPlaying = false
+            var wasPlaying = false
+            var captureErrors = 0
             var visEnabled = false
             var fftBuf: ByteArray? = null
 
@@ -2803,7 +2807,7 @@ class StationAudioService : Service() {
                 try {
                     val sock = getSpecSocket() ?: return
                     specBuf.clear()
-                    for (b in 0 until 24) specBuf.putFloat(arr[b])
+                    for (level in arr) specBuf.putFloat(level)
                     specPkt.length = specBytes.size
                     sock.send(specPkt)
                 } catch (_: Throwable) {
@@ -2811,173 +2815,121 @@ class StationAudioService : Service() {
                 }
             }
 
+            fun clearSpectrum(playing: Boolean) {
+                if (!zeroSpectrumSent) {
+                    zeroSpectrumSent = true
+                    bands.fill(0f)
+                    LiveOrbState.updateMusicSpectrum(bands, playing)
+                    sendUdpBands(bands)
+                } else if (playing != LiveOrbState.musicPlaying) {
+                    LiveOrbState.musicPlaying = playing
+                }
+            }
+
             try {
                 while (running) {
-                    // Report every app, including HDMI players and radio, even if FFT capture fails.
                     val nowMs = SystemClock.elapsedRealtime()
-                    // Pausing and resuming must still reach the matrix if FFT fails
-                    // or the daemon has restarted since the last state change.
-                    // Never echo daemonRemotePlaying back to the daemon as local music_active (prevents feedback loop).
+                    // Do not echo daemonRemotePlaying as a local stream. State
+                    // heartbeats must continue even when FFT capture is unavailable.
                     val localPlaying = isAnyMusicPlayingFast()
                     val isPlaying = localPlaying || daemonRemotePlaying
                     sendUdpMusicState(localPlaying, nowMs)
-                    if (nowMs - lastMixReport >= 500) {
+                    val reportMix = nowMs - lastMixReport >= 500
+                    // AudioManager goes through the system service. Sample it on
+                    // state changes, the mix heartbeat and the idle wakeup only.
+                    if (reportMix || wasPlaying != isPlaying || (!isPlaying && nowMs - lastMixCheck >= 250)) {
+                        wasPlaying = isPlaying
+                        lastMixCheck = nowMs
+                        mixPlaying = try { audioManager.isMusicActive } catch (_: Throwable) { false }
+                    }
+                    if (reportMix) {
                         lastMixReport = nowMs
                         try {
                             val msg = JSONObject().put("cmd", "mix_active").put("say", true)
-                                .put("playing", audioManager.isMusicActive)
+                                .put("playing", mixPlaying)
                                 .put("dp", if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
                                 .put("cut", meterReductionQuarterDb).toString().toByteArray(Charsets.UTF_8)
-                            val sock = getSpecSocket() ?: continue
-                            sock.send(DatagramPacket(msg, msg.size, specAddr, 8087))
+                            getSpecSocket()?.send(DatagramPacket(msg, msg.size, specAddr, 8087))
                         } catch (_: Throwable) {}
                     }
-                    var curVis: Visualizer? = synchronized(visualizerLock) { visualizer }
+                    val audioLikelyActive = isPlaying || mixPlaying || LiveOrbState.assistantState != "idle"
+                    if (!audioLikelyActive || nowMs < retryAfter) {
+                        clearSpectrum(isPlaying)
+                        if (visEnabled) {
+                            synchronized(visualizerLock) {
+                                try { visualizer?.enabled = false } catch (_: Throwable) {}
+                            }
+                            visEnabled = false
+                        }
+                        try { Thread.sleep(250) } catch (_: InterruptedException) {}
+                        continue
+                    }
+                    var curVis = synchronized(visualizerLock) { visualizer }
                     if (curVis == null && running) {
                         var createdVis: Visualizer? = null
                         try {
                             val v = Visualizer(0)
                             createdVis = v
-                            val cap = min(1024, Visualizer.getCaptureSizeRange()[1])
-                            v.captureSize = cap
+                            v.captureSize = min(1024, Visualizer.getCaptureSizeRange()[1])
                             v.scalingMode = Visualizer.SCALING_MODE_NORMALIZED
                             // Optional on vendor ROMs. A missing meter must not disable the LED spectrum.
                             try { v.measurementMode = Visualizer.MEASUREMENT_MODE_PEAK_RMS } catch (_: Throwable) {}
-                            val startActive = activeMusicSnapshot().playing ||
-                                daemonRemotePlaying ||
-                                audioManager.isMusicActive ||
-                                LiveOrbState.assistantState != "idle"
-                            v.enabled = startActive
-                            visEnabled = startActive
-
-                            val halfBins = cap / 2
-                            for (b in 0 until 24) {
-                                val t0 = b / 24.0
-                                val t1 = (b + 1) / 24.0
-                                val b0 = max(1, Math.pow(halfBins.toDouble(), t0).toInt())
-                                val b1 = max(b0 + 1, min(halfBins - 1, Math.pow(halfBins.toDouble(), t1).toInt()))
-                                binStarts[b] = b0
-                                binEnds[b] = b1
-                            }
-
-                            var attached = false
+                            val cap = v.captureSize
+                            // Visualizer reports milliHertz, unlike AudioTrack.
+                            val rate = try { v.samplingRate / 1000 } catch (_: Throwable) { 0 }
+                            spectrum = MatrixSpectrum(cap, if (rate > 0) rate else 48_000)
+                            fftBuf = ByteArray(cap)
                             synchronized(visualizerLock) {
                                 if (running) {
                                     visualizer = v
-                                    fftBuf = ByteArray(cap)
                                     visualizerActive = true
                                     curVis = v
-                                    attached = true
                                 } else {
                                     try { v.release() } catch (_: Throwable) {}
-                                    visualizerActive = false
                                 }
                             }
-                            if (!attached) break
-                            Log.i(TAG, "Audio Visualizer attached to session 0 (cap=$cap, enabled=$startActive)")
+                            if (curVis == null) break
+                            captureErrors = 0
+                            Log.i(TAG, "Audio Visualizer attached to session 0 (cap=$cap, sampleRate=$rate)")
                         } catch (t: Throwable) {
                             try { createdVis?.release() } catch (_: Throwable) {}
                             visualizerActive = false
-                            try { Thread.sleep(3000) } catch (_: InterruptedException) {}
+                            retryAfter = nowMs + 3000
                             continue
                         }
                     }
 
                     val v = curVis
                     val fft = fftBuf
-                    if (v != null && fft != null && running) {
-                        val audioLikelyActive = isPlaying ||
-                            audioManager.isMusicActive ||
-                            LiveOrbState.assistantState != "idle"
-
-                        if (!visEnabled) {
-                            if (audioLikelyActive) {
-                                try {
-                                    synchronized(visualizerLock) {
-                                        if (visualizer === v) {
-                                            v.enabled = true
-                                            visEnabled = true
-                                            silentTicks = 0
-                                        }
-                                    }
-                                } catch (t: Throwable) {
-                                    Log.w(TAG, "Visualizer resume error: ${t.message}")
-                                    synchronized(visualizerLock) {
-                                        if (visualizer === v) {
-                                            try { v.release() } catch (_: Throwable) {}
-                                            visualizer = null
-                                        }
-                                        visualizerActive = false
-                                    }
-                                    visEnabled = false
-                                }
-                            } else {
-                                try { Thread.sleep(250) } catch (_: InterruptedException) {}
-                                continue
-                            }
-                        }
-
+                    val analyzer = spectrum
+                    if (v != null && fft != null && analyzer != null && running) {
                         try {
                             val rc = synchronized(visualizerLock) {
-                                if (visualizer === v && running) v.getFft(fft) else Visualizer.ERROR
-                            }
-                            if (rc == Visualizer.SUCCESS) {
-                                var peak = 0f
-                                for (b in 0 until 24) {
-                                    val b0 = binStarts[b]
-                                    val b1 = binEnds[b]
-                                    var sum = 0f
-                                    for (k in b0..b1) {
-                                        val re = fft[2 * k].toFloat()
-                                        val im = fft[2 * k + 1].toFloat()
-                                        sum += sqrt(re * re + im * im)
+                                if (visualizer !== v || !running) Visualizer.ERROR
+                                else {
+                                    if (!visEnabled) {
+                                        check(v.setEnabled(true) == Visualizer.SUCCESS)
+                                        visEnabled = true
                                     }
-                                    val mag = sum / max(1, b1 - b0 + 1)
-                                    val norm = (ln(1f + mag * 0.45f) / 3.4f).coerceIn(0f, 1f)
-                                    val prev = smooth[b]
-                                    val sm = if (norm > prev) {
-                                        prev * 0.35f + norm * 0.65f
-                                    } else {
-                                        prev * 0.72f + norm * 0.28f
-                                    }
-                                    smooth[b] = sm
-                                    bands[b] = sm
-                                    if (sm > peak) peak = sm
+                                    v.getFft(fft)
                                 }
-
-                                if (peak > 0.025f) {
-                                    silentTicks = 0
+                            }
+                            if (rc != Visualizer.SUCCESS) {
+                                clearSpectrum(isPlaying)
+                                check(++captureErrors < 3) { "FFT unavailable ($rc)" }
+                            } else {
+                                captureErrors = 0
+                                if (analyzer.read(fft, bands)) {
                                     zeroSpectrumSent = false
                                     LiveOrbState.updateMusicSpectrum(bands, isPlaying)
                                     sendUdpBands(bands)
-                                } else if (silentTicks < 6) {
-                                    silentTicks++
-                                    LiveOrbState.updateMusicSpectrum(bands, isPlaying)
-                                    sendUdpBands(bands)
                                 } else {
-                                    silentTicks++
-                                    if (!zeroSpectrumSent) {
-                                        zeroSpectrumSent = true
-                                        smooth.fill(0f)
-                                        LiveOrbState.updateMusicSpectrum(zeroBands, isPlaying)
-                                        sendUdpBands(zeroBands)
-                                    } else if (isPlaying != LiveOrbState.musicPlaying) {
-                                        LiveOrbState.musicPlaying = isPlaying
-                                    }
-                                    if (silentTicks >= 45 && !audioLikelyActive && visEnabled) {
-                                        try {
-                                            synchronized(visualizerLock) {
-                                                if (visualizer === v) v.enabled = false
-                                            }
-                                            visEnabled = false
-                                        } catch (_: Throwable) {}
-                                        try { Thread.sleep(250) } catch (_: InterruptedException) {}
-                                        continue
-                                    }
+                                    clearSpectrum(isPlaying)
                                 }
                             }
                         } catch (t: Throwable) {
                             Log.w(TAG, "Visualizer capture error: ${t.message}")
+                            clearSpectrum(isPlaying)
                             synchronized(visualizerLock) {
                                 if (visualizer === v) {
                                     try { v.release() } catch (_: Throwable) {}
@@ -2986,9 +2938,13 @@ class StationAudioService : Service() {
                                 visualizerActive = false
                             }
                             visEnabled = false
+                            retryAfter = nowMs + 3000
                         }
                     }
-                    try { Thread.sleep(45) } catch (_: InterruptedException) {}
+                    // Budget the capture itself into the interval. Never try to
+                    // catch up with a burst of captures after a slow system call.
+                    val remaining = MatrixSpectrum.FRAME_MS - (SystemClock.elapsedRealtime() - nowMs)
+                    try { Thread.sleep(remaining.coerceAtLeast(4)) } catch (_: InterruptedException) {}
                 }
             } finally {
                 synchronized(specUdpLock) {

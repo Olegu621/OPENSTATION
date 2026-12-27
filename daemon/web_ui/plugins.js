@@ -20,7 +20,7 @@
     const revision = ++dspRevision;
     clearTimeout(dspPushTimer);
     dspPushTimer = null;
-    if (snapshot && dspQueue[dspQueue.length - 1]?.snapshot) dspQueue.pop();
+    if (snapshot && dspQueue[dspQueue.length - 1]?.snapshot === snapshot) dspQueue.pop();
     dspQueue.push({ revision, send, snapshot });
     if (delay) {
       dspPushTimer = setTimeout(() => {
@@ -951,11 +951,15 @@
       });
     });
 
-    const pushEq16Settings = (delay = 0, forceEnable = false) => {
+    const pushEq16Settings = (delay = 0, editedBand = null) => {
       const els = Array.from(card.querySelectorAll("[data-dsp-eq16-idx]"))
         .sort((a, b) => Number(a.dataset.dspEq16Idx) - Number(b.dataset.dspEq16Idx));
       const eq16Bands = els.map((x) => Math.max(-12, Math.min(12, Number(x.value || 0))));
-      const payload = forceEnable ? { eq16Enabled: true, eq16Bands } : { eq16Bands };
+      // The final change event replaces the debounced input. Keep the switch
+      // in every EQ snapshot so that the first drag also enables the filter.
+      const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
+      if (editedBand && Math.abs(Number(editedBand.value)) > 0.01) enBox.checked = true;
+      const payload = { eq16Enabled: enBox.checked, eq16Bands };
       scheduleDspWrite(async (isLatest) => {
         const res = await reqJson("/api/plugins/settings", "POST", { id: "dsp", settings: payload });
         if (!isLatest()) return;
@@ -963,8 +967,11 @@
           updateDspPluginInPlace(res.plugin);
           syncDspDomValues(card, res.plugin);
         }
-        if (!delay) toast("16-полосный EQ применён");
-      }, delay, true);
+        if (!delay) {
+          const bypass = !res.plugin?.enabled || res.plugin?.settings?.preset === "stock";
+          toast(bypass ? "Настройки сохранены. Обработка DSP выключена." : "16-полосный эквалайзер сохранён");
+        }
+      }, delay, "eq16");
     };
 
     card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
@@ -981,17 +988,11 @@
         const val = Number(el.value || 0);
         const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
         if (out) out.textContent = (val > 0 ? "+" : "") + val.toFixed(1);
-        const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
-        const shouldEnable = Boolean(enBox && !enBox.checked && Math.abs(val) > 0.01);
-        if (shouldEnable) enBox.checked = true;
-        pushEq16Settings(220, shouldEnable);
+        pushEq16Settings(220, el);
       });
       el.addEventListener("change", () => {
         endEqDrag();
-        const enBox = card.querySelector('input[type="checkbox"][data-dsp-key="eq16Enabled"]');
-        const shouldEnable = Boolean(enBox && !enBox.checked && Math.abs(Number(el.value || 0)) > 0.01);
-        if (shouldEnable) enBox.checked = true;
-        pushEq16Settings(0, shouldEnable);
+        pushEq16Settings(0, el);
       });
     });
 
@@ -1001,7 +1002,7 @@
         const out = card.querySelector(`[data-dsp-eq16-out="${el.dataset.dspEq16Idx}"]`);
         if (out) out.textContent = "0.0";
       });
-      pushEq16Settings(0, false);
+      pushEq16Settings();
     });
 
     card.querySelectorAll(".js-dsp-act").forEach((btn) => {
@@ -2799,16 +2800,20 @@
     document.body.classList.toggle("os-new-year", Boolean(webOn));
     document.documentElement.classList.toggle("os-new-year-garland", Boolean(webOn && garlandOn));
   }
+  let lastWebTheme, lastGarland;
   function updateNewYearTheme(plist) {
     const pl = (plist || []).find((p) => p.id === "new_year");
     const st = pl && pl.settings ? pl.settings : {};
     const webOn = Boolean(pl && pl.enabled && st.webTheme !== false);
     const garlandOn = st.garland !== false;
+    if (webOn === lastWebTheme && garlandOn === lastGarland) return;
     applyNewYearClasses(webOn, garlandOn);
     try {
-      localStorage.setItem("os_new_year_web", webOn ? "1" : "0");
-      localStorage.setItem("os_new_year_garland", garlandOn ? "1" : "0");
+      if (webOn !== lastWebTheme) localStorage.setItem("os_new_year_web", webOn ? "1" : "0");
+      if (garlandOn !== lastGarland) localStorage.setItem("os_new_year_garland", garlandOn ? "1" : "0");
     } catch (_) {}
+    lastWebTheme = webOn;
+    lastGarland = garlandOn;
   }
   try {
     if (localStorage.getItem("os_new_year_web") === "1") {
@@ -3456,7 +3461,9 @@
   guardTouchScrollControls(tabEl);
   guardTouchScrollControls($("pluginDetailModal"));
 
-  window.osPlugins = { refresh };
+  window.osPlugins = { refresh, syncHoliday: (holiday) => {
+    updateNewYearTheme([{ id: "new_year", enabled: holiday.enabled, settings: holiday }]);
+  } };
   const pluginHostTabs = [
     tabEl, $("tab-music"), $("tab-alice"), $("tab-sound"), $("tab-home"), $("tab-system")
   ].filter(Boolean);

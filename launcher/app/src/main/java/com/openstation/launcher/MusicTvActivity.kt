@@ -39,6 +39,7 @@ class MusicTvActivity : Activity() {
     private fun selectScreen(id: String, owner: String? = activeOwner()) {
         serviceId = id
         lastOwner = owner
+        playerFocusBeforeListening = null
         focus = 2
         okPending = false
         main.removeCallbacks(longOk)
@@ -116,6 +117,7 @@ class MusicTvActivity : Activity() {
         "К альбому","Очередь","Поиск","Коллекция","Моя волна","Автооткрытие","Обложка")
     private lateinit var root: android.widget.FrameLayout
     private var browser: TvMusicBrowser? = null
+    private var playerFocusBeforeListening: View? = null
     private var focusStart = 0L
     private var oldCover: Bitmap? = null
     private var oldAccent = accent
@@ -133,7 +135,10 @@ class MusicTvActivity : Activity() {
         if(target in listOf(6,8)){ openBrowser(target);return }
         if(snapshot?.currentTrack==null && player?.getSnapshot()?.currentTrack==null && target==12)return
         val dismissMenu=browser?.fromPlayer==true
-        browser?.suspendPage()
+        // A timeout hides the current player temporarily. Keep its controls,
+        // focus and pending shelf load intact instead of opening the old panel.
+        playerFocusBeforeListening = if (target == 12 && !dismissMenu) browser?.findFocus() else null
+        if (playerFocusBeforeListening == null) browser?.suspendPage()
         browser?.visibility=View.GONE
         screen.visibility=View.VISIBLE
         idleSince=SystemClock.elapsedRealtime()
@@ -144,6 +149,7 @@ class MusicTvActivity : Activity() {
     }
     internal fun openBrowser(id:Int,artist:YmArtist?=null) {
         val p=player ?: return
+        playerFocusBeforeListening = null
         val b=browser ?: TvMusicBrowser(this,p,::closeBrowser).also { browser=it;root.addView(it) }
         screen.visibility=if(id==0)View.VISIBLE else View.GONE
         b.visibility=View.VISIBLE
@@ -415,7 +421,20 @@ class MusicTvActivity : Activity() {
         idleSince = SystemClock.elapsedRealtime()
         focusStart=idleSince
         val asleep = quiet
-        if(asleep && !TvNavigation.keepListening(quiet,key)){quiet=false;transition()}
+        if (asleep && !TvNavigation.keepListening(quiet, key)) {
+            quiet = false
+            val previous = playerFocusBeforeListening
+            playerFocusBeforeListening = null
+            if (previous != null) {
+                screen.visibility = View.GONE
+                browser?.visibility = View.VISIBLE
+                snapshot?.let { browser?.renderPlayback(it, artwork) }
+                if (!previous.isShown || !previous.requestFocus()) openBrowser(1)
+                return true
+            }
+            // Local files without a Yandex account use the standalone panel.
+            transition()
+        }
         val direction = key in 19..22
         if (event.repeatCount > 0 && !direction) return true
         if (asleep && direction) {

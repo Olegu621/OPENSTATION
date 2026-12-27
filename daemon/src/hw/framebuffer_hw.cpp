@@ -437,6 +437,7 @@ void FramebufferHw::set_spectrum(const std::array<float, 24>& bands) {
     std::lock_guard<std::mutex> lk(mu_);
     const auto now = std::chrono::steady_clock::now();
     last_spectrum_tp_ = now;
+    matrix_input_ = bands;
     float peak = 0.0f;
     for (size_t i = 0; i < 24; ++i) {
         spectrum_[i] = spectrum_[i] * 0.45f + bands[i] * 0.55f;
@@ -1488,6 +1489,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     bool scr_override_one_shot = false;
     double scr_override_speed = 22.0;
     bool music_vis_active = false;
+    bool playing = false;
     bool ny_active = false;
     std::string music_track_txt;
     double track_scroll_elapsed = t_sec;
@@ -1504,7 +1506,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         face_style_name = cfg.face_style == "auto" ? face_style_ : cfg.face_style;
         stock_volume = stock_volume_osd_;
         vstate = voice_state_;
-        spec = spectrum_;
+        playing = music_playing_;
+        // Two missing 30 ms packets plus scheduling jitter: release a stale
+        // peak through the same envelope as an explicit silent FFT frame.
+        const auto live = now - last_spectrum_tp_ <= std::chrono::milliseconds(75)
+            ? matrix_input_ : std::array<float, 24>{};
+        spec = live;
         osd_active = now < osd_until_;
         osd_pct = osd_volume_pct_;
         ota_active = ota_active_;
@@ -1551,6 +1558,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         }
+        // This style takes measured samples only, never the legacy ambient fallback.
+        if (cfg.visualizer_style == "stock_bars") spec = live;
         if (now < weather_until_) {
             weather_active = true;
             weather_temp = weather_temp_c_;
@@ -1710,6 +1719,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 scene_trans_dur_sec_ = 0.36;
             } else if (scene_key == "sleep") {
                 scene_trans_dur_sec_ = 0.58;
+            } else if (scene_key == "music:stock_bars" || scene_key == "vis:stock_bars") {
+                scene_trans_dur_sec_ = 0.12;
             } else {
                 scene_trans_dur_sec_ = 0.44;
             }
@@ -1718,6 +1729,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_started_at_ = now;
     }
 
+    const bool stock_bars = cfg.visualizer_style == "stock_bars";
+    if (stock_bars && !stock_bars_input_) smoothed_spec_.fill(0.0f);
+    stock_bars_input_ = stock_bars;
     smooth_spectrum_step(spec, smoothed_spec_, static_cast<float>(dt_sec));
 
     std::vector<FloatRgb> target(npix, FloatRgb{});
@@ -1832,6 +1846,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
 
     auto render_visualizer = [&](const std::string& vis_style, Rgb base_col) {
         const auto& s_bands = smoothed_spec_;
+        if (vis_style == "stock_bars") {
+            render_stock_bars(s_bands, static_cast<int>(H), playing, [&](int x, int y, float level) {
+                pset_rgb(x, y, 232.0f * level, 236.0f * level, 244.0f * level);
+            });
+            return;
+        }
         float bass = 0.0f, mid = 0.0f, high = 0.0f, overall = 0.0f;
         for (int i = 0; i < 5; ++i) bass += s_bands[i];
         bass /= 5.0f;

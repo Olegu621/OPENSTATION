@@ -56,13 +56,40 @@ inline void smooth_spectrum_step(const std::array<float, 24>& raw,
                                  std::array<float, 24>& smoothed,
                                  float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.25f);
-    const float attack = 1.0f - std::exp(-dt * 28.0f);
-    const float release = 1.0f - std::exp(-dt * 10.5f);
+    // At 50 Hz the first frame carries 90% of a transient, followed by
+    // a 46 ms half-life. This is the matrix's only temporal envelope.
+    const float attack = 1.0f - std::exp(-dt * 115.0f);
+    const float release = 1.0f - std::exp(-dt * 15.0f);
     for (size_t i = 0; i < 24; ++i) {
-        const float target = std::clamp(raw[i], 0.0f, 1.0f);
+        const float target = std::isfinite(raw[i]) ? std::clamp(raw[i], 0.0f, 1.0f) : 0.0f;
         const float cur = std::clamp(smoothed[i], 0.0f, 1.0f);
         const float k = (target > cur) ? attack : release;
-        smoothed[i] = std::clamp(cur + (target - cur) * k, 0.0f, 1.0f);
+        const float next = cur + (target - cur) * k;
+        smoothed[i] = next < 0.003f ? 0.0f : next;
+    }
+}
+
+// 24 frequency bins -> 13 LED columns, leaving every other column dark.
+// The two end bins are singletons. Pool the interior pairs without losing
+// narrow transients, and let a peak light the two neighbouring bars softly.
+template<class Plot>
+inline void render_stock_bars(const std::array<float, 24>& bands, int height,
+                              bool playing, Plot plot) {
+    std::array<float, 13> level{};
+    for (int i = 0; i < 13; ++i) {
+        const float a = bands[std::max(0, i * 2 - 1)];
+        const float b = bands[std::min(23, i * 2)];
+        const float energy = 0.85f * std::max(a, b) + 0.15f * std::min(a, b);
+        // Gently lift quieter mids and treble without clipping the loudest bins.
+        const float v = std::clamp((energy - 0.012f) / 0.988f, 0.0f, 1.0f);
+        level[i] = v + (std::sqrt(v) - v) * (0.25f + 0.024f * i);
+    }
+    for (int i = 0; i < 13; ++i) {
+        const float side = std::max(level[std::max(0, i - 1)], level[std::min(12, i + 1)]);
+        const float amplitude = std::max(level[i], 0.38f * side);
+        const float extent = playing ? 1.0f + amplitude * (height - 1) : amplitude * height;
+        for (int y = 0; y < height && y < extent; ++y)
+            plot(i * 2, height - 1 - y, std::min(1.0f, extent - y));
     }
 }
 

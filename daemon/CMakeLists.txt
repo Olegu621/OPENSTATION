@@ -319,8 +319,10 @@ if(OPENSTATION_BUILD_TESTS)
         agent_action_test
         audio_recovery_policy_test
         dictation_policy_test
+        dns_jobs_test
         framebuffer_pixel_test
         ha_client_test
+        yandex_iot_oauth_test
         intercom_routing_test
         hardvol_policy_test
         hdmi_route_worker_test
@@ -430,6 +432,11 @@ if(OPENSTATION_BUILD_TESTS)
         tests/volume_curve_test.cpp
         src/plugins/volume_curve_plugin.cpp
     )
+    openstation_add_test(navidrome_playback_test
+        tests/navidrome_playback_test.cpp
+        src/plugins/navidrome_plugin.cpp
+    )
+    target_link_libraries(navidrome_playback_test PRIVATE mbedcrypto Threads::Threads)
 
     openstation_add_test(zigbee_protocol_test
         tests/zigbee_protocol_test.cpp
@@ -451,6 +458,7 @@ if(OPENSTATION_BUILD_TESTS)
             src/plugins/navidrome_plugin.cpp
             src/plugins/openclaw_plugin.cpp
             src/net/http_client.cpp
+            src/assistant/proxy_selector.cpp
             src/assistant/tls_ws_client.cpp
             src/system/station_helpers.cpp
         )

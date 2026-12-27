@@ -62,6 +62,13 @@ private:
         std::string password;
         int max_bitrate = 0;
         std::string format = "raw";
+
+        bool configured() const {
+            return !server_url.empty() && !username.empty() && !password.empty();
+        }
+        bool same_account(const Snapshot& other) const {
+            return server_url == other.server_url && username == other.username && password == other.password;
+        }
     };
 
     Snapshot snapshot() const;

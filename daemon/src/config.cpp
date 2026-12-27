@@ -194,6 +194,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
+    if (!is_one_of(led_screen.tv_companion, {"always", "active", "off"})) led_screen.tv_companion = "always";
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
@@ -206,7 +207,7 @@ void DaemonConfig::sanitize_and_validate() {
     if(led_screen.face_style=="pixels"&&led_screen.pixel_frames.empty())led_screen.face_style="auto";
     if (led_screen.face_style != "auto" && led_screen.face_style!="pixels" && !is_known_face_style(led_screen.face_style))
         led_screen.face_style = "auto";
-    if (!is_one_of(led_screen.visualizer_style, {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"})) {
+    if (!is_one_of(led_screen.visualizer_style, {"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_bars", "stock_pads", "stock_bricks", "stock_fluid"})) {
         led_screen.visualizer_style = "pulse_bars";
     }
     utf8_truncate(led_screen.text, 256);
@@ -713,6 +714,7 @@ json::Value DaemonConfig::to_json() const {
     ls["sleepShowClock"] = Value::make_bool(led_screen.sleep_show_clock);
     ls["timerCountdown"] = Value::make_bool(led_screen.timer_countdown);
     ls["disableReplyMarquee"] = Value::make_bool(led_screen.disable_reply_marquee);
+    ls["tvCompanion"] = Value::make_str(led_screen.tv_companion);
     ls["text"] = Value::make_str(led_screen.text);
     ls["color"] = Value::make_str(led_screen.color);
     ls["brightness"] = Value::make_int(led_screen.brightness);
@@ -1056,6 +1058,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ls->get("sleepShowClock"); x && x->is_bool()) led_screen.sleep_show_clock = x->as_bool();
         if (auto* x = ls->get("timerCountdown"); x && x->is_bool()) led_screen.timer_countdown = x->as_bool();
         if (auto* x = ls->get("disableReplyMarquee"); x && x->is_bool()) led_screen.disable_reply_marquee = x->as_bool();
+        if (auto* x = ls->get("tvCompanion"); x && x->is_str()) led_screen.tv_companion = x->as_str();
         if (auto* x = ls->get("text"); x && x->is_str()) led_screen.text = x->as_str();
         if (auto* x = ls->get("color"); x && x->is_str()) led_screen.color = x->as_str();
         if (auto* x = ls->get("brightness"); x && x->is_num()) led_screen.brightness = x->as_int();

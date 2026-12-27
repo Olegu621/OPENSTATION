@@ -136,6 +136,12 @@ class MainActivity : Activity() {
             }
         }
 
+        internal fun refreshCompanionMode() {
+            activeInstance?.get()?.let { activity ->
+                if (!activity.isDestroyed && !activity.isFinishing) activity.syncCompanion()
+            }
+        }
+
         fun applyNewYearFromService(enabled: Boolean, snowCount: Int, garland: Boolean) {
             val act = activeInstance?.get() ?: return
             act.runOnUiThread {
@@ -839,7 +845,8 @@ class MainActivity : Activity() {
                     PixelCast.Role.SYSTEM, now, x, y))
                 companionStage.refresh()
                 // Reach the target after entering the scene, then press on the contact frame.
-                pressAt = if (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled()) now
+                pressAt = if (companionMode() == CompanionMode.OFF ||
+                    (Build.VERSION.SDK_INT >= 26 && !ValueAnimator.areAnimatorsEnabled())) now
                     else max(live.began + 735L, now + 320L) + 120L
             }
             if (!button.isFocused || abs(bounds.exactCenterX() - targetX) > dp(5) ||
@@ -4051,6 +4058,13 @@ class MainActivity : Activity() {
                         }
                         val daemonMusic = root.optJSONObject("music")
                         val daemonOta = root.optJSONObject("ota")
+                        cfg?.optJSONObject("ledScreen")?.optString(CompanionMode.KEY)?.takeIf { it.isNotEmpty() }?.let {
+                            val mode = CompanionMode.parse(it)
+                            if (companionMode() != mode) handler.post {
+                                if (!isDestroyed && !isFinishing && !savingCompanionMode)
+                                    StationAudioService.instance?.updateCompanionMode(mode)
+                            }
+                        }
                         val screenVisStyle = cfg?.optJSONObject("ledScreen")?.optString("visualizerStyle", "") ?: ""
                         if (screenVisStyle.isNotEmpty() && visualizerStyles.any { it.first == screenVisStyle }) {
                             LiveOrbState.updateStyles(null, screenVisStyle, null)
@@ -5118,6 +5132,7 @@ class MainActivity : Activity() {
 
     private val visualizerStyles = listOf(
         "stock_wave" to "Волна Макс",
+        "stock_bars" to "Столбики Макс",
         "stock_pads" to "Плитки Макс",
         "stock_bricks" to "Кирпичики Макс",
         "stock_fluid" to "Жидкость Макс",
@@ -5634,12 +5649,38 @@ class MainActivity : Activity() {
     // -----------------------------------------------------------------------------------------
     // Home customization. Only the explicit "Open settings" action leaves the preview.
     // -----------------------------------------------------------------------------------------
+    private var savingCompanionMode = false
+    private val companionPrefs by lazy { getSharedPreferences("openstation_ui", MODE_PRIVATE) }
+    private fun companionMode() = CompanionMode.parse(companionPrefs.getString(CompanionMode.KEY, null))
+
+    private fun cycleCompanionMode(button: TextView) {
+        if (savingCompanionMode) return
+        savingCompanionMode = true
+        val mode = companionMode().next()
+        thread(name = "CompanionSetting", isDaemon = true) {
+            val reply = postStationApi("/api/assistant/tv_companion", JSONObject().put("mode", mode.id))
+            handler.post {
+                savingCompanionMode = false
+                if (isDestroyed || isFinishing) return@post
+                if (reply?.optBoolean("ok") == true && reply.optString("mode") == mode.id) {
+                    StationAudioService.instance?.updateCompanionMode(mode)
+                } else {
+                    Toast.makeText(this, "Не удалось изменить видимость персонажей", Toast.LENGTH_SHORT).show()
+                }
+                button.text = "Персонажи · " + companionMode().title
+                button.contentDescription = button.text
+            }
+        }
+    }
+
     private fun syncCompanion() {
         if (!::companionStage.isInitialized) return
         val render = launcherResumed && hdmiRenderAllowed
-        companionStage.activate(render, keepLastFrame = !launcherResumed)
+        val mode = companionMode()
+        companionStage.visibility = if (mode == CompanionMode.OFF) View.GONE else View.VISIBLE
+        companionStage.activate(render && mode != CompanionMode.OFF, keepLastFrame = !launcherResumed)
         demoStage?.activate(render)
-        companionStage.allowPatrol(!homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
+        companionStage.allowPatrol(mode == CompanionMode.ALWAYS && !homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
             weatherOverlay.visibility != View.VISIBLE && !screensaverOverlay.isOpen)
     }
 
@@ -5661,6 +5702,8 @@ class MainActivity : Activity() {
     private fun showClockPicker() {
         demoStage = null
         val (picker, initial) = homeTimepiece.picker(
+            mode = companionMode(),
+            onMode = ::cycleCompanionMode,
             onDone = { closeHomeCustomizationMenu() },
             onWallpaper = { showHomeCustomizationMenu() },
             onPreview = {

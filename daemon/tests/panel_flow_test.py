@@ -47,6 +47,7 @@ class Panel:
         # Simulate the HTTP fallback without attempting to open a real socket.
         ctx.add_init_script("""window.WebSocket = class {
             static OPEN=1; readyState=0; send(){} close(){}
+            constructor(){ window.testSocket=this; }
         };""")
         self.page = ctx.new_page()
         self.page.set_default_timeout(5000)
@@ -437,6 +438,47 @@ def settings_flow(browser):
         print("OK settings and follow-up", w, h, model)
 
 
+def dashboard_playback(browser):
+    for width, height in ((390, 844), (1440, 900)):
+        ui = Panel(browser, width, height)
+        p = ui.page
+        def telemetry(**patch):
+            ui.status["music"].update(patch)
+            p.evaluate("""data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})""", ui.status)
+
+        telemetry(sourceType="yandex", title="Трек", artist="Артист", hasAuth=True,
+                  playing=True, positionMs=15000, durationMs=60000)
+        track = p.locator(".dash-track input")
+        track.wait_for()
+        assert track.evaluate('e => getComputedStyle(e).backgroundImage.includes("25%")')
+        track.focus()
+        telemetry(positionMs=30000)
+        assert track.input_value() == "500"
+        track.evaluate("""e => {
+            e.dispatchEvent(new PointerEvent("pointerdown"));
+            e.value="750";
+            e.dispatchEvent(new Event("input"));
+        }""")
+        telemetry(positionMs=31000)
+        assert track.input_value() == "750"
+        assert track.evaluate('e => getComputedStyle(e).backgroundImage.includes("75%")')
+        track.dispatch_event("pointercancel")
+        track.evaluate("e => delete e.dataset.seekHoldUntil")
+        telemetry(positionMs=36000)
+        assert track.input_value() == "600"
+        assert p.locator("#musicMain [data-mini=seek]").input_value() == "600"
+        telemetry(sourceType="external", externalPackage="org.test.player")
+        assert track.is_disabled() and track.input_value() == "600"
+        p.route("**/api/music/external/command", lambda r: r.fulfill(json={"ok": False, "code":"no_active_player"}))
+        p.locator(".dash-controls [data-mini=play]").click()
+        error = p.locator("#toast.err.show")
+        error.wait_for()
+        assert "Запустите трек" in error.inner_text()
+        assert error.evaluate("e => e.getBoundingClientRect().left >= 0 && e.scrollWidth <= e.clientWidth+1")
+        ui.close()
+        print("OK dashboard playback", width)
+
+
 def track_wave_from_search(browser):
     ui = Panel(browser, 390, 844)
     p = ui.page
@@ -687,6 +729,7 @@ def main():
             settings_flow(browser)
             assistant_connection(browser)
             gemini_free_tier(browser)
+            dashboard_playback(browser)
             track_wave_from_search(browser)
             yandex_devices(browser)
             ring_and_volume(browser)

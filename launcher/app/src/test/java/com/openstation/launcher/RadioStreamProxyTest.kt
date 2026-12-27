@@ -5,9 +5,24 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 import java.nio.charset.Charset
 
 class RadioStreamProxyTest {
+    @Test
+    fun aacStartsOnceAfterPrimingAndHandlesShortNativeQueues() {
+        val stereo = AdtsAacStreamPlayer.PcmStart(48000, 2)
+        assertFalse(stereo.accept(0))
+        assertFalse(stereo.accept(23996))
+        assertTrue(stereo.accept(4))
+        assertTrue(stereo.started)
+        assertFalse(stereo.accept(4096))
+        val smallQueue = AdtsAacStreamPlayer.PcmStart(44100, 1)
+        assertFalse(smallQueue.accept(1024))
+        assertFalse(smallQueue.accept(-6))
+        assertTrue(smallQueue.accept(0))
+        assertFalse(smallQueue.accept(0))
+    }
 
     @Test
     fun parsesIcyStreamTitleAndSplitsArtistTrack() {
@@ -52,6 +67,60 @@ class RadioStreamProxyTest {
         assertTrue(RadioStreamProxy.isAacStream("https://example.org/rr_main96.aacp", ""))
         assertTrue(RadioStreamProxy.isAacStream("https://example.org/live", "audio/aacp; charset=utf-8"))
         assertFalse(RadioStreamProxy.isAacStream("https://example.org/live.mp3", "audio/mpeg"))
+    }
+
+    @Test
+    fun keepsProtectedAacFrameWhenTheReadEndsInsideTheCrc() {
+        // The ICY block or HTTP read ends after the fixed header or the first CRC byte.
+        // A null result here would advance the player's sync scan past this frame.
+        val protectedHeader = byteArrayOf(-1, -16, 0x50, -128, 0x10, 0x1f, -4, 0x12, 0x34)
+        val stream = ByteArray(128) + protectedHeader
+        assertNull(AdtsAacStreamPlayer.parseAdtsHeader(stream, 128, 6))
+        for (available in 7..9) {
+            val chunk = stream.copyOf(128 + available)
+            val header = checkNotNull(AdtsAacStreamPlayer.parseAdtsHeader(chunk, 128, available))
+            assertEquals(9, header.headerSize)
+            assertEquals(128, header.frameLength)
+        }
+        val noPayload = protectedHeader.copyOf().apply { this[4] = 1; this[5] = 0x3f }
+        assertNull(AdtsAacStreamPlayer.parseAdtsHeader(noPayload, 0, noPayload.size))
+    }
+
+    @Test
+    fun keepsPcmTailAcrossShortAndZeroLengthAudioWrites() {
+        val pcm = ByteBuffer.allocateDirect(12).apply {
+            put(ByteArray(12) { it.toByte() })
+            flip()
+            position(2)
+            limit(10)
+        }
+        val offsets = mutableListOf<Int>()
+        val chunks = listOf(4, 0, 2, 2).iterator()
+        AdtsAacStreamPlayer.writePcmFully(pcm, { false }) { buffer ->
+            offsets += buffer.position()
+            val n = chunks.next()
+            buffer.position(buffer.position() + n)
+            n
+        }
+        assertEquals(listOf(2, 6, 6, 8), offsets)
+        assertEquals(10, pcm.position())
+    }
+
+    @Test
+    fun stopWhileWritingReleasesTheCodecWithoutRetrying() {
+        var stopped = false
+        var writes = 0
+        AdtsAacStreamPlayer.writePcmFully(ByteBuffer.allocate(16), { stopped }) {
+            writes++
+            stopped = true
+            -3
+        }
+        assertEquals(1, writes)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun playbackErrorsReachRadioReconnectInsteadOfDroppingPcm() {
+        AdtsAacStreamPlayer.writePcmFully(ByteBuffer.allocate(16), { false }) { -6 }
     }
 
     @Test

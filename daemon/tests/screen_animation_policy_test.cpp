@@ -55,6 +55,62 @@ int main() {
         assert(smoothed[0] < after_attack && smoothed[0] > 0.1f);
     }
 
+    // One matrix envelope at 50 Hz. A one-frame attack is visible on the
+    // first render, the decay is independent of the number of frames.
+    {
+        std::array<float, 24> bands{}, envelope{};
+        bands[8] = 1.0f;
+        smooth_spectrum_step(bands, envelope, 0.02f);
+        const float initial = envelope[8];
+        assert(initial >= 0.88f && initial <= 1.0f);
+        auto coarse = envelope;
+        bands.fill(0.0f);
+        for (int i = 0; i < 5; ++i) smooth_spectrum_step(bands, envelope, 0.02f);
+        smooth_spectrum_step(bands, coarse, 0.10f);
+        assert(std::fabs(coarse[8] - envelope[8]) < 0.0001f);
+        const float tail = envelope[8] / initial;
+        assert(tail > 0.18f && tail < 0.26f);
+        for (int i = 0; i < 15; ++i) smooth_spectrum_step(bands, envelope, 0.02f);
+        assert(envelope[8] == 0.0f);
+        std::printf("MATRIX_RESPONSE attack20ms=%.4f remaining100ms=%.4f residual400ms=%.4f\n",
+                    initial, tail, envelope[8]);
+    }
+
+    // 13 separated columns, no autonomous energy in silence, no blind
+    // bands. Each single-bin pulse must reach its own column and die away.
+    {
+        std::array<float, 24> bands{};
+        bool fractional = false;
+        auto frame = [&](bool playing) {
+            std::array<float, 13> columns{};
+            render_stock_bars(bands, 16, playing, [&](int x, int y, float amount) {
+                assert(x >= 0 && x < 25 && x % 2 == 0);
+                assert(y >= 0 && y < 16 && amount > 0.0f && amount <= 1.0f);
+                assert(15 - y == columns[x / 2]);  // contiguous, rising from bottom
+                fractional |= amount < 1.0f;
+                columns[x / 2] += amount;
+            });
+            return columns;
+        };
+        for (float column : frame(false)) assert(column == 0.0f);
+        for (float column : frame(true)) assert(column == 1.0f);
+        bands.fill(1.0f);
+        for (float column : frame(true)) assert(column == 16.0f);
+        for (int i = 0; i < 24; ++i) {
+            bands.fill(0.0f);
+            bands[i] = 0.5f;
+            const auto columns = frame(true);
+            const int center = (i + 1) / 2;
+            assert(columns[center] >= 7.0f);
+            for (int j = 0; j < 13; ++j) {
+                if (std::abs(center - j) == 1) assert(columns[j] > 1.0f && columns[j] < columns[center]);
+                if (std::abs(center - j) > 1) assert(columns[j] == 1.0f);
+            }
+        }
+        assert(fractional);
+        std::printf("MATRIX_LAYOUT columns=13 bins=24 silence_playing=13 silence_idle=0\n");
+    }
+
     // 3. Organic Vector/Cozmo-style FaceRig expressions, blinks & pixel rendering
     {
         FaceRigState rig;

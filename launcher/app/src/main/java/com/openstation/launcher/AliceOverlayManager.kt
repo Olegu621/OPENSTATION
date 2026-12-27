@@ -72,7 +72,9 @@ internal class AliceOverlayManager(private val context: Context) {
     fun evaluateVisibility() {
         if (!started) return
         main.removeCallbacks(checkDeadline)
-        if (foreground || !televisionActive()) {
+        if (foreground || !televisionActive() ||
+            context.getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
+                .getString(CompanionMode.KEY, null) == CompanionMode.OFF.id) {
             removeNow()
             return
         }

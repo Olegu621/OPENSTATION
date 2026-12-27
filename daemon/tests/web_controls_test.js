@@ -62,7 +62,7 @@ function dnsPanel(autoResult) {
   $("sysDnsChoice").options = [...html.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)]
     .map(([,value,textContent])=>({value,textContent}));
   const state = { config:{network:{autoDns:false}}, privateDnsMode:"hostname", privateDnsHost:"dot.sb" };
-  const ctx = { $, state, document:{activeElement:null}, showToast(){},
+  const ctx = { $, state, document:{activeElement:null}, showToast(){}, setTimeout(fn) { fn(); },
     async pushPartialConfig(patch) {
       calls.push(["/api/config",patch]);
       Object.assign(state.config.network,patch.network);
@@ -71,9 +71,12 @@ function dnsPanel(autoResult) {
     async refreshStatus() { ctx.syncDnsControls(state); },
     async api(path,method,payload) {
       calls.push([path,payload]);
-      if (path === "/api/system/dns/auto") {
+      if (path === "/api/system/dns/auto?async=1") {
         if (autoResult) return autoResult;
         throw Object.assign(new Error("Сначала завершите разговор"), {status:409});
+      }
+      if (path === "/api/system/dns/result?id=12") {
+        return {ok:true, selectedHost:"dot.sb", liveVerified:true, host:"dot.sb", mode:"hostname"};
       }
       if (path === "/api/system/dns") {
         state.privateDnsHost = payload.host;
@@ -103,17 +106,25 @@ test("DNS comparison runs on demand, distinguishes TLS from ping and recovers af
   assert.ok(options.some(o=>o.value==="dns.dagami.ru"));
   assert.equal(calls.length,0);
   await $("btnTestDns").click();
-  assert.equal(calls[0][0],"/api/system/dns/latency?refresh=1");
+  assert.equal(calls[0][0],"/api/system/dns/latency?refresh=1&async=1");
   assert.match($("dnsProbeInfo").textContent,/DNS \+ TLS · 155 мс/);
   assert.match(options.find(o=>o.value==="one.one.one.one").textContent,/TLS до Gemini · 215 мс/);
   assert.match(options.find(o=>o.value==="dns.magicdns.ru").textContent,/DNS недоступен/);
   assert.match(options.find(o=>o.value==="dns.google").textContent,/нет связи/);
   await $("btnFastestDns").click();
-  assert.equal(calls[1][0],"/api/system/dns/auto");
+  assert.equal(calls[1][0],"/api/system/dns/auto?async=1");
   assert.equal(Object.keys(calls[1][1]).length,0);
   assert.equal($("sysAutoDns").checked,false);
   assert.equal($("dnsProbeInfo").textContent,"Сначала завершите разговор");
   assert.equal($("btnApplyDns").disabled,false);
+  assert.equal($("btnFastestDns").disabled,false);
+});
+
+test("DNS poll retrieves a completed job without repeating selection", async () => {
+  const { $, calls } = dnsPanel({pending:true,jobId:"12"});
+  await $("btnFastestDns").click();
+  assert.deepEqual(calls.map(c=>c[0]),["/api/system/dns/auto?async=1", "/api/system/dns/result?id=12"]);
+  assert.match($("dnsProbeInfo").textContent, /Gemini Live подтвердила/);
   assert.equal($("btnFastestDns").disabled,false);
 });
 

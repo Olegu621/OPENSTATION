@@ -631,6 +631,28 @@ inline int64_t ha_period_seconds(const std::string& p_norm) {
     return 3600;
 }
 
+inline bool ha_needs_live_meter_state(const json::Value& last, const std::string& period,
+                                      int64_t request_end, int64_t now) {
+    if (request_end < now - 60 || (period != "day" && period != "hour" && period != "5minute")) {
+        return false;
+    }
+    int64_t start = 0, end = 0;
+    const bool have_start = ha_parse_bucket_epoch_sec(last, "start", start);
+    if (have_start && start > now) return false;
+    if (!ha_parse_bucket_epoch_sec(last, "end", end)) {
+        if (!have_start) return false;
+        end = start + ha_period_seconds(period);
+    }
+    if (period == "day") {
+        // Recorder labels today's bucket with the next midnight in HA's timezone,
+        // but state and change may only cover the last completed hour.
+        if (have_start && now < end) return true;
+        // Don't extend yesterday's half-open range during the 60 s clock tolerance.
+        if (request_end <= end) return false;
+    }
+    return end < now - 30;
+}
+
 inline bool ha_parse_strict_double(const json::Value* sv, double& out_val) {
     if (!sv) return false;
     if (sv->is_num()) {
@@ -905,24 +927,10 @@ inline HaResult ha_fetch_statistics_with(const HomeAssistantConfig& ha,
                             // total), add the live delta from /api/states/<entity_id> cleanly.
                             bool tail_included = false;
                             double tail_change = 0.0;
-                            double last_state_val = 0.0;
-                            int64_t last_end = 0;
-                            const bool have_last_end =
-                                ha_parse_bucket_epoch_sec(series.back(), "end", last_end) ||
-                                ([&]() {
-                                    int64_t ls = 0;
-                                    if (ha_parse_bucket_epoch_sec(series.back(), "start", ls)) {
-                                        last_end = ls + ha_period_seconds(p_norm);
-                                        return true;
-                                    }
-                                    return false;
-                                })();
-                            const bool covers_now = has_end_epoch && end_epoch >= static_cast<int64_t>(now_ts) - 60;
-                            if (has_total && covers_now && have_last_end &&
-                                last_end < static_cast<int64_t>(now_ts) - 30 &&
-                                (p_norm == "hour" || p_norm == "5minute" || p_norm == "day") &&
-                                numeric(series.back().get("state"))) {
-                                last_state_val = series.back().get("state")->as_double();
+                            if (has_total && has_end_epoch && (!has_start_epoch || start_epoch <= now_ts) &&
+                                numeric(series.back().get("state")) &&
+                                ha_needs_live_meter_state(series.back(), p_norm, end_epoch, now_ts)) {
+                                const double last_state_val = series.back().get("state")->as_double();
                                 HttpClientRequest sreq;
                                 sreq.method = "GET";
                                 sreq.url = ha_normalized_base_url(ha.url) + "/api/states/" + ha_url_encode(entity_id);

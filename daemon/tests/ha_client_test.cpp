@@ -231,6 +231,57 @@ int main() {
         assert(std::fabs(res.body.get("change")->as_double(0.0) - 3.3) < 1e-9);
     }
 
+    // 5d. A daily bucket extends to tomorrow, but the live meter is ahead by 0.8.
+    // Count only the difference to the final state, once across the whole range.
+    {
+        const HomeAssistantConfig cfg{"http://ha.local:8123", "tok_stat"};
+        const auto yesterday = ha_iso_local_offset(-36 * 3600);
+        const auto today = ha_iso_local_offset(-12 * 3600);
+        const auto tomorrow = ha_iso_local_offset(12 * 3600);
+        const std::string recorder = std::string(R"({"service_response":{"sensor.meter":[{"start":")") +
+            yesterday + R"(","end":")" + today + R"(","change":1.5,"state":100},{"start":")" +
+            today + R"(","end":")" + tomorrow + R"(","change":2.5,"state":102.5}]}})";
+        int reads = 0;
+        auto fetch = [&](const std::string& end, const std::string& live) {
+            reads = 0;
+            return ha_fetch_statistics_with(cfg, [&](const HttpClientRequest& req) {
+                if (req.method == "POST") return ha_response(recorder);
+                assert(req.method == "GET" && req.url == "http://ha.local:8123/api/states/sensor.meter");
+                ++reads;
+                return ha_response(R"({"state":")" + live + R"(","attributes":{"state_class":"total_increasing"}})");
+            }, "sensor.meter", yesterday, end, "day");
+        };
+        auto current = fetch("", "103.3");
+        assert(reads == 1 && current.body.get("partialTailIncluded")->as_bool());
+        assert(current.body.get("completedTotalChange")->as_double() == 4.0);
+        assert(std::fabs(current.body.get("partialTailChange")->as_double() - 0.8) < 1e-9);
+        assert(std::fabs(current.body.get("totalChange")->as_double() - 4.8) < 1e-9);
+        assert(std::fabs(current.body.get("change")->as_double() - 4.8) < 1e-9);
+        auto unchanged = fetch(tomorrow, "102.5");
+        assert(reads == 1 && unchanged.body.get("totalChange")->as_double() == 4.0);
+        auto reset = fetch(tomorrow, "0.5");
+        assert(reads == 1 && !reset.body.get("partialTailIncluded"));
+        assert(reset.body.get("totalChange")->as_double() == 4.0);
+        auto earlier = fetch(ha_iso_local_offset(-3600), "103.3");
+        assert(reads == 0 && earlier.body.get("totalChange")->as_double() == 4.0);
+        auto closed = fetch(today, "103.3");
+        assert(reads == 0 && closed.body.get("totalChange")->as_double() == 1.5);
+    }
+
+    // 5e. HA's 25-hour day ends at the actual midnight, independent of station TZ.
+    {
+        json::Value bucket;
+        assert(json::Parser::parse(
+            R"({"start":"2026-10-25T00:00:00+02:00","end":"2026-10-26T00:00:00+01:00"})", bucket));
+        int64_t midnight = 0;
+        assert(ha_parse_iso_epoch_sec("2026-10-25T23:00:00Z", midnight));
+        assert(ha_needs_live_meter_state(bucket, "day", midnight - 10, midnight - 10));
+        assert(!ha_needs_live_meter_state(bucket, "day", midnight, midnight + 45));
+        assert(!ha_needs_live_meter_state(bucket, "day", midnight, midnight - 26 * 3600));
+        assert(!ha_needs_live_meter_state(bucket, "hour", midnight, midnight - 10));
+        assert(!ha_needs_live_meter_state(bucket, "week", midnight, midnight - 10));
+    }
+
     // 6. ha_fetch_statistics_with retries without "change" on HTTP 400 and falls back to sum diff
     {
         HomeAssistantConfig cfg{"http://ha.local:8123", "tok_stat"};

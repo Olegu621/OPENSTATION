@@ -20,6 +20,7 @@
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
 #include "assistant/dns_auto.hpp"
+#include "assistant/dns_jobs.hpp"
 #include "assistant/agent_runner.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/sntp_packet.hpp"
@@ -45,6 +46,7 @@
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
 #include "net/yandex_iot.hpp"
+#include "net/yandex_iot_oauth.hpp"
 #include "net/tuya_client.hpp"
 #include "net/tuya_runtime.hpp"
 #include "net/intercom_manager.hpp"
@@ -141,7 +143,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.41";
+constexpr const char* kFirmwareVersion = "2.0.42";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1171,7 +1173,8 @@ int main(int argc, char** argv) {
     std::string dns_auto_working_ip;
     int dns_auto_ping_ms = -1;
     bool dns_auto_gemini_ok = false;
-    std::mutex dns_auto_op_mu;
+    std::timed_mutex dns_auto_op_mu;
+    DnsJobs dns_jobs;
     DnsRecovery dns_recovery; // protected by dns_mu
     DnsLiveHistory dns_live_history; // protected by dns_auto_op_mu
     bool dns_live_verified = false;
@@ -2362,6 +2365,7 @@ int main(int argc, char** argv) {
         json::Value scmd = json::Value::make_obj();
         scmd["cmd"] = json::Value::make_str("style_sync");
         scmd["clockStyle"] = json::Value::make_str(c.led_screen.clock_style);
+        scmd["tvCompanion"] = json::Value::make_str(c.led_screen.tv_companion);
         scmd["visualizerStyle"] = json::Value::make_str(c.led_screen.visualizer_style);
         scmd["autoMusicVisualizer"] = json::Value::make_bool(c.led_screen.auto_music_visualizer);
         scmd["eqPreset"] = json::Value::make_str(eq.eq_preset);
@@ -7302,7 +7306,12 @@ int main(int argc, char** argv) {
         if (name == "new_year_mood") {
             const bool en = args.get("enabled") ? args.get("enabled")->as_bool(true) : true;
             const bool with_music = args.get("with_music") ? args.get("with_music")->as_bool(true) : true;
-            leds.set_new_year_mode(en);
+            std::string error;
+            if (!plugins.set_enabled("new_year", en, error)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(error);
+                return res;
+            }
             bool music_started = false;
             if (en && with_music) {
                 bool currently_playing = false;
@@ -9818,7 +9827,7 @@ int main(int argc, char** argv) {
 
     auto request_location_check = [&]() {
         dns_auto_needed.store(true);
-        dns_auto_abort.store(true);
+        dns_jobs.cancel(dns_auto_abort);
     };
     acb.on_geo_blocked = request_location_check;
 
@@ -9850,11 +9859,25 @@ int main(int argc, char** argv) {
         result["error"] = json::Value::make_str("Сначала завершите разговор");
         return result;
     };
+    auto dns_settings_changed = [](const DaemonConfig& a, const DaemonConfig& b) {
+        return a.network.auto_dns != b.network.auto_dns ||
+            a.assistant.gemini_proxy_host != b.assistant.gemini_proxy_host ||
+            a.assistant.gemini_api_key != b.assistant.gemini_api_key ||
+            a.assistant.gemini_model != b.assistant.gemini_model ||
+            a.assistant.enabled != b.assistant.enabled ||
+            a.assistant.mode != b.assistant.mode || a.assistant.routing != b.assistant.routing;
+    };
     // All probes use the same lock, including the observational latency API.
     // Never hold the assistant or config lock across network I/O.
     auto run_dns_auto_selection = [&](const std::string& reason, bool force_switch) -> json::Value {
-        std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
-        dns_auto_abort.store(false);
+        std::unique_lock<std::timed_mutex> op_lk(dns_auto_op_mu, std::try_to_lock);
+        if (!op_lk.owns_lock() || !dns_jobs.begin_scan(dns_auto_abort) || dns_auto_needed.load()) {
+            auto result = json::Value::make_obj();
+            result["ok"] = json::Value::make_bool(false);
+            result["aborted"] = json::Value::make_bool(true);
+            result["error"] = json::Value::make_str("Проверка DNS уже идёт. Дождитесь её завершения.");
+            return result;
+        }
         if (g_stop.load() || dns_voice_busy()) return dns_deferred();
         DaemonConfig c;
         {
@@ -9878,12 +9901,7 @@ int main(int argc, char** argv) {
         auto cancelled = [&]() {
             if (g_stop.load() || dns_auto_abort.load() || dns_voice_busy()) return true;
             std::lock_guard<std::mutex> lk(cfg_mu);
-            return (!force_switch && !cfg.network.auto_dns) ||
-                c.assistant.gemini_proxy_host != cfg.assistant.gemini_proxy_host ||
-                c.assistant.gemini_api_key != cfg.assistant.gemini_api_key ||
-                c.assistant.gemini_model != cfg.assistant.gemini_model ||
-                c.assistant.enabled != cfg.assistant.enabled ||
-                c.assistant.mode != cfg.assistant.mode || c.assistant.routing != cfg.assistant.routing;
+            return dns_settings_changed(c, cfg);
         };
         bool direct_ok = false;
         dns_scanning.store(true);
@@ -10066,6 +10084,64 @@ int main(int argc, char** argv) {
         out["candidates"] = std::move(arr);
         dns_auto_last_ms.store(steady_ms_now());
         return out;
+    };
+
+    auto compare_dns = [&](bool force_refresh) -> HttpResponse {
+        DaemonConfig c;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            c = cfg;
+        }
+        std::vector<DnsProbeResult> results;
+        if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+            if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
+            std::unique_lock<std::timed_mutex> probe_lk(dns_auto_op_mu, std::try_to_lock);
+            if (!probe_lk.owns_lock()) return DnsJobs::busy();
+            if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+                if (!dns_jobs.begin_scan(dns_auto_abort) || dns_auto_needed.load()) return DnsJobs::busy();
+                if (dns_voice_busy() || g_stop.load())
+                    return HttpResponse::json(dns_deferred().dump(-1), 409);
+                dns_scanning.store(true);
+                results = openstation::probe_all_dns_for_gemini(
+                    {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
+                    false, nullptr, &dns_auto_abort);
+                dns_scanning.store(false);
+                if (dns_auto_abort.load() || dns_voice_busy())
+                    return HttpResponse::json(dns_deferred().dump(-1), 409);
+            }
+        }
+        size_t best_idx = openstation::choose_private_dns(results, "", false,
+            c.assistant.gemini_proxy_host == "smart-auto", false);
+        json::Value out = json::Value::make_obj();
+        json::Value details = json::Value::make_obj();
+        for (const auto& r : results) {
+            out[r.host] = json::Value::make_int(r.ping_ms);
+            json::Value d = json::Value::make_obj();
+            d["label"] = json::Value::make_str(r.label);
+            d["isSmartDns"] = json::Value::make_bool(r.is_smart_dns);
+            d["pingMs"] = json::Value::make_int(r.ping_ms);
+            d["tlsMs"] = json::Value::make_int(r.tls_ms);
+            d["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+            d["dotOk"] = json::Value::make_bool(r.dot_ok);
+            d["dnsMs"] = json::Value::make_int(r.dns_ms);
+            d["workingIp"] = json::Value::make_str(r.working_ip);
+            if (!r.error.empty()) d["error"] = json::Value::make_str(r.error);
+            details[r.host] = std::move(d);
+        }
+        out["details"] = std::move(details);
+        if (best_idx < results.size()) {
+            out["bestHost"] = json::Value::make_str(results[best_idx].host);
+            out["bestPingMs"] = json::Value::make_int(results[best_idx].ping_ms);
+        } else {
+            out["bestHost"] = json::Value::make_str("");
+            out["bestPingMs"] = json::Value::make_int(-1);
+        }
+        return HttpResponse::json(out.dump(-1));
+    };
+
+    auto manual_dns = [&]() -> HttpResponse {
+        auto result = run_dns_auto_selection("manual", true);
+        return HttpResponse::json(result.dump(-1), result.get("aborted") ? 409 : 200);
     };
 
     DictationCallbacks dcb;
@@ -10548,7 +10624,7 @@ fi
                 !dns_auto_working_ip.empty() && dns_auto_working_ip == recent_gemini_setup_ip());
             root["privateDnsLiveIssue"] = Value::make_str(same_profile ? dns_live_issue : "");
             root["privateDnsCheckReason"] = Value::make_str(dns_last_reason);
-            root["privateDnsChecking"] = Value::make_bool(dns_scanning.load());
+            root["privateDnsChecking"] = Value::make_bool(dns_scanning.load() || dns_jobs.active());
             root["privateDnsLocationPending"] = Value::make_bool(dns_auto_needed.load());
             const int64_t last = dns_auto_last_ms.load();
             root["privateDnsRetryInSec"] = Value::make_int(c.network.auto_dns && dns_recovery.retry_at > 0
@@ -10688,7 +10764,11 @@ fi
         root["bootanim"] = ota.get_bootanim_status_json();
         root["wifiAdb"] = adb_mgr.get_status_json(local_ip, c.device_hostname);
         root["time"] = build_time_json();
-        root["newYearMode"] = Value::make_bool(leds.is_new_year_mode());
+        if (new_year_plugin) {
+            const auto holiday = new_year_plugin->state_json();
+            root["newYearMode"] = *holiday.get("enabled");
+            root["newYear"] = holiday;
+        }
 
         Value bt = Value::make_obj();
         bt["enabled"] = Value::make_bool(bluetooth_enabled.load());
@@ -11029,7 +11109,14 @@ fi
         s.screen_retries = leds.screen_recoveries();
         return stability::report(s, kFirmwareVersion);
     };
+    YandexIotPairing yiot_pairing;
     auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
+        auto json_err = [](const std::string& msg, int code = 400) {
+            json::Value e = json::Value::make_obj();
+            e["ok"] = json::Value::make_bool(false);
+            e["error"] = json::Value::make_str(msg);
+            return HttpResponse::json(e.dump(-1), code);
+        };
             if (req.method == "GET" && req.path == "/api/system/health") {
                 auto res = HttpResponse::json(health_report().dump(-1));
                 if (get_query_param(req.query, "download") == "1") {
@@ -11296,7 +11383,7 @@ fi
                 cap["ledModes"] = make_str_arr({"off", "solid", "breathe", "rainbow", "spinner", "music", "voice"});
                 cap["screenModes"] = make_str_arr({"off", "clock", "face", "text", "spectrum", "snake"});
                 cap["clockStyles"] = make_str_arr({"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"});
-                cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_pads", "stock_bricks", "stock_fluid"});
+                cap["visualizerStyles"] = make_str_arr({"pulse_bars", "beat_wave", "bass_nova", "mirror_meter", "spark_burst", "vu_plasma", "track_title", "stock_wave", "stock_bars", "stock_pads", "stock_bricks", "stock_fluid"});
                 cap["inputActions"] = make_str_arr({"assistant", "wyoming", "play_pause", "next", "prev", "mic_mute", "led_cycle", "bt_toggle", "launcher", "setup_wizard", "stop_alarm", "vol_up", "vol_down", "none"});
                 return HttpResponse::json(cap.dump(-1));
             }
@@ -11795,6 +11882,8 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
+                if (const auto* iot = v.get("yandexIot"); iot && iot->is_obj() &&
+                    (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) yiot_pairing.invalidate();
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 bool assistant_name_changed = false;
@@ -11852,8 +11941,10 @@ fi
                         }
                         c.sanitize_and_validate();
                     }
+                    const bool dns_changed = dns_settings_changed(c, cfg);
                     if (!cfg.commit(c))
                         return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
+                    if (dns_changed) dns_jobs.cancel(dns_auto_abort);
                     if (const auto* ty = v.get("tuya"); ty && ty->is_obj()) tuya_runtime.reset();
                     if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
                 }
@@ -12358,13 +12449,6 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
                 }
-                auto json_err = [](const std::string& msg, int code = 400) {
-                    json::Value e = json::Value::make_obj();
-                    e["ok"] = json::Value::make_bool(false);
-                    e["error"] = json::Value::make_str(msg);
-                    return HttpResponse::json(e.dump(-1), code);
-                };
-
                 if (req.path == "/api/plugins/install") {
                     std::string err, pid;
                     bool ok = false;
@@ -12982,7 +13066,7 @@ fi
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid control characters in parameters\"}", 400);
                 }
                 ++dns_assistant_checks;
-                dns_auto_abort.store(true);
+                dns_jobs.cancel(dns_auto_abort);
                 json::Value pr = probe_gemini_live_json(key, model, proxy);
                 if (pr.get("locationRejected") && pr.get("locationRejected")->as_bool(false))
                     request_location_check();
@@ -12991,17 +13075,43 @@ fi
                 if (!pr.get("kind")) pr["kind"] = json::Value::make_str("");
                 return HttpResponse::json(pr.dump(-1), 200);
             }
+            if (req.method == "POST" && req.path == "/api/assistant/tv_companion") {
+                json::Value body;
+                if (!json::Parser::parse(req.body, body) || !body.is_obj() || !body.get("mode") ||
+                    !body.get("mode")->is_str()) return json_err("Укажите режим персонажей", 400);
+                const auto mode = body.get("mode")->as_str();
+                if (mode != "always" && mode != "active" && mode != "off")
+                    return json_err("Неизвестный режим персонажей", 400);
+                // Changing a visual preference must not restart audio or a live conversation.
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                DaemonConfig next;
+                {
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    next = cfg;
+                    next.led_screen.tv_companion = mode;
+                    if (mode != cfg.led_screen.tv_companion && !cfg.commit(next))
+                        return json_err("Не удалось сохранить режим персонажей", 500);
+                }
+                push_style_sync_to_launcher(next);
+                auto result = json::Value::make_obj();
+                result["ok"] = json::Value::make_bool(true);
+                result["mode"] = json::Value::make_str(mode);
+                return HttpResponse::json(result.dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/assistant/new_year") {
                 json::Value v;
-                json::Parser::parse(req.body, v);
-                bool enabled = !leds.is_new_year_mode();
+                if (!req.body.empty() && (!json::Parser::parse(req.body, v) || !v.is_obj() ||
+                    (v.get("enabled") && !v.get("enabled")->is_bool()))) return json_err("invalid enabled", 400);
+                const bool was_enabled = new_year_plugin->current_state().enabled;
+                bool enabled = !was_enabled;
                 if (v.is_obj() && v.get("enabled") && v.get("enabled")->is_bool()) {
                     enabled = v.get("enabled")->as_bool(true);
                 }
-                leds.set_new_year_mode(enabled);
+                std::string error;
+                if (!plugins.set_enabled("new_year", enabled, error)) return json_err(error, 500);
                 bool assistant_prompted = false;
                 bool music_started = false;
-                if (enabled) {
+                if (enabled && !was_enabled) {
                     const std::string ny_prompt =
                         "Пользователь нажал кнопку «Новогоднее настроение»! На переднем экране колонки уже пошёл "
                         "праздничный снег и зажглась гирлянда. Создай тёплое новогоднее настроение: коротко и душевно "
@@ -13027,6 +13137,7 @@ fi
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
                 out["newYearMode"] = json::Value::make_bool(enabled);
+                out["newYear"] = new_year_plugin->state_json();
                 out["assistantPrompted"] = json::Value::make_bool(assistant_prompted);
                 out["musicStarted"] = json::Value::make_bool(music_started);
                 return HttpResponse::json(out.dump(-1));
@@ -13159,55 +13270,14 @@ fi
                 }
                 return HttpResponse::json(out);
             }
+            if (req.method == "GET" && req.path == "/api/system/dns/result")
+                return dns_jobs.poll(get_query_param(req.query, "id"));
             if (req.method == "GET" && req.path == "/api/system/dns/latency") {
-                DaemonConfig c;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    c = cfg;
-                }
-                const bool force_refresh = (get_query_param(req.query, "refresh") == "1");
-                std::vector<DnsProbeResult> results;
-                if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+                if (!is_midi && get_query_param(req.query, "async") == "1") {
                     if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
-                    std::lock_guard<std::mutex> probe_lk(dns_auto_op_mu);
-                    if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
-                        dns_auto_abort.store(false);
-                        if (dns_voice_busy() || g_stop.load())
-                            return HttpResponse::json(dns_deferred().dump(-1), 409);
-                        results = openstation::probe_all_dns_for_gemini(
-                            {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
-                            false, nullptr, &dns_auto_abort);
-                        if (dns_auto_abort.load() || dns_voice_busy())
-                            return HttpResponse::json(dns_deferred().dump(-1), 409);
-                    }
+                    return dns_jobs.submit(DnsJobs::Kind::Compare, dns_auto_needed.load() || dns_scanning.load());
                 }
-                size_t best_idx = openstation::choose_private_dns(results, "", false,
-                    c.assistant.gemini_proxy_host == "smart-auto", false);
-                json::Value out = json::Value::make_obj();
-                json::Value details = json::Value::make_obj();
-                for (const auto& r : results) {
-                    out[r.host] = json::Value::make_int(r.ping_ms);
-                    json::Value d = json::Value::make_obj();
-                    d["label"] = json::Value::make_str(r.label);
-                    d["isSmartDns"] = json::Value::make_bool(r.is_smart_dns);
-                    d["pingMs"] = json::Value::make_int(r.ping_ms);
-                    d["tlsMs"] = json::Value::make_int(r.tls_ms);
-                    d["geminiOk"] = json::Value::make_bool(r.gemini_ok);
-                    d["dotOk"] = json::Value::make_bool(r.dot_ok);
-                    d["dnsMs"] = json::Value::make_int(r.dns_ms);
-                    d["workingIp"] = json::Value::make_str(r.working_ip);
-                    if (!r.error.empty()) d["error"] = json::Value::make_str(r.error);
-                    details[r.host] = std::move(d);
-                }
-                out["details"] = std::move(details);
-                if (best_idx < results.size()) {
-                    out["bestHost"] = json::Value::make_str(results[best_idx].host);
-                    out["bestPingMs"] = json::Value::make_int(results[best_idx].ping_ms);
-                } else {
-                    out["bestHost"] = json::Value::make_str("");
-                    out["bestPingMs"] = json::Value::make_int(-1);
-                }
-                return HttpResponse::json(out.dump(-1));
+                return compare_dns(get_query_param(req.query, "refresh") == "1");
             }
             if (req.method == "POST" && req.path == "/api/system/dns/auto") {
                 if (!req.body.empty()) {
@@ -13218,20 +13288,21 @@ fi
                             DaemonConfig c;
                             {
                                 std::lock_guard<std::mutex> lk(cfg_mu);
+                                if (!ad->as_bool(true) || !cfg.network.auto_dns) dns_jobs.cancel(dns_auto_abort);
                                 cfg.network.auto_dns = ad->as_bool(true);
                                 c = cfg;
                             }
                             save_cfg();
                             if (!ad->as_bool(true)) {
-                                dns_auto_abort.store(true);
                                 return HttpResponse::json("{\"ok\":true,\"autoDns\":false}");
                             }
                         }
                     }
                 }
                 if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
-                json::Value res = run_dns_auto_selection("manual", true);
-                return HttpResponse::json(res.dump(-1), res.get("aborted") ? 409 : 200);
+                if (!is_midi && get_query_param(req.query, "async") == "1")
+                    return dns_jobs.submit(DnsJobs::Kind::Select, dns_auto_needed.load() || dns_scanning.load());
+                return manual_dns();
             }
             if (req.method == "POST" && req.path == "/api/system/dns") {
                 json::Value v;
@@ -13249,8 +13320,11 @@ fi
                     return HttpResponse::json("{\"error\":\"invalid dns host\"}", 400);
                 }
                 if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
-                dns_auto_abort.store(true);
-                std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
+                dns_jobs.cancel(dns_auto_abort);
+                // A manual choice supersedes queued selection. If Android is
+                // still committing the old transaction, don't block a BT RPC.
+                std::unique_lock<std::timed_mutex> op_lk(dns_auto_op_mu, std::chrono::milliseconds(1200));
+                if (!op_lk.owns_lock()) return DnsJobs::busy();
                 if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
                 json::Value out = apply_private_dns_setting(mode, host);
                 if (out.get("ok") && out.get("ok")->as_bool(false)) {
@@ -14830,6 +14904,31 @@ fi
                 if (!err.empty()) out["error"] = json::Value::make_str(err);
                 return HttpResponse::json(out.dump(-1), ok ? 200 : 409);
             }
+            if (req.method == "POST" && (req.path == "/api/yandex-iot/auth/start" ||
+                req.path == "/api/yandex-iot/auth/poll" || req.path == "/api/yandex-iot/auth/cancel")) {
+                if (is_midi) return json_err("Подключение недоступно на этой модели.", 400);
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) return json_err("Неверный запрос.");
+                using yandex_iot_detail::str_field;
+                if (req.path == "/api/yandex-iot/auth/cancel") {
+                    yiot_pairing.cancel(str_field(v, "session"));
+                    return HttpResponse::json(R"({"ok":true})");
+                }
+                auto save_token = [&](const std::string& token) {
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    auto next = cfg;
+                    next.yandex_iot.token = token;
+                    next.yandex_iot.enabled = true;
+                    next.sanitize_and_validate();
+                    return next.yandex_iot.token == token && cfg.commit(next);
+                };
+                auto r = req.path == "/api/yandex-iot/auth/start"
+                    ? yiot_pairing.start(str_field(v, "clientId"), str_field(v, "secret"),
+                        YandexIotPairing::handle(), steady_ms_now(), http_perform, &g_stop)
+                    : yiot_pairing.poll(str_field(v, "session"), http_perform, save_token, steady_ms_now, &g_stop);
+                return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
             if (req.method == "GET" && req.path == "/api/yandex-iot/status") {
                 YandexIotConfig yiot;
                 {
@@ -14893,9 +14992,11 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
                 }
+                yiot_pairing.invalidate();
                 YandexIotConfig saved;
                 {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    std::scoped_lock lk(cfg_mu, save_mu);
                     DaemonConfig next = cfg;
                     if (const auto* en = v.get("enabled"); en && en->is_bool()) next.yandex_iot.enabled = en->as_bool();
                     if (const auto* clr = v.get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
@@ -15737,6 +15838,16 @@ fi
                         }
                     }
                     const auto now = steady_ms_now();
+                    yiot_pairing.expire(now);
+                    const auto job = dns_jobs.take();
+                    if (job != DnsJobs::Kind::None) {
+                        if (ota.is_busy()) {
+                            dns_jobs.finish(HttpResponse::json(R"({"error":"Дождитесь завершения обновления станции."})", 409));
+                        } else {
+                            dns_jobs.finish(job == DnsJobs::Kind::Compare ? compare_dns(true) : manual_dns());
+                        }
+                        continue;
+                    }
                     const bool busy = dns_voice_busy() || ota.is_busy() || dns_scanning.load();
                     auto due = openstation::DnsCheck::None;
                     if (enabled && !busy) {

@@ -22,6 +22,7 @@
 #endif
 #include <grp.h>
 #include <poll.h>
+#include <sstream>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -32,6 +33,7 @@
 #endif
 #include <sys/wait.h>
 #include <unistd.h>
+#include <vector>
 
 namespace openstation {
 namespace {
@@ -213,6 +215,24 @@ frontend:
 YAML
 fi
 )SH";
+// PRoot binds this file by path. Write as the unprivileged shell user, never
+// through the daemon's root credentials or into Android's resolver settings.
+constexpr char kHaDns[] = R"SH(
+set -eu
+cd /data/local/tmp/openstation-home-assistant
+test ! -L work || exit 1
+mkdir -p work
+test ! -L work/resolv.conf || exit 1
+[ ! -e work/resolv.conf ] || [ -f work/resolv.conf ] || exit 1
+if [ ! -f work/resolv.conf ] || ! printf '%s\n' "$HA_DNS" | cmp -s - work/resolv.conf; then
+    tmp=$(mktemp work/.resolv.XXXXXX)
+    printf '%s\n' "$HA_DNS" > "$tmp"
+    chmod 0644 "$tmp"
+    mv -f "$tmp" work/resolv.conf
+fi
+unset HA_DNS
+)SH";
+
 // ha.pid holds this shell's pid: it is the session leader (setsid), so signalling -pid reaches
 // PRoot and Python too, and a restarted daemon can find and adopt the running instance.
 constexpr char kRun[] = R"SH(
@@ -224,46 +244,11 @@ echo 500 > /proc/self/oom_score_adj 2>/dev/null || true
 export LD_LIBRARY_PATH="$PWD/runtime"
 export PROOT_LOADER="$PWD/runtime/loader"
 export PROOT_TMP_DIR="$PWD/work"
+test ! -L work/hosts || exit 1
+printf '127.0.0.1 localhost\n::1 localhost\n' > "$PWD/work/hosts"
+chmod 0644 "$PWD/work/hosts"
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin:/usr/local/bin
-write_ha_network_files() {
-    mkdir -p "$PWD/work"
-    : > "$PWD/work/resolv.conf"
-    ns_count=0
-    add_ns() {
-        ns="$1"
-        [ "$ns_count" -ge 3 ] && return 0
-        case "$ns" in
-            ''|127.*|fe80:*|fe80*|*%*|::1|0.0.0.0) return 0 ;;
-        esac
-        if ! grep -qx "nameserver $ns" "$PWD/work/resolv.conf" 2>/dev/null; then
-            printf 'nameserver %s\n' "$ns" >> "$PWD/work/resolv.conf"
-            ns_count=$((ns_count + 1))
-        fi
-    }
-    # Prefer IPv4 DNS from Android first (Alpine/musl cannot query fe80::%iface link-local DNS reliably).
-    for p in net.dns1 net.dns2 net.dns3 net.dns4; do
-        v="$(/system/bin/getprop "$p" 2>/dev/null || true)"
-        case "$v" in
-            *:*) ;;
-            *) add_ns "$v" ;;
-        esac
-    done
-    for p in net.dns1 net.dns2 net.dns3 net.dns4; do
-        v="$(/system/bin/getprop "$p" 2>/dev/null || true)"
-        case "$v" in
-            *:*) add_ns "$v" ;;
-        esac
-    done
-    # Fall back to public resolvers if Android properties were empty or unusable.
-    add_ns 1.1.1.1
-    add_ns 8.8.8.8
-    printf 'options timeout:2 attempts:2\n' >> "$PWD/work/resolv.conf"
-    chmod 0644 "$PWD/work/resolv.conf"
-    printf '127.0.0.1 localhost\n::1 localhost\n' > "$PWD/work/hosts"
-    chmod 0644 "$PWD/work/hosts"
-}
 while true; do
-    write_ha_network_files
     code=0
     /system/bin/nice -n 10 "$PWD/runtime/proot" --kill-on-exit -r "$PWD/runtime/ha-root" -b "$PWD/ha-config:/config" \
         -b "$PWD/work/resolv.conf:/etc/resolv.conf" -b "$PWD/work/hosts:/etc/hosts" \
@@ -274,6 +259,76 @@ while true; do
     /system/bin/sleep 1
 done
 )SH";
+
+// Choose from the active interface before considering old net.dns* entries.
+// Android's policy routing may leave /proc/net/route without a default route.
+template<class Property>
+std::string ha_resolver(std::istream& routes, Property property) {
+    std::string line, iface, gateway;
+    unsigned best_metric = UINT_MAX;
+    while (std::getline(routes, line)) {
+        std::istringstream row(line);
+        std::string name;
+        unsigned dest, gw, flags, refs, use, metric, mask;
+        if (!(row >> name >> std::hex >> dest >> gw >> flags >> std::dec >> refs >> use >> metric >> std::hex >> mask)
+            || dest || mask || !gw || (flags & 3) != 3 || metric >= best_metric || name == "lo") continue;
+        char ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &gw, ip, sizeof(ip))) continue;
+        best_metric = metric;
+        iface = name;
+        gateway = ip;
+    }
+
+    std::vector<std::string> local, other;
+    auto add = [&](const std::string& value, bool router = false) {
+        in_addr v4{};
+        in6_addr v6{};
+        bool lan;
+        char ip[INET6_ADDRSTRLEN];
+        if (inet_pton(AF_INET, value.c_str(), &v4) == 1) {
+            const auto addr = ntohl(v4.s_addr);
+            const unsigned first = addr >> 24;
+            if (!first || first == 127 || first >= 224 || (addr >> 16) == 0xa9fe) return;
+            lan = first == 10 || (addr >> 20) == 0xac1 || (addr >> 16) == 0xc0a8;
+            if (!inet_ntop(AF_INET, &v4, ip, sizeof(ip))) return;
+        } else if (inet_pton(AF_INET6, value.c_str(), &v6) == 1) {
+            // Only unique-local or global unicast. In particular no scoped
+            // link-local address (musl cannot infer its interface in PRoot).
+            lan = (v6.s6_addr[0] & 0xfe) == 0xfc;
+            if (!lan && (v6.s6_addr[0] & 0xe0) != 0x20) return;
+            if (!inet_ntop(AF_INET6, &v6, ip, sizeof(ip))) return;
+        } else return;
+        if (router && !lan) return;
+        auto& list = lan ? local : other;
+        if (std::find(list.begin(), list.end(), ip) == list.end()) list.emplace_back(ip);
+    };
+    if (!iface.empty()) {
+        add(property("dhcp." + iface + ".dns1"));
+        add(property("dhcp." + iface + ".dns2"));
+    }
+    if (local.empty() && other.empty()) {
+        for (int i = 1; i <= 4; ++i) add(property("net.dns" + std::to_string(i)));
+    }
+    if (local.empty() && other.empty()) add(gateway, true);
+
+    // musl asks up to three DNS servers in parallel. Appending a public
+    // "fallback" can leak LAN names and race a valid local reply with NXDOMAIN.
+    // If offline, keep the file free of external servers until the next check.
+    auto& servers = local.empty() ? other : local;
+    if (servers.size() > 3) servers.resize(3);
+    std::string text;
+    for (const auto& ip : servers) text += "nameserver " + ip + "\n";
+    return text + "options timeout:2 attempts:2";
+}
+
+std::string ha_dns_environment() {
+    std::ifstream routes("/proc/net/route");
+    return "HA_DNS=" + ha_resolver(routes, [](const std::string& key) {
+        char value[PROP_VALUE_MAX]{};
+        __system_property_get(key.c_str(), value);
+        return std::string(value);
+    });
+}
 
 std::string location(const char* component) {
     return std::string(kStaging) + component;
@@ -501,7 +556,7 @@ pid_t read_pidfile() {
     return static_cast<pid_t>(pid);
 }
 
-pid_t spawn_shell(const char* command) {
+pid_t spawn_shell(const char* command, const char* dns = nullptr) {
     const long fd_limit = sysconf(_SC_OPEN_MAX);
     if (fd_limit < 0 || fd_limit > INT_MAX) return -1;
     const pid_t child = fork();
@@ -524,7 +579,7 @@ pid_t spawn_shell(const char* command) {
         if (dup2(fd, stream) < 0) _exit(126);
     }
     if (fd > STDERR_FILENO) close(fd);
-    const char* const environment[] = {"PATH=/system/bin:/system/xbin", nullptr};
+    const char* const environment[] = {"PATH=/system/bin:/system/xbin", dns, nullptr};
     execle("/system/bin/sh", "sh", "-c", command, static_cast<char*>(nullptr), environment);
     _exit(127);
 }
@@ -669,9 +724,11 @@ bool LocalHomeAssistant::quiesce() {
 }
 
 bool LocalHomeAssistant::start_process() {
+    const auto dns = ha_dns_environment();
+    const auto command = std::string(kHaDns) + kRun;
     std::lock_guard<std::mutex> lock(mutex_);
     if (shutdown_.load()) return false;
-    pid_ = spawn_shell(kRun);
+    pid_ = spawn_shell(command.c_str(), dns.c_str());
     child_ = pid_ > 0;
     leader_gone_ = false;
     failed_ = pid_ <= 0;
@@ -873,8 +930,12 @@ void LocalHomeAssistant::supervise() {
         if (pid_ <= 0) next_autostart_ = Clock::now() + kBootSettle;
     }
     auto next_onboarding_check = Clock::now();
+    auto next_dns_check = Clock::now();
+    std::string last_dns;
+    pid_t dns_owner = -1;
     while (!shutdown_.load()) {
         bool check_onboarding = false;
+        pid_t check_dns = -1;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             wake_.wait_for(lock, 5s, [this] { return shutdown_.load(); });
@@ -896,6 +957,22 @@ void LocalHomeAssistant::supervise() {
             if (pid_ > 0 && !stopping_ && now >= next_onboarding_check) {
                 check_onboarding = true;
                 next_onboarding_check = now + 60s;
+            }
+            if (pid_ > 0 && !stopping_ && now >= next_dns_check) {
+                check_dns = pid_;
+                next_dns_check = now + 30s;
+            }
+        }
+        // No resident watcher or network probes. Only start a shell when the
+        // effective resolver list changes or we adopt another HA instance.
+        if (check_dns > 0) {
+            const auto dns = ha_dns_environment();
+            if (check_dns != dns_owner || dns != last_dns) {
+                const auto child = spawn_shell(kHaDns, dns.c_str());
+                if (child > 0 && wait_for_child(child)) {
+                    last_dns = dns;
+                    dns_owner = check_dns;
+                }
             }
         }
         if (check_onboarding && listening()) {

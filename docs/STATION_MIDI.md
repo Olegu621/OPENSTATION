@@ -32,7 +32,7 @@
 1. Скачайте [**`OpenStationInstaller-2.0.40.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40/OpenStationInstaller-2.0.40.apk) и выберите сверху вкладку **«Миди · БЕТА»**.
 2. Сбросьте Станцию Миди к заводским настройкам (или укажите IP вручную в блоке *«Прямое подключение по IP (ADB 5555)»*, если ADB уже открыт).
 3. Установщик поднимет точку доступа и DNS/Quasar-перехват (либо подключится напрямую), настроит домашний Wi-Fi, установит `openstationd`, `midi_alice_wake` и `/etc/init.d/S99openstation`, вернёт телефон в домашнюю сеть и откроет `http://station-midi.local:8080`.
-4. Для управления с телефона установите [**`OpenStationMobile-1.1.2.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.41/OpenStationMobile-1.1.2.apk) — пульт сам скроет ТВ/HDMI-кнопки и покажет бейдж `БЕТА`.
+4. Для управления с телефона установите [**`OpenStationMobile-1.1.3.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/OpenStationMobile-1.1.3.apk) — пульт сам скроет ТВ/HDMI-кнопки и покажет бейдж `БЕТА`.
 
 ## Сборка и ручная установка
 

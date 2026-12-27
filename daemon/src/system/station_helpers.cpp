@@ -567,7 +567,7 @@ bool is_valid_clock_style(const std::string& s) {
 bool is_valid_visualizer_style(const std::string& s) {
     return s == "pulse_bars" || s == "beat_wave" || s == "bass_nova" ||
            s == "mirror_meter" || s == "spark_burst" || s == "vu_plasma" ||
-           s == "track_title" || s == "stock_wave" || s == "stock_pads" ||
+           s == "track_title" || s == "stock_wave" || s == "stock_bars" || s == "stock_pads" ||
            s == "stock_bricks" || s == "stock_fluid";
 }
 

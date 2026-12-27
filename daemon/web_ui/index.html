@@ -987,6 +987,15 @@
 
           <div class="card">
             <h2 id="astSettingsTitle">Настройки Алисы</h2>
+            <div class="form-row midi-hide">
+              <label for="tvCompanion">Персонажи на телевизоре</label>
+              <select id="tvCompanion">
+                <option value="always">В лаунчере и при обращении</option>
+                <option value="active">Только при обращении</option>
+                <option value="off">Скрыть Алису и помощников</option>
+              </select>
+              <span class="hint">Голосовые команды работают в любом режиме.</span>
+            </div>
             <div class="hint">Для Gemini доступен поиск по RSS. Поиск OpenAI используется только при выборе OpenAI по API-ключу.</div>
             <div class="form-row">
               <label for="astName">Имя и слово активации</label>
@@ -1408,7 +1417,7 @@
           <div class="card">
             <h2>Звук</h2>
             <div class="form-row">
-              <label>Громкость <span id="lblSysVol">50%</span></label>
+              <label for="sysVol">Громкость <span id="lblSysVol">50%</span></label>
               <div class="input-send-row">
                 <button class="btn btn-sm" id="btnVolDown" type="button">−5%</button>
                 <input type="range" id="sysVol" min="0" max="100" value="50" style="flex:1;" />
@@ -1484,15 +1493,15 @@
               <summary>Тонкий баланс громкости</summary>
               <div class="adv-details-body">
                 <div class="form-row">
-                  <label>Бас (НЧ) <span id="lblWooferVol">+0.0 дБ</span></label>
+                  <label for="wooferVol">Бас (НЧ) <span id="lblWooferVol">+0.0 дБ</span></label>
                   <input type="range" id="wooferVol" min="-40" max="40" step="1" value="0" />
                 </div>
                 <div class="form-row">
-                  <label>Высокие и средние (СЧ/ВЧ) <span id="lblTweetersVol">+0.0 дБ</span></label>
+                  <label for="tweetersVol">Высокие и средние (СЧ/ВЧ) <span id="lblTweetersVol">+0.0 дБ</span></label>
                   <input type="range" id="tweetersVol" min="-40" max="40" step="1" value="0" />
                 </div>
                 <div class="form-row">
-                  <label>Наушники (3.5 мм) <span id="lblHpVol">+0.0 дБ</span></label>
+                  <label for="hpVol">Наушники (3.5 мм) <span id="lblHpVol">+0.0 дБ</span></label>
                   <input type="range" id="hpVol" min="-40" max="40" step="1" value="0" />
                 </div>
                 <div class="btn-row">
@@ -1671,9 +1680,10 @@
                   </select>
                 </div>
                 <div class="form-row">
-                  <label>Визуализатор музыки</label>
+                  <label for="visualizerStyle">Визуализатор музыки</label>
                   <select id="visualizerStyle">
                     <option value="stock_wave">Волна Макс</option>
+                    <option value="stock_bars">Столбики Макс</option>
                     <option value="stock_pads">Плитки Макс</option>
                     <option value="stock_bricks">Кирпичики Макс</option>
                     <option value="stock_fluid">Жидкость Макс</option>
@@ -1896,6 +1906,37 @@
           </div>
           <details class="yiot-credentials" id="yiotCredentials" open>
             <summary>Подключение Яндекса</summary>
+            <details id="yiotPair">
+              <summary>Войти по QR-коду</summary>
+              <p class="hint" id="yiotUnsafe" hidden>Откройте панель по HTTPS или по локальному адресу станции в доверенной сети.</p>
+              <div id="yiotPairSetup" hidden>
+                <p class="hint">В <a href="https://oauth.yandex.ru/" target="_blank" rel="noopener noreferrer">Яндекс OAuth</a> создайте приложение с правами <code>iot:view</code> и <code>iot:control</code>. Скопируйте оба значения из его настроек.</p>
+                <div class="form-row">
+                  <label for="yiotClientId">ClientID</label>
+                  <input id="yiotClientId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 символа" />
+                </div>
+                <div class="form-row">
+                  <label for="yiotSecret">Client secret</label>
+                  <input id="yiotSecret" type="password" autocomplete="off" maxlength="256" aria-describedby="yiotPrivacy" />
+                  <span class="hint" id="yiotPrivacy">Вводите секрет только в доверенной сети. Станция использует его для входа и сохраняет только токен.</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-sm btn-accent" id="btnYiotStart" type="button">Получить QR-код</button>
+                </div>
+              </div>
+              <div id="yiotQrBox" hidden style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+                <img id="yiotQr" alt="QR-код для входа в Яндекс" width="184" height="184" style="max-width:100%;height:auto;background:white;border-radius:10px;padding:6px" />
+                <div style="flex:1 1 190px;min-width:0;overflow-wrap:anywhere">
+                  <p class="hint">Сканируйте QR-код или откройте <a href="https://oauth.yandex.ru/device" target="_blank" rel="noopener noreferrer">oauth.yandex.ru/device</a>. Введите код и подтвердите доступ.</p>
+                  <strong id="yiotUserCode" style="display:block;letter-spacing:.08em;font-size:1.55rem;user-select:all;margin:8px 0"></strong>
+                  <span class="hint" id="yiotExpiry" role="timer"></span>
+                </div>
+              </div>
+              <p class="hint" id="yiotPairStatus" role="status"></p>
+              <div class="btn-row" id="yiotCancelRow" hidden>
+                <button class="btn btn-sm" type="button" id="btnYiotCancel">Отменить вход</button>
+              </div>
+            </details>
             <div class="form-row">
               <label for="yiotToken">OAuth-токен Умного дома Яндекса</label>
               <input type="password" id="yiotToken" placeholder="Вставьте токен" autocomplete="off" />
@@ -3154,6 +3195,7 @@
     </div>
   </dialog>
   <div class="toast" id="toast"></div>
+  <script src="/volume-sliders.js"></script>
   <script src="/panel.js"></script>
   <script src="/house.js"></script>
   <script src="/app.js"></script>

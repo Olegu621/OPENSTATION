@@ -272,11 +272,19 @@ json::Value NavidromePlugin::manifest_json() const {
 }
 
 void NavidromePlugin::apply_settings_locked(const std::map<std::string, json::Value>& settings) {
-    cfg_.server_url = sanitize_server_url(str_setting(settings, "server_url"));
-    cfg_.username = str_setting(settings, "username");
-    cfg_.password = str_setting(settings, "password");
-    cfg_.max_bitrate = int_setting(settings, "max_bitrate", 0, 0, 2000);
-    cfg_.format = normalize_format(str_setting(settings, "format", "raw"));
+    Snapshot next;
+    next.enabled = cfg_.enabled;
+    next.server_url = sanitize_server_url(str_setting(settings, "server_url"));
+    next.username = str_setting(settings, "username");
+    next.password = str_setting(settings, "password");
+    next.max_bitrate = int_setting(settings, "max_bitrate", 0, 0, 2000);
+    next.format = normalize_format(str_setting(settings, "format", "raw"));
+    if (!cfg_.same_account(next)) {
+        last_ok_ = false;
+        last_error_.clear();
+        last_server_version_.clear();
+    }
+    cfg_ = std::move(next);
 }
 
 NavidromePlugin::Snapshot NavidromePlugin::snapshot() const {
@@ -319,7 +327,7 @@ bool NavidromePlugin::call_subsonic(const Snapshot& cfg,
                                     const std::string& extra_query,
                                     json::Value& out_subsonic,
                                     std::string& out_err) const {
-    if (cfg.server_url.empty() || cfg.username.empty() || cfg.password.empty()) {
+    if (!cfg.configured()) {
         out_err = "Укажите адрес сервера, логин и пароль Navidrome.";
         return false;
     }
@@ -392,7 +400,7 @@ json::Value NavidromePlugin::resolve_stream(const std::string& track_id, int& ou
         out_http_status = 400;
         return err_obj("Некорректный ID трека Navidrome.", "invalid_id");
     }
-    if (cfg.server_url.empty() || cfg.username.empty() || cfg.password.empty()) {
+    if (!cfg.configured()) {
         out_http_status = 409;
         return err_obj("Navidrome не настроен.", "not_configured");
     }
@@ -414,7 +422,7 @@ bool NavidromePlugin::is_enabled() const {
 
 bool NavidromePlugin::is_enabled_and_configured() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return cfg_.enabled && !cfg_.server_url.empty() && !cfg_.username.empty() && !cfg_.password.empty();
+    return cfg_.enabled && cfg_.configured();
 }
 
 json::Value NavidromePlugin::post_like_direct(const std::string& track_id, bool liked, int& out_http_status) const {
@@ -441,12 +449,16 @@ json::Value NavidromePlugin::post_like_direct(const std::string& track_id, bool 
     return out;
 }
 
-bool NavidromePlugin::dispatch_play_queue(const Snapshot&,
+bool NavidromePlugin::dispatch_play_queue(const Snapshot& cfg,
                                           const json::Value& tracks_arr,
                                           size_t start_idx,
                                           std::string& out_err) const {
     if (!tracks_arr.is_arr() || tracks_arr.arr_val.empty()) {
         out_err = "Нет треков для воспроизведения.";
+        return false;
+    }
+    if (!cfg.configured()) {
+        out_err = "Укажите адрес сервера, логин и пароль Navidrome.";
         return false;
     }
     if (!ensure_launcher_service_udp(8086)) {
@@ -529,11 +541,9 @@ json::Value NavidromePlugin::forward_stream_action(const std::string& action, co
 
 json::Value NavidromePlugin::on_action(const std::string& action_id,
                                        const json::Value& args,
-                                       std::map<std::string, json::Value>& io_settings) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        apply_settings_locked(io_settings);
-    }
+                                       std::map<std::string, json::Value>& /*io_settings*/) {
+    // The music router and /api/music/navidrome/command pass an empty map.
+    // Only on_init/on_settings_changed own the saved configuration.
     const Snapshot cfg = snapshot();
     if (!cfg.enabled) return err_obj("Сначала включите плагин Navidrome.", "disabled");
 
@@ -567,6 +577,9 @@ json::Value NavidromePlugin::on_action(const std::string& action_id,
         const bool ok = call_subsonic(cfg, "ping", "", sr, err);
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (!cfg_.same_account(cfg)) {
+                return err_obj("Настройки Navidrome изменились. Проверьте подключение ещё раз.");
+            }
             last_ok_ = ok;
             last_error_ = ok ? "" : err;
             last_server_version_ = ok ? str_arg(sr, "serverVersion") : "";
@@ -796,7 +809,7 @@ json::Value NavidromePlugin::on_tool(const std::string& tool_name,
 json::Value NavidromePlugin::get_runtime_json() const {
     std::lock_guard<std::mutex> lk(mu_);
     json::Value out = json::Value::make_obj();
-    out["configured"] = json::Value::make_bool(!cfg_.server_url.empty() && !cfg_.username.empty() && !cfg_.password.empty());
+    out["configured"] = json::Value::make_bool(cfg_.configured());
     out["serverUrl"] = json::Value::make_str(cfg_.server_url);
     out["username"] = json::Value::make_str(cfg_.username);
     out["format"] = json::Value::make_str(cfg_.format);

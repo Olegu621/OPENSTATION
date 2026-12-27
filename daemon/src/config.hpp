@@ -63,6 +63,7 @@ struct LedScreenConfig {
     bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
     bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
     bool disable_reply_marquee = false;  // suppress scrolling answer text banner on LED matrix during assistant replies
+    std::string tv_companion = "always"; // always, active (voice/actions only), off
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness

@@ -811,6 +811,11 @@ internal class BluetoothRemoteServer(private val context: Context) {
             } else {
                 ProxiedHttp(code, ct, Base64.encodeToString(bytes, Base64.NO_WRAP), true)
             }
+        } catch (_: java.net.SocketTimeoutException) {
+            // Keep the WifiManager fallback when the driver is still scanning.
+            if (pathWithQuery.startsWith("/api/wifi/")) null
+            else ProxiedHttp(504, "application/json",
+                """{"error":"Станция не ответила вовремя. Проверьте состояние операции перед повтором."}""", false)
         } catch (_: Throwable) {
             null
         } finally {

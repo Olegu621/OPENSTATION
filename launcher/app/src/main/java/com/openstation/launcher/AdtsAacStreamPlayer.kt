@@ -49,14 +49,16 @@ class AdtsAacStreamPlayer(
             if (freqIdx in SAMPLE_RATES.indices) SAMPLE_RATES[freqIdx] else 0
 
         fun parseAdtsHeader(buf: ByteArray, offset: Int, available: Int): AdtsHeader? {
-            if (available < 7 || offset < 0 || offset + 7 > buf.size) return null
+            if (available < 7 || offset < 0 || offset > buf.size - 7) return null
             val b0 = buf[offset].toInt() and 0xFF
             val b1 = buf[offset + 1].toInt() and 0xFF
             if (b0 != 0xFF || (b1 and 0xF6) != 0xF0) return null
 
+            // All fields needed for sync fit in seven bytes. An HTTP or ICY
+            // boundary may split the optional CRC. The caller waits for the
+            // entire frame before stripping the header and feeding the decoder.
             val protectionAbsent = (b1 and 0x01) != 0
             val headerSize = if (protectionAbsent) 7 else 9
-            if (available < headerSize) return null
 
             val b2 = buf[offset + 2].toInt() and 0xFF
             val b3 = buf[offset + 3].toInt() and 0xFF
@@ -82,6 +84,24 @@ class AdtsAacStreamPlayer(
             )
         }
 
+        /** AudioTrack advances the buffer position by the number of bytes accepted. */
+        internal inline fun writePcmFully(
+            pcm: ByteBuffer, stopped: () -> Boolean, write: (ByteBuffer) -> Int
+        ) {
+            var stalls = 0
+            while (pcm.hasRemaining() && !stopped()) {
+                val count = write(pcm)
+                if (count > 0) {
+                    stalls = 0
+                    continue
+                }
+                if (stopped()) return
+                check(count == 0) { "AudioTrack write failed ($count)" }
+                check(++stalls <= 100) { "AudioTrack stalled" }
+                Thread.sleep(5)
+            }
+        }
+
         fun buildAudioSpecificConfig(profileMinus1: Int, freqIdx: Int, chanCfg: Int): ByteArray {
             val aot = if (profileMinus1 == 0) 2 else (profileMinus1 + 1).coerceIn(1, 5)
             val ch = if (chanCfg <= 0) 2 else chanCfg.coerceIn(1, 7)
@@ -92,6 +112,23 @@ class AdtsAacStreamPlayer(
 
     @Volatile
     private var stopped = false
+    // Prime the native queue before starting the DAC. A smaller-than-requested
+    // AudioTrack can fill early, so never block waiting for a stopped track.
+    internal class PcmStart(sampleRate: Int, channels: Int) {
+        private val target = (sampleRate / 8) * channels * 2
+        private var queued = 0
+        var started = false
+            private set
+
+        fun accept(written: Int): Boolean {
+            if (started || written < 0) return false
+            queued += written
+            if (queued == 0 || (written > 0 && queued < target)) return false
+            started = true
+            return true
+        }
+    }
+
     @Volatile
     private var currentVolume = 1.0f
     @Volatile
@@ -186,6 +223,7 @@ class AdtsAacStreamPlayer(
             val bufInfo = MediaCodec.BufferInfo()
             var outSr = 44100
             var outCh = 2
+            var start = PcmStart(outSr, outCh)
 
             fun ensureAudioTrack(sr: Int, ch: Int): AudioTrack {
                 val cur = track
@@ -198,7 +236,7 @@ class AdtsAacStreamPlayer(
                 outCh = ch.coerceIn(1, 2)
                 val mask = if (outCh == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
                 val minBuf = AudioTrack.getMinBufferSize(outSr, mask, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(4096)
-                val targetBuf = max(minBuf * 4, (outSr * outCh * 2) / 4)
+                val targetBuf = max(minBuf * 4, (outSr / 2) * outCh * 2)
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -217,11 +255,7 @@ class AdtsAacStreamPlayer(
                 track = created
                 audioTrackRef = created
                 created.setVolume(currentVolume)
-                created.play()
-                if (!preparedSignaled) {
-                    preparedSignaled = true
-                    onPrepared()
-                }
+                start = PcmStart(outSr, outCh)
                 return created
             }
 
@@ -237,21 +271,28 @@ class AdtsAacStreamPlayer(
                             ensureAudioTrack(sr, ch)
                         }
                         outIdx >= 0 -> {
-                            val outBuf = mc.getOutputBuffer(outIdx)
-                            if (outBuf != null && bufInfo.size > 0) {
-                                outBuf.position(bufInfo.offset)
-                                outBuf.limit(bufInfo.offset + bufInfo.size)
-                                val at = ensureAudioTrack(outSr, outCh)
-                                val pcm = ByteArray(bufInfo.size)
-                                outBuf.get(pcm)
-                                var written = 0
-                                while (written < pcm.size && !stopped) {
-                                    val w = at.write(pcm, written, pcm.size - written)
-                                    if (w <= 0) break
-                                    written += w
+                            try {
+                                if (bufInfo.size > 0 && bufInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
+                                    val pcm = checkNotNull(mc.getOutputBuffer(outIdx))
+                                    pcm.limit(bufInfo.offset + bufInfo.size)
+                                    pcm.position(bufInfo.offset)
+                                    val at = ensureAudioTrack(outSr, outCh)
+                                    writePcmFully(pcm, { stopped }) {
+                                        val mode = if (start.started) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING
+                                        val count = at.write(it, it.remaining(), mode)
+                                        if (!stopped && start.accept(count)) {
+                                            at.play()
+                                            if (!preparedSignaled) {
+                                                preparedSignaled = true
+                                                onPrepared()
+                                            }
+                                        }
+                                        count
+                                    }
                                 }
+                            } finally {
+                                mc.releaseOutputBuffer(outIdx, false)
                             }
-                            mc.releaseOutputBuffer(outIdx, false)
                         }
                     }
                 }
@@ -319,6 +360,7 @@ class AdtsAacStreamPlayer(
                         outCh = hdr.channelCount
                         val csd = buildAudioSpecificConfig(hdr.profileMinus1, hdr.freqIdx, hdr.channelCount)
                         val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, hdr.sampleRate, hdr.channelCount)
+                        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192) // ADTS frame_length is 13 bits.
                         fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd))
                         val createdCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
                         codec = createdCodec
@@ -326,22 +368,15 @@ class AdtsAacStreamPlayer(
                         createdCodec.start()
                     }
 
-                    val mc = codec ?: break
+                    val mc = codec
                     val inIdx = mc.dequeueInputBuffer(15000L)
                     if (inIdx >= 0) {
-                        val inBuf = mc.getInputBuffer(inIdx)
+                        val inBuf = checkNotNull(mc.getInputBuffer(inIdx))
                         val payloadLen = hdr.frameLength - hdr.headerSize
-                        if (inBuf != null && payloadLen > 0) {
-                            inBuf.clear()
-                            if (payloadLen <= inBuf.remaining()) {
-                                inBuf.put(adtsBuf, pos + hdr.headerSize, payloadLen)
-                                mc.queueInputBuffer(inIdx, 0, payloadLen, 0L, 0)
-                            } else {
-                                mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                            }
-                        } else {
-                            mc.queueInputBuffer(inIdx, 0, 0, 0L, 0)
-                        }
+                        inBuf.clear()
+                        check(payloadLen <= inBuf.remaining()) { "AAC frame exceeds decoder input capacity" }
+                        inBuf.put(adtsBuf, pos + hdr.headerSize, payloadLen)
+                        mc.queueInputBuffer(inIdx, 0, payloadLen, 0L, 0)
                         pos += hdr.frameLength
                         drainCodecOutput(mc)
                     } else {
@@ -368,6 +403,10 @@ class AdtsAacStreamPlayer(
             connRef = null
             try { codec?.stop() } catch (_: Throwable) {}
             try { codec?.release() } catch (_: Throwable) {}
+            if (android.os.Build.VERSION.SDK_INT >= 24) {
+                val underruns = runCatching { track?.underrunCount ?: 0 }.getOrDefault(0)
+                if (underruns > 0) Log.w(TAG, "AAC output underruns: $underruns")
+            }
             try { track?.stop() } catch (_: Throwable) {}
             try { track?.release() } catch (_: Throwable) {}
             try {
