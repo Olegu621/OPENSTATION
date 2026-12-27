@@ -2,6 +2,10 @@ package com.openstation.launcher
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RadialGradient
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Bundle
 import android.view.Gravity
@@ -9,6 +13,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -24,7 +29,6 @@ class UpdateCompleteActivity : Activity() {
     private lateinit var voiceHint: TextView
     private lateinit var doneBtn: TextView
     private lateinit var speakBtn: TextView
-    private lateinit var orb: AliceOrbView
     private var closing = false
     private val prefs by lazy { getSharedPreferences("openstation_update_intro", MODE_PRIVATE) }
     private val launcherPrefs by lazy { getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE) }
@@ -48,10 +52,8 @@ class UpdateCompleteActivity : Activity() {
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         root.addView(row, FrameLayout.LayoutParams(-1, -1))
-        val hero = FrameLayout(this)
+        val hero = UpdateLogo(this)
         row.addView(hero, LinearLayout.LayoutParams(0, -1, 0.40f))
-        orb = AliceOrbView(this)
-        hero.addView(orb, FrameLayout.LayoutParams(dp(270), dp(270), Gravity.CENTER))
         val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         row.addView(panel, LinearLayout.LayoutParams(0, -1, 0.60f))
         panel.addView(label("OpenStation", 13f, UiTokens.ACCENT, true))
@@ -161,6 +163,31 @@ class UpdateCompleteActivity : Activity() {
     }
     @Deprecated("Used by TV remotes on Android 9")
     override fun onBackPressed() = closeScreen()
-    override fun onPause() { orb.setAnimationEnabled(false); super.onPause() }
-    override fun onResume() { super.onResume(); if (::orb.isInitialized) orb.setAnimationEnabled(true) }
+}
+
+/** Leave the full orbit visible and blend only the square avatar's outer edge into the TV background. */
+private class UpdateLogo(activity: Activity) : ImageView(activity) {
+    private val edge = Paint()
+
+    init {
+        setImageResource(R.drawable.openstation_avatar)
+        scaleType = ScaleType.FIT_CENTER
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w == 0 || h == 0) return
+        val background = UiTokens.BACKGROUND
+        val clear = background and 0x00ffffff
+        edge.shader = RadialGradient(
+            w / 2f, h / 2f, minOf(w, h) / 2f,
+            intArrayOf(clear, clear, background), floatArrayOf(0f, 0.77f, 1f), Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        canvas.drawPaint(edge)
+    }
 }
