@@ -71,6 +71,12 @@ int main() {
         }
     }
 
+    // v2.0.35 -> v2.0.41 on Max: download, backup, Android staging, headroom.
+    constexpr uint64_t mib = 1024ULL * 1024ULL;
+    assert(ota_required_bytes(17907128 + 31068389, 16646712, 31068389, 0) == 96690618 + 16 * mib);
+    assert(ota_required_bytes(1, 0, 0, 0) == 40 * mib);
+    assert(ota_required_bytes(31 * mib, 0, 30 * mib, mib) == 78 * mib);
+
     // A slow boot or a failed pm path call must not trigger self-heal.
     assert(!needs_boot_apk_repair(false, false, "", "aaa"));
     assert(!needs_boot_apk_repair(true, true, "", "aaa"));

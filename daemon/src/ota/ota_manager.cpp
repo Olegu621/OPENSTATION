@@ -2,6 +2,7 @@
 #include "ota/apk_path.hpp"
 #include "ota/download_progress.hpp"
 #include "ota/ota_health.hpp"
+#include "ota/ota_launcher.hpp"
 #include "ota/ota_trial.hpp"
 #include "platform/device_profile.hpp"
 #include "net/http_client.hpp"
@@ -79,7 +80,6 @@ constexpr const char* kBootAnimCustomShaPath = "/data/local/openstation/bootanim
 constexpr const char* kBootAnimUploadTmpPath = "/data/local/openstation/bootanim_upload.zip";
 constexpr size_t kMaxArtifactBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxBootAnimBytes = 24ULL * 1024ULL * 1024ULL;
-constexpr uint64_t kMinFreeDataBytes = 40ULL * 1024ULL * 1024ULL;
 
 uint16_t read_le16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
@@ -718,6 +718,22 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
 
     int rc = -1;
     std::string out;
+    if (pkg_name == "com.openstation.launcher") {
+        // Never uninstall HOME on a signature error. Keep its data and the
+        // existing launcher usable even when the new package is rejected.
+        std::string cmd = "LAUNCHER_APK=" + sh_apk + "\n";
+        cmd += kLauncherInstall;
+        cmd += "if ! install_launcher 2>>" + escape_sh_single(data_dir_path() + "/ota.log") +
+               "; then printf '%s\\n' \"$LAUNCHER_ERROR\"; exit 1; fi";
+        // Two bounded installation modes and time for pm path + comparison.
+        constexpr int launcher_timeout_sec = 2 * 180 + 45;
+        if (!run_shell_capture(cmd, launcher_timeout_sec, rc, out) || rc != 0) {
+            out_err = out.empty() ? "Не удалось подтвердить установку лаунчера." : parse_last_ota_error(out);
+            return ApkInstallResult::Failed;
+        }
+        apply_post_install_pkg_setup(pkg_name);
+        return ApkInstallResult::Ok;
+    }
     auto pm_ok = [](bool cmd_ok, int exit_rc, const std::string& pm_out) {
         return cmd_ok && exit_rc == 0 && pm_out.find("Failure") == std::string::npos;
     };
@@ -2110,27 +2126,35 @@ void OtaManager::run_install_sync(bool force) {
     if (need_launcher) downloads.push_back(rl);
     if (need_daemon) downloads.push_back(rd);
 
-    // Check free space on /data before downloading binaries (cover total download + 16 MiB headroom)
+    // A previous rollback keeps the staging directory for diagnostics. Reclaim
+    // it on an explicit retry before counting available space, keeping ota.log.
+    int dummy_rc = 0;
+    std::string dummy_out;
+    const std::string sh_tmp_dir = escape_sh_single(tmp_dir);
+    if (!run_shell_capture("rm -rf " + sh_tmp_dir + " && mkdir -p " + sh_tmp_dir,
+                           5, dummy_rc, dummy_out) || dummy_rc != 0) {
+        fail_ota("Не удалось подготовить папку для обновления. Проверьте свободное место на станции.");
+        return;
+    }
     uint64_t total_dl_bytes = 0;
     for (const auto& art : downloads) {
         if (art.size > 0) total_dl_bytes += static_cast<uint64_t>(art.size);
     }
-    const uint64_t required_free_bytes = std::max<uint64_t>(
-        kMinFreeDataBytes, total_dl_bytes + 16ULL * 1024ULL * 1024ULL);
+    struct stat current_daemon {};
+    const uint64_t backup_bytes = need_daemon && stat(daemon_bin_path().c_str(), &current_daemon) == 0 &&
+                                  current_daemon.st_size > 0 ? current_daemon.st_size : 0;
+    const uint64_t required_free_bytes = ota_required_bytes(
+        total_dl_bytes, backup_bytes, need_launcher ? rl.size : 0, need_ime ? ri.size : 0);
     struct statvfs vfs {};
     if (statvfs("/data", &vfs) == 0) {
         uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
         if (free_bytes < required_free_bytes) {
-            fail_ota("Недостаточно места на разделе /data (нужно " +
-                     std::to_string((required_free_bytes + 1024ULL * 1024ULL - 1) / (1024ULL * 1024ULL)) + " МБ)");
+            fail_ota("Недостаточно места для обновления. Свободно " +
+                     std::to_string(free_bytes / 1048576) + " МБ, нужно не менее " +
+                     std::to_string((required_free_bytes + 1048575) / 1048576) + " МБ.");
             return;
         }
     }
-
-    int dummy_rc = 0;
-    std::string dummy_out;
-    const std::string sh_tmp_dir = escape_sh_single(tmp_dir);
-    run_shell_capture("rm -rf " + sh_tmp_dir + " && mkdir -p " + sh_tmp_dir, 5, dummy_rc, dummy_out);
 
     for (size_t idx = 0; idx < downloads.size(); ++idx) {
         if (stop_req_.load()) {
@@ -2738,66 +2762,8 @@ fi
     if (need_launcher) {
         script += "if [ \"$LAUNCH_OK\" = 1 ]; then\n";
         script += "  LAUNCHER_APK=" + escape_sh_single(tmp_dir + "/" + rl.file_name) + "\n";
-        script += "  LAUNCHER_STAGED_PENDING=0\n";
-        script += "  PM_OUT=$(/system/bin/pm install --user 0 -r -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "  echo \"$PM_OUT\"\n";
-        script += "  case \"$PM_OUT\" in\n";
-        script += "    *Success*) ;;\n";
-        script += "    *INSTALL_FAILED_UPDATE_INCOMPATIBLE*|*INCONSISTENT_CERTIFICATES*|*\"signatures do not match\"*)\n";
-        script += "      /system/bin/pm uninstall com.openstation.launcher 2>&1 || true\n";
-        script += "      PM_OUT=$(/system/bin/pm install --user 0 -g -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "      echo \"$PM_OUT\"\n";
-        script += "      case \"$PM_OUT\" in\n";
-        script += "        *Success*) ;;\n";
-        script += "        *)\n";
-        script += "          PM_OUT=$(/system/bin/pm install --user 0 -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "          echo \"$PM_OUT\"\n";
-        script += "          ;;\n";
-        script += "      esac\n";
-        script += "      case \"$PM_OUT\" in\n";
-        script += "        *Success*) ;;\n";
-        script += "        *)\n";
-        script += "          if [ -d /system/app/OpenStationLauncher ]; then\n";
-        script += "            echo 'System-resident OpenStationLauncher signature mismatch; staging post-reboot clean install'\n";
-        script += "            mkdir -p /data/local/openstation/pending_apks && cp -f \"$LAUNCHER_APK\" /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp && chmod 644 /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp && mv -f /data/local/openstation/pending_apks/com.openstation.launcher.apk.tmp /data/local/openstation/pending_apks/com.openstation.launcher.apk && sync && {\n";
-        script += "              if (mount -o rw,remount / 2>/dev/null || mount -o remount,rw / 2>/dev/null || mount -o rw,remount /system 2>/dev/null || mount -o remount,rw /system 2>/dev/null); then\n";
-        script += "                rm -rf /system/app/OpenStationLauncher 2>/dev/null || true\n";
-        script += "                if [ ! -d /system/app/OpenStationLauncher ]; then\n";
-        script += "                  rm -rf /data/app/*com.openstation.launcher* /data/system/package_cache/* 2>/dev/null || true\n";
-        script += "                fi\n";
-        script += "                sync\n";
-        script += "                mount -o ro,remount / 2>/dev/null || mount -o remount,ro / 2>/dev/null || mount -o ro,remount /system 2>/dev/null || mount -o remount,ro /system 2>/dev/null || true\n";
-        script += "              fi\n";
-        script += "              if [ ! -d /system/app/OpenStationLauncher ]; then\n";
-        script += "                LAUNCHER_STAGED_PENDING=1\n";
-        script += "              else\n";
-        script += "                echo 'ERROR: failed to remove /system/app/OpenStationLauncher'\n";
-        script += "                rm -f /data/local/openstation/pending_apks/com.openstation.launcher.apk 2>/dev/null || true\n";
-        script += "              fi\n";
-        script += "            }\n";
-        script += "          fi\n";
-        script += "          ;;\n";
-        script += "      esac\n";
-        script += "      ;;\n";
-        script += "    *)\n";
-        script += "      PM_OUT=$(/system/bin/pm install --user 0 -r -d \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "      echo \"$PM_OUT\"\n";
-        script += "      case \"$PM_OUT\" in\n";
-        script += "        *Success*) ;;\n";
-        script += "        *)\n";
-        script += "          LAUNCHER_SZ=$(wc -c < \"$LAUNCHER_APK\" 2>/dev/null | tr -d ' \\r\\n')\n";
-        script += "          if [ -n \"$LAUNCHER_SZ\" ] && [ \"$LAUNCHER_SZ\" -gt 0 ] 2>/dev/null; then\n";
-        script += "            PM_OUT=$(/system/bin/pm install --user 0 -r -d -S \"$LAUNCHER_SZ\" < \"$LAUNCHER_APK\" 2>&1) || true\n";
-        script += "            echo \"$PM_OUT\"\n";
-        script += "          fi\n";
-        script += "          ;;\n";
-        script += "      esac\n";
-        script += "      ;;\n";
-        script += "  esac\n";
-        script += "  case \"$PM_OUT\" in\n";
-        script += "    *Success*)\n";
-        script += "      /system/bin/pm path --user 0 com.openstation.launcher >/dev/null 2>&1 || "
-                  "/system/bin/cmd package install-existing --user 0 com.openstation.launcher 2>/dev/null || true\n";
+        script += kLauncherInstall;
+        script += "  if install_launcher; then\n";
         script += "      pm grant com.openstation.launcher android.permission.RECORD_AUDIO 2>/dev/null || true\n";
         script += "      pm grant com.openstation.launcher android.permission.ACCESS_FINE_LOCATION 2>/dev/null || true\n";
         script += "      pm grant com.openstation.launcher android.permission.ACCESS_COARSE_LOCATION 2>/dev/null || true\n";
@@ -2813,17 +2779,10 @@ fi
         script += "      settings put secure install_non_market_apps 1 2>/dev/null || true\n";
         script += "      settings put global install_non_market_apps 1 2>/dev/null || true\n";
         script += "      cmd package set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || pm set-home-activity com.openstation.launcher/.MainActivity 2>/dev/null || true\n";
-        script += "      ;;\n";
-        script += "    *)\n";
-        script += "      if [ \"$LAUNCHER_STAGED_PENDING\" = 1 ]; then\n";
-        script += "        echo 'Launcher staged for post-reboot install cleanly'\n";
-        script += "      else\n";
-        script += "        LAUNCH_OK=0\n";
-        script += "        echo 'Launcher installation did not report success'\n";
-        script += "        rollback_daemon \"Ошибка установки OpenStationLauncher.apk; выполнен откат openstationd\"\n";
-        script += "      fi\n";
-        script += "      ;;\n";
-        script += "  esac\n";
+        script += "  else\n";
+        script += "    LAUNCH_OK=0\n";
+        script += "    rollback_daemon \"$LAUNCHER_ERROR Выполнен откат службы.\"\n";
+        script += "  fi\n";
         script += "fi\n";
     }
     // The launcher install (dex2oat) can take a while and the new daemon may be briefly unready

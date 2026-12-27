@@ -1,9 +1,19 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <string>
 
 namespace openstation {
+
+// Downloaded files remain in staging while we back up the running daemon
+// and PackageManager creates its own copies of the new APKs on /data.
+inline uint64_t ota_required_bytes(uint64_t downloads, uint64_t daemon_backup,
+                                   uint64_t launcher, uint64_t ime) {
+    constexpr uint64_t mib = 1024ULL * 1024ULL;
+    const uint64_t required = downloads + daemon_backup + launcher + ime + 16 * mib;
+    return required < 40 * mib ? 40 * mib : required;
+}
 
 inline std::string trim_ota_ws(const std::string& s) {
     size_t b = 0;
