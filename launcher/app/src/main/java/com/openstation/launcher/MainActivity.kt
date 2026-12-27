@@ -4164,7 +4164,7 @@ class MainActivity : Activity() {
                             }
 
                             // A late poll must not open another wizard after the user left the launcher.
-                            if (!launcherResumed) return@post
+                            if (!launcherResumed || StationAudioService.remoteSetupOpening) return@post
                             val launcherPrefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
                             updateNetworkHeader(ip)
                             syncServiceChips()
@@ -4300,6 +4300,7 @@ class MainActivity : Activity() {
 
     private fun scheduleFreshInstallWizardFallback() {
         handler.postDelayed({
+            if (StationAudioService.remoteSetupOpening) return@postDelayed
             if (!launcherResumed || isFinishing || isDestroyed || wizardAutoOpenedThisRun || setupCompletedState != null) return@postDelayed
             val prefs = getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE)
             if (prefs.contains(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER)) return@postDelayed

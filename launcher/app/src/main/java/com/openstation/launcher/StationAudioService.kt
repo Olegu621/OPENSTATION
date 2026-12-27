@@ -106,6 +106,10 @@ class StationAudioService : Service() {
         var isLauncherForeground: Boolean = false
             private set
 
+        // Между startActivity и onPause главного экрана ещё может сработать мастер первого запуска.
+        internal var remoteSetupOpening = false
+            private set
+
         @Volatile
         private var wizardVisible = false
 
@@ -114,6 +118,7 @@ class StationAudioService : Service() {
         }
 
         fun setLauncherForegroundState(fg: Boolean) {
+            remoteSetupOpening = false
             isLauncherForeground = fg
             instance?.overlayManager?.setLauncherForeground(fg)
         }
@@ -1149,37 +1154,12 @@ class StationAudioService : Service() {
                         )
                     }
                 }
-                "pair_remote" -> {
-                    val force = obj.optBoolean("force", true)
-                    bleRemoteManager?.startAutoScanAndPair(60000L, forceScan = force) { st, detail ->
-                        val col = when (st) {
-                            "connected" -> "#10D281"
-                            "error", "not_found" -> "#F87171"
-                            else -> "#00D4FF"
-                        }
-                        volumeOverlayManager?.showToastPill("BLE ПУЛЬТ YANDEX", detail, col, 3200L)
-                    }
-                }
+                // Поиском управляет только экран мастера, а не второй сканер в службе.
+                "pair_remote" -> openRemoteSetup(forceScan = obj.optBoolean("force", true))
+                "setup_remote" -> openRemoteSetup(forceScan = false)
                 "forget_remote" -> {
-                    bleRemoteManager?.forgetBondedRemotes { _, msg ->
-                        volumeOverlayManager?.showToastPill("BLE ПУЛЬТ YANDEX", msg, "#38BDF8", 3000L)
-                        bleRemoteManager?.startAutoScanAndPair(60000L, forceScan = true) { st, detail ->
-                            val col = when (st) {
-                                "connected" -> "#10D281"
-                                "error", "not_found" -> "#F87171"
-                                else -> "#00D4FF"
-                            }
-                            volumeOverlayManager?.showToastPill("BLE ПУЛЬТ YANDEX", detail, col, 3200L)
-                        }
-                    }
-                }
-                "setup_remote" -> {
-                    handler.post {
-                        try {
-                            startActivity(Intent(this, RemoteSetupActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-                        } catch (t: Throwable) {
-                            Log.w(TAG, "Cannot open remote setup: ${t.message}")
-                        }
+                    bleRemoteManager?.forgetBondedRemotes { _, _ ->
+                        openRemoteSetup(forceScan = true, afterForget = true)
                     }
                 }
                 "refresh_apps" -> {
@@ -1775,6 +1755,23 @@ class StationAudioService : Service() {
             }
         } catch (t: Throwable) {
             Log.e(TAG, "handleBluetoothCommand error", t)
+        }
+    }
+
+    // Возвращаем уже открытый мастер на экран, не создавая вторую попытку сопряжения.
+    private fun openRemoteSetup(forceScan: Boolean, afterForget: Boolean = false) {
+        handler.post {
+            try {
+                startActivity(Intent(this, RemoteSetupActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                    putExtra(RemoteSetupActivity.EXTRA_FORCE_SCAN, forceScan)
+                    putExtra(RemoteSetupActivity.EXTRA_AFTER_FORGET, afterForget)
+                })
+                remoteSetupOpening = isLauncherForeground
+            } catch (t: Exception) {
+                Log.w(TAG, "Cannot open remote setup", t)
+                volumeOverlayManager?.showToastPill("ПУЛЬТ", "Не удалось открыть мастер подключения", "#F87171", 5000L)
+            }
         }
     }
 

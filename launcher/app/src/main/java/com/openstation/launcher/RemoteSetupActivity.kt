@@ -1,288 +1,219 @@
 package com.openstation.launcher
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
 import android.graphics.Typeface
-import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.FrameLayout
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.openstation.launcher.RemotePairingProgress.Step
 
 class RemoteSetupActivity : Activity() {
+    companion object {
+        const val EXTRA_FORCE_SCAN = "forceScan"
+        const val EXTRA_AFTER_FORGET = "afterForget"
+        private const val SCAN_MS = 60_000L
+    }
+
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var statusTv: TextView
-    private lateinit var pairingHint: TextView
-    private val pairingSteps = "Зажмите «Домой» и «Громкость −» примерно на 5 секунд.\nКогда индикатор замигает, отпустите кнопки."
-    private lateinit var scanDot: View
-    private lateinit var scanDotBg: GradientDrawable
-    private lateinit var scanBadgeTv: TextView
-    private lateinit var btnRetry: TextView
-    private lateinit var btnClose: TextView
-    private var dotAnimator: ObjectAnimator? = null
-    private var active = true
+    private var progress = RemotePairingProgress()
+    private lateinit var remote: WizardHeroGlyphView
+    private lateinit var titleTv: TextView
+    private lateinit var hint: TextView
+    private lateinit var status: TextView
+    private lateinit var retry: TextView
+    private lateinit var forget: TextView
+    private lateinit var close: TextView
+    private val steps = mutableListOf<TextView>()
+    private var scanDeadline = 0L
 
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
+    // Размеры макета задаются в dp для ТВ с разной плотностью экрана.
+    private fun dp(value: Int) =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value.toFloat(), resources.displayMetrics).toInt()
 
+    // На ТВ этапы не интерактивны: стрелки перемещают фокус только между действиями.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setBackgroundDrawable(null)
-        LiquidGlassKit.ensureInitialized(this)
         StationAudioService.ensureStarted(this)
-
-        val root = FrameLayout(this).apply {
-            val wall = LiquidGlassKit.sharpWallpaper
-            if (wall != null) {
-                background = BitmapDrawable(resources, wall)
-            } else {
-                setBackgroundColor(UiTokens.BACKGROUND)
-            }
-        }
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(34), dp(28), dp(34), dp(26))
-        }
-        UiTokens.surface(card, panel = true)
-
-        val badgeRow = LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(5), dp(14), dp(5))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(14)
+            TvStage.backdrop(this, TvStage.Style.STATION)
+        }
+        val width = resources.configuration.screenWidthDp.coerceAtMost(1050)
+        val heroSize = minOf(width / 3, resources.configuration.screenHeightDp * 2 / 3)
+        remote = WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.REMOTE)
+        root.addView(remote, dp(heroSize), dp(heroSize))
+        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(column, dp(width * 54 / 100), WRAP_CONTENT)
+        column.addView(label("ПОДКЛЮЧЕНИЕ ПУЛЬТА", 12, TvStage.MUTED).apply { letterSpacing = 0.12f })
+        val rail = LinearLayout(this).apply { setPadding(0, dp(18), 0, dp(20)) }
+        for (step in Step.values()) {
+            val chip = label("", 14, TvStage.MUTED).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(9), 0, dp(9))
             }
+            steps.add(chip)
+            rail.addView(chip, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+                if (step != Step.BUTTONS) marginEnd = dp(7)
+            })
         }
-
-        scanDotBg = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(UiTokens.BRAND)
+        column.addView(rail, MATCH_PARENT, WRAP_CONTENT)
+        titleTv = label("", 29, TvStage.WHITE).apply { typeface = Typeface.DEFAULT_BOLD }
+        column.addView(titleTv)
+        hint = label("", 17, UiTokens.TEXT_SECONDARY).apply {
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(0, dp(8), 0, dp(14))
+            minLines = 3
         }
-        scanDot = View(this).apply {
-            background = scanDotBg
-            layoutParams = LinearLayout.LayoutParams(dp(9), dp(9)).apply {
-                marginEnd = dp(8)
-            }
-        }
-        scanBadgeTv = TextView(this).apply {
-            text = "Поиск по Bluetooth"
-            setTextColor(UiTokens.TEXT_SECONDARY)
-            textSize = 11f
-            letterSpacing = 0.09f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        badgeRow.addView(scanDot)
-        badgeRow.addView(scanBadgeTv)
-        card.addView(badgeRow)
-
-        card.addView(TextView(this).apply {
-            text = "Подключение пульта"
-            setTextColor(UiTokens.TEXT_PRIMARY)
-            textSize = 25f
-            gravity = Gravity.CENTER
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-        })
-
-        pairingHint = TextView(this).apply {
-            text = pairingSteps
-            setTextColor(UiTokens.TEXT_SECONDARY)
-            textSize = 14.5f
-            gravity = Gravity.CENTER
-            setLineSpacing(dp(4).toFloat(), 1.0f)
-            maxWidth = dp(520)
-            setPadding(0, dp(10), 0, dp(16))
-        }
-        card.addView(pairingHint)
-
-        statusTv = TextView(this).apply {
-            text = "Подготовка Bluetooth…"
-            setTextColor(UiTokens.TEXT_PRIMARY)
-            textSize = 14f
-            gravity = Gravity.CENTER
-            setPadding(dp(18), dp(12), dp(18), dp(12))
-            UiTokens.surface(this)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                bottomMargin = dp(20)
-            }
-        }
-        card.addView(statusTv)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-
-        btnRetry = makeAction("Повторить поиск", primary = true) {
-            StationAudioService.instance?.bleRemoteManager?.stopScan()
-            setScanVisual("scanning", "Ищем пульт ещё раз…")
-            startSearch(0, forceScan = true)
-        }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_refresh, 16, 6, UiTokens.ACCENT)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(12)
-            }
-        }
-
-        val btnForget = makeAction("Забыть и найти", primary = false) {
-            val mgr = StationAudioService.instance?.bleRemoteManager
-            if (mgr == null) {
-                setScanVisual("error", "Служба пульта ещё запускается.")
-                return@makeAction
-            }
-            setScanVisual("scanning", "Удаляем старое подключение и ищем пульт…")
-            mgr.forgetBondedRemotes { _, _ ->
-                if (active) startSearch(0, forceScan = true)
-            }
-        }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_sp_broom, 16, 6, UiTokens.TEXT_PRIMARY)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                marginEnd = dp(12)
-            }
-        }
-
-        btnClose = makeAction("Закрыть", primary = false) {
-            finish()
-        }
-
-        btnRow.addView(btnRetry)
-        btnRow.addView(btnForget)
-        btnRow.addView(btnClose)
-        card.addView(btnRow)
-
-        root.addView(
-            card,
-            FrameLayout.LayoutParams(dp(640), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
-        )
+        column.addView(hint, MATCH_PARENT, WRAP_CONTENT)
+        status = label("", 15, TvStage.BLUE).apply { minLines = 2 }
+        column.addView(status, MATCH_PARENT, WRAP_CONTENT)
+        val actions = LinearLayout(this).apply { setPadding(0, dp(15), 0, 0) }
+        retry = action("Повторить поиск") { begin(forceScan = true) }
+        forget = action("Забыть пульт") { confirmForget() }
+        close = action("Закрыть") { finish() }
+        actions.addView(retry)
+        actions.addView(close)
+        actions.addView(forget)
+        column.addView(actions)
         setContentView(root)
-
-        startDotPulse()
-        startSearch(0, forceScan = false)
-        btnClose.requestFocus()
+        begin(intent.getBooleanExtra(EXTRA_FORCE_SCAN, false))
     }
 
-    private fun makeAction(label: String, primary: Boolean, onClick: () -> Unit): TextView {
-        return TextView(this).apply {
-            text = label
-            textSize = 14f
-            gravity = Gravity.CENTER
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(if (primary) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY)
-            setPadding(dp(22), dp(11), dp(22), dp(11))
-            isFocusable = true
-            isClickable = true
-            setBackgroundResource(R.drawable.bg_choice_tv)
-            SpatialUiKit.disableSystemHighlight(this)
-            setOnClickListener { onClick() }
-        }
+    // Дубликат команды во время сопряжения не должен перебить системный запрос Android.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val force = intent.getBooleanExtra(EXTRA_FORCE_SCAN, false)
+        if (intent.getBooleanExtra(EXTRA_AFTER_FORGET, false) || progress.canRestart(force)) begin(force)
     }
 
-    private fun startDotPulse() {
-        dotAnimator?.cancel()
-        dotAnimator = ObjectAnimator.ofFloat(scanDot, View.ALPHA, 1f, 0.25f, 1f).apply {
-            duration = 1100L
-            repeatCount = ValueAnimator.INFINITE
-            start()
-        }
+    // Общая типографика мастера использует палитру лаунчера.
+    private fun label(value: String, size: Int, color: Int) = TextView(this).apply {
+        text = value
+        textSize = size.toFloat()
+        setTextColor(color)
     }
 
-    private fun stopDotPulse() {
-        dotAnimator?.cancel()
-        dotAnimator = null
-        scanDot.alpha = 1f
+    // Контрастное выделение текущей кнопки доступно и для экранной крестовины.
+    private fun action(value: String, click: () -> Unit) = label(value, 14, TvStage.WHITE).apply {
+        setTextColor(TvStage.colors(TvStage.WHITE))
+        TvStage.focus(this, WizardColors.raised, 9f)
+        setPadding(dp(15), dp(12), dp(15), dp(12))
+        isFocusable = true
+        setOnClickListener { click() }
+        layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginEnd = dp(9) }
     }
 
-    private fun setScanVisual(state: String, detail: String) {
-        statusTv.text = detail
-        pairingHint.text = when (state) {
-            "connected" -> "Проверьте стрелки на пульте.\nВыберите «Закрыть» и нажмите OK."
-            "not_found" -> "Поднесите пульт ближе к станции.\nПроверьте, что батарейки заряжены."
-            else -> pairingSteps
-        }
-        when (state) {
-            "connected" -> {
-                stopDotPulse()
-                scanDotBg.setColor(UiTokens.ACTIVE)
-                scanBadgeTv.text = "Bluetooth"
-                scanBadgeTv.setTextColor(UiTokens.ACTIVE)
-                statusTv.setTextColor(UiTokens.ACTIVE)
-                val mgr = StationAudioService.instance?.bleRemoteManager
-                val st = mgr?.getRemoteStatus()
-                if (st != null && st.batteryPct >= 0 && !detail.contains("%")) {
-                    statusTv.text = "$detail · Заряд ${st.batteryPct}%"
-                }
-            }
-            "not_found", "error" -> {
-                stopDotPulse()
-                scanDotBg.setColor(UiTokens.BRAND)
-                scanBadgeTv.text = "Повторите поиск"
-                scanBadgeTv.setTextColor(UiTokens.ACCENT)
-                statusTv.setTextColor(UiTokens.ACCENT)
-                btnRetry.requestFocus()
-            }
-            else -> {
-                scanDotBg.setColor(UiTokens.BRAND)
-                scanBadgeTv.text = "Поиск по Bluetooth"
-                scanBadgeTv.setTextColor(UiTokens.TEXT_SECONDARY)
-                statusTv.setTextColor(UiTokens.TEXT_PRIMARY)
-                if (dotAnimator == null) startDotPulse()
-            }
-        }
+    // Сброс всех пар — самостоятельное действие, а не часть обычного повтора.
+    private fun confirmForget() {
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Забыть пульты станции?")
+            .setMessage("Станция удалит сохранённые подключения пультов Яндекса и начнёт новый поиск.")
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Забыть и найти") { _, _ -> begin(forceScan = true, forgetFirst = true) }
+            .show()
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus()
     }
 
-    private fun startSearch(attempt: Int, forceScan: Boolean = false) {
-        if (!active) return
+    // У каждой попытки свой объект состояния. Ответы предыдущей попытки больше не меняют экран.
+    private fun begin(forceScan: Boolean, forgetFirst: Boolean = false) {
+        handler.removeCallbacksAndMessages(null)
+        progress = RemotePairingProgress()
+        render()
+        awaitManager(progress, forceScan, forgetFirst, 0)
+    }
+
+    // Служба может стартовать позже экрана. Удаление выполняется только после явного подтверждения.
+    private fun awaitManager(attempt: RemotePairingProgress, forceScan: Boolean, forgetFirst: Boolean, count: Int) {
+        if (isFinishing || isDestroyed || progress !== attempt) return
         val manager = StationAudioService.instance?.bleRemoteManager
         if (manager == null) {
-            if (attempt >= 10) {
-                setScanVisual("error", "Служба пульта не запустилась. Нажмите «Повторить поиск».")
+            if (count < 10) {
+                handler.postDelayed({ awaitManager(attempt, forceScan, forgetFirst, count + 1) }, 500L)
             } else {
-                handler.postDelayed({ startSearch(attempt + 1, forceScan) }, 500)
+                attempt.update("error", "Служба пульта не запустилась. Повторите поиск.")
+                render()
             }
             return
         }
-        manager.startAutoScanAndPair(60000L, forceScan = forceScan) { state, detail ->
-            handler.post {
-                if (active) setScanVisual(state, detail)
+        if (forgetFirst) {
+            manager.forgetBondedRemotes { _, _ -> awaitManager(attempt, true, false, 0) }
+            return
+        }
+        manager.startAutoScanAndPair(SCAN_MS, forceScan = forceScan) { state, detail ->
+            if (isFinishing || isDestroyed || progress !== attempt || !attempt.busy) return@startAutoScanAndPair
+            attempt.update(state, detail)
+            if (attempt.searching) scanDeadline = SystemClock.elapsedRealtime() + SCAN_MS
+            render()
+        }
+    }
+
+    // Обратный отсчёт относится только к сканированию, а не ко всему сопряжению.
+    private val countdown = object : Runnable {
+        // Если сторонний экран остановил поиск без ответа, не оставляем мастер на нуле.
+        override fun run() {
+            val remaining = scanDeadline - SystemClock.elapsedRealtime()
+            if (remaining < -1000L) {
+                progress.update("error", "Поиск прерван. Повторите попытку.")
+                render()
+                return
             }
+            status.text = if (remaining > 0) getString(R.string.remote_pair_countdown, (remaining + 999) / 1000)
+                else "Завершаем поиск…"
+            handler.postDelayed(this, 1000L)
         }
     }
 
-    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && event?.repeatCount == 0) {
-            finish()
-            return true
+    // Оставляем причину ошибки и отмеченный шаг до явного повтора либо закрытия.
+    private fun render() {
+        handler.removeCallbacks(countdown)
+        val current = progress.step.ordinal
+        val color = when {
+            progress.connected -> WizardColors.success
+            progress.failed -> WizardColors.error
+            else -> TvStage.BLUE
         }
-        return super.onKeyDown(keyCode, event)
+        steps.forEachIndexed { index, chip ->
+            val done = progress.connected || index < current
+            val active = !done && index == current
+            val prefix = if (done) "✓" else if (active && progress.failed) "!" else "${index + 1}"
+            chip.text = getString(R.string.remote_pair_step, prefix, Step.values()[index].label)
+            chip.setTextColor(if (active) TvStage.INK else if (done) WizardColors.success else TvStage.MUTED)
+            chip.background = TvStage.face(if (active) color else WizardColors.raised, dp(8).toFloat())
+        }
+        remote.connected = progress.step == Step.BUTTONS
+        titleTv.text = progress.title
+        hint.text = progress.hint
+        status.setTextColor(color)
+        status.accessibilityLiveRegion = if (progress.searching) View.ACCESSIBILITY_LIVE_REGION_NONE
+            else View.ACCESSIBILITY_LIVE_REGION_POLITE
+        val device = if (progress.busy) null else StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
+        if (progress.searching) countdown.run() else {
+            val battery = device?.batteryPct?.takeIf { progress.connected && it in 0..100 }
+            status.text = if (battery == null) progress.detail else getString(R.string.remote_pair_battery, progress.detail, battery)
+        }
+        retry.visibility = if (progress.busy) View.GONE else View.VISIBLE
+        retry.text = if (progress.connected) "Другой пульт" else "Повторить поиск"
+        forget.visibility = if (device?.bonded == true) View.VISIBLE else View.GONE
+        close.text = if (progress.connected) "Готово" else "Закрыть"
+        if (progress.failed) retry.requestFocus() else close.requestFocus()
     }
 
+    // Системный диалог сопряжения временно перекрывает мастер, поэтому не отменяем поиск в onPause.
     override fun onDestroy() {
-        active = false
-        stopDotPulse()
         handler.removeCallbacksAndMessages(null)
-        StationAudioService.instance?.bleRemoteManager?.stopScan()
+        if (progress.busy) StationAudioService.instance?.bleRemoteManager?.stopScan()
         super.onDestroy()
     }
 }

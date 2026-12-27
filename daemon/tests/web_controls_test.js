@@ -12,6 +12,33 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("Кнопка подключения отправляет одну команду и направляет к мастеру на ТВ", async () => {
+  const controls = {}, calls = [], notices = [];
+  const $ = id => controls[id] ||= {addEventListener(event, callback) { this[event] = callback; }};
+  let answer;
+  const api = (path, method, body) => {
+    calls.push([path, method, body.force]);
+    return new Promise(resolve => { answer = resolve; });
+  };
+  vm.runInNewContext(fragment("app.js", "async function triggerPairRemote(", 'if ($("btnRecoverScreen"))'),
+    {$, api, showToast: (message, failed) => notices.push({message, failed})});
+  const btn = $("btnPairBleRemote");
+  const first = btn.click();
+  assert.equal(btn.disabled, true);
+  btn.click();
+  assert.deepEqual(calls, [["/api/remote/pair", "POST", true]]);
+  answer({ok:true});
+  await first;
+  assert.equal(btn.disabled, false);
+  assert.match(notices[0].message, /на (ТВ|телевизоре)/);
+  assert.equal(notices[0].failed, false);
+  const retry = $("btnWizPairBle").click();
+  answer({ok:false});
+  await retry;
+  assert.match($("wizPairResult").className, /warn/);
+  assert.equal($("btnWizPairBle").disabled, false);
+});
+
 test("F_ckCensor loads on demand, confirms cache removal and stops polling when closed", async () => {
   const code = fragment("app.js", "function bindFkPanel()", "async function sendMusicCmd");
   const controls = {}, calls = [];

@@ -5972,12 +5972,13 @@
       status.className = "status-banner" + (failed ? " warn" : "");
       status.textContent = message;
     };
-    const btn = status && $("btnWizPairBle");
+    const btn = $(status ? "btnWizPairBle" : "btnPairBleRemote");
+    if (btn?.disabled) return;
     if (btn) btn.disabled = true;
     try {
       const r = await api("/api/remote/pair", "POST", {force});
       if (r.ok !== true) throw new Error();
-      setResult("Команда отправлена. Подождите несколько секунд и проверьте стрелки на пульте.");
+      setResult("Команда отправлена. Продолжите подключение пульта на телевизоре.");
     } catch {
       setResult("Не удалось запустить поиск. Проверьте связь со станцией и повторите попытку.", true);
     } finally { if (btn) btn.disabled = false; }

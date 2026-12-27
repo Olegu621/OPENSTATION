@@ -496,6 +496,8 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
                    "; для локальной полуночи и периодов используй смещение " +
                    format_iso_utc_offset(local_utc_offset_sec(fixed_now)) + ", НЕ Z/UTC)");
     project_phrase(kMusicSeedInstructions, "запрос песни/исполнителя -> play_query с query; ");
+    project_phrase("«подключи пульт», «переподключи пульт» или «сопряги пульт» сразу вызывай setup_remote()",
+                   "«подключи пульт» или «сопряги пульт» сразу вызывай setup_remote()");
     project_phrase("вести собственную долговременную память-заметки (manage_memory)",
                    "запоминать факты и предпочтения пользователя навсегда (manage_memory)");
     project_phrase(kMemoryInstructions);
