@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assistant/giga_ezh_spotter.hpp"
+#include "assistant/wake_word_diagnostics.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -92,6 +93,7 @@ private:
     std::atomic<uint64_t> detections_{0};
     std::atomic<uint64_t> ignored_noise_{0}, ignored_mentions_{0}, ignored_playback_{0};
     std::string status_str_ = "uninitialized";
+    WakeGraphDiagnostics graph_status_; // guarded by stat_mu_
     std::mutex stat_mu_;
 
     std::mutex q_mu_;

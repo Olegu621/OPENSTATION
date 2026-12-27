@@ -14,6 +14,10 @@
 int main(int argc, char** argv) {
     using namespace openstation;
     using namespace std::chrono_literals;
+    // Optional trailing --max exercises a full pre-name history with the
+    // two-thread, sensitivity-85 setup used by the 2.0.40 Max.
+    const bool max_profile = argc >= 3 && std::string(argv[argc-1]) == "--max";
+    if (max_profile) --argc;
     if (argc < 2 || argc > 3) return 2;
     struct Case { const char* file; const char* name; const char* wanted; bool reference; };
     const Case cases[] = {
@@ -40,13 +44,22 @@ int main(int argc, char** argv) {
         assert(input);
         const std::vector<char> bytes{std::istreambuf_iterator<char>(input),{}};
         assert(bytes.size()%2==0);
-        std::vector<int16_t> pcm(8000,0);
+        std::vector<int16_t> pcm(max_profile ? 48000 : 8000, 0);
         for(size_t i=0;i<bytes.size();i+=2) pcm.push_back(static_cast<int16_t>(static_cast<unsigned char>(bytes[i]) | (static_cast<unsigned char>(bytes[i+1])<<8)));
         pcm.resize(pcm.size()+24000,0);
         WakeWordSettings settings;
-        settings.mic_sensitivity=100;settings.threshold=1.f/3;settings.score=.5f;
+        if (max_profile) {
+            settings.num_threads = 2;
+            settings.mic_sensitivity = 85;
+            settings.threshold = .20f;
+            settings.score = 1.5f;
+        } else {
+            settings.mic_sensitivity = 100;
+            settings.threshold = 1.f/3;
+            settings.score = .5f;
+        }
         settings.keywords=test.name;
-        settings.stop_keywords=with_voice_stop_keywords("",100);
+        settings.stop_keywords=with_voice_stop_keywords("",settings.mic_sensitivity);
         if(current_name != test.name) {
           engine.stop();
           assert(engine.start(settings,[&](const std::string& kw, uint64_t){
@@ -60,7 +73,7 @@ int main(int argc, char** argv) {
                 if (pause_wake_for_session_start(true,true)) engine.set_paused(true);
             }
           }));
-          for(int i=0;i<300 && !engine.is_ready();++i)std::this_thread::sleep_for(100ms);
+          for(int i=0;i<900 && !engine.is_ready();++i)std::this_thread::sleep_for(100ms);
           assert(engine.is_ready());
           current_name=test.name;
         } else {
@@ -78,6 +91,10 @@ int main(int argc, char** argv) {
         }
         std::this_thread::sleep_for(600ms);
         const auto status=engine.get_status_json();
+        std::printf("PERF maxWork=%lld maxLag=%lld drops=%lld\n",
+            static_cast<long long>(status.get("maxWindowWorkMs")->as_i64()),
+            static_cast<long long>(status.get("maxAudioLagMs")->as_i64()),
+            static_cast<long long>(status.get("queueOverflows")->as_i64()));
         bool pass=false;
         {std::lock_guard<std::mutex> lock(mutex);
             pass=test.reference?hits.empty():std::find(hits.begin(),hits.end(),test.wanted)!=hits.end();

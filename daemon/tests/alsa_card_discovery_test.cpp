@@ -64,6 +64,12 @@ int main() {
         const auto forced_d1 = select_capture_pcm_candidates(parsed_rev, 1, 1);
         assert(!forced_d1.empty());
         assert(forced_d1[0].dev_path == "/dev/snd/pcmC1D1c");
+        assert(forced_d1.size() > 1); // Other profiles still rank alternatives.
+        const auto strict_d1 = select_capture_pcm_candidates(pcms, hw->index, 1, true);
+        assert(strict_d1.size() == 1 && strict_d1.front().dev_path == "/dev/snd/pcmC1D1c");
+        const auto unlisted = select_capture_pcm_candidates({}, 0, 1, true);
+        assert(unlisted.size() == 1 && unlisted.front().dev_path == "/dev/snd/pcmC0D1c");
+        assert(select_capture_pcm_candidates(pcms, -1, 1, true).empty());
 
         const auto play_spk = select_playback_pcm_candidates(pcms, hw->index, false);
         assert(!play_spk.empty());

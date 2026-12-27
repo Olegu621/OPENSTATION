@@ -160,7 +160,7 @@ std::set<std::string> added_tool_names(const AssistantConfig& cfg) {
         "look_at_screen", "new_year_mood", "set_alarm", "play_video",
         "ha_get_history", "ha_get_statistics", "zigbee_rename_device",
         "yandex_iot_devices", "yandex_iot_control", "tuya_devices", "tuya_control",
-        "intercom_stations", "intercom_send"
+        "intercom_stations", "intercom_send", "draw_tv"
     };
     if (cfg.agent_mode) names.insert("code_workspace");
     if (cfg.agent_orchestrator) names.insert({"run_agent", "agent_status", "agent_stop"});
@@ -169,7 +169,7 @@ std::set<std::string> added_tool_names(const AssistantConfig& cfg) {
 
 constexpr const char* kPlayVideoInlineAddition = "видео и YouTube на ТВ (play_video), ";
 constexpr const char* kPlayVideoPromptAddition =
-    "- Видео и YouTube (play_video): если пользователь просит включить, запустить, поставить, показать или найти видео, ролик, клип, стрим, мультик или запрос на YouTube / SmartTube (например: «включи видео про космос», «включи на ютубе клип Daft Punk», «найди видео обзор...»), ВСЕГДА вызывай play_video(query=\"...\", action=\"play\" или \"search\"), а НЕ просто manage_apps(launch) — play_video сразу находит нужный ролик и включает его воспроизведение на экране ТВ.\n";
+    "- Видео и YouTube (play_video): для одиночной просьбы включить или найти видео используй play_video. Для составной просьбы открыть приложение, ввести запрос и выбрать видео используй пошаговый manage_apps(open, select, type, key, inspect) внутри названного приложения. Отправка запроса сама по себе не подтверждает воспроизведение.\n";
 
 constexpr const char* kNewYearPromptAddition =
     "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
@@ -189,10 +189,12 @@ constexpr const char* kAlarmAndSilentPromptAddition =
     "тихого ответа.\n";
 
 constexpr const char* kAgentInstructions =
-    "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (15 субагентов на gemini-3.6-flash): простые быстрые 1-шаговые команды (громкость, "
+    "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (17 субагентов на gemini-3.6-flash): простые быстрые 1-шаговые команды (громкость, "
     "пауза/дальше/назад/лайк, моя волна, одиночный таймер, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) "
     "выполняй САМА напрямую и мгновенно. Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, "
     "goal, background):\n"
+    "  * agent='artist' — составные рисунки на ТВ или на матрице станции;\n"
+    "  * agent='radio' — выбор и поиск интернет-радиостанций;\n"
     "  * agent='yandex_music' — поиск и точный запуск в Яндекс Музыке: треки, сказки, аудиокниги, подкасты, выпуски, "
     "альбомы, плейлисты и «Плейлист дня»;\n"
     "  * agent='calendar' — Google Календарь: события на сегодня/завтра/неделю, создание, перенос и удаление встреч + "
@@ -215,10 +217,10 @@ constexpr const char* kAgentInstructions =
     "  * agent='adb' — многошаговая диагностика, логи и настройка Android/Linux через ADB/shell (только при Режиме Агента);\n"
     "  * agent='coder' — написание, запуск и отладка своего кода (sh/bash/awk, а при наличии Termux — Python/Node/C/C++) в "
     "песочнице agent_workspace (только при Режиме Агента).\n"
-    "Для большинства задач передавай background=false и сразу озвучь итог. Если run_agent вернул fallbackToLive=true (модель "
+    "Перед долгой многошаговой задачей один раз коротко скажи, какого помощника зовёшь, например «Зову художника» или «Зову помощника по экрану». Для тихих команд, музыки, радио и просьб без озвучки ничего не объявляй. "
+    "Для большинства не-музыкальных задач передавай background=false и сразу озвучь итог. Для agent='yandex_music' при успешном запуске воспроизведения ничего не озвучивай (сессия закроется молча); озвучивай только ошибку или authRequired. Если run_agent вернул fallbackToLive=true (модель "
     "агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами, не говоря пользователю об "
-    "ошибке агента. Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи "
-    "«Запустила агента, сообщу когда будет готово» и продолжай диалог. Статус/отмена: agent_status и agent_stop.\n";
+    "ошибке агента. Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true и продолжай диалог без повторного объявления. Статус/отмена: agent_status и agent_stop.\n";
 
 constexpr const char* kMemoryInstructions =
     "- АВТОНОМНАЯ ПАМЯТЬ И ЗАМЕТКИ (manage_memory): ты имеешь право и обязан сам вести полезные заметки в своей памяти БЕЗ "
@@ -301,7 +303,7 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
         "radio_control", "ha_get_states", "ha_call_service", "smart_home_scene",
         "zigbee_list_devices", "zigbee_control", "zigbee_permit_join", "zigbee_rename_device",
         "ha_get_history", "ha_get_statistics", "yandex_iot_devices", "yandex_iot_control",
-        "tuya_devices", "tuya_control", "intercom_stations", "intercom_send"
+        "tuya_devices", "tuya_control", "intercom_stations", "intercom_send", "draw_tv"
     };
     if (cfg.agent_mode) expected.insert({"shell_exec", "adb_exec", "code_workspace"});
     if (cfg.agent_orchestrator) expected.insert({"run_agent", "agent_status", "agent_stop"});
@@ -333,7 +335,7 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
                        {"max_points", "INTEGER"}}, {"entity_id"});
     expect_properties(catalog_function(decls, "ha_get_statistics"),
                       {{"entity_id", "STRING"}, {"start_time", "STRING"}, {"end_time", "STRING"},
-                       {"period", "STRING"}}, {"entity_id"});
+                       {"period", "STRING"}, {"window_start_hour", "INTEGER"}, {"window_end_hour", "INTEGER"}}, {"entity_id"});
     assert(!catalog_function(decls, "yandex_iot_devices").get("parameters"));
     const auto& yandex = catalog_function(decls, "yandex_iot_control");
     expect_properties(yandex, {{"device_id", "STRING"}, {"scenario_id", "STRING"}, {"command", "STRING"},
@@ -356,7 +358,7 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
         const auto& run = catalog_function(decls, "run_agent");
         expect_properties(run, {{"agent", "STRING"}, {"goal", "STRING"}, {"background", "BOOLEAN"}}, {"agent", "goal"});
         expect_enum(catalog_properties(run), "agent", {"yandex_music", "calendar", "accessibility", "planner",
-                    "timers", "news", "spotify", "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder"});
+                    "timers", "news", "spotify", "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder", "artist", "radio"});
         assert(!catalog_function(decls, "agent_status").get("parameters"));
         assert(!catalog_function(decls, "agent_stop").get("parameters"));
     }
@@ -400,6 +402,9 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
     expect_properties(catalog_function(decls, "new_year_mood"),
                       {{"enabled", "BOOLEAN"}, {"with_music", "BOOLEAN"}},
                       {});
+    const auto& drawing = catalog_function(decls, "draw_tv");
+    expect_properties(drawing, {{"icon","STRING"},{"pixels","STRING"}}, {"icon"});
+    expect_enum(catalog_properties(drawing), "icon", {"drone","custom"});
     const auto& play_vid = catalog_function(decls, "play_video");
     expect_properties(play_vid,
                       {{"query", "STRING"}, {"action", "STRING"}, {"app", "STRING"}},
@@ -476,6 +481,16 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
         assert(pos != std::string::npos && prompt.find(phrase, pos + phrase.size()) == std::string::npos);
         prompt.replace(pos, phrase.size(), legacy);
     };
+    // v2.0.37 silent wake and action acknowledgements. Keep the remaining
+    // system instructions byte-identical to the independent snapshot.
+    project_phrase("\nНе подтверждай обращение по имени голосом. Если услышала только своё имя, молча жди продолжения. На вопрос сразу отвечай по существу без приветствия и вводных фраз.\n");
+    project_phrase(
+        "- Адаптивный режим диалога: если пользователь дал конкретную исполнительную команду (музыка, радио, громкость, пауза, переключение трека, блютуз, выключение/включение ТВ, запуск приложения): "
+        "сначала обязательно вызови инструмент и при успешном выполнении НЕ произноси никаких вступлений и подтверждений — завершай ход молча (сессия микрофона закроется сама). "
+        "Короткое голосовое подтверждение (1 фраза, например «Таймер на 5 минут запущен» или причина ошибки) произноси только для таймеров/будильников/умного дома (если не попросили молча), лайка/дизлайка/повтора с confirmationText или при ошибке. ",
+        "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
+        "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
+        "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. ");
     const auto fixed_now = legacy_setup::kFixedNow;
     project_phrase(" (часовой пояс: " + format_station_timezone_label(fixed_now) +
                    "; для локальной полуночи и периодов используй смещение " +
@@ -488,6 +503,7 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
         project_phrase("Память и заметки (можно обновлять/удалять через manage_memory):\n",
                        "Память о пользователе и колонке:\n");
     }
+    project_phrase("- Рисунок на экране телевизора или просто «на экране» выводи через draw_tv, на экранчике колонки или матрице через draw_led_icon. Для дрона используй icon='drone', для других рисунков icon='custom' и сетку pixels. Не вызывай два инструмента для одного рисунка.\n");
     if (v.cfg.agent_orchestrator) project_phrase(kAgentInstructions);
 
     const auto at = prompt.find(kIntentionalCapabilitiesAddition);
@@ -573,6 +589,7 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
             if (is_non_blocking_tool_name(name)) {
                 fn["behavior"] = json::Value::make_str("BLOCKING");
             }
+            if (name == "draw_led_icon") remove_enum_id(fn["parameters"]["properties"]["icon"], "drone");
             if (name == "set_led_screen") remove_enum_id(fn["parameters"]["properties"]["mode"], "face");
             if (name == "set_audio_route") {
                 assert(fn["description"].as_str().find("TV power") != std::string::npos);
@@ -737,11 +754,15 @@ int main(int argc, char** argv) {
         if (v.with_plugin_tool) plugin_tools.push(stub_plugin_tool());
         legacy_setup::g_plugin_tools = plugin_tools; // the legacy code reads the same stub
 
-        json::Value legacy = legacy_setup::legacy_build_setup_json(v.cfg, v.announcement, v.manual_activity);
+        // Compare with a search-disabled legacy request even when migrating old
+        // settings with google_search=true. The station still declares web_search.
+        AssistantConfig legacy_cfg = v.cfg;
+        legacy_cfg.google_search = false;
+        json::Value legacy = legacy_setup::legacy_build_setup_json(legacy_cfg, v.announcement, v.manual_activity);
         // Intentional policy addition: retain byte parity for every other setup field.
         auto& legacy_text = legacy["setup"]["systemInstruction"]["parts"].arr_val[0]["text"];
         legacy_text = json::Value::make_str(legacy_text.as_str() + kMusicReplyInstructions + kInformationPolicy);
-        // The common grounded search replaces the RSS implementation; other tools stay identical.
+        // The station search tool keeps the same schema with an updated description.
         if (legacy["setup"].get("tools")) {
             for (auto& tool : legacy["setup"]["tools"].arr_val) {
                 if (!tool.get("functionDeclarations")) continue;
@@ -755,12 +776,17 @@ int main(int argc, char** argv) {
         const json::Value fresh = new_setup(v.cfg, v.announcement, v.manual_activity, plugin_tools);
         std::string expected_model = v.cfg.gemini_model.empty() ? "gemini-4-live" : v.cfg.gemini_model;
         if (expected_model.rfind("models/", 0) != 0) expected_model = "models/" + expected_model;
+        if (expected_model == "models/gemini-2.5-flash-native-audio-preview")
+            expected_model += "-12-2025";
         legacy["setup"]["model"] = json::Value::make_str(expected_model);
         const auto actual_catalog = build_tool_decls(v.cfg, "gemini", plugin_tools);
         assert_catalog_contract(actual_catalog, v.cfg, "gemini", v.with_plugin_tool);
         if (!v.announcement) {
             const auto* tools = fresh.get("setup")->get("tools");
-            assert(tools && tools->is_arr() && !tools->arr_val.empty());
+            assert(tools && tools->is_arr() && tools->arr_val.size() == 1);
+            const auto& tool = tools->arr_val.front();
+            assert(tool.obj_val.size() == 1 && !tool.get("googleSearch"));
+            assert(!tool.get("urlContext") && !tool.get("codeExecution"));
             const auto* declarations = tools->arr_val.back().get("functionDeclarations");
             assert(declarations && declarations->dump(-1) == actual_catalog.dump(-1));
         }
@@ -796,20 +822,22 @@ int main(int argc, char** argv) {
         assert(fresh.is_obj() && fresh.obj_val.size() == 1 && fresh.get("setup") && fresh.get("setup")->is_obj());
         const json::Value* s = fresh.get("setup");
         assert(s->get("model")->as_str() == "models/gemini-4-live");
-        assert(s->get("tools")->is_arr() && s->get("tools")->arr_val.size() == 2); // googleSearch + functionDeclarations
-        assert(s->get("tools")->arr_val[0].get("googleSearch"));
+        assert(s->get("tools")->is_arr() && s->get("tools")->arr_val.size() == 1);
+        assert(!s->get("tools")->arr_val[0].get("googleSearch"));
+        assert(s->get("tools")->arr_val[0].get("functionDeclarations"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 59); // 35 legacy tools + 24 reviewed additions
+        assert(names.size() == 60); // 35 legacy tools + 25 reviewed additions
+        assert(has(names, "draw_tv") && has(names, "draw_led_icon"));
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
         assert(has(names, "shell_exec") && has(names, "adb_exec") && has(names, "set_assistant_voice"));
         assert(has(names, "set_alarm") && has(names, "new_year_mood") && has(names, "smart_home_scene") && has(names, "play_video"));
-        for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
+        for (const auto& d : s->get("tools")->arr_val[0].get("functionDeclarations")->arr_val) {
             const char* expected_beh = is_non_blocking_tool_name(d.get("name")->as_str()) ? "NON_BLOCKING" : "BLOCKING";
             assert(d.get("behavior") && d.get("behavior")->as_str() == expected_beh);
         }
         // Gemini union retains the original eight-id prefix and tool description
-        for (const auto& d : s->get("tools")->arr_val[1].get("functionDeclarations")->arr_val) {
+        for (const auto& d : s->get("tools")->arr_val[0].get("functionDeclarations")->arr_val) {
             if (d.get("name")->as_str() != "set_assistant_voice") continue;
             const json::Value& voice = *d.get("parameters")->get("properties")->get("voice");
             assert(voice.get("description")->as_str() == voice_tool_description("gemini"));
@@ -827,14 +855,16 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 56 && !has(names2, "shell_exec") && !has(names2, "adb_exec") &&
+        assert(names2.size() == 57 && has(names2, "draw_tv") && has(names2, "draw_led_icon") &&
+               !has(names2, "shell_exec") && !has(names2, "adb_exec") &&
                !has(names2, "code_workspace") && has(names2, "run_agent"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
 
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 60 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == 61 && names3.back() == "plugin_my_tool");
+        assert(std::equal(names.begin(), names.end(), names3.begin()));
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).
         const json::Value g_decls = build_tool_decls(fixed, "gemini", json::Value::make_arr());
@@ -851,13 +881,19 @@ int main(int argc, char** argv) {
             assert(prompt.find(kInformationPolicy) != std::string::npos);
         }
         assert(new_setup(alternate_model, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
-               == "models/gemini-2.5-flash-native-audio-preview");
+               == "models/gemini-2.5-flash-native-audio-preview-12-2025");
         assert(new_setup(prefixed_model, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
-               == "models/gemini-2.5-flash-native-audio-preview");
+               == "models/gemini-2.5-flash-native-audio-preview-12-2025");
         assert(new_setup(empty_model, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
                == "models/gemini-4-live");
         assert(new_setup(previous_live, false, false, json::Value::make_arr()).get("setup")->get("model")->as_str()
                == "models/gemini-3.8-live");
+        AssistantConfig unsafe_model = fixed;
+        unsafe_model.gemini_model = "models/gemini-4-live-translate";
+        unsafe_model.gemini_url_context = unsafe_model.gemini_code_execution = true;
+        const auto restricted = new_setup(unsafe_model, false, false, json::Value::make_arr());
+        assert(restricted.dump(-1) == fresh.dump(-1));
+
         size_t voice_idx = g_decls.arr_val.size();
         for (size_t i = 0; i < g_decls.arr_val.size(); ++i) {
             if (g_decls.arr_val[i].get("name")->as_str() == "set_assistant_voice") voice_idx = i;

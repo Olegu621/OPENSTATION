@@ -767,10 +767,34 @@ void Session::append(json::Value msg, std::vector<std::string>& tx) {
     tx.push_back(msg.dump(-1));
 }
 
+// Applied only on the conversational Realtime path. Keep alerts, connection
+// probes, verbatim previews and custom personas independent of these presets.
+static std::string voice_direction(const SessionParams& params) {
+    if (params.announcement) return {};
+    const auto& style = params.delivery;
+    const char* tone = nullptr;
+    if (style == "calm") {
+        tone = "Говори спокойно, в ровном темпе, с мягкими переходами между фразами. Дай время осмыслить сложную мысль.";
+    } else if (style == "expressive") {
+        tone = "Говори живо. Передавай интерес мелодикой вопроса, радость лёгкой улыбкой в голосе. "
+               "В рассказах меняй темп по ходу событий. Если собеседнику тяжело, замедлись и смягчи голос.";
+    } else if (style == "natural") {
+        tone = "Разговаривай тепло, в темпе собеседника. Поддержи его радость или отнесись к тревоге спокойно. "
+               "Выделяй главное слово интонацией, между мыслями делай короткую паузу.";
+    } else {
+        return {};
+    }
+    return std::string("\n\nМАНЕРА РЕЧИ\n") + tone +
+        "\nУчитывай выбранный характер и прямые пожелания собеседника. Передавай настроение голосом, "
+        "без ремарок о собственных эмоциях. Чередуй начала фраз, избегай дежурных похвал. "
+        "На бытовую команду отвечай кратко, действие подтверждай только после результата. "
+        "Задавай уточняющий вопрос, только когда он помогает ответить.\n";
+}
+
 json::Value Session::build_session_update() const {
     Value session = Value::make_obj();
     session["type"] = Value::make_str("realtime");
-    session["instructions"] = Value::make_str(params_.instructions);
+    session["instructions"] = Value::make_str(params_.instructions + voice_direction(params_));
     Value modalities = Value::make_arr();
     modalities.push(Value::make_str("audio"));
     session["output_modalities"] = std::move(modalities);

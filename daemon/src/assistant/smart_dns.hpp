@@ -1,5 +1,6 @@
 #pragma once
 #include <arpa/inet.h>
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string>
@@ -57,6 +58,26 @@ inline const std::vector<DnsServerSpec>& known_dns_servers() {
             true,
             "https://dns.comss.one/dns-query",
             {"45.8.146.108", "45.8.146.110", "91.107.124.176", nullptr},
+        },
+        {
+            "dns.dagami.ru", "dns.dagami.ru", "Dagami DNS", true,
+            "https://dns.dagami.ru/dns-query",
+            {nullptr, nullptr, nullptr, nullptr},
+        },
+        {
+            "dns.magicdns.ru", "dns.magicdns.ru", "MagicDNS", true,
+            "https://dns.magicdns.ru/dns-query",
+            {nullptr, nullptr, nullptr, nullptr},
+        },
+        {
+            "dot.sb", "185.222.222.222", "DNS.SB", false,
+            "https://doh.dns.sb/dns-query",
+            {"185.222.222.222", "45.11.45.11", nullptr, nullptr},
+        },
+        {
+            "unfiltered.adguard-dns.com", "94.140.14.140", "AdGuard без фильтрации", false,
+            "https://unfiltered.adguard-dns.com/dns-query",
+            {"94.140.14.140", "94.140.14.141", nullptr, nullptr},
         },
         {
             "one.one.one.one",
@@ -191,9 +212,14 @@ struct DnsProbeResult {
     std::string working_ip;
     std::string error;
     bool dot_ok = false; // DNS-over-TLS (TCP/853) verified — required for Android Private DNS hostname mode
+    int dns_ms = -1;
 };
 
+// Compare the work that a new connection needs. ICMP alone says nothing
+// about the latency of the resolver's answer or the returned Gemini route.
 inline int effective_dns_latency_ms(const DnsProbeResult& r) {
+    if (r.gemini_ok && r.tls_ms >= 0)
+        return r.tls_ms + std::max(0, r.dns_ms);
     if (r.ping_ms >= 0) return r.ping_ms;
     if (r.tls_ms >= 0) return r.tls_ms;
     return 999999;

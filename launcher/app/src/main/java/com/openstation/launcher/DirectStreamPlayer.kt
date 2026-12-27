@@ -287,8 +287,10 @@ class DirectStreamPlayer(
         emitSnapshot(forceDaemon = true)
     }
 
-    fun stopSilently() {
+    fun stopSilently(expectedProvider: String? = null) {
         synchronized(lock) {
+            // These services share a player. Check ownership under the same lock as release.
+            if (expectedProvider != null && provider != expectedProvider) return
             playGen.incrementAndGet()
             releasePlayerLocked()
             isPlaying = false

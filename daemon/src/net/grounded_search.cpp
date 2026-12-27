@@ -74,6 +74,7 @@ json::Value grounded_web_search(const SearchOptions& o, const std::string& query
     if (provider == "auto") provider = !o.openai_key.empty() ? "openai" : "google";
     if (provider != "openai" && provider != "google") return done("Неизвестный поисковый сервис.");
     const bool oa = provider == "openai";
+    if (!oa) return done("В режиме Free Tier доступен поиск станции без Google Search.");
     const std::string& key = oa ? o.openai_key : o.gemini_key;
     out["engine"] = Value::make_str(oa ? "openai_web_search" : "google_search");
     if (key.empty()) return done("Для поиска нужен ключ выбранного сервиса.");

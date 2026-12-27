@@ -85,7 +85,6 @@ class YandexMusicActivity : Activity() {
     private var scLoginDialog: AlertDialog? = null
     private var oauthTokenDialog: AlertDialog? = null
     private var selectedProvider = "yandex"
-    private var providerChange = 0
     private var explicitYandex = false
     private var activeTab = "wave" // "wave", "search", "collection", "auth"
     private var collectionMode = "likes" // "likes", "playlists", "chart"
@@ -274,15 +273,15 @@ class YandexMusicActivity : Activity() {
         }
         val tab = intent?.getStringExtra("tab")
         val explicitProvider = intent?.getStringExtra("provider")?.trim()?.lowercase()
-        val hasProv = explicitProvider in setOf("yandex", "soundcloud", "spotify", "qobuz", "tidal", "radio")
+        val hasProv = TvMusicServices.supported(explicitProvider) != null
         val openScLogin = intent?.getBooleanExtra("open_sc_login", false) == true
         explicitYandex = hasProv || openScLogin || !tok.isNullOrBlank() || !tab.isNullOrBlank() || intent?.getBooleanExtra("open_login", false) == true
         if (hasProv) {
-            selectProvider(explicitProvider!!, persist = true)
+            selectProvider(explicitProvider!!)
         } else if (openScLogin) {
-            selectProvider("soundcloud", persist = false)
+            selectProvider("soundcloud")
         } else if (explicitYandex) {
-            selectProvider("yandex", persist = false)
+            selectProvider("yandex")
         }
         if (!tab.isNullOrBlank() && tab in listOf("wave", "search", "collection", "auth", "fkcensor")) {
             switchTab(tab)
@@ -334,39 +333,11 @@ class YandexMusicActivity : Activity() {
     }
 
     private fun refreshProvider() {
-        val change = providerChange
         submitProviderIo {
             val current = runCatching { providerRequest().optString("provider", "yandex") }.getOrNull()
             handler.post {
-                if (!isDestroyed && !explicitYandex && change == providerChange && current != null)
-                    selectProvider(current, persist = false)
-            }
-        }
-    }
-
-    private fun showSinglePlayerPickerDialog() {
-        showMusicProviderPicker(selectedProvider) { chosen ->
-            if (chosen == "radio") {
-                selectProvider("radio", persist = true)
-                try {
-                    startActivity(Intent(this, RadioActivity::class.java).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                    })
-                    finish()
-                } catch (_: Throwable) {}
-            } else if (chosen=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)) {
-                submitProviderIo {
-                    val ok=runCatching{providerRequest("yandex")}.isSuccess
-                    handler.post {
-                        if(!isFinishing && !isDestroyed){
-                            if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
-                            startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
-                            finish()
-                        }
-                    }
-                }
-            } else {
-                selectProvider(chosen, persist = true)
+                if (!isFinishing && !isDestroyed && !explicitYandex && current != null)
+                    selectProvider(current)
             }
         }
     }
@@ -404,7 +375,13 @@ class YandexMusicActivity : Activity() {
         loadUrl("http://127.0.0.1:8080$pagePath?tv=1")
     }
 
-    private fun selectProvider(value: String, persist: Boolean) {
+    private fun selectProvider(value: String) {
+        if (value == "radio" || value == "navidrome" || value.startsWith("plugin:")) {
+            startActivity(Intent(this, MusicTvActivity::class.java).putExtra("provider", value)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            finish()
+            return
+        }
         val nextProv = when (value.trim().lowercase()) {
             "spotify" -> "spotify"
             "soundcloud" -> "soundcloud"
@@ -460,18 +437,6 @@ class YandexMusicActivity : Activity() {
         } else {
             destroyWebView(tidalView)
             tidalView = null
-        }
-        if (!persist) return
-        explicitYandex = false
-        val choice = ++providerChange
-        val provider = selectedProvider
-        submitProviderIo {
-            if (runCatching { providerRequest(provider) }.isFailure) {
-                handler.post {
-                    if (!isDestroyed && choice == providerChange)
-                        Toast.makeText(this, "Не удалось сохранить выбор сервиса", Toast.LENGTH_SHORT).show()
-                }
-            }
         }
     }
 
@@ -662,7 +627,7 @@ class YandexMusicActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         activeProviderBtn = makeTextPill("${MusicHomeDisplayPolicy.sourceLabel(selectedProvider)} ▾") {
-            showSinglePlayerPickerDialog()
+            showMusicProviderPicker(selectedProvider)
         }.apply {
             isSelected = true
             setPadding(dp(12), dp(7), dp(12), dp(7))
@@ -687,12 +652,12 @@ class YandexMusicActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        tabWave = makeIconTextPill(R.drawable.ic_wave, "Моя волна", Color.parseColor("#E8C686")) { switchTab("wave") }
-        tabSearch = makeIconTextPill(R.drawable.ic_search, "Поиск", Color.parseColor("#38BDF8")) { switchTab("search") }
+        tabWave = makeIconTextPill(R.drawable.ic_wave, "Моя волна", UiTokens.ACCENT) { switchTab("wave") }
+        tabSearch = makeIconTextPill(R.drawable.ic_search, "Поиск", UiTokens.ACCENT) { switchTab("search") }
         tabCollection = makeIconTextPill(R.drawable.ic_heart_filled, "Коллекция", null) { switchTab("collection") }
-        tabAuth = makeIconTextPill(R.drawable.ic_settings, "Вход", Color.parseColor("#CBD5E1")) { switchTab("auth") }
-        tabFk = makeIconTextPill(R.drawable.ic_settings, "F_ckCensor", Color.parseColor("#E8C686")) { switchTab("fkcensor") }
-        val btnBackHome = makeIconTextPill(R.drawable.ic_home, "Домой", Color.parseColor("#F1F5F9")) { finish() }.apply {
+        tabAuth = makeIconTextPill(R.drawable.ic_settings, "Вход", UiTokens.TEXT_SECONDARY) { switchTab("auth") }
+        tabFk = makeIconTextPill(R.drawable.ic_settings, "F_ckCensor", UiTokens.ACCENT) { switchTab("fkcensor") }
+        val btnBackHome = makeIconTextPill(R.drawable.ic_home, "Домой", UiTokens.TEXT_PRIMARY) { finish() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
 
@@ -774,27 +739,27 @@ class YandexMusicActivity : Activity() {
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             letterSpacing = 0.05f
             setPadding(dp(10), dp(3), dp(10), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#2238BDF8"))
-                setStroke(dp(1), Color.parseColor("#5538BDF8"))
+                setColor(UiTokens.SELECTED)
+                setStroke(dp(1), UiTokens.BORDER)
                 cornerRadius = dp(999).toFloat()
             }
         }
         tvCodecBadge = TextView(this).apply {
             text = ""
             visibility = View.GONE
-            setTextColor(Color.parseColor("#E8C686"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 10.5f
             typeface = Typeface.DEFAULT_BOLD
             setPadding(dp(9), dp(3), dp(9), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#26E8C686"))
-                setStroke(dp(1), Color.parseColor("#55E8C686"))
+                setColor(UiTokens.SELECTED)
+                setStroke(dp(1), UiTokens.ACCENT)
                 cornerRadius = dp(999).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -846,7 +811,7 @@ class YandexMusicActivity : Activity() {
         }
         tvTrackArtist = TextView(this).apply {
             text = "Нажмите «Моя волна» или скажите «${LiveOrbState.effectiveName()}»"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 13f
             gravity = Gravity.CENTER
             maxLines = 2
@@ -871,13 +836,13 @@ class YandexMusicActivity : Activity() {
         }
         tvTimePos = TextView(this).apply {
             text = "0:00"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         tvTimeDur = TextView(this).apply {
             text = "0:00"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             gravity = Gravity.END
         }
@@ -902,11 +867,11 @@ class YandexMusicActivity : Activity() {
             if (!getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false) && player()?.getSnapshot()?.currentTrack != null)
                 startActivity(Intent(this, MusicTvActivity::class.java))
         }
-        btnPlayPause = makeCtrlIconBtn(R.drawable.ic_play, Color.parseColor("#E8C686")) { doPlayerAction("PLAY_PAUSE") }
+        btnPlayPause = makeCtrlIconBtn(R.drawable.ic_play, UiTokens.ACCENT) { doPlayerAction("PLAY_PAUSE") }
         btnNext = makeCtrlIconBtn(R.drawable.ic_next, Color.WHITE) { doPlayerAction("NEXT") }
         btnLike = makeCtrlIconBtn(R.drawable.ic_heart_outline, null) { doPlayerAction("LIKE") }
-        btnDislike = makeCtrlIconBtn(R.drawable.ic_dislike, Color.parseColor("#94A3B8")) { doPlayerAction("DISLIKE") }
-        btnShuffle = makeCtrlIconBtn(R.drawable.ic_shuffle, Color.parseColor("#94A3B8")) { doPlayerAction("SHUFFLE") }
+        btnDislike = makeCtrlIconBtn(R.drawable.ic_dislike, UiTokens.TEXT_MUTED) { doPlayerAction("DISLIKE") }
+        btnShuffle = makeCtrlIconBtn(R.drawable.ic_shuffle, UiTokens.TEXT_MUTED) { doPlayerAction("SHUFFLE") }
         listOf(btnPrev, btnPlayPause, btnNext, btnLike, btnDislike, btnShuffle).forEachIndexed { idx, btn ->
             btn.root.layoutParams = LinearLayout.LayoutParams(dp(42), dp(40)).apply {
                 if (idx < 5) marginEnd = dp(6)
@@ -925,19 +890,16 @@ class YandexMusicActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(10), dp(18), dp(10))
-            setBackgroundResource(R.drawable.bg_pill_gold)
+            setBackgroundResource(R.drawable.bg_choice_tv)
             isFocusable = true
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(42))
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.03f else 1f).scaleY(if (hasFocus) 1.03f else 1f).setDuration(90).start()
-            }
             setOnClickListener {
                 startMyWave(lastSnapshot.waveMood)
             }
             val ivW = ImageView(this@YandexMusicActivity).apply {
                 val d = getDrawable(R.drawable.ic_wave)?.mutate()
-                d?.setTint(Color.parseColor("#0B0F17"))
+                d?.setTint(UiTokens.ACCENT)
                 setImageDrawable(d)
                 layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
                     marginEnd = dp(8)
@@ -945,7 +907,7 @@ class YandexMusicActivity : Activity() {
             }
             val tvW = TextView(this@YandexMusicActivity).apply {
                 text = "МОЯ ВОЛНА"
-                setTextColor(Color.parseColor("#0B0F17"))
+                setTextColor(UiTokens.TEXT_PRIMARY)
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
                 letterSpacing = 0.05f
@@ -1038,14 +1000,11 @@ class YandexMusicActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 setPadding(dp(6), 0, dp(6), 0)
-                setBackgroundResource(R.drawable.bg_pill)
+                setBackgroundResource(R.drawable.bg_choice_tv)
                 isFocusable = true
                 isClickable = true
                 layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
                     if (idx < moods.lastIndex) marginEnd = dp(6)
-                }
-                setOnFocusChangeListener { v, hasFocus ->
-                    v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
                 }
                 contentDescription = shortLabel
                 setOnClickListener { startMyWave(mood.key) }
@@ -1061,7 +1020,7 @@ class YandexMusicActivity : Activity() {
                 }
                 val tv = TextView(this@YandexMusicActivity).apply {
                     text = shortLabel
-                    setTextColor(Color.parseColor("#F1F5F9"))
+                    setTextColor(UiTokens.TEXT_PRIMARY)
                     textSize = 11f
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                     gravity = Gravity.CENTER
@@ -1087,7 +1046,7 @@ class YandexMusicActivity : Activity() {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnRestartWave = makeIconTextPill(R.drawable.ic_refresh, "Перезапустить", Color.parseColor("#E8C686")) {
+        val btnRestartWave = makeIconTextPill(R.drawable.ic_refresh, "Перезапустить", UiTokens.ACCENT) {
             startMyWave(lastSnapshot.waveMood)
         }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
@@ -1122,15 +1081,15 @@ class YandexMusicActivity : Activity() {
         }
         etSearch = EditText(this).apply {
             hint = "Исполнитель, трек или настроение..."
-            setHintTextColor(Color.parseColor("#64748B"))
+            setHintTextColor(UiTokens.TEXT_MUTED)
             setTextColor(Color.WHITE)
             textSize = 14f
             setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEARCH
             setPadding(dp(12), dp(9), dp(12), dp(9))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC141E30"))
-                setStroke(dp(1), Color.parseColor("#44E8C686"))
+                setColor(UiTokens.SURFACE)
+                setStroke(dp(1), UiTokens.BORDER)
                 cornerRadius = dp(12).toFloat()
             }
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -1147,7 +1106,7 @@ class YandexMusicActivity : Activity() {
                 }
             }
         }
-        val btnFind = makeIconTextPill(R.drawable.ic_search, "Найти", Color.parseColor("#38BDF8")) { performSearch() }.apply {
+        val btnFind = makeIconTextPill(R.drawable.ic_search, "Найти", UiTokens.ACCENT) { performSearch() }.apply {
             (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
         searchRow.addView(etSearch)
@@ -1155,7 +1114,7 @@ class YandexMusicActivity : Activity() {
 
         tvSearchStatus = TextView(this).apply {
             text = "Введите запрос или скажите «${LiveOrbState.effectiveName()}, включи Кино»"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12.5f
             setPadding(0, 0, 0, dp(8))
         }
@@ -1204,7 +1163,7 @@ class YandexMusicActivity : Activity() {
             collectionMode = "chart"
             loadCollection()
         }
-        btnColPlayAll = makeIconTextPill(R.drawable.ic_play, "Включить список", Color.parseColor("#E8C686")) {
+        btnColPlayAll = makeIconTextPill(R.drawable.ic_play, "Включить список", UiTokens.ACCENT) {
             if (collectionTracks.isNotEmpty() && collectionMode != "playlists") {
                 val lbl = if (collectionMode == "chart") "Топ Чарт" else "Мне нравится"
                 beforeSelection = player()?.tvStarts?.get()
@@ -1221,7 +1180,7 @@ class YandexMusicActivity : Activity() {
 
         tvColStatus = TextView(this).apply {
             text = "Загрузка..."
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12.5f
             setPadding(0, 0, 0, dp(8))
         }
@@ -1253,7 +1212,7 @@ class YandexMusicActivity : Activity() {
             (layoutParams as LinearLayout.LayoutParams).bottomMargin = dp(6)
             panel.addView(this)
         }
-        label("F_ckCensor", 18f, "#E8C686")
+        label("F_ckCensor", 18f, "#90D1FF")
         fkEnable = button { renderFk(if (fkEnable.isSelected) "disable" else "enable") }
         fkRestore = button { renderFk(if (fkRestore.isSelected) "restoreOff" else "restoreOn") }
         fkAuto = button { renderFk(if (fkAuto.isSelected) "autoOff" else "autoOn") }
@@ -1312,7 +1271,7 @@ class YandexMusicActivity : Activity() {
 
         val tvH1 = TextView(this).apply {
             text = "АККАУНТ ЯНДЕКС МУЗЫКИ"
-            setTextColor(Color.parseColor("#E8C686"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 11f
             letterSpacing = 0.08f
             typeface = Typeface.DEFAULT_BOLD
@@ -1329,7 +1288,7 @@ class YandexMusicActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, 0, 0, dp(16))
         }
-        val btnQrLogin = makeIconTextPill(R.drawable.ic_open_external, "Войти по QR", Color.parseColor("#38BDF8")) {
+        val btnQrLogin = makeIconTextPill(R.drawable.ic_open_external, "Войти по QR", UiTokens.ACCENT) {
             openQrDeviceAuthDialog()
         }
         val btnBrowserLogin = makeIconTextPill(R.drawable.ic_open_external, "Браузер ТВ", null) {
@@ -1351,7 +1310,7 @@ class YandexMusicActivity : Activity() {
 
         val tvH2 = TextView(this).apply {
             text = "КАЧЕСТВО АУДИО"
-            setTextColor(Color.parseColor("#E8C686"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 11f
             letterSpacing = 0.08f
             typeface = Typeface.DEFAULT_BOLD
@@ -1375,7 +1334,7 @@ class YandexMusicActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            setBackgroundResource(R.drawable.bg_tile)
+            setBackgroundResource(R.drawable.bg_choice_tv)
         }
         val qrWrap = LinearLayout(this).apply {
             setPadding(dp(5), dp(5), dp(5), dp(5))
@@ -1395,7 +1354,7 @@ class YandexMusicActivity : Activity() {
 
         tvWebHint = TextView(this).apply {
             text = "Быстрая отправка токена с телефона:\nОткройте веб-пульт колонки и перейдите на вкладку «Пульт, Музыка & ТВ»."
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 12.5f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
@@ -1575,15 +1534,15 @@ class YandexMusicActivity : Activity() {
                             val row = (recycled as? LinearLayout) ?: LinearLayout(this@YandexMusicActivity).apply {
                                 orientation = LinearLayout.VERTICAL
                                 setPadding(dp(14), dp(9), dp(14), dp(9))
-                                setBackgroundResource(R.drawable.bg_tile)
+                                setBackgroundResource(R.drawable.bg_choice_tv)
                                 addView(TextView(context).apply {
-                                    setTextColor(Color.parseColor("#F8FAFC"))
+                                    setTextColor(UiTokens.TEXT_PRIMARY)
                                     textSize = 14f
                                     maxLines = 1
                                     ellipsize = TextUtils.TruncateAt.END
                                 })
                                 addView(TextView(context).apply {
-                                    setTextColor(Color.parseColor("#94A3B8"))
+                                    setTextColor(UiTokens.TEXT_MUTED)
                                     textSize = 12f
                                     maxLines = 1
                                     ellipsize = TextUtils.TruncateAt.END
@@ -1636,15 +1595,15 @@ class YandexMusicActivity : Activity() {
                             val row = (recycled as? LinearLayout) ?: LinearLayout(this@YandexMusicActivity).apply {
                                 orientation = LinearLayout.VERTICAL
                                 setPadding(dp(14), dp(9), dp(14), dp(9))
-                                setBackgroundResource(R.drawable.bg_tile)
+                                setBackgroundResource(R.drawable.bg_choice_tv)
                                 addView(TextView(context).apply {
-                                    setTextColor(Color.parseColor("#F8FAFC"))
+                                    setTextColor(UiTokens.TEXT_PRIMARY)
                                     textSize = 14f
                                     maxLines = 1
                                     ellipsize = TextUtils.TruncateAt.END
                                 })
                                 addView(TextView(context).apply {
-                                    setTextColor(Color.parseColor("#94A3B8"))
+                                    setTextColor(UiTokens.TEXT_MUTED)
                                     textSize = 12f
                                     maxLines = 1
                                 })
@@ -1685,7 +1644,7 @@ class YandexMusicActivity : Activity() {
         if (bmp != null) {
             ivCover.scaleType = ImageView.ScaleType.CENTER_CROP
             ivCover.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#111927"))
+                setColor(UiTokens.SURFACE)
                 cornerRadius = dp(18).toFloat()
             }
             ivCover.setImageBitmap(bmp)
@@ -1707,7 +1666,7 @@ class YandexMusicActivity : Activity() {
             return
         }
         val st = s.sourceType.lowercase()
-        if (st == "radio" || st == "soundcloud" || st == "spotify" || st == "external" || st.startsWith("plugin:")) {
+        if (st == "external" || (TvMusicServices.supported(st) ?: "yandex") != "yandex") {
             return
         }
         lastSnapshot = s
@@ -1776,7 +1735,7 @@ class YandexMusicActivity : Activity() {
                 else -> R.drawable.ic_play
             }
         )?.mutate()?.apply {
-            setTint(Color.parseColor("#E8C686"))
+            setTint(UiTokens.ACCENT)
         }
         btnPlayPause.icon.setImageDrawable(ppIcon)
 
@@ -1786,7 +1745,7 @@ class YandexMusicActivity : Activity() {
 
         btnShuffle.root.isSelected = s.shuffle
         val shIcon = getDrawable(R.drawable.ic_shuffle)?.mutate()?.apply {
-            setTint(Color.parseColor(if (s.shuffle) "#E8C686" else "#94A3B8"))
+            setTint(Color.parseColor(if (s.shuffle) "#90D1FF" else "#C1C7D2"))
         }
         btnShuffle.icon.setImageDrawable(shIcon)
 
@@ -1839,7 +1798,7 @@ class YandexMusicActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12), dp(9), dp(12), dp(9))
-                setBackgroundResource(R.drawable.bg_tile)
+                setBackgroundResource(R.drawable.bg_choice_tv)
                 isSelected = isActive
                 isFocusable = true
                 contentDescription = tr.title
@@ -1856,7 +1815,7 @@ class YandexMusicActivity : Activity() {
             if (isActive) {
                 val ivPlay = ImageView(this).apply {
                     val d = getDrawable(R.drawable.ic_play)?.mutate()
-                    d?.setTint(Color.parseColor("#E8C686"))
+                    d?.setTint(UiTokens.ACCENT)
                     setImageDrawable(d)
                     layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
                         marginStart = dp(6)
@@ -1867,7 +1826,7 @@ class YandexMusicActivity : Activity() {
             } else {
                 val tvIdx = TextView(this).apply {
                     text = "${idx + 1}"
-                    setTextColor(Color.parseColor("#64748B"))
+                    setTextColor(UiTokens.TEXT_MUTED)
                     textSize = 13f
                     typeface = Typeface.DEFAULT_BOLD
                     gravity = Gravity.CENTER
@@ -1884,7 +1843,7 @@ class YandexMusicActivity : Activity() {
             }
             val tvT = TextView(this).apply {
                 text = tr.title
-                setTextColor(Color.parseColor(if (isActive) "#E8C686" else "#F8FAFC"))
+                setTextColor(Color.parseColor(if (isActive) "#90D1FF" else "#F8FAFC"))
                 textSize = 14f
                 typeface = if (isActive) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 maxLines = 1
@@ -1892,7 +1851,7 @@ class YandexMusicActivity : Activity() {
             }
             val tvA = TextView(this).apply {
                 text = if (tr.album.isNotBlank()) "${tr.artists} · ${tr.album}" else tr.artists
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(UiTokens.TEXT_MUTED)
                 textSize = 12f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -1913,7 +1872,7 @@ class YandexMusicActivity : Activity() {
 
             val tvDur = TextView(this).apply {
                 text = formatMs(tr.durationMs)
-                setTextColor(Color.parseColor(if (tr.liked) "#F472B6" else "#94A3B8"))
+                setTextColor(Color.parseColor(if (tr.liked) "#F472B6" else "#C1C7D2"))
                 textSize = 12f
             }
             row.addView(tvDur)
@@ -2002,7 +1961,7 @@ class YandexMusicActivity : Activity() {
         }
         val tvSteps = TextView(this).apply {
             text = "1. Наведите камеру телефона на QR-код (или откройте ya.ru/device)\n2. Введите код подтверждения и нажмите «Разрешить»"
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 13.5f
             setLineSpacing(dp(3).toFloat(), 1f)
             setPadding(0, 0, 0, dp(12))
@@ -2017,7 +1976,7 @@ class YandexMusicActivity : Activity() {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#CC162238"))
                 cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#55E8C686"))
+                setStroke(dp(1), UiTokens.ACCENT)
             }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2026,7 +1985,7 @@ class YandexMusicActivity : Activity() {
         }
         val tvStatus = TextView(this).apply {
             text = "Подключаемся к oauth.yandex.ru..."
-            setTextColor(Color.parseColor("#7DD3FC"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 13f
             setPadding(0, 0, 0, dp(14))
         }
@@ -2046,7 +2005,7 @@ class YandexMusicActivity : Activity() {
             val myGen = flowGen.incrementAndGet()
             tvCode.text = "Загрузка..."
             tvStatus.text = "Запрашиваем одноразовый QR-код..."
-            tvStatus.setTextColor(Color.parseColor("#7DD3FC"))
+            tvStatus.setTextColor(UiTokens.ACCENT)
             ivQr.setImageDrawable(null)
             thread(name = "ym-qr-auth", isDaemon = true) {
                 val api = player()?.api ?: YandexMusicApi(this@YandexMusicActivity)
@@ -2069,7 +2028,7 @@ class YandexMusicActivity : Activity() {
                     ivQr.setImageBitmap(bmp)
                     tvCode.text = formatUserCode(sess.userCode)
                     tvStatus.text = "Ожидаем подтверждения на телефоне (${sess.expiresInSec} с)..."
-                    tvStatus.setTextColor(Color.parseColor("#7DD3FC"))
+                    tvStatus.setTextColor(UiTokens.ACCENT)
                 }
 
                 var intervalSec = sess.intervalSec.coerceAtLeast(3)
@@ -2206,7 +2165,7 @@ class YandexMusicActivity : Activity() {
         clearScCookies()
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B0F17"))
+            setBackgroundColor(UiTokens.BACKGROUND)
         }
         val cursorView = CursorOverlayView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -2328,7 +2287,7 @@ class YandexMusicActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(10), dp(6), dp(10), dp(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC0F172A"))
+                setColor(UiTokens.SURFACE)
                 cornerRadius = dp(10).toFloat()
             }
             layoutParams = FrameLayout.LayoutParams(
@@ -2342,7 +2301,7 @@ class YandexMusicActivity : Activity() {
         }
         val tvHint = TextView(this).apply {
             text = "MENU: курсор  ·  BACK: закрыть"
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 11.5f
             setPadding(0, 0, dp(8), 0)
         }
@@ -2351,7 +2310,7 @@ class YandexMusicActivity : Activity() {
             setTextColor(Color.WHITE)
             textSize = 12f
             setPadding(dp(10), dp(4), dp(10), dp(4))
-            setBackgroundResource(R.drawable.bg_pill)
+            setBackgroundResource(R.drawable.bg_choice_tv)
             setOnClickListener { dlgHolder[0]?.dismiss() }
         }
         topOverlay.addView(tvHint)
@@ -2433,8 +2392,20 @@ class YandexMusicActivity : Activity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-            val scActive = StationAudioService.instance?.soundCloudPlayer?.isActiveOwner() == true
-            if (scActive || selectedProvider == "soundcloud") {
+            if (selectedProvider == "qobuz" || selectedProvider == "tidal") {
+                val command = when (event.keyCode) {
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "PLAY_PAUSE"
+                    KeyEvent.KEYCODE_MEDIA_PLAY -> "PLAY"
+                    KeyEvent.KEYCODE_MEDIA_PAUSE -> "PAUSE"
+                    KeyEvent.KEYCODE_MEDIA_STOP -> "STOP"
+                    KeyEvent.KEYCODE_MEDIA_NEXT -> "NEXT"
+                    KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "PREV"
+                    else -> return super.dispatchKeyEvent(event)
+                }
+                StationAudioService.instance?.dispatchMusicAction(command, selectedProvider)
+                return true
+            }
+            if (selectedProvider == "soundcloud") {
                 val scAct = when (event.keyCode) {
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "PLAY_PAUSE"
                     KeyEvent.KEYCODE_MEDIA_PLAY -> "RESUME"
@@ -2522,11 +2493,11 @@ class YandexMusicActivity : Activity() {
     private fun makeTextPill(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
         contentDescription = label
         text = label
-        setTextColor(Color.parseColor("#F1F5F9"))
+        setTextColor(UiTokens.TEXT_PRIMARY)
         textSize = 12.5f
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         setPadding(dp(12), dp(7), dp(12), dp(7))
-        setBackgroundResource(R.drawable.bg_pill)
+        setBackgroundResource(R.drawable.bg_choice_tv)
         isFocusable = true
         isClickable = true
         layoutParams = LinearLayout.LayoutParams(
@@ -2534,9 +2505,6 @@ class YandexMusicActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply {
             marginEnd = dp(6)
-        }
-        setOnFocusChangeListener { v, hasFocus ->
-            v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
         }
         setOnClickListener { onClick() }
     }
@@ -2547,7 +2515,7 @@ class YandexMusicActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(12), dp(6), dp(13), dp(6))
-            setBackgroundResource(R.drawable.bg_pill)
+            setBackgroundResource(R.drawable.bg_choice_tv)
             isFocusable = true
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(
@@ -2555,9 +2523,6 @@ class YandexMusicActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 marginEnd = dp(6)
-            }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
             }
             setOnClickListener { onClick() }
 
@@ -2572,7 +2537,7 @@ class YandexMusicActivity : Activity() {
             }
             val tv = TextView(this@YandexMusicActivity).apply {
                 text = label
-                setTextColor(Color.parseColor("#F1F5F9"))
+                setTextColor(UiTokens.TEXT_PRIMARY)
                 textSize = 12.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 maxLines = 1
@@ -2583,12 +2548,9 @@ class YandexMusicActivity : Activity() {
 
     private fun makeCtrlIconBtn(iconRes: Int, tintColor: Int?, onClick: () -> Unit): IconBtnViews {
         val root = FrameLayout(this).apply {
-            setBackgroundResource(R.drawable.bg_pill)
+            setBackgroundResource(R.drawable.bg_choice_tv)
             isFocusable = true
             isClickable = true
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.08f else 1f).scaleY(if (hasFocus) 1.08f else 1f).setDuration(90).start()
-            }
             setOnClickListener { onClick() }
         }
         val iv = ImageView(this).apply {
@@ -2614,7 +2576,7 @@ class YandexMusicActivity : Activity() {
         private var cy = 0f
         private var show = false
         private val outer = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#CCE8C686")
+            color = UiTokens.ACCENT
             style = Paint.Style.STROKE
             strokeWidth = 4f
         }
@@ -2650,7 +2612,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
     var submitted = false
     val dlgHolder = arrayOfNulls<AlertDialog>(1)
     val root = FrameLayout(this).apply {
-        setBackgroundColor(Color.parseColor("#0B0F17"))
+        setBackgroundColor(UiTokens.BACKGROUND)
     }
 
     val wv = WebView(this).apply {
@@ -2744,7 +2706,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(10), dp(6), dp(10), dp(6))
         background = GradientDrawable().apply {
-            setColor(Color.parseColor("#CC0F172A"))
+            setColor(UiTokens.SURFACE)
             cornerRadius = dp(10).toFloat()
         }
         layoutParams = FrameLayout.LayoutParams(
@@ -2758,7 +2720,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
     }
     val tvCursorHint = TextView(this).apply {
         text = "MENU: курсор  ·  BACK: закрыть"
-        setTextColor(Color.parseColor("#CBD5E1"))
+        setTextColor(UiTokens.TEXT_SECONDARY)
         textSize = 11.5f
         setPadding(0, 0, dp(8), 0)
     }
@@ -2767,7 +2729,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
         scaleType = ImageView.ScaleType.FIT_CENTER
         contentDescription = "Уменьшить масштаб"
         setPadding(dp(8), dp(5), dp(8), dp(5))
-        setBackgroundResource(R.drawable.bg_pill)
+        setBackgroundResource(R.drawable.bg_choice_tv)
         setOnClickListener {
             wv.evaluateJavascript(
                 "(function(){window.__osZoom=Math.max(0.45,(window.__osZoom||0.76)-0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
@@ -2780,7 +2742,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
         scaleType = ImageView.ScaleType.FIT_CENTER
         contentDescription = "Увеличить масштаб"
         setPadding(dp(8), dp(5), dp(8), dp(5))
-        setBackgroundResource(R.drawable.bg_pill)
+        setBackgroundResource(R.drawable.bg_choice_tv)
         setOnClickListener {
             wv.evaluateJavascript(
                 "(function(){window.__osZoom=Math.min(1.3,(window.__osZoom||0.76)+0.1);document.documentElement.style.zoom=String(window.__osZoom);})();",
@@ -2793,7 +2755,7 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
         setTextColor(Color.WHITE)
         textSize = 12f
         setPadding(dp(10), dp(4), dp(10), dp(4))
-        setBackgroundResource(R.drawable.bg_pill)
+        setBackgroundResource(R.drawable.bg_choice_tv)
         setOnClickListener { dlgHolder[0]?.dismiss() }
     }
     topOverlay.addView(tvCursorHint)
@@ -2870,26 +2832,4 @@ internal fun Activity.showMusicPassport(onToken: (String) -> Unit): AlertDialog 
     dlg.show()
     wv.loadUrl(YandexMusicApi.OAUTH_AUTHORIZE_URL)
     return dlg
-}
-
-internal fun providerRequest(value: String? = null): JSONObject {
-    val connection = (URL("http://127.0.0.1:8080/api/music/provider").openConnection() as HttpURLConnection).apply {
-        connectTimeout = 3000
-        readTimeout = 3000
-        if (value != null) {
-            requestMethod = "POST"
-            setRequestProperty("Content-Type", "application/json")
-            doOutput = true
-        }
-    }
-    try {
-        if (value != null) {
-            connection.outputStream.use { stream ->
-                stream.write(JSONObject().put("provider", value).toString().toByteArray(Charsets.UTF_8))
-            }
-        }
-        return connection.inputStream.bufferedReader().use { JSONObject(it.readText()) }
-    } finally {
-        connection.disconnect()
-    }
 }

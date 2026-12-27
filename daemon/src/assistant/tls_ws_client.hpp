@@ -128,6 +128,12 @@ public:
     void request_abort();
     void close();
     bool is_connected() const { return connected_.load(); }
+    // Address of this TCP connection, retained after a rejected upgrade or
+    // a close frame. Re-resolving a host can return a different peer.
+    std::string connected_ip() const {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        return connected_ip_;
+    }
 
     // Ping frames answered since the last connect(); last_ping_ms() is 0 when none was received.
     uint32_t ping_count() const { return ping_count_.load(); }
@@ -149,7 +155,8 @@ private:
     std::atomic<uint32_t> ping_count_{0};
     std::atomic<int64_t> last_ping_ms_{0}; // steady clock ms of the last received ping
 
-    std::mutex state_mu_;
+    mutable std::mutex state_mu_;
+    std::string connected_ip_;
     std::mutex recv_mu_;
     std::mutex send_mu_;
     std::mutex io_mu_;

@@ -7,7 +7,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -25,7 +24,6 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.GridLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -43,6 +41,7 @@ import com.openstation.launcher.market.MarketInstaller
 import com.openstation.launcher.market.MarketPrefs
 import com.openstation.launcher.market.MarketRepository
 import com.openstation.launcher.market.MarketUiKit
+import com.openstation.launcher.market.MarketUiKit.BadgeStyle
 import com.openstation.launcher.market.MarketUiKit.PillStyle
 import java.io.File
 import java.util.Locale
@@ -75,7 +74,12 @@ class MarketActivity : Activity() {
     private val tabButtons = LinkedHashMap<MarketTab, TextView>()
     private lateinit var mainContentCol: LinearLayout
     private lateinit var tabStage: FrameLayout
-    private lateinit var btnRefreshTop: TextView
+    private lateinit var categoryTab: TextView
+    private lateinit var searchTab: TextView
+    private lateinit var footer: LinearLayout
+    private var catalogQuery = ""
+    private var catalogSelection: String? = null
+    private var focusCatalogOnLoad = true
 
     // Overlays
     private lateinit var modalScrim: FrameLayout
@@ -94,7 +98,6 @@ class MarketActivity : Activity() {
     private var selectedCategory = "Все"
     private var showSystemInstalled = false
     private var daemonRootAlive = false
-    private var catalogLoadedOnce = false
     private var catalog: MarketCatalog? = null
     private var installedApps: List<InstalledAppEntry> = emptyList()
     private var currentBrowseDir: File = resolveDefaultApkDir()
@@ -120,16 +123,15 @@ class MarketActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setBackgroundDrawable(null)
-        LiquidGlassKit.ensureInitialized(this)
         StationAudioService.ensureStarted(this)
         buildRootUi()
         switchTab(MarketTab.CATALOG)
+        tabButtons[currentTab]?.requestFocus()
         probeDaemonAndLoadCatalog(forceNetwork = MarketPrefs.getAutoCheckUpdates(this), showLocalFirst = true)
     }
 
     override fun onResume() {
         super.onResume()
-        LiquidGlassKit.ensureInitialized(this)
         StationAudioService.ensureStarted(this)
         refreshInstalledListAsync()
         if (currentTab == MarketTab.LOCAL_APK || currentTab == MarketTab.SETTINGS) {
@@ -224,6 +226,10 @@ class MarketActivity : Activity() {
             }
             return true
         }
+        if (currentTab == MarketTab.CATALOG && (catalogQuery.isNotBlank() || selectedCategory != "Все")) {
+            filterCatalog()
+            return true
+        }
         if (currentTab == MarketTab.LOCAL_APK && canNavigateUpDir()) {
             currentBrowseDir = currentBrowseDir.parentFile ?: currentBrowseDir
             renderActiveTab()
@@ -237,39 +243,12 @@ class MarketActivity : Activity() {
     private fun dp(v: Int): Int = MarketUiKit.dp(this, v)
 
     // -----------------------------------------------------------------------------------------
-    // Root Shell: Atmospheric Liquid Glass Stage + Top Bar + Tab Container + Modal Scrim
+    // Screen layout
     // -----------------------------------------------------------------------------------------
     private fun buildRootUi() {
         rootFrame = FrameLayout(this)
 
-        val bgHost = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        }
-        bgHost.addView(ImageView(this).apply {
-            LiquidGlassKit.ensureInitialized(this@MarketActivity)
-            val wall = LiquidGlassKit.sharpWallpaper
-            if (wall != null && !wall.isRecycled) {
-                setImageBitmap(wall)
-            } else {
-                setImageResource(R.drawable.wall_alpine_twilight)
-            }
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        })
-        bgHost.addView(View(this).apply {
-            setBackgroundColor(Color.parseColor("#CC0B0F17"))
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-        })
-        rootFrame.addView(bgHost)
+        TvStage.backdrop(rootFrame, TvStage.Style.MARKET)
 
         val mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -287,22 +266,13 @@ class MarketActivity : Activity() {
         }
         mainCol.addView(tabStage)
 
-        mainCol.addView(View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(Color.TRANSPARENT, Color.parseColor("#CC04070F"))
-            )
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18)).apply {
-                topMargin = -dp(18)
-            }
-        })
-
-        mainCol.addView(buildBottomHintBar())
+        footer = buildBottomHintBar()
+        mainCol.addView(footer)
         rootFrame.addView(mainCol)
 
         modalScrim = FrameLayout(this).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#DE04070F"))
+            setBackgroundColor(Color.parseColor("#DE101111"))
             isClickable = true
             isFocusable = false
             layoutParams = FrameLayout.LayoutParams(
@@ -316,199 +286,220 @@ class MarketActivity : Activity() {
     }
 
     private fun buildTopHeader(): LinearLayout {
+        val metrics = resources.displayMetrics
+        val scale = minOf(metrics.widthPixels / 1920f, metrics.heightPixels / 1080f)
+        fun scaled(size: Int) = (size * scale).toInt().coerceAtLeast(1)
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(22), dp(44), dp(12))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            val side = (metrics.widthPixels * .055f).toInt()
+            setPadding(side, scaled(10), side, 0)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, scaled(180))
         }
-
-        // Left: Brand + Install Mode
-        val leftCluster = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(12) }
-        }
-        val logoBox = FrameLayout(this).apply {
-            setPadding(dp(5), dp(5), dp(5), dp(5))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#1E2633", "", 10)
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(10) }
-        }
-        logoBox.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_launcher_open)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        bar.addView(OpenStationMark(this), LinearLayout.LayoutParams(scaled(64), scaled(64)).apply {
+            marginEnd = scaled(16)
         })
-        leftCluster.addView(logoBox)
-
-        val brandTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        brandTextCol.addView(TextView(this).apply {
+        bar.addView(TextView(this).apply {
             text = "Маркет"
-            setTextColor(Color.WHITE)
-            textSize = 15.5f
-            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(TvStage.WHITE)
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 49f * scale)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             maxLines = 1
-        })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { marginEnd = scaled(32) })
 
-        tvDaemonPill = TextView(this).apply {
-            SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_idle, "Проверка...", 9, 5)
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            maxWidth = dp(180)
-        }
-        brandTextCol.addView(tvDaemonPill)
-        leftCluster.addView(brandTextCol)
-
-        // Center: Flexible slot housing the flat 5-tab bar (fading edge, zero clipping)
-        val centerSlot = FrameLayout(this).apply {
-            clipChildren = false
-            clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(12)
-            }
-        }
-        val tabsBox = LinearLayout(this).apply {
+        val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(5), dp(5), dp(5), dp(5))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#D9151B24", "", 999)
         }
-        val tabDefs = listOf(
-            MarketTab.CATALOG to "Каталог",
-            MarketTab.UPDATES to "Обновления",
-            MarketTab.INSTALLED to "Мои",
-            MarketTab.LOCAL_APK to "Файлы",
-            MarketTab.SETTINGS to "Настройки"
-        )
-        tabDefs.forEachIndexed { idx, (tab, title) ->
-            val tv = TextView(this).apply {
+        fun tab(title: String, onSelect: () -> Unit): TextView {
+            val item = TextView(this).apply {
                 text = title
-                textSize = 12f
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
+                setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, 33f * scale)
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                val padding = dp(if (resources.configuration.fontScale > 1.1f) 9 else 13)
-                setPadding(padding, dp(6), padding, dp(6))
-                setBackgroundResource(R.drawable.bg_market_pill)
+                maxLines = 1
+                gravity = Gravity.CENTER
+                setPadding(scaled(26), 0, scaled(26), 0)
                 isFocusable = true
                 isClickable = true
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (idx < tabDefs.lastIndex) marginEnd = dp(3)
+                SpatialUiKit.disableSystemHighlight(this)
+                setOnClickListener { onSelect() }
+                setOnKeyListener { _, key, event ->
+                    val stage = tabStage.getChildAt(0) as? MarketCatalogStage
+                    if (stage != null && key == KeyEvent.KEYCODE_DPAD_DOWN) {
+                        if (event.action == KeyEvent.ACTION_DOWN) stage.focusSelection()
+                        true
+                    } else false
                 }
-                MarketUiKit.attachFocusScale(this, 1.03f, 80L)
-                contentDescription = title
-                setOnClickListener { switchTab(tab) }
             }
-            tabButtons[tab] = tv
-            tabsBox.addView(tv)
+            row.addView(item, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, scaled(84)))
+            return item
         }
-        val tabScroll = HorizontalScrollView(this).apply {
+        tabButtons[MarketTab.CATALOG] = tab("Все") { filterCatalog() }
+        tabButtons[MarketTab.INSTALLED] = tab("На станции") { switchTab(MarketTab.INSTALLED) }
+        tabButtons[MarketTab.UPDATES] = tab("Обновления · 0") { switchTab(MarketTab.UPDATES) }
+        categoryTab = tab("Категории") { openCategories() }
+        searchTab = tab("Поиск") { openSearch() }
+        val more = tab("Ещё") { openMore() }
+        tabButtons[MarketTab.LOCAL_APK] = more
+        tabButtons[MarketTab.SETTINGS] = more
+        val scroll = HorizontalScrollView(this).apply {
+            isFocusable = false
             isHorizontalScrollBarEnabled = false
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(24))
-            clipChildren = true
-            clipToPadding = true
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-            addView(tabsBox, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(row, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        centerSlot.addView(tabScroll)
-
-        // Right: Refresh + Back to Launcher
-        val rightCluster = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        btnRefreshTop = MarketUiKit.createPill(this, "Обновить", PillStyle.GLASS) {
-            Toast.makeText(this, "Обновляю каталог...", Toast.LENGTH_SHORT).show()
-            probeDaemonAndLoadCatalog(forceNetwork = true)
-        }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_refresh, 14, 5)
-            textSize = 12f
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(8)
-            }
-        }
-        val btnCloseTop = MarketUiKit.createPill(this, "Домой", PillStyle.GLASS) {
-            finish()
-            overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
-        }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_left, 14, 5)
-            textSize = 12f
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-        }
-        rightCluster.addView(btnRefreshTop)
-        rightCluster.addView(btnCloseTop)
-
-        bar.addView(leftCluster)
-        bar.addView(centerSlot)
-        bar.addView(rightCluster)
+        bar.addView(FrameLayout(this).apply {
+            addView(scroll, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END or Gravity.CENTER_VERTICAL))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
         return bar
     }
 
-    private fun buildBottomHintBar(): LinearLayout {
-        val footer = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(44), dp(8), dp(44), dp(22))
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        val hintText = TextView(this).apply {
-            text = SpriteIcons.makeInlineText(
-                this@MarketActivity,
-                listOf(
-                    0 to "OK — выбрать  ·  ",
-                    R.drawable.ic_sp_arrow_left to "",
-                    R.drawable.ic_sp_arrow_right to " — разделы  ·  Назад — закрыть"
-                ),
-                12
-            )
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(12)
-            }
-        }
-        tvCatalogSourceHint = TextView(this).apply {
-            text = "Маркет v1.4"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        footer.addView(hintText)
-        footer.addView(tvCatalogSourceHint)
-        return footer
+    private fun activeHeader(): TextView? = when {
+        currentTab != MarketTab.CATALOG -> tabButtons[currentTab]
+        catalogQuery.isNotEmpty() -> searchTab
+        selectedCategory != "Все" -> categoryTab
+        else -> tabButtons[MarketTab.CATALOG]
     }
 
-    // -----------------------------------------------------------------------------------------
-    // Data Loading & Live Updates
-    // -----------------------------------------------------------------------------------------
+    private fun paintTabs() {
+        val current = activeHeader()
+        for (button in (tabButtons.values + categoryTab + searchTab).distinct()) {
+            TvStage.tab(button, button === current)
+        }
+    }
+
+    private fun buildBottomHintBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(52), dp(6), dp(52), dp(17))
+        }
+        tvDaemonPill = TextView(this).apply {
+            setTextColor(TvStage.MUTED)
+            textSize = 13f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        tvCatalogSourceHint = TextView(this).apply {
+            text = "Маркет · лаунчер ${BuildConfig.VERSION_NAME}"
+            setTextColor(TvStage.MUTED)
+            textSize = 13f
+            maxLines = 1
+            gravity = Gravity.END
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        bar.addView(tvDaemonPill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        bar.addView(tvCatalogSourceHint, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        return bar
+    }
+
+    private fun menu(title: String) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        addView(TextView(this@MarketActivity).apply {
+            text = title
+            setTextColor(TvStage.WHITE)
+            textSize = 21f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, dp(12))
+        })
+    }
+
+    private fun LinearLayout.choice(label: String, selected: Boolean = false, onSelect: () -> Unit) {
+        addView(MarketUiKit.createPill(this@MarketActivity, label) {
+            closeModal()
+            onSelect()
+        }.apply {
+            textSize = 15f
+            isSelected = selected
+            TvStage.focus(this, if (selected) 0x273B9EE8 else 0x10FFFFFF, 10f)
+            setTextColor(TvStage.colors(if (selected) TvStage.BLUE else TvStage.WHITE))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(6) })
+    }
+
+    private fun openMore() {
+        val menu = menu("Ещё")
+        menu.choice("Файлы APK", currentTab == MarketTab.LOCAL_APK) { switchTab(MarketTab.LOCAL_APK) }
+        menu.choice("Настройки и источник", currentTab == MarketTab.SETTINGS) { switchTab(MarketTab.SETTINGS) }
+        menu.choice("Обновить каталог") {
+            Toast.makeText(this, "Обновляю каталог…", Toast.LENGTH_SHORT).show()
+            probeDaemonAndLoadCatalog(forceNetwork = true)
+        }
+        menu.choice("На главный экран") { finish() }
+        menu.addView(TextView(this).apply {
+            text = listOf(tvDaemonPill.text, tvCatalogSourceHint.text, "Лаунчер ${BuildConfig.VERSION_NAME}")
+                .filter { it.isNotBlank() }.joinToString("  ·  ")
+            setTextColor(TvStage.MUTED)
+            textSize = 12f
+            setPadding(0, dp(16), 0, 0)
+        })
+        showModal(menu, currentFocus, 410)
+    }
+
+    private fun openCategories() {
+        val menu = menu("Категории")
+        val categories = (listOf("Все") + catalog?.apps.orEmpty().map { it.category })
+            .filter { it.isNotBlank() }.distinct()
+        categories.forEach { category ->
+            menu.choice(category, catalogQuery.isEmpty() && category == selectedCategory) {
+                filterCatalog(category = category)
+            }
+        }
+        showModal(menu, categoryTab, 430)
+    }
+
+    private fun openSearch() {
+        val menu = menu("Поиск по каталогу")
+        val field = EditText(this).apply {
+            setText(catalogQuery)
+            setSelection(text.length)
+            hint = "Название или описание"
+            setTextColor(TvStage.WHITE)
+            setHintTextColor(TvStage.MUTED)
+            textSize = 16f
+            inputType = InputType.TYPE_CLASS_TEXT
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            isSingleLine = true
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            UiTokens.surface(this)
+        }
+        fun submit() {
+            val query = field.text.toString().trim()
+            closeModal()
+            filterCatalog(query = query)
+        }
+        field.setOnEditorActionListener { _, action, event ->
+            when {
+                action == EditorInfo.IME_ACTION_SEARCH || action == EditorInfo.IME_ACTION_DONE -> {
+                    submit()
+                    true
+                }
+                event?.keyCode == KeyEvent.KEYCODE_ENTER -> {
+                    if (event.action == KeyEvent.ACTION_UP) submit()
+                    true
+                }
+                else -> false
+            }
+        }
+        menu.addView(field)
+        menu.addView(MarketUiKit.createPill(this, "Найти", PillStyle.PRIMARY) {
+            submit()
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(10) })
+        if (catalogQuery.isNotEmpty()) menu.choice("Очистить поиск") { filterCatalog() }
+        showModal(menu, searchTab, 480)
+        field.post { if (field.isAttachedToWindow) field.requestFocus() }
+    }
+
+    private fun filterCatalog(category: String = "Все", query: String = "") {
+        if (category != selectedCategory || query != catalogQuery) catalogSelection = null
+        selectedCategory = category
+        catalogQuery = query
+        switchTab(MarketTab.CATALOG)
+        if ((tabStage.getChildAt(0) as? MarketCatalogStage)?.focusSelection() != true) {
+            activeHeader()?.requestFocus()
+        }
+    }
+
     private fun probeDaemonAndLoadCatalog(forceNetwork: Boolean, showLocalFirst: Boolean = false) {
         val customUrl = MarketPrefs.getCatalogUrl(this)
         val loadSeq = catalogLoadSeq.incrementAndGet()
@@ -522,7 +513,6 @@ class MarketActivity : Activity() {
                     catalog = local
                     updateHeaderBadges()
                     if (currentTab == MarketTab.CATALOG || currentTab == MarketTab.UPDATES) renderActiveTabIfNoModal()
-                    focusPrimaryCatalogCardIfIdle()
                 }
             }
             val alive = MarketInstaller.checkDaemonOnline()
@@ -538,10 +528,6 @@ class MarketActivity : Activity() {
                 updateHeaderBadges()
                 // A background response must not recreate the URL editor while the user is typing.
                 if (currentTab != MarketTab.SETTINGS && currentTab != MarketTab.LOCAL_APK) renderActiveTabIfNoModal()
-                if (!catalogLoadedOnce) {
-                    catalogLoadedOnce = true
-                    focusPrimaryCatalogCardIfIdle()
-                }
             }
         }
     }
@@ -577,21 +563,16 @@ class MarketActivity : Activity() {
         val preferRoot = MarketPrefs.isPreferDaemonRoot(this)
         if (preferRoot && daemonRootAlive) {
             SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_ok, "Тихая установка", 9, 5)
-            tvDaemonPill.setTextColor(Color.parseColor("#86EFAC"))
+            tvDaemonPill.setTextColor(UiTokens.ACTIVE)
         } else if (daemonRootAlive) {
             SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_ok, "Обычная установка", 9, 5)
-            tvDaemonPill.setTextColor(Color.parseColor("#93C5FD"))
+            tvDaemonPill.setTextColor(UiTokens.ACCENT)
         } else {
             SpriteIcons.setBadge(tvDaemonPill, R.drawable.ic_sp_dot_idle, "Обычная установка", 9, 5)
-            tvDaemonPill.setTextColor(Color.parseColor("#94A3B8"))
+            tvDaemonPill.setTextColor(UiTokens.TEXT_MUTED)
         }
 
-        val updates = computeAvailableUpdates()
-        tabButtons[MarketTab.UPDATES]?.text = if (updates.isNotEmpty()) {
-            "Обновления (${updates.size})"
-        } else {
-            "Обновления"
-        }
+        tabButtons[MarketTab.UPDATES]?.text = "Обновления · ${computeAvailableUpdates().size}"
 
         val cat = catalog
         tvCatalogSourceHint.text = when (cat?.source) {
@@ -615,12 +596,7 @@ class MarketActivity : Activity() {
 
     private fun switchTab(tab: MarketTab) {
         currentTab = tab
-        for ((t, tv) in tabButtons) {
-            val active = (t == tab)
-            tv.isSelected = active
-            tv.setTextColor(Color.parseColor(if (active) "#0F172A" else "#E5E7EB"))
-            tv.typeface = if (active) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        }
+        paintTabs()
         renderActiveTab()
     }
 
@@ -641,7 +617,14 @@ class MarketActivity : Activity() {
             MarketTab.LOCAL_APK -> buildLocalApkTab()
             MarketTab.SETTINGS -> buildSettingsTab()
         }
+        footer.visibility = if (currentTab == MarketTab.CATALOG) View.GONE else View.VISIBLE
         tabStage.addView(view)
+        if (focusCatalogOnLoad && view is MarketCatalogStage && modalScrim.visibility != View.VISIBLE) {
+            focusCatalogOnLoad = false
+            if (currentFocus == null || currentFocus === tabButtons[MarketTab.CATALOG]) {
+                view.focusSelection()
+            }
+        }
 
         if (sameTab && prevScrollY > 0 && view is ScrollView) {
             view.post {
@@ -661,300 +644,67 @@ class MarketActivity : Activity() {
                     }
                 }
             } else {
-                tabButtons[currentTab]?.requestFocus()
+                activeHeader()?.requestFocus()
             }
         }
     }
 
-    private fun focusPrimaryCatalogCardIfIdle() {
-        if (currentFocus == null) {
-            tabButtons[currentTab]?.requestFocus()
-        }
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // TAB 1: CATALOG (Category Filter Pills + 3-column Liquid Glass App Cards)
-    // -----------------------------------------------------------------------------------------
     private fun buildCatalogTab(): View {
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            isVerticalScrollBarEnabled = false
-            clipChildren = true
-            clipToPadding = true
-        }
-        val col = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(44), dp(8), dp(44), dp(28))
-            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-
-        val cat = catalog
-        if (cat == null) {
-            col.addView(buildCenteredGlassCard("Загрузка каталога...", "Проверяем список приложений.", null, null))
-            scroll.addView(col)
-            return scroll
-        }
-
-        val categories = LinkedHashSet<String>().apply {
-            add("Все")
-            for (app in cat.apps) add(app.category)
-        }.toList()
-        if (!categories.contains(selectedCategory)) {
+        val cat = catalog ?: return buildCenteredGlassCard(
+            "Загрузка каталога…", "Проверяем список приложений.", null, null
+        )
+        if (selectedCategory != "Все" && cat.apps.none { it.category == selectedCategory }) {
             selectedCategory = "Все"
+            paintTabs()
         }
-
-        // Top Filter + Status Bar (scrollable category strip on the left so many categories never collide with right pill)
-        val filterRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(12)
+        val visibleApps = when {
+            catalogQuery.isNotEmpty() -> cat.apps.filter { app ->
+                app.name.contains(catalogQuery, ignoreCase = true) ||
+                    app.description.contains(catalogQuery, ignoreCase = true) ||
+                    app.packageName.contains(catalogQuery, ignoreCase = true)
             }
+            selectedCategory != "Все" -> cat.apps.filter { it.category == selectedCategory }
+            else -> cat.apps
         }
-        val catScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(32))
-            isFillViewport = false
-            clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(14)
-            }
-        }
-        val catPills = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            clipChildren = false
-            clipToPadding = false
-            setPadding(dp(4), dp(4), dp(14), dp(4))
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        categories.forEachIndexed { idx, categoryName ->
-            val selected = (categoryName == selectedCategory)
-            val pill = TextView(this).apply {
-                text = categoryName
-                contentDescription = categoryName
-                textSize = 12f
-                isSelected = selected
-                setTextColor(Color.parseColor(if (selected) "#0F172A" else "#E5E7EB"))
-                typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                setPadding(dp(12), dp(6), dp(12), dp(6))
-                setBackgroundResource(R.drawable.bg_market_pill)
-                isFocusable = true
-                isClickable = true
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    if (idx < categories.lastIndex) marginEnd = dp(6)
-                }
-                MarketUiKit.attachFocusScale(this, 1.03f, 80L)
-                setOnClickListener {
-                    selectedCategory = categoryName
-                    renderActiveTab()
-                }
-            }
-            registerFocusKey(pill, "cat_pill:$categoryName")
-            catPills.addView(pill)
-        }
-        catScroll.addView(catPills)
-
-        val rightActionRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val sourceLabel = when (cat.source) {
-            CatalogSource.BUNDLED -> "Встроенный список"
-            CatalogSource.CACHE -> "Из кэша"
-            CatalogSource.NETWORK -> "Онлайн · ${cat.apps.size}"
-        }
-        val sourcePill = MarketUiKit.createPill(this, sourceLabel, PillStyle.GLASS) {
-            switchTab(MarketTab.SETTINGS)
-        }.apply {
-            if (cat.source == CatalogSource.BUNDLED) {
-                SpriteIcons.setStart(this, R.drawable.ic_settings, 13, 5)
-            }
-            textSize = 11.5f
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-        }
-        registerFocusKey(sourcePill, "cat_source")
-        rightActionRow.addView(sourcePill)
-        filterRow.addView(catScroll)
-        filterRow.addView(rightActionRow)
-        col.addView(filterRow)
-
-        if (cat.warning.isNotEmpty()) {
-            col.addView(buildSlimBanner(cat.warning))
-        }
-
-        val visibleApps = if (selectedCategory == "Все") cat.apps else cat.apps.filter { it.category == selectedCategory }
         if (visibleApps.isEmpty()) {
-            col.addView(buildCenteredGlassCard("В этом разделе пусто", "Выберите «Все» или укажите свой источник в настройках.", "Показать все") {
-                selectedCategory = "Все"
-                renderActiveTab()
-            })
-            scroll.addView(col)
-            return scroll
+            if (cat.apps.isEmpty()) {
+                return buildCenteredGlassCard("Каталог пуст", cat.warning.ifBlank {
+                    "Проверьте адрес каталога или выберите другой источник."
+                }, "Настройки") { switchTab(MarketTab.SETTINGS) }
+            }
+            return buildCenteredGlassCard(
+                "Ничего не найдено", "Попробуйте другой запрос или откройте весь каталог.", "Показать все"
+            ) { filterCatalog() }
         }
-
-        val gap = dp(8)
-        val availW = (resources.displayMetrics.widthPixels - dp(88)).coerceAtLeast(dp(420))
-        val cols = (availW / (dp(230) + gap * 2)).coerceIn(2, 3)
-        val colW = ((availW / cols) - gap * 2).coerceAtLeast(dp(180))
-
-        val grid = GridLayout(this).apply {
-            columnCount = cols
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        val section = when {
+            catalogQuery.isNotEmpty() -> "Поиск «$catalogQuery»"
+            selectedCategory != "Все" -> selectedCategory
+            else -> "Каталог"
         }
-
-        for (app in visibleApps) {
-            val card = buildCatalogAppCard(app, colW, gap)
-            registerFocusKey(card, "cat_app:${app.packageName}")
-            grid.addView(card)
-        }
-        col.addView(grid)
-        scroll.addView(col)
-        return scroll
+        return MarketCatalogStage(
+            context = this,
+            apps = visibleApps,
+            section = section,
+            initialPackage = catalogSelection,
+            warning = cat.warning,
+            status = { app ->
+                val installed = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
+                when (catalogState(app, installed)) {
+                    "blocked" -> "Недоступно"
+                    "update" -> "Есть обновление"
+                    else -> if (installed >= 0L) "Установлено" else ""
+                }
+            },
+            installedIcon = ::safePackageIcon,
+            onPreview = { app, slot ->
+                catalogSelection = app.packageName
+                registerFocusKey(slot, "catalog-selection")
+            },
+            onOpen = ::openAppDetailModal,
+            onHeader = { activeHeader()?.requestFocus() }
+        )
     }
 
-    private fun buildCatalogAppCard(app: MarketApp, colW: Int, marginPx: Int): LinearLayout {
-        val installedCode = MarketRepository.getInstalledVersionCode(packageManager, app.packageName)
-        val installedName = MarketRepository.getInstalledVersionName(packageManager, app.packageName)
-        val state = catalogState(app, installedCode)
-        val hasUpdate = state == "update"
-        val isInstalled = installedCode >= 0L
-
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            setBackgroundResource(R.drawable.bg_market_card)
-            isFocusable = true
-            isClickable = true
-            minimumHeight = dp(136)
-            layoutParams = GridLayout.LayoutParams().apply {
-                width = colW
-                height = ViewGroup.LayoutParams.WRAP_CONTENT
-                setMargins(marginPx, marginPx, marginPx, marginPx)
-            }
-            MarketUiKit.attachFocusScale(this, 1.02f, 85L)
-            contentDescription = app.name
-            setOnClickListener { openAppDetailModal(app, this) }
-        }
-
-        val topRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-
-        val accent = app.accentColorOrDefault()
-        val ivIcon = ImageView(this).apply {
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            clipToOutline = true
-            layoutParams = LinearLayout.LayoutParams(dp(50), dp(50)).apply { marginEnd = dp(12) }
-        }
-        val monoFallback = MarketImageLoader.createMonogramDrawable(app.name, accent, resources.displayMetrics.density)
-        val installedIcon = if (isInstalled) {
-            try {
-                packageManager.getApplicationIcon(app.packageName)
-            } catch (_: Throwable) {
-                null
-            }
-        } else null
-        if (installedIcon != null && app.iconUrl.isEmpty()) {
-            ivIcon.setImageDrawable(installedIcon)
-        } else {
-            MarketImageLoader.loadIcon(this, ivIcon, app.iconUrl, installedIcon ?: monoFallback)
-        }
-
-        val titleCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(8)
-            }
-        }
-        titleCol.addView(TextView(this).apply {
-            text = app.name
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        titleCol.addView(TextView(this).apply {
-            text = "v${app.versionName} · ${MarketRepository.formatBytes(app.sizeBytes)}"
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, dp(2), 0, 0)
-        })
-
-        val statusBadge = when {
-            state == "blocked" -> MarketUiKit.createBadgeChip(this, "Недоступно", "#CBD5E1", "#263142")
-            hasUpdate -> MarketUiKit.createBadgeChip(this, "Обновить", "#0F172A", "#FCD34D")
-            isInstalled -> MarketUiKit.createBadgeChip(this, "Есть", "#BBF7D0", "#14532D")
-            else -> MarketUiKit.createBadgeChip(this, "Новое", "#BAE6FD", "#0C4A6E")
-        }.apply {
-            textSize = 11f
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-        }
-
-        topRow.addView(ivIcon)
-        topRow.addView(titleCol)
-        topRow.addView(statusBadge)
-
-        val desc = TextView(this).apply {
-            text = app.description.ifEmpty { app.packageName }
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 12f
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            setLineSpacing(dp(2).toFloat(), 1f)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                topMargin = dp(10)
-            }
-        }
-
-        val bottomMeta = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        }
-        bottomMeta.addView(TextView(this).apply {
-            text = app.category
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        })
-        bottomMeta.addView(TextView(this).apply {
-            text = if (isInstalled) "v$installedName" else ""
-            setTextColor(Color.parseColor(if (hasUpdate) "#FCD34D" else "#94A3B8"))
-            textSize = 11.5f
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(6)
-            }
-        })
-
-        card.addView(topRow)
-        card.addView(desc)
-        card.addView(bottomMeta)
-        return card
-    }
-
-    // -----------------------------------------------------------------------------------------
-    // TAB 2: UPDATES
-    // -----------------------------------------------------------------------------------------
     private fun buildUpdatesTab(): View {
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -995,7 +745,7 @@ class MarketActivity : Activity() {
             setPadding(0, 0, 0, dp(10))
         }
         var btnUpdateAll: View? = null
-        btnUpdateAll = MarketUiKit.createPill(this, "Обновить всё (${updates.size})", PillStyle.GOLD) {
+        btnUpdateAll = MarketUiKit.createPill(this, "Обновить всё (${updates.size})", PillStyle.PRIMARY) {
             startBatchUpdate(updates, btnUpdateAll)
         }
         registerFocusKey(btnUpdateAll, "upd_all")
@@ -1010,9 +760,9 @@ class MarketActivity : Activity() {
                 subtitle = "${app.packageName} · v$curName → v${app.versionName} (${MarketRepository.formatBytes(app.sizeBytes)})",
                 detail = app.changelog.ifEmpty { app.description },
                 badgeText = "Обновить",
-                badgeColors = Triple("#0F172A", "#FCD34D", ""),
+                badgeStyle = BadgeStyle.UPDATE,
                 primaryLabel = "Обновить",
-                primaryStyle = PillStyle.GOLD,
+                primaryStyle = PillStyle.PRIMARY,
                 onPrimary = { startCatalogInstall(app, rowAnchor = it) },
                 secondaryLabel = "Подробнее",
                 onSecondary = { openAppDetailModal(app, it) }
@@ -1066,7 +816,7 @@ class MarketActivity : Activity() {
         toggleBar.addView(btnAll)
         toggleBar.addView(TextView(this).apply {
             text = "Найдено: ${installedApps.size}"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dp(10)
@@ -1086,11 +836,6 @@ class MarketActivity : Activity() {
 
         for (entry in installedApps) {
             val verLabel = if (entry.versionName.isNotEmpty()) "v${entry.versionName}" else "сборка ${entry.versionCode}"
-            val badge = when {
-                entry.isProtected -> Triple("#CBD5E1", "#263142", "")
-                entry.isTvApp -> Triple("#BAE6FD", "#0C4A6E", "")
-                else -> Triple("#E2E8F0", "#334155", "")
-            }
             val badgeTxt = when {
                 entry.isProtected -> "Система"
                 entry.isTvApp -> "ТВ"
@@ -1100,14 +845,14 @@ class MarketActivity : Activity() {
             val canLaunch = entry.launchIntent != null && entry.packageName != packageName
             val canDelete = !entry.isProtected
             val refs = makeGlassListRowWithRefs(
-                icon = entry.icon ?: MarketImageLoader.createMonogramDrawable(entry.label, Color.parseColor("#38BDF8"), resources.displayMetrics.density),
+                icon = entry.icon ?: MarketImageLoader.createMonogramDrawable(entry.label, UiTokens.BORDER, resources.displayMetrics.density),
                 title = entry.label,
                 subtitle = "${entry.packageName} · $verLabel",
                 detail = "",
                 badgeText = badgeTxt,
-                badgeColors = badge,
+                badgeStyle = BadgeStyle.STANDARD,
                 primaryLabel = if (canLaunch) "Открыть" else null,
-                primaryStyle = PillStyle.CYAN,
+                primaryStyle = PillStyle.SECONDARY,
                 onPrimary = {
                     val li = entry.launchIntent
                     if (li != null) {
@@ -1158,7 +903,7 @@ class MarketActivity : Activity() {
             }.apply {
                 val targetCol = (this as? LinearLayout) ?: ((this as? ViewGroup)?.getChildAt(0) as? LinearLayout)
                 targetCol?.addView(
-                    MarketUiKit.createPill(this@MarketActivity, "Настройки приложения", PillStyle.GLASS) {
+                    MarketUiKit.createPill(this@MarketActivity, "Настройки приложения", PillStyle.STANDARD) {
                         openAppPermissionSettings()
                     }.apply {
                         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1187,7 +932,7 @@ class MarketActivity : Activity() {
                 bottomMargin = dp(12)
             }
         }
-        val btnUp = MarketUiKit.createPill(this, "Вверх", PillStyle.GLASS) {
+        val btnUp = MarketUiKit.createPill(this, "Вверх", PillStyle.STANDARD) {
             if (canNavigateUpDir()) {
                 currentBrowseDir = currentBrowseDir.parentFile ?: currentBrowseDir
                 renderActiveTab()
@@ -1200,7 +945,7 @@ class MarketActivity : Activity() {
             }
         }
         registerFocusKey(btnUp, "apk_up")
-        val btnDl = MarketUiKit.createPill(this, "Загрузки", PillStyle.GLASS) {
+        val btnDl = MarketUiKit.createPill(this, "Загрузки", PillStyle.STANDARD) {
             currentBrowseDir = if (dlDir.isDirectory) dlDir else sdRoot
             renderActiveTab()
         }.apply {
@@ -1209,7 +954,7 @@ class MarketActivity : Activity() {
             }
         }
         registerFocusKey(btnDl, "apk_dl")
-        val btnSd = MarketUiKit.createPill(this, "Память", PillStyle.GLASS) {
+        val btnSd = MarketUiKit.createPill(this, "Память", PillStyle.STANDARD) {
             currentBrowseDir = sdRoot
             renderActiveTab()
         }.apply {
@@ -1220,7 +965,7 @@ class MarketActivity : Activity() {
         registerFocusKey(btnSd, "apk_sd")
             val tvPath = TextView(this).apply {
             text = currentBrowseDir.absolutePath
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 12.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
@@ -1264,14 +1009,14 @@ class MarketActivity : Activity() {
             val subInfo = if (subCount > 0) "Файлов: $subCount" else "Пустая папка"
             val dirRefs = makeGlassListRowWithRefs(
                 icon = getDrawable(R.drawable.ic_sp_folder)
-                    ?: MarketImageLoader.createMonogramDrawable(dir.name, Color.parseColor("#64748B"), resources.displayMetrics.density),
+                    ?: MarketImageLoader.createMonogramDrawable(dir.name, UiTokens.BORDER, resources.displayMetrics.density),
                 title = dir.name,
                 subtitle = subInfo,
                 detail = "",
                 badgeText = "Папка",
-                badgeColors = Triple("#E2E8F0", "#263142", ""),
+                badgeStyle = BadgeStyle.STANDARD,
                 primaryLabel = "Открыть",
-                primaryStyle = PillStyle.GLASS,
+                primaryStyle = PillStyle.STANDARD,
                 onPrimary = {
                     currentBrowseDir = dir
                     renderActiveTab()
@@ -1285,14 +1030,14 @@ class MarketActivity : Activity() {
 
         for (apk in apks) {
             val rowHolder = makeGlassListRowWithRefs(
-                icon = MarketImageLoader.createMonogramDrawable("A", Color.parseColor("#0369A1"), resources.displayMetrics.density),
+                icon = MarketImageLoader.createMonogramDrawable("A", UiTokens.BORDER, resources.displayMetrics.density),
                 title = apk.name,
                 subtitle = MarketRepository.formatBytes(apk.length()),
                 detail = "",
                 badgeText = "Файл",
-                badgeColors = Triple("#BAE6FD", "#0C4A6E", ""),
+                badgeStyle = BadgeStyle.STANDARD,
                 primaryLabel = "Установить",
-                primaryStyle = PillStyle.GOLD,
+                primaryStyle = PillStyle.PRIMARY,
                 onPrimary = { anchor -> inspectAndConfirmLocalApk(apk, anchor) },
                 secondaryLabel = null,
                 onSecondary = {}
@@ -1320,7 +1065,7 @@ class MarketActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------------------------
-    // TAB 5: REDESIGNED COMPACT SETTINGS (Two balanced Liquid Glass columns, zero button clipping)
+    // Settings
     // -----------------------------------------------------------------------------------------
     private fun buildSettingsTab(): View {
         val scroll = ScrollView(this).apply {
@@ -1350,13 +1095,13 @@ class MarketActivity : Activity() {
         }
         leftCard.addView(TextView(this).apply {
             text = "Каталог приложений"
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
         })
         leftCard.addView(TextView(this).apply {
             text = "Адрес файла каталога. Оставьте пустым для встроенного списка."
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12.5f
             setPadding(0, dp(4), 0, dp(12))
         })
@@ -1364,14 +1109,14 @@ class MarketActivity : Activity() {
         val editUrl = EditText(this).apply {
             setText(MarketPrefs.getCatalogUrl(this@MarketActivity))
             hint = MarketPrefs.DEFAULT_CATALOG_URL
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            setTextColor(Color.WHITE)
+            setHintTextColor(UiTokens.TEXT_MUTED)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 13f
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_DONE
             isSingleLine = true
             setPadding(dp(14), dp(11), dp(14), dp(11))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#0B0F17", "", 10)
+            UiTokens.surface(this)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(14)
             }
@@ -1407,7 +1152,7 @@ class MarketActivity : Activity() {
             } else {
                 SpriteIcons.setBadge(this, R.drawable.ic_sp_dot_idle, "Служба недоступна — откроется обычное окно установки.", 9, 6)
             }
-            setTextColor(Color.parseColor(if (daemonRootAlive) "#86EFAC" else "#CBD5E1"))
+            setTextColor(if (daemonRootAlive) UiTokens.ACTIVE else UiTokens.TEXT_SECONDARY)
             textSize = 12f
             setPadding(dp(2), dp(2), 0, dp(14))
         })
@@ -1418,7 +1163,7 @@ class MarketActivity : Activity() {
             clipChildren = false
             clipToPadding = false
         }
-        val btnSave = MarketUiKit.createPill(this, "Сохранить", PillStyle.GOLD) {
+        val btnSave = MarketUiKit.createPill(this, "Сохранить", PillStyle.PRIMARY) {
             val u = editUrl.text.toString().trim()
             if (u.isNotEmpty() && !u.startsWith("https://") && !u.startsWith("http://")) {
                 Toast.makeText(this, "Адрес должен начинаться с http:// или https://", Toast.LENGTH_LONG).show()
@@ -1435,7 +1180,7 @@ class MarketActivity : Activity() {
             }
         }
         registerFocusKey(btnSave, "set_save")
-        val btnReset = MarketUiKit.createPill(this, "По умолчанию", PillStyle.GLASS) {
+        val btnReset = MarketUiKit.createPill(this, "По умолчанию", PillStyle.STANDARD) {
             editUrl.setText(MarketPrefs.DEFAULT_CATALOG_URL)
             catalog = null
             MarketPrefs.setCatalogUrl(this, MarketPrefs.DEFAULT_CATALOG_URL)
@@ -1460,7 +1205,7 @@ class MarketActivity : Activity() {
         }
         rightCard.addView(TextView(this).apply {
             text = "О станции"
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 17f
             typeface = Typeface.DEFAULT_BOLD
         })
@@ -1479,7 +1224,7 @@ class MarketActivity : Activity() {
         val sysBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#0B0F17", "", 10)
+            background = MarketUiKit.surface(this@MarketActivity, UiTokens.BACKGROUND)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 topMargin = dp(12)
                 bottomMargin = dp(12)
@@ -1487,14 +1232,14 @@ class MarketActivity : Activity() {
         }
         sysBox.addView(TextView(this).apply {
             text = "Модель: ${Build.MODEL}\nAndroid ${Build.VERSION.RELEASE}\nСвободно: $availGb"
-            setTextColor(Color.parseColor("#E5E7EB"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 13f
             setLineSpacing(dp(4).toFloat(), 1f)
         })
         rightCard.addView(sysBox)
 
         val unknownLabel = if (canUnknown) "Сторонние приложения: можно" else "Разрешить сторонние приложения"
-        val btnUnknown = MarketUiKit.createPill(this, unknownLabel, PillStyle.GLASS) {
+        val btnUnknown = MarketUiKit.createPill(this, unknownLabel, PillStyle.STANDARD) {
             openUnknownSourcesSettings()
         }.apply {
             maxLines = 2
@@ -1507,7 +1252,7 @@ class MarketActivity : Activity() {
         rightCard.addView(btnUnknown)
 
         val storageLabel = if (hasStorage) "Доступ к загрузкам: есть" else "Открыть доступ к загрузкам"
-        val btnStorage = MarketUiKit.createPill(this, storageLabel, PillStyle.GLASS) {
+        val btnStorage = MarketUiKit.createPill(this, storageLabel, PillStyle.STANDARD) {
             if (!hasStorageReadPermission()) {
                 requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE_PERM)
             } else {
@@ -1524,8 +1269,8 @@ class MarketActivity : Activity() {
         rightCard.addView(btnStorage)
 
         rightCard.addView(TextView(this).apply {
-            text = "Маркет v1.4. Перед установкой проверяются целостность, совместимость и подпись файла."
-            setTextColor(Color.parseColor("#94A3B8"))
+            text = "Маркет входит в лаунчер ${BuildConfig.VERSION_NAME}. Перед установкой проверяются целостность, совместимость и подпись файла."
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12f
             setLineSpacing(dp(2).toFloat(), 1f)
         })
@@ -1537,7 +1282,7 @@ class MarketActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------------------------
-    // MODALS (Frosted Liquid Glass Overlays — no ugly gray TV AlertDialogs)
+    // Dialogs
     // -----------------------------------------------------------------------------------------
     private fun showModal(content: View, anchorView: View?, widthDp: Int = 620) {
         lastModalAnchor = anchorView ?: currentFocus
@@ -1549,7 +1294,7 @@ class MarketActivity : Activity() {
         modalScrim.removeAllViews()
         val safeMaxW = (resources.displayMetrics.widthPixels - dp(96)).coerceAtLeast(dp(320))
         val card = FrameLayout(this).apply {
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#F5151B24", "", 18)
+            UiTokens.surface(this, panel = true)
             setPadding(dp(24), dp(22), dp(24), dp(22))
             isClickable = true
             isFocusable = false
@@ -1608,7 +1353,10 @@ class MarketActivity : Activity() {
         if (anchor != null && anchor.isAttachedToWindow && anchor.isFocusable && anchor.requestFocus()) {
             return
         }
-        if (tabButtons[currentTab]?.requestFocus() == true) {
+        if (anchor != null && viewFocusKeys[anchor] == "catalog-selection" &&
+            (tabStage.getChildAt(0) as? MarketCatalogStage)?.focusSelection() == true
+        ) return
+        if (activeHeader()?.requestFocus() == true) {
             return
         }
         if (::mainContentCol.isInitialized) {
@@ -1647,13 +1395,13 @@ class MarketActivity : Activity() {
         }
         titleCol.addView(TextView(this).apply {
             text = app.name
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 20f
             typeface = Typeface.DEFAULT_BOLD
         })
         titleCol.addView(TextView(this).apply {
             text = "${app.packageName} · ${app.category}"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12f
         })
         head.addView(iv)
@@ -1677,15 +1425,15 @@ class MarketActivity : Activity() {
                 this@MarketActivity,
                 listOf(
                     0 to "$verSummary  ·  Размер: ${MarketRepository.formatBytes(app.sizeBytes)}  ·  Android SDK ${app.minSdk}+\n",
-                    R.drawable.ic_sp_shield to " SHA-256 проверен: $shortSha"
+                    R.drawable.ic_sp_shield to " SHA-256 из каталога  $shortSha"
                 ),
                 13
             )
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 12f
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#0B0F17", "", 10)
+            background = MarketUiKit.surface(this@MarketActivity, UiTokens.BACKGROUND)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
@@ -1694,7 +1442,7 @@ class MarketActivity : Activity() {
         if (app.description.isNotEmpty()) {
             root.addView(TextView(this).apply {
                 text = app.description
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextColor(UiTokens.TEXT_SECONDARY)
                 textSize = 13f
                 setLineSpacing(dp(2).toFloat(), 1f)
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1705,7 +1453,7 @@ class MarketActivity : Activity() {
         if (app.changelog.isNotEmpty()) {
             root.addView(TextView(this).apply {
                 text = "Что нового: ${app.changelog}"
-                setTextColor(Color.parseColor("#E8C686"))
+                setTextColor(UiTokens.ACCENT)
                 textSize = 12f
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     bottomMargin = dp(14)
@@ -1719,7 +1467,7 @@ class MarketActivity : Activity() {
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
         }
         val modalActionButtons = ArrayList<TextView>()
-        val btnClose = MarketUiKit.createPill(this, "Закрыть", PillStyle.GLASS) { closeModal() }.apply {
+        val btnClose = MarketUiKit.createPill(this, "Закрыть", PillStyle.STANDARD) { closeModal() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
@@ -1763,7 +1511,7 @@ class MarketActivity : Activity() {
             val li = packageManager.getLeanbackLaunchIntentForPackage(app.packageName)
                 ?: packageManager.getLaunchIntentForPackage(app.packageName)
             if (li != null) {
-                val btnOpen = MarketUiKit.createPill(this, "Открыть", PillStyle.CYAN) {
+                val btnOpen = MarketUiKit.createPill(this, "Открыть", PillStyle.SECONDARY) {
                     closeModal()
                     try {
                         startActivity(li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -1791,7 +1539,7 @@ class MarketActivity : Activity() {
             isInstalled -> "Переустановить"
             else -> "Установить"
         }
-        val primaryBtn = MarketUiKit.createPill(this, primaryText, PillStyle.GOLD) {
+        val primaryBtn = MarketUiKit.createPill(this, primaryText, PillStyle.PRIMARY) {
             startCatalogInstall(app, anchor)
         }
         modalActionButtons.add(primaryBtn)
@@ -1841,7 +1589,7 @@ class MarketActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         head.addView(ImageView(this).apply {
-            setImageDrawable(info.icon ?: MarketImageLoader.createMonogramDrawable(info.label, Color.parseColor("#38BDF8"), resources.displayMetrics.density))
+            setImageDrawable(info.icon ?: MarketImageLoader.createMonogramDrawable(info.label, UiTokens.BORDER, resources.displayMetrics.density))
             layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(14) }
         })
         val titleCol = LinearLayout(this).apply {
@@ -1852,13 +1600,13 @@ class MarketActivity : Activity() {
         }
         titleCol.addView(TextView(this).apply {
             text = info.label
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 18.5f
             typeface = Typeface.DEFAULT_BOLD
         })
         titleCol.addView(TextView(this).apply {
             text = "${info.packageName} · v${info.versionName} (${info.versionCode})"
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12f
         })
         head.addView(titleCol)
@@ -1873,7 +1621,7 @@ class MarketActivity : Activity() {
         }
         root.addView(TextView(this).apply {
             text = "$statusTxt\nФайл: ${apkFile.name}\nПримечание: для локальных файлов SHA-256 не сверяется с каталогом."
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 12.5f
             setLineSpacing(dp(2).toFloat(), 1f)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -1889,12 +1637,12 @@ class MarketActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val btnCancel = MarketUiKit.createPill(this, "Отмена", PillStyle.GLASS) { closeModal() }.apply {
+        val btnCancel = MarketUiKit.createPill(this, "Отмена", PillStyle.STANDARD) { closeModal() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
         }
-        val btnInstall = MarketUiKit.createPill(this, "Установить APK", PillStyle.GOLD) {
+        val btnInstall = MarketUiKit.createPill(this, "Установить APK", PillStyle.PRIMARY) {
             startLocalApkInstall(apkFile, info.label, anchor)
         }
         btnRow.addView(btnCancel)
@@ -1909,13 +1657,13 @@ class MarketActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(TextView(this).apply {
             text = "Удалить ${entry.label}?"
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 18.5f
             typeface = Typeface.DEFAULT_BOLD
         })
         root.addView(TextView(this).apply {
             text = "Пакет: ${entry.packageName}\nВсе данные приложения на станции будут удалены."
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 12.5f
             setPadding(0, dp(8), 0, dp(16))
         })
@@ -1923,7 +1671,7 @@ class MarketActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        val btnCancel = MarketUiKit.createPill(this, "Отмена", PillStyle.GLASS) { closeModal() }.apply {
+        val btnCancel = MarketUiKit.createPill(this, "Отмена", PillStyle.STANDARD) { closeModal() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(10)
             }
@@ -2010,7 +1758,7 @@ class MarketActivity : Activity() {
                     pb.progress = 100
                     tvTitle.text = "${app.name} — Готово"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_check, message, 15, 6)
-                    tvStage.setTextColor(Color.parseColor("#34D399"))
+                    tvStage.setTextColor(UiTokens.ACTIVE)
                     tvStats.text = "Версия v${app.versionName} установлена"
                     btnAction.text = "Закрыть"
                 }
@@ -2030,7 +1778,7 @@ class MarketActivity : Activity() {
                     pb.isIndeterminate = false
                     tvTitle.text = "${app.name} — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
-                    tvStage.setTextColor(Color.parseColor("#FB7185"))
+                    tvStage.setTextColor(Color.parseColor("#FF968A"))
                     tvStats.text = if (needsUnknownSourcesPermission) {
                         "Разрешите установку из неизвестных источников или включите openstationd."
                     } else {
@@ -2120,7 +1868,7 @@ class MarketActivity : Activity() {
                 else -> "Обновление завершено"
             }
             val ok = failed.isEmpty() && needReinstall.isEmpty() && !permissionBlocked
-            v.tvStage.setTextColor(Color.parseColor(if (ok) "#34D399" else "#E8C686"))
+            v.tvStage.setTextColor(if (ok) UiTokens.ACTIVE else UiTokens.ACCENT)
             v.tvStage.text = "Обновлено: ${updated.size} из ${apps.size}"
             val lines = mutableListOf<String>()
             if (permissionBlocked) {
@@ -2271,7 +2019,7 @@ class MarketActivity : Activity() {
                     pb.progress = 100
                     tvTitle.text = "$label — Готово"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_check, message, 15, 6)
-                    tvStage.setTextColor(Color.parseColor("#34D399"))
+                    tvStage.setTextColor(UiTokens.ACTIVE)
                     btnAction.text = "Закрыть"
                 }
 
@@ -2290,7 +2038,7 @@ class MarketActivity : Activity() {
                     pb.isIndeterminate = false
                     tvTitle.text = "$label — Ошибка"
                     SpriteIcons.setBadge(tvStage, R.drawable.ic_sp_cross, message, 15, 6)
-                    tvStage.setTextColor(Color.parseColor("#FB7185"))
+                    tvStage.setTextColor(Color.parseColor("#FF968A"))
                     btnAction.text = if (needsUnknownSourcesPermission) "Открыть настройки" else "Закрыть"
                     if (needsUnknownSourcesPermission) {
                         btnAction.setOnClickListener {
@@ -2316,13 +2064,13 @@ class MarketActivity : Activity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val tvTitle = TextView(this).apply {
             text = appName
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 18.5f
             typeface = Typeface.DEFAULT_BOLD
         }
         val tvStage = TextView(this).apply {
             text = "Подготовка..."
-            setTextColor(Color.parseColor("#38BDF8"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 13f
             setPadding(0, dp(6), 0, dp(12))
         }
@@ -2336,7 +2084,7 @@ class MarketActivity : Activity() {
         }
         val tvStats = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             setPadding(0, 0, 0, dp(4))
         }
@@ -2353,7 +2101,7 @@ class MarketActivity : Activity() {
             }
             addView(tvStats, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
-        val btnAction = MarketUiKit.createPill(this, "Отменить", PillStyle.GLASS) {
+        val btnAction = MarketUiKit.createPill(this, "Отменить", PillStyle.STANDARD) {
             if (activeTaskRunning && modalTaskCancel === cancelFlag) {
                 if (activeTaskStage != "install") tvStage.text = "Отмена..."
                 cancelOrCloseActiveTask()
@@ -2375,7 +2123,7 @@ class MarketActivity : Activity() {
     }
 
     // -----------------------------------------------------------------------------------------
-    // UI Helpers & Reusable Glass Row Builders
+    // List rows
     // -----------------------------------------------------------------------------------------
     private data class GlassRowRefs(
         val root: LinearLayout,
@@ -2392,16 +2140,16 @@ class MarketActivity : Activity() {
         subtitle: String,
         detail: String,
         badgeText: String,
-        badgeColors: Triple<String, String, String>,
+        badgeStyle: BadgeStyle,
         primaryLabel: String?,
-        primaryStyle: PillStyle = PillStyle.GOLD,
+        primaryStyle: PillStyle = PillStyle.PRIMARY,
         onPrimary: (View) -> Unit,
         secondaryLabel: String?,
-        secondaryStyle: PillStyle = PillStyle.GLASS,
+        secondaryStyle: PillStyle = PillStyle.STANDARD,
         onSecondary: (View) -> Unit
     ): LinearLayout {
         return makeGlassListRowWithRefs(
-            icon, title, subtitle, detail, badgeText, badgeColors,
+            icon, title, subtitle, detail, badgeText, badgeStyle,
             primaryLabel, primaryStyle, onPrimary, secondaryLabel, secondaryStyle, onSecondary
         ).root
     }
@@ -2412,12 +2160,12 @@ class MarketActivity : Activity() {
         subtitle: String,
         detail: String,
         badgeText: String,
-        badgeColors: Triple<String, String, String>,
+        badgeStyle: BadgeStyle,
         primaryLabel: String?,
-        primaryStyle: PillStyle = PillStyle.GOLD,
+        primaryStyle: PillStyle = PillStyle.PRIMARY,
         onPrimary: (View) -> Unit,
         secondaryLabel: String?,
-        secondaryStyle: PillStyle = PillStyle.GLASS,
+        secondaryStyle: PillStyle = PillStyle.STANDARD,
         onSecondary: (View) -> Unit
     ): GlassRowRefs {
         val row = LinearLayout(this).apply {
@@ -2426,7 +2174,7 @@ class MarketActivity : Activity() {
             clipChildren = false
             clipToPadding = false
             setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#E0151B24", "", 14)
+            setBackgroundResource(R.drawable.bg_market_surface)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
@@ -2443,7 +2191,7 @@ class MarketActivity : Activity() {
         }
         val tvTitle = TextView(this).apply {
             text = title
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 14.5f
             typeface = Typeface.DEFAULT_BOLD
             maxLines = 1
@@ -2451,7 +2199,7 @@ class MarketActivity : Activity() {
         }
         val tvSub = TextView(this).apply {
             text = subtitle
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 11.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -2462,7 +2210,7 @@ class MarketActivity : Activity() {
         if (detail.isNotEmpty()) {
             textCol.addView(TextView(this).apply {
                 text = detail
-                setTextColor(Color.parseColor("#CBD5E1"))
+                setTextColor(UiTokens.TEXT_SECONDARY)
                 textSize = 11.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -2470,7 +2218,7 @@ class MarketActivity : Activity() {
             })
         }
 
-        val badge = MarketUiKit.createBadgeChip(this, badgeText, badgeColors.first, badgeColors.second, badgeColors.third).apply {
+        val badge = MarketUiKit.createBadgeChip(this, badgeText, badgeStyle).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(12)
             }
@@ -2513,20 +2261,20 @@ class MarketActivity : Activity() {
         }
         card.addView(TextView(this).apply {
             text = title
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 18f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
         })
         card.addView(TextView(this).apply {
             text = body
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             textSize = 13f
             gravity = Gravity.CENTER
             setPadding(0, dp(8), 0, dp(16))
         })
         if (ctaLabel != null && onCta != null) {
-            card.addView(MarketUiKit.createPill(this, ctaLabel, PillStyle.GOLD) { onCta() })
+            card.addView(MarketUiKit.createPill(this, ctaLabel, PillStyle.PRIMARY) { onCta() })
         }
         val wrapper = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -2538,10 +2286,10 @@ class MarketActivity : Activity() {
     private fun buildSlimBanner(msg: String): View {
         return TextView(this).apply {
             SpriteIcons.setBadge(this, R.drawable.ic_sp_warn, msg, 15, 6)
-            setTextColor(Color.parseColor("#FDE68A"))
+            setTextColor(UiTokens.ACCENT)
             textSize = 11.5f
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = MarketUiKit.makeGlassSurface(this@MarketActivity, "#3B280D", "", 10)
+            background = MarketUiKit.surface(this@MarketActivity, UiTokens.SELECTED)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(10)
             }
@@ -2554,16 +2302,16 @@ class MarketActivity : Activity() {
             text = label
             textSize = 12f
             isSelected = selected
-            setTextColor(Color.parseColor(if (selected) "#0F172A" else "#E5E7EB"))
+            setTextColor(if (selected) UiTokens.ACCENT else UiTokens.TEXT_SECONDARY)
             typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
             setPadding(dp(14), dp(6), dp(14), dp(6))
-            setBackgroundResource(R.drawable.bg_market_pill)
+            setBackgroundResource(R.drawable.bg_choice_tv)
             isFocusable = true
             isClickable = true
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 marginEnd = dp(8)
             }
-            MarketUiKit.attachFocusScale(this, 1.03f, 80L)
+            SpatialUiKit.disableSystemHighlight(this)
             setOnClickListener { onClick() }
         }
     }
@@ -2574,11 +2322,10 @@ class MarketActivity : Activity() {
             isFocusable = true
             isClickable = true
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = MarketUiKit.makeFocusableGlassSelector(this@MarketActivity, radiusDp = 12)
+            UiTokens.surface(this)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(8)
             }
-            MarketUiKit.attachFocusScale(this, 1.02f, 80L)
             updateSettingToggleText(this, label, enabled)
             setOnClickListener { onClick() }
         }
@@ -2586,7 +2333,7 @@ class MarketActivity : Activity() {
 
     private fun updateSettingToggleText(tv: TextView, label: String, enabled: Boolean) {
         SpriteIcons.setBadge(tv, if (enabled) R.drawable.ic_sp_check else R.drawable.ic_sp_dot_idle, if (enabled) "$label: ВКЛ" else "$label: ВЫКЛ", 14, 6)
-        tv.setTextColor(Color.parseColor(if (enabled) "#34D399" else "#CBD5E1"))
+        tv.setTextColor(if (enabled) UiTokens.ACTIVE else UiTokens.TEXT_SECONDARY)
     }
 
     // -----------------------------------------------------------------------------------------

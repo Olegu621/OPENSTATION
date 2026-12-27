@@ -376,6 +376,38 @@ void test_pure_helpers() {
 
 // -------------------------------------------------------- session.update ---
 
+void test_voice_delivery() {
+    SessionParams p;
+    p.instructions = "Мой характер";
+    p.voice = "marin";
+    auto instructions = [&]() {
+        Session sess(p);
+        std::vector<std::string> tx;
+        sess.on_server_frame(R"({"type":"session.created","session":{"id":"s"}})", 1000, tx);
+        assert(tx.size() == 1);
+        const auto update = parse(tx[0]);
+        const auto* session = update.get("session");
+        assert(session->get("audio")->get("output")->get("voice")->as_str() == p.voice);
+        return session->get("instructions")->as_str();
+    };
+    for (const char* style : {"", "custom", "unrecognized"}) {
+        p.delivery = style;
+        assert(instructions() == p.instructions);
+    }
+    for (const char* style : {"natural", "calm", "expressive"}) {
+        p.delivery = style;
+        p.announcement = false;
+        const auto prompt = instructions();
+        assert(prompt.find(p.instructions) == 0);
+        const auto section = prompt.find("МАНЕРА РЕЧИ");
+        assert(section != std::string::npos && prompt.find("МАНЕРА РЕЧИ", section + 1) == std::string::npos);
+        assert(prompt.find(p.delivery == "natural" ? "тепло" :
+                           p.delivery == "calm" ? "ровном темпе" : "меняй темп") != std::string::npos);
+        p.announcement = true;
+        assert(instructions() == p.instructions);
+    }
+}
+
 void test_session_update_content() {
     SessionParams p;
     p.instructions = "Be brief.";
@@ -2011,6 +2043,7 @@ void test_silent_command_history_is_completed() {
 int main() {
     test_pure_helpers();
     test_session_update_content();
+    test_voice_delivery();
     test_ready_and_expires();
     test_audio_framing();
     test_end_turn();

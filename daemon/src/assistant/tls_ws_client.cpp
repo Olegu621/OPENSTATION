@@ -528,6 +528,7 @@ bool TlsWsClient::connect(const std::string& host,
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
+    connected_ip_.clear();
 
     ping_count_.store(0);
     last_ping_ms_.store(0);
@@ -556,6 +557,7 @@ bool TlsWsClient::connect(const std::string& host,
     if (fd < 0) {
         return false;
     }
+    if (connected_ip != "?") connected_ip_ = connected_ip;
     const int64_t tcp_ms = steady_now_ms() - t_connect0;
     LOGI("TlsWs", "TCP connected %s:%d -> %s (target=%s, tcp=%lldms)",
          host.c_str(), port, connected_ip.c_str(), tcp_target.c_str(), static_cast<long long>(tcp_ms));

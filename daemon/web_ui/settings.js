@@ -12,8 +12,50 @@
   const row = id => $(id).closest(".form-row");
   const menu = $("quickMenu");
 
+  // This is the same page in the browser and in the native Android shell.
+  const themeSwitch = $("themeSwitch");
+  function theme(value, save) {
+    const light = value === "light";
+    const name = light ? "light" : "dark";
+    document.documentElement.dataset.osmTheme = name;
+    window.OpenStationNative?.setTheme?.(name);
+    themeSwitch.setAttribute("aria-pressed", String(light));
+    themeSwitch.title = light ? "Перейти на тёмную тему" : "Перейти на светлую тему";
+    themeSwitch.querySelector("span").textContent = light ? "Тёмная тема" : "Светлая тема";
+    if (save) {
+      try { localStorage.setItem("osm_theme", name); } catch {}
+    }
+    return name;
+  }
+  window.__osmSetTheme = name => theme(name, true);
+  window.__osmToggleTheme = () => theme(document.documentElement.dataset.osmTheme === "light" ? "dark" : "light", true);
+  themeSwitch.addEventListener("click", window.__osmToggleTheme);
+  theme(document.documentElement.dataset.osmTheme, false);
+  const native = window.OpenStationNative;
+  if (native?.openWifiSetup) {
+    document.querySelector(".station-actions").hidden = false;
+    $("osmWifiSetupCard").hidden = false;
+    for (const id of ["panelWifi", "dashboardWifi", "osmOpenWifiBtn", "wizWifiSetup"]) {
+      const btn = $(id);
+      if (btn) {
+        btn.onclick = () => native.openWifiSetup();
+        if (id === "wizWifiSetup") btn.hidden = false;
+      }
+    }
+    $("panelStation").onclick = () => native.openStationPicker();
+    $("panelStation").hidden = !native.openStationPicker;
+  }
+
+
   // Keep the original controls, including their input values and event listeners.
   // The headings collapse secondary controls only in the basic view.
+  // Move controls once so drafts and event handlers survive layout changes.
+  function group(parent, cls, ...nodes) {
+    const box = el("div", cls);
+    parent.append(box);
+    box.append(...nodes);
+    return box;
+  }
   function fold(title, ...nodes) {
     const group = el("details", "settings-fold");
     nodes[0].before(group);
@@ -25,7 +67,6 @@
   const services = music.querySelector(".tv-tools");
   music.append(services, $("mediaReceivers"));
   fold("Музыка по сети и AirPlay", services, $("mediaReceivers"));
-  fold("Войти по токену", $("musicLoginOAuthInput").parentElement);
 
   // The directional pad is the first control in the phone layout, including
   // keyboard navigation. Applications and TV layout live together below it.
@@ -48,33 +89,30 @@
   const route = $("assistantRoute");
   route.before(voice);
   const chat = $("aliceCardTitle").closest(".card");
-  // Keep the conversation and voice preferences adjacent on wide displays.
-  const stack = el("div", "stack settings-chat");
-  chat.before(stack);
-  stack.append(chat, route);
+  // Chat and voice remain first in both layouts.
   fold("Проверить микрофон", alice.querySelector(".mic-diag-box"));
   const [serviceHeading, familyHeading] = route.querySelectorAll("h2");
   const controls = Array.from(route.children);
   const separator = controls.indexOf(familyHeading);
   fold("Семейные профили", ...controls.slice(separator));
-  fold("Модель и способ подключения", ...controls.slice(0, separator));
-  serviceHeading.classList.add("settings-secondary");
+  row("astMode").after(row("astApiKey"), $("astRouteStatus"));
   familyHeading.classList.add("settings-secondary");
 
   const response = fold("Отклик и команды без имени", $("astWakeEn").closest(".grid-2-tight"),
     row("astQuickMusic"), row("astWakeGuard"), row("astQuietWhisper"));
-  row("micSensitivity").after(response);
-  const connection = fold("Подключение ассистента", row("astEnabled"), row("astApiKey"));
-  $("btnSaveAlice").parentElement.before(connection);
+  row("micSensitivity").after($("followUpControl"), response);
   fold("Шумоподавление и эхо", row("captureMode"),
     $("nsEnable").closest(".grid-2-tight"), $("pdmGain").closest(".grid-2-tight"));
   fold("Город и погода", row("locCity"));
   fold("Память и заметки", row("newMemoryNote"));
   row("astAgentMode").classList.add("advanced-only");
 
-  fold("Громкость при включении", row("startupVolume"), row("startupMaxVolume"));
+  const startup = fold("Громкость при включении", row("startupVolume"), row("startupMaxVolume"));
+  group(startup, "startup-fields", row("startupVolume"), row("startupMaxVolume"));
   fold("Проверить экран", $("fb5StatusBanner").parentElement);
-  fold("Предпросмотр и персонажи", $("faceStudio"));
+  const faceEditor = fold("Персонаж и реакции", $("faceStudio"));
+  const preview = el("div", "matrix-preview");
+  preview.append($("previewPause").parentElement, $("faceMatrix"), $("previewScene").parentElement, $("previewHint"));
   fold("Часы, музыка и таймер", $("clockStyle").closest(".grid-2-tight"),
     row("autoMusicVisualizer"), row("scrSleepClock"), row("scrTimerCountdown"));
   if ($("nightScheduleBox")) fold("Ночной режим (не беспокоить)", $("nightScheduleBox"));
@@ -82,15 +120,205 @@
   const scrRows = [$("scrBri").closest(".form-row"), $("scrAutoBri").closest(".form-row")];
   if ($("scrAutoBriSens")) scrRows.push($("scrAutoBriSens").closest(".form-row"));
   $("scrMode").closest(".form-row").after(...scrRows);
-  $("houseXiaomi").before(fold("Устройства Zigbee", $("zigbeeCard")));
-  fold("Резервная копия", $("settingsDownload").closest(".settings-copy"));
-  fold("Время и часовой пояс", $("stationTimeCard"));
-  fold("Настройки DNS", row("sysDnsChoice"));
-  const stationActions = $("btnSaveAll").parentElement;
-  const extra = el("div", "btn-row");
-  stationActions.after(extra);
-  extra.append($("btnActivateIme"), $("btnStartupShow"), $("btnRebootStation"));
-  fold("Клавиатура, заставка и перезапуск", extra);
+  const zigbee = fold("Устройства Zigbee", $("zigbeeCard"));
+  zigbee.classList.add("one-hide");
+  $("houseXiaomi").before(zigbee);
+  const network = $("stationNetwork");
+  const ota = $("otaCard");
+  const health = $("healthCard");
+  const backup = $("settingsDownload").closest(".settings-copy");
+  backup.id = "settingsBackup";
+  fold("Резервная копия", backup);
+  const time = fold("Время и часовой пояс", $("stationTimeCard"));
+  const dns = fold("Настройки DNS", row("sysDnsChoice"));
+  const deviceName = fold("Имя станции в сети", row("devHost"));
+  const extra = $("btnActivateIme").parentElement;
+  deviceName.append($("btnSaveAll"));
+  // Move whole nodes to preserve their native bindings and form state.
+  const hdmi = $("hdmiDisplayCard");
+  hdmi.before(ota, health);
+  $("osmWifiSetupCard").after(network, hdmi);
+  $("sysAutoInfo").after($("btnSmartOpenWizard"), time, deviceName, dns);
+  const serviceActions = fold("Клавиатура, заставка и перезапуск", extra);
+  health.append(serviceActions);
+  const reset = el("details", "reset-fold");
+  health.after(reset);
+  reset.append(el("summary", "", "Сброс настроек"), $("resetCard"));
+  const display = $("scrMode").closest(".card");
+  // Show examples only when the conversation is empty. Selecting a phrase
+  // fills the input for editing; it must never submit a command by itself.
+  const examples = el("div", "message-examples");
+  const prompt = $("aliceTextPrompt");
+  for (const phrase of ["Какая погода завтра?", "Что ты умеешь?", "Таймер на 10 минут"]) {
+    const b = el("button", "", phrase);
+    b.type = "button";
+    b.addEventListener("click", () => {
+      if (!prompt.value.trim() || Array.from(examples.children).some(ex => ex.textContent === prompt.value)) prompt.value = phrase;
+      prompt.focus();
+      prompt.select();
+    });
+    examples.append(b);
+  }
+  function syncExamples() {
+    examples.hidden = !!prompt.value.trim() && !Array.from(examples.children).some(ex => ex.textContent === prompt.value);
+  }
+  prompt.addEventListener("input", syncExamples);
+  prompt.addEventListener("focus", syncExamples);
+  $("aliceHistory").after(examples);
+  const voiceGrid = alice.querySelector(".grid-2");
+  const save = $("btnSaveAlice").parentElement;
+  const engineering = voice.querySelector(":scope > details.adv-details");
+  const family = familyHeading.parentElement;
+  const tuning = group(voiceGrid, "assistant-options");
+  const speech = group(tuning, "option-set", response, $("captureMode").closest("details"));
+  const personal = group(tuning, "option-set", $("locCity").closest("details"), $("newMemoryNote").closest("details"), family);
+  speech.prepend(el("h3", "", "Речь и микрофоны"));
+  personal.prepend(el("h3", "", "Личные настройки"));
+  const helpers = group(voiceGrid, "assistant-agents advanced-only", row("astAgentMode"), $("agentOrchestratorBox"));
+  helpers.prepend(el("h2", "", "Помощники"));
+  voiceGrid.append(route);
+  const provider = group(route, "provider-fields", row("astMode"), $("astKeyRow"));
+  $("astRouteStatus").before(provider);
+  const serviceTitle = group(route, "row-between service-title", serviceHeading, row("astEnabled"));
+  route.prepend(serviceTitle);
+  route.append(engineering, save, $("aliceTestResult"));
+  chat.classList.add("dialog-card");
+  voice.classList.add("voice-card");
+  const sound = $("tab-sound");
+  const soundGrid = sound.querySelector(".grid-2");
+  const output = $("eqPreset").closest(".card");
+  const ring = $("ringModes").closest(".card");
+  const ringStack = ring.parentElement;
+  output.classList.add("output-card");
+  ring.classList.add("ring-card");
+  display.classList.add("matrix-card");
+  soundGrid.append(ring, display);
+  ringStack.remove();
+  // Split the large display editor into related groups instead of putting
+  // the entire surface underneath one of the two unrelated columns.
+  const displayGroups = group(display, "matrix-fields");
+  group(displayGroups, "matrix-brightness", row("scrMode"), ...scrRows,
+    $("fb5StatusBanner").closest("details"));
+  const content = group(displayGroups, "matrix-content", preview, faceEditor);
+  const extras = group(content, "matrix-extras");
+  group(extras, "matrix-clock", $("clockStyle").closest("details"), $("scrText").closest("details"));
+  const nightOptions = group(extras, "matrix-night", $("nightScheduleBox").closest("details"));
+  nightOptions.append(...Array.from(display.children).filter(n => n !== displayGroups && n.tagName !== "H2"));
+  // The multichannel controls apply to all inputs. Keep their wider editors
+  // below both core cards, including on stations without a front panel.
+  const tools = group(soundGrid, "sound-tools advanced-only",
+    ...output.querySelectorAll(":scope > details.adv-details"), ...ring.querySelectorAll(":scope > details.adv-details"));
+  tools.prepend(el("h2", "", "Точная настройка звука и подсветки"));
+  const soundPlugins = group(sound, "sound-plugins", $("soundExtrasMount"), $("screenExtrasMount"));
+  soundPlugins.after($("dspStudioFold"));
+
+  // On a large screen the console stays within reach while the list of
+  // installed apps grows. Extra controls belong with the device settings.
+  const remoteOptions = group(remoteGrid.querySelector(".stack"), "remote-options",
+    ...remoteGrid.querySelectorAll(".remote-console > .settings-fold"));
+  remoteOptions.prepend(el("h2", "", "Пульт и телевизор"));
+
+  // Keep the dynamic plugin mount itself intact. A refresh replaces its
+  // children. Navigation and search both open the surrounding disclosure.
+  function moduleGroup(mount, title) {
+    const group = el("details", "module-group");
+    mount.before(group);
+    group.append(el("summary", "", title), mount);
+    const sync = () => { group.hidden = !mount.querySelector(".pl-card, .card"); };
+    const observer = new MutationObserver(sync);
+    for (const host of mount === soundPlugins ? mount.children : [mount]) {
+      observer.observe(host, {childList:true});
+    }
+    sync();
+    return group;
+  }
+  moduleGroup($("aliceExtrasMount"), "Персонажи и манера общения");
+  moduleGroup($("systemExtrasMount"), "Диктор экрана");
+  moduleGroup(soundPlugins, "Стереопара, громкость и оформление");
+  function keepAvailableOptions() {
+    const noDisplay = document.body.matches(".platform-one, .platform-midi");
+    // Night mode also controls sound and light on devices without a matrix.
+    if (noDisplay) {
+      const night = $("nightScheduleBox")?.closest(".settings-fold");
+      if (night) $("ringModes").closest(".card").append(night);
+    }
+    if (document.body.classList.contains("platform-midi")) {
+      dns.classList.add("midi-hide");
+      serviceActions.querySelector("summary").textContent = "Перезапуск станции";
+    }
+  }
+  window.addEventListener("openstation:platform", keepAvailableOptions);
+  keepAvailableOptions();
+
+  // These are links to the existing forms, not duplicate settings. Reaching a
+  // section never activates an action such as reboot, reset or update.
+  const sectionTargets = new Map();
+  function addSections(panel, items) {
+    const nav = el("nav", "section-links");
+    nav.setAttribute("aria-label", "Перейти к разделу");
+    for (const [label, target, exclude] of items) {
+      if (!target) continue;
+      const link = el("button", exclude || "", label);
+      link.type = "button";
+      if (target.id) link.setAttribute("aria-controls", target.id);
+      link.addEventListener("click", () => {
+        link.scrollIntoView({block:"nearest", inline:"nearest"});
+        revealSetting(target, "section");
+      });
+      sectionTargets.set(target, link);
+      nav.append(link);
+    }
+    panel.prepend(nav);
+  }
+  addSections($("tab-system"), [
+    ["Сеть", network], ["DNS", $("sysDnsChoice"), "desktop-link midi-hide"],
+    ["HDMI", hdmi, "one-hide midi-hide"], ["Время", $("stationTimeCard")],
+    ["Обновления", ota], ["Сервис", health], ["Резервная копия", backup, "desktop-link"],
+  ]);
+  addSections($("tab-sound"), [
+    ["Звук", $("eqPreset").closest(".card")], ["Эквалайзер", $("eqPreset"), "desktop-link"],
+    ["Подсветка", $("ringModes").closest(".card")],
+    ["Экран", display, "one-hide midi-hide"], ["Ночь", $("nightScheduleBox")],
+  ]);
+  addSections(alice, [
+    ["Диалог", chat], ["Голос", voice], ["Отклик", response], ["Микрофон", $("captureMode"), "desktop-link midi-hide"],
+    ["Память", $("newMemoryNote"), "desktop-link"], ["Сервис", route],
+  ]);
+  addSections($("tab-home"), [
+    ["Правила", $("rulesList").closest(".card")], ["Датчики", $("houseReadings")],
+    ["Устройства", $("houseDevices")], ["Яндекс", $("yandexIotCard"), "midi-hide"],
+    ["Home Assistant", $("haLocalCard"), "desktop-link midi-hide"], ["Tuya", $("tuyaCard"), "desktop-link"],
+    ["Интерком", $("intercomCard")],
+  ]);
+
+  $("tabNav").addEventListener("click", () => {
+    for (const link of document.querySelectorAll(".section-links [aria-current]")) link.removeAttribute("aria-current");
+  });
+
+  // Presets only fill the form. Starting the timer is a separate action.
+  const durations = el("div", "timer-durations");
+  durations.setAttribute("role", "group");
+  durations.setAttribute("aria-label", "Выбрать длительность таймера");
+  $("tmTimerFields").after(durations);
+  function reflectDuration() {
+    for (const b of durations.children) {
+      const match = Number($("tmMin").value) === Number(b.value) && Number($("tmSec").value) === 0;
+      b.setAttribute("aria-pressed", String(match));
+    }
+  }
+  for (const n of [5, 10, 15, 30, 60]) {
+    const b = el("button", "", n + " мин");
+    b.type = "button";
+    b.value = String(n);
+    b.addEventListener("click", () => {
+      $("tmMin").value = b.value;
+      $("tmSec").value = "0";
+      reflectDuration();
+    });
+    durations.append(b);
+  }
+  for (const id of ["tmMin", "tmSec"]) $(id).addEventListener("input", reflectDuration);
+  reflectDuration();
 
   let lastLevel;
   function applyLevel() {
@@ -126,6 +354,7 @@
   const entries = [
     ["sysVol", "Громкость", "звук сделать громче тише прибавить убавить динамик"],
     ["btnQuickMute", "Включить или выключить микрофон", "микрофоны отключить включить заглушить микрофон mute"],
+    ["osmOpenWifiBtn", "Подключить станцию к Wi-Fi", "сеть роутер интернет вайфай вай фай wifi сменить пароль"],
     ["btnQuickBt", "Подключить телефон по Bluetooth", "телефон колонка блютуз блютус bluetooth bt сопряжение айфон смартфон подключение"],
     ["tmKind", "Таймер", "поставить создать запустить добавить время отсчет"],
     ["tmKind", "Будильник", "поставить завести добавить создать пробуждение разбуди утро расписание", "alarm"],
@@ -165,18 +394,19 @@
     ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса"],
     ["astWakeGuard", "Защита от ложных срабатываний", "ложное пробуждение включается сама kws защита"],
     ["astQuietWhisper", "Тихий ответ на шёпот", "шепотом тихо алиса"],
+    ["astFollowUp", "Пауза после ответа", "продолжение диалога слушать сколько секунд ждать ожидание следующей фразы тишина не приглушать звук алиса"],
+    ["astMaxSess", "Общий лимит диалога", "макс длина длительность сессии ассистента секунды"],
     ["badgeMicDsp", "Проверить микрофон", "диагностика захват rms уровень сигнала vad"],
     ["nsEnable", "Шумоподавление", "шум фильтр фон помехи webrtc подавление шума"],
     ["aecEnable", "Подавление эха", "эхоподавление эхо слышит себя aec"],
     ["locCity", "Город и погода", "местоположение город прогноз погоды"],
     ["newMemoryNote", "Память и заметки", "личные факты запомнить алиса память"],
     ["listenerPick", "Семейные профили", "пользователь профиль семья создать собеседник"],
-    ["astRouting", "Подключение модели (Gemini, ChatGPT, DeepSeek)", "искусственный интеллект ии модель провайдер сервер локальный пк облако gemini openai chatgpt deepseek дипсик qwen подписка oauth распознавание речи"],
-    ["astApiKey", "Ключ API ассистента", "gemini openai api key ключ токен"],
+    ["astMode", "Голосовой сервис и способ входа", "искусственный интеллект ии модель провайдер сервер локальный пк облако gemini openai chatgpt deepseek дипсик qwen подписка oauth распознавание речи"],
+    ["astApiKey", "Ключ API ассистента", "gemini openai api key ключ токен резервный квота лимит бесплатный free tier google ротация"],
     ["astPrompt", "Характер ассистента", "промпт инструкция стиль ответа общение"],
     ["astAgentMode", "Режим агента", "управление adb агент система"],
     ["astAgentOrchestrator", "Оркестратор агентов (Gemini 3.6 Flash)", "оркестратор субагенты агенты 3.6 flash gemini 4 live яндекс музыка сказки новости экран adb web home media"],
-  ["astGeminiFallbackKeys", "Ротация API-ключей Gemini", "ротация резервный ключ gemini квота лимит бесплатный платный автовозврат"],
     ["audioRoutes", "Куда выводить звук", "hdmi телевизор проектор наушники динамики выход звука"],
     ["eqPreset", "Эквалайзер", "профиль звук музыка баланс ночной режим"],
     ["bassBoost", "Усиление баса", "бас низкие частоты басы"],
@@ -203,12 +433,13 @@
     ["houseXiaomi", "Xiaomi и Aqara", "сяоми аккара акара ксяоми"],
     ["houseDevices", "Устройства дома", "подключить устройство умный дом розетки лампы датчики"],
     ["ruleNew", "Автоматизация дома", "умный дом правило расписание сценарий"],
-    ["houseRange", "Датчики", "показания история график умный дом"],
+    ["houseReadings", "Датчики", "показания история график умный дом"],
     ["houseHA", "Устройства Home Assistant", "умный дом home assistant подключить автоматизации ха"],
+    ["yandexIotCard", "Дом с Алисой", "яндекс умный дом устройства приборы управление голосом доступ токен"],
     ["haLocalCard", "Home Assistant на колонке", "установить переустановить обновить удалить home assistant ха ha"],
     ["zigbeeCard", "Устройства Zigbee", "подключить zigbee зигби датчик лампа лента rgb цвет подсветка розетка умный дом"],
     ["btnPluginImportOpen", "Добавить плагин", "установить расширения плагины модули"],
-    ["hdmiDisplayCard", "Экран ТВ (HDMI / 30 FPS / 60 Гц)", "hdmi разрешение частота 30fps 60fps 30hz 60hz fps экран тв 4k 1080p"],
+    ["hdmiDisplayCard", "Экран ТВ · разрешение HDMI", "hdmi разрешение частота 30fps 60fps 30hz 60hz fps экран тв 4k 4к 2160p 1080p uhd"],
     ["resetCard", "Сброс настроек", "сброс сбросить настройки по умолчанию заводские ассистент звук подсветка экран музыка пульт умный дом плагины"]
   ];
 
@@ -224,6 +455,11 @@
     if (panel && !panel.classList.contains("active")) {
       document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]').click();
     }
+    const current = sectionTargets.get(node);
+    if (panel) {
+      for (const link of panel.querySelectorAll(".section-links [aria-current]")) link.removeAttribute("aria-current");
+      current?.setAttribute("aria-current", "location");
+    }
     // Select the right form, including when returning from a different one.
     if (node.id === "tmKind") node.querySelector(kind === "alarm" ? '[data-kind="alarm"]' : '[data-kind="timer"]').click();
     const reveal = () => {
@@ -236,7 +472,9 @@
       reveal();
       const visible = n => n && n.getClientRects().length && !n.disabled;
       // An OTA check or a radio source may temporarily disable an input.
-      const focus = visible(node) ? node : node.closest(".card") || panel;
+      const dest = node.matches("details.settings-fold") && !basics()
+        ? Array.from(node.children).find(child => !child.matches("summary") && visible(child)) || node : node;
+      const focus = visible(dest) ? dest : dest.closest(".card") || panel;
       if (!visible(focus)) {
         window.showToast?.("Настройка сейчас недоступна", true);
         return;
@@ -248,9 +486,11 @@
       }
       anchor.focus({preventScroll: true});
       const box = anchor.closest(".form-row") || anchor;
-      box.classList.add("setting-match");
-      box.scrollIntoView({block: box.offsetHeight > window.innerHeight * .55 ? "start" : "center"});
-      setTimeout(() => box.classList.remove("setting-match"), 2200);
+      const section = kind === "section";
+      const effect = section ? "section-match" : "setting-match";
+      box.classList.add(effect);
+      box.scrollIntoView({block: section || box.offsetHeight > window.innerHeight * .55 ? "start" : "center"});
+      setTimeout(() => box.classList.remove(effect), 1800);
     });
   }
   window.revealSetting = revealSetting;
@@ -303,7 +543,7 @@
     const hits = [];
     for (const [id, label, aliases, kind] of entries) {
       const target = $(id);
-      if (!target || target.closest(".midi-hide") || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
+      if (!target || target.closest(".midi-hide") || target.closest(".platform-one .one-hide") || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
       const panel = target.closest(".panel");
       const section = panel ? document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]')?.dataset.title : "Управление";
       const rank = q ? matches(terms, normalize(label), normalize(aliases), normalize(section || "")) : 1;

@@ -1,5 +1,6 @@
 #include "assistant/room_light.hpp"
 #include "assistant/fast_wake.hpp"
+#include "assistant/command_transcript_gate.hpp"
 #include <cassert>
 
 using namespace openstation;
@@ -8,7 +9,105 @@ struct Device {
     std::string room, name, category;
 };
 
+static void check_wake_only_reply() {
+    using K = live::LiveEvent::Kind;
+    const std::string alisa = "▁а ли са @алиса";
+    CommandTranscriptGate gate;
+    live::LiveEvent input, output;
+    input.kind = K::UserTextDelta;
+    output.kind = K::ModelAudio;
+    input.user_text_finished = true;
+    for (const auto* text : {"", "…", "да", "нет", "Алиса, 5", "Алиса, стоп!",
+                             "Алиса, дальше", "Алиса, да", "Алиса, включи свет", "Это Алиса"}) {
+        gate.reset();
+        input.text = text;
+        gate.input(input, 100);
+        assert(!gate.ignore_initial_address(true, alisa, false, 101));
+    }
+    // Final transcript before the first output. Remote / follow-up input
+    // must pass through, even for the exact same text.
+    gate.reset();
+    input.text = "Алиса!";
+    gate.input(input, 100);
+    assert(!gate.ignore_initial_address(false, alisa, false, 101));
+    assert(!gate.ignore_initial_address(true, "яндекс", false, 101));
+    assert(gate.ignore_initial_address(true, alisa, false, 101));
+    gate.begin_audio_input(false, 99); // audioStreamEnd for this same wake
+    for (auto k : {K::ModelTurnBegin, K::ModelAudio, K::ModelTextDelta, K::ToolCalls, K::TurnDone, K::TurnDone}) {
+        output.kind = k;
+        assert(gate.ignore_wake_event(output));
+    }
+    input.text = "дальше";
+    assert(!gate.ignore_wake_event(input) && !gate.resolved);
+    gate.input(input, 1800);
+    assert(gate.text == "дальше" && !gate.ignore_initial_address(true, alisa, false, 1800));
+    // Gemini with no finished flag. A partial name must not eat the rest
+    // of a single request, including short commands.
+    gate.reset();
+    input.user_text_finished = false;
+    input.text = "Алиса";
+    gate.input(input, 100);
+    output.kind = K::ModelAudio;
+    assert(gate.stash(output, 200));
+    assert(!gate.ignore_initial_address(true, alisa, false, 599));
+    input.text = ", пауза!";
+    gate.input(input, 599);
+    assert(!gate.ignore_initial_address(true, alisa, false, 1099));
+    gate.reset();
+    input.text = "Звёздочка, Звёздочка!";
+    gate.input(input, 100);
+    assert(gate.stash(output, 200));
+    assert(gate.ignore_initial_address(true, "звёздочка", false, 600));
+    assert(gate.ignore_wake_event(output));
+    input.text = "который час";
+    assert(!gate.ignore_wake_event(input)); // new speech before old TurnDone
+    gate.input(input, 650);
+    assert(gate.text == "который час" && gate.held.empty() && !gate.resolved);
+    // Both completion flags for the ignored address can arrive after ASR
+    // starts transcribing the next command. Neither ends that command.
+    output.kind = K::TurnDone;
+    assert(gate.ignore_wake_event(output));
+    assert(gate.ignore_wake_event(output));
+    assert(gate.text == "который час" && !gate.resolved && !gate.first_output);
+    output.kind = K::ModelTurnBegin;
+    assert(!gate.ignore_wake_event(output));
+    output.kind = K::TurnDone;
+    assert(!gate.ignore_wake_event(output));
+    // Explicit interruption discards both the suppressed and the new turns.
+    gate.reset();
+    input.text = "Алиса";
+    input.user_text_finished = true;
+    gate.input(input, 100);
+    assert(gate.ignore_initial_address(true, alisa, false, 110));
+    assert(gate.ignore_wake_event(output)); // generationComplete
+    input.text = "расскажи о море";
+    assert(!gate.ignore_wake_event(input));
+    assert(gate.ignore_wake_event(output)); // delayed turnComplete
+    gate.reset();
+    assert(!gate.ignore_wake_event(output));
+    // OpenAI replacement finals and a new command without an ASR result.
+    for (bool openai : {false, true}) {
+        gate.reset();
+        input.user_text_final = openai;
+        input.user_text_finished = !openai;
+        input.text = "Alice";
+        gate.input(input, 100);
+        assert(gate.ignore_initial_address(true, alisa, openai, 110));
+        gate.begin_audio_input(openai, 800);
+        output.kind = K::TurnDone;
+        assert(gate.ignore_wake_event(output));
+        output.kind = K::ModelAudio;
+        assert(!gate.ignore_wake_event(output));
+        assert(gate.stash(output, 900));
+        output.kind = K::TurnDone;
+        assert(!gate.ignore_wake_event(output));
+        assert(gate.release_due(openai, false, 1850));
+        assert(!gate.ignore_initial_address(true, alisa, openai, 1850));
+    }
+}
+
 int main() {
+    check_wake_only_reply();
     using namespace room_light;
     std::istringstream input(
         "0x0000000000000001\tA\tL\tсвет в зале|весь свет\n"

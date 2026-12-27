@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="stationBg" format="color" />
+    <attr name="stationSurface" format="color" />
+    <attr name="stationRaised" format="color" />
+    <attr name="stationPressed" format="color" />
+    <attr name="stationField" format="color" />
+    <attr name="stationStroke" format="color" />
+    <attr name="stationDivider" format="color" />
+    <attr name="stationInk" format="color" />
+    <attr name="stationSecondary" format="color" />
+    <attr name="stationFaint" format="color" />
+    <attr name="stationAccent" format="color" />
+    <attr name="stationSuccess" format="color" />
+    <attr name="stationWarning" format="color" />
+    <attr name="stationDanger" format="color" />
+</resources>

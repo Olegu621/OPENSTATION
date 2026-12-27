@@ -9,7 +9,7 @@ namespace openstation {
 
 // Keep changes in the software playback latency out of the acoustic filter.
 // Only the reference is delayed. Mic audio is never held, muted or mixed
-// with a previous frame. The synchronized ALSA path bypasses this class.
+// with a previous frame. Max verifies its synchronous path on a copy.
 class RenderAlignment {
 public:
     static constexpr int headroom_ms = 12;
@@ -17,15 +17,20 @@ public:
     void reset() {
         pos_ = shift_ = valid_ = hop_ = live_ = 0;
         candidate_ = locked_ = -1;
-        stable_ = 0;
+        stable_ = match_samples_left_ = 0;
     }
 
     int delay_ms() const { return locked_ >= 0 ? (locked_ + 8) / 16 : 0; }
+    // Keep the delay for AEC through long pauses, but only trust a recent
+    // acoustic match for interruption. A loud unrelated reference can keep
+    // live_ high for the entire duration of a TV programme.
+    bool recent_match() const { return match_samples_left_ > 0; }
     bool settled() const { return locked_ >= 0 && stable_ >= 10 && live_ > search_expiry; }
     int shift_ms() const { return (shift_ + 8) / 16; }
 
     void process(const float* mic, float* ref, size_t count) {
         for (size_t i = 0; i < count; ++i) {
+            if (match_samples_left_) --match_samples_left_;
             if (std::abs(ref[i]) > 4.0f) live_ = 16 * 2500;
             if (!live_) {
                 if (valid_) reset();
@@ -56,6 +61,7 @@ public:
 private:
     static constexpr int mask = 8191;
     static constexpr int window = 480; // 30 ms, updated every 20 ms
+    static constexpr int match_lifetime = 16 * 350; // same as APM's 35 x 10 ms render tail
     // A cold AAudio/VQE path measured 214 ms on a rev35f Max. Leave
     // room for an additional HAL burst and for the analysis window.
     static constexpr int max_lag = 16 * 320;
@@ -82,6 +88,7 @@ private:
         // Most frames only need one comparison. Do not chase pitch peaks
         // while the existing path still explains the microphone.
         if (locked_ >= 0 && fine_score(locked_) > 0.38f) {
+            match_samples_left_ = match_lifetime;
             candidate_ = -1;
             return;
         }
@@ -146,6 +153,7 @@ private:
         }
         if (candidate_ >= 0 && std::abs(chosen - candidate_) <= 4) {
             locked_ = chosen;
+            match_samples_left_ = match_lifetime;
             stable_ = 0;
             shift_ = std::max(0, chosen - 16*headroom_ms);
             candidate_ = -1;
@@ -157,7 +165,7 @@ private:
     std::array<float, mask+1> render_{};
     std::array<float, 512> capture_{};
     int pos_ = 0, valid_ = 0, hop_ = 0, live_ = 0;
-    int shift_ = 0, candidate_ = -1, locked_ = -1, stable_ = 0;
+    int shift_ = 0, candidate_ = -1, locked_ = -1, stable_ = 0, match_samples_left_ = 0;
 };
 
 } // namespace openstation

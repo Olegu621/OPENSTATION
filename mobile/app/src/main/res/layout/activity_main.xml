@@ -2,15 +2,19 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bg"
+    android:background="?attr/stationBg"
     android:orientation="vertical">
 
-    <!-- Compact always-visible connection & Wi-Fi provisioning header -->
+    <!-- Only visible during reconnection. The panel has its own station controls. -->
     <LinearLayout
         android:id="@+id/topStatusBar"
         android:layout_width="match_parent"
-        android:layout_height="40dp"
-        android:background="@color/card_solid"
+        android:layout_height="wrap_content"
+        android:minHeight="56dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp"
+        android:visibility="gone"
+        android:background="?attr/stationSurface"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="12dp"
@@ -29,17 +33,15 @@
             android:layout_marginStart="8dp"
             android:layout_marginEnd="6dp"
             android:layout_weight="1"
-            android:ellipsize="end"
             android:fontFamily="sans-serif-medium"
-            android:maxLines="1"
             android:text="@string/searching_station_short"
-            android:textColor="@color/text"
-            android:textSize="12.5sp" />
+            android:textColor="?attr/stationInk"
+            android:textSize="14sp" />
 
         <TextView
             android:id="@+id/wifiQuickBtn"
             android:layout_width="wrap_content"
-            android:layout_height="28dp"
+            android:layout_height="48dp"
             android:layout_marginEnd="6dp"
             android:background="@drawable/bg_button_secondary"
             android:clickable="true"
@@ -49,13 +51,13 @@
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
             android:text="@string/wifi_button_label"
-            android:textColor="@color/accent"
-            android:textSize="12sp" />
+            android:textColor="?attr/stationAccent"
+            android:textSize="14sp" />
 
         <TextView
             android:id="@+id/stationsQuickBtn"
             android:layout_width="wrap_content"
-            android:layout_height="28dp"
+            android:layout_height="48dp"
             android:background="@drawable/bg_button_secondary"
             android:clickable="true"
             android:focusable="true"
@@ -64,14 +66,9 @@
             android:paddingStart="10dp"
             android:paddingEnd="10dp"
             android:text="@string/stations_button_label"
-            android:textColor="@color/text_dim"
-            android:textSize="12sp" />
+            android:textColor="?attr/stationSecondary"
+            android:textSize="14sp" />
     </LinearLayout>
-
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="1dp"
-        android:background="@color/stroke_soft" />
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -83,6 +80,35 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
+        <LinearLayout
+            android:id="@+id/loadingPanel"
+            android:layout_width="match_parent"
+            android:layout_height="match_parent"
+            android:background="?attr/stationBg"
+            android:clickable="true"
+            android:gravity="center"
+            android:orientation="vertical"
+            android:padding="24dp"
+            android:visibility="gone">
+
+            <ImageView
+                android:layout_width="48dp"
+                android:layout_height="48dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_logo" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:accessibilityLiveRegion="polite"
+                android:fontFamily="sans-serif-medium"
+                android:id="@+id/loadingText"
+                android:text="@string/setup_loading"
+                android:textColor="?attr/stationInk"
+                android:textSize="19sp" />
+        </LinearLayout>
+
         <ProgressBar
             android:id="@+id/progress"
             style="?android:attr/progressBarStyleHorizontal"
@@ -91,15 +117,15 @@
             android:layout_gravity="top"
             android:max="100"
             android:progress="0"
-            android:progressBackgroundTint="@color/stroke"
-            android:progressTint="@color/accent"
+            android:progressBackgroundTint="?attr/stationStroke"
+            android:progressTint="?attr/stationAccent"
             android:visibility="gone" />
 
         <ScrollView
             android:id="@+id/errorOverlay"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="@color/scrim"
+            android:background="@drawable/bg_app"
             android:clickable="true"
             android:fillViewport="true"
             android:focusable="true"
@@ -115,57 +141,60 @@
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:background="@drawable/bg_card"
-                    android:gravity="center_horizontal"
                     android:orientation="vertical"
                     android:padding="@dimen/error_card_padding">
 
-                    <ImageView
-                        android:layout_width="76dp"
-                        android:layout_height="76dp"
-                        android:contentDescription="@null"
-                        android:src="@mipmap/ic_launcher_round" />
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
 
-                    <ProgressBar
-                        android:id="@+id/overlaySpinner"
-                        style="?android:attr/progressBarStyleSmall"
-                        android:layout_width="24dp"
-                        android:layout_height="24dp"
-                        android:layout_marginTop="12dp"
-                        android:indeterminateTint="@color/accent"
-                        android:visibility="visible" />
+                        <ImageView
+                            android:layout_width="@dimen/error_icon_size"
+                            android:layout_height="@dimen/error_icon_size"
+                            android:contentDescription="@string/setup_title"
+                            android:src="@drawable/ic_logo" />
+
+                        <ProgressBar
+                            android:id="@+id/overlaySpinner"
+                            style="?android:attr/progressBarStyleSmall"
+                            android:layout_width="22dp"
+                            android:layout_height="22dp"
+                            android:layout_marginStart="16dp"
+                            android:indeterminateTint="?attr/stationAccent" />
+                    </LinearLayout>
 
                     <TextView
                         android:id="@+id/errorTitle"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:fontFamily="sans-serif-medium"
-                        android:gravity="center"
+                        android:layout_marginTop="18dp"
+                        android:fontFamily="sans-serif"
+                        android:textStyle="bold"
+                        android:letterSpacing="-0.025"
                         android:text="@string/auto_connect_title"
-                        android:textColor="@color/text"
-                        android:textSize="20sp" />
+                        android:textColor="?attr/stationInk"
+                        android:textSize="28sp" />
 
                     <TextView
                         android:id="@+id/errorDetail"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="8dp"
-                        android:gravity="center"
                         android:lineSpacingExtra="2dp"
                         android:text="@string/auto_connect_hint"
-                        android:textColor="@color/text_dim"
-                        android:textSize="13sp" />
+                        android:textColor="?attr/stationSecondary"
+                        android:textSize="16sp" />
 
                     <TextView
                         android:id="@+id/errorUrl"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="7dp"
-                        android:fontFamily="monospace"
-                        android:gravity="center"
-                        android:textColor="@color/text_faint"
-                        android:textSize="11sp" />
+                        android:fontFamily="sans-serif"
+                        android:textColor="?attr/stationFaint"
+                        android:textSize="14sp" />
 
                     <Button
                         android:id="@+id/retryButton"

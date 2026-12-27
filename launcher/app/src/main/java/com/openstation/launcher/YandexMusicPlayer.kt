@@ -247,7 +247,7 @@ class YandexMusicPlayer(private val context: Context) {
                     Log.w(TAG, "Initial account refresh failed: ${t.message}")
                 }
             }
-            emitSnapshot(forceDaemon = true)
+            publishAccountOrSnapshot()
         }
     }
 
@@ -481,9 +481,13 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
-    fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true, refill: Boolean = false) {
+    fun playMyWave(moodKey: String = "any", extraSeed: String = "", openUiOnAuthNeeded: Boolean = true,
+                   refill: Boolean = false, afterSelection: YmTrack? = null) {
         activatePlayer()
         submitWorker {
+            if (afterSelection != null && synchronized(lock) {
+                    sourceType != SearchTrackWave.SOURCE || currentTrack?.id != afterSelection.id || repeatMode != "off"
+                }) return@submitWorker
             val mood = YmWaveMood.fromKey(moodKey)
             val pureSeed = extraSeed.startsWith("genre:") || extraSeed.startsWith("track:") ||
                 extraSeed.startsWith("artist:") || extraSeed.startsWith("album:")
@@ -500,13 +504,14 @@ class YandexMusicPlayer(private val context: Context) {
                 if (!refill) {
                     repeatMode = "off"
                     waveHistory.reset()
-                    if (sourceType == "recent_then_wave") currentTrack?.let(waveHistory::visit)
+                    if (sourceType == "recent_then_wave" || afterSelection != null) currentTrack?.let(waveHistory::visit)
                 }
                 sourceType = "my_wave"
                 waveMood = mood.key
                 waveSeeds = seeds
                 sourceLabel = when {
                     genreLbl.isNotEmpty() -> "Жанр · $genreLbl"
+                    afterSelection != null -> "Моя волна по треку · ${afterSelection.title} — ${afterSelection.artists}"
                     extraSeed.startsWith("track:") -> "Похожее"
                     mood == YmWaveMood.ANY -> "Моя волна"
                     else -> "Моя волна · ${mood.label}"
@@ -524,7 +529,14 @@ class YandexMusicPlayer(private val context: Context) {
                     val acct = api.refreshAccount()
                     synchronized(lock) { currentAccount = acct }
                 }
-                val batch = api.startMyWave(seeds, recentPlayed)
+                val batch = if (afterSelection != null) {
+                    val (activeSeeds, first) = SearchTrackWave.start(afterSelection) { api.startMyWave(it, recentPlayed) }
+                    synchronized(lock) {
+                        waveSeeds = activeSeeds
+                        if (activeSeeds != seeds) sourceLabel = "Моя волна"
+                    }
+                    first
+                } else api.startMyWave(seeds, recentPlayed)
                 if (batch.promoBan) {
                     throw Exception("Моя волна временно ограничена для аккаунта (теневой бан). Попробуйте поиск или Мне нравится.")
                 }
@@ -720,7 +732,8 @@ class YandexMusicPlayer(private val context: Context) {
         newestFirst: Boolean = false,
         label: String = "",
         mood: String = "any",
-        openUiOnAuthNeeded: Boolean = false
+        openUiOnAuthNeeded: Boolean = false,
+        trackWave: Boolean = false
     ) {
         val normKind = kind.trim().lowercase()
         if (normKind == "my_wave" || normKind == "wave") {
@@ -761,7 +774,12 @@ class YandexMusicPlayer(private val context: Context) {
                 val forceSequential = normKind in setOf("podcast", "audiobook", "album")
                 val startIdx = synchronized(lock) {
                     lastError = ""
-                    sourceLabel = label.ifBlank { defaultLabel }
+                    if (SearchTrackWave.eligible(trackWave, normKind, id, trackIds, tracks)) {
+                        sourceType = SearchTrackWave.SOURCE
+                        sourceLabel = SearchTrackWave.NEXT
+                    } else {
+                        sourceLabel = label.ifBlank { defaultLabel }
+                    }
                     setFiniteQueueLocked(tracks, resolvedIdx, forceSequential = forceSequential)
                 }
                 tvStarts.incrementAndGet()
@@ -850,6 +868,17 @@ class YandexMusicPlayer(private val context: Context) {
         }
     }
 
+    /** Updating the account must not take playback ownership from radio, a stream or an external app. */
+    internal fun publishAccountOrSnapshot() {
+        if (released) return
+        if (!yieldedToExternal) {
+            emitSnapshot(forceDaemon = true)
+            return
+        }
+        val payload = YandexAccountSync.accountUpdate(synchronized(lock) { currentAccount }).toString()
+        submitNet { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", payload) }
+    }
+
     fun setOAuthToken(rawToken: String, autoResumeMyWave: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
         submitWorker {
             val tok = YandexMusicApi.normalizeOAuthToken(rawToken)
@@ -859,24 +888,22 @@ class YandexMusicPlayer(private val context: Context) {
                 onResult?.invoke(false)
                 return@submitWorker
             }
-            api.saveToken(tok)
             try {
-                val acct = api.refreshAccount()
+                val acct = api.refreshAccount(candidate = tok)
                 synchronized(lock) {
                     currentAccount = acct
                     lastError = ""
                 }
-                emitSnapshot(forceDaemon = true)
+                publishAccountOrSnapshot()
                 onResult?.invoke(acct.loggedIn)
                 if (autoResumeMyWave) {
                     playMyWave(waveMood, "", openUiOnAuthNeeded = false)
                 }
             } catch (t: Throwable) {
                 synchronized(lock) {
-                    currentAccount = YmAccount(loggedIn = false)
                     lastError = t.message ?: "Токен не принят Яндексом"
                 }
-                emitSnapshot(forceDaemon = true)
+                publishAccountOrSnapshot()
                 onResult?.invoke(false)
             }
         }
@@ -896,7 +923,7 @@ class YandexMusicPlayer(private val context: Context) {
                 rotorSessionId = ""
                 lastError = ""
             }
-            emitSnapshot(forceDaemon = true)
+            publishAccountOrSnapshot()
             onComplete?.invoke()
         }
     }
@@ -1109,6 +1136,8 @@ class YandexMusicPlayer(private val context: Context) {
             }
             if (nextIdx >= 0) {
                 startTrackAtLocked(nextIdx)
+            } else if (synchronized(lock) { sourceType == SearchTrackWave.SOURCE && repeatMode == "off" } && prevTrack != null) {
+                playMyWave("any", "track:${prevTrack.id}", openUiOnAuthNeeded = false, afterSelection = prevTrack)
             } else if (synchronized(lock) { sourceType == "search_single" && repeatMode == "off" } && prevTrack != null) {
                 playMyWave("any", "track:${prevTrack.id}", openUiOnAuthNeeded = false)
             } else if (synchronized(lock) { sourceType == "recent_then_wave" && queue.isNotEmpty() }) {

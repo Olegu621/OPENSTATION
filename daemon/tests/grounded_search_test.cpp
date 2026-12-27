@@ -37,23 +37,28 @@ int main() {
     auto r=grounded_web_search(o,"Hillsbrad","Пылевые топи",5,nullptr,transport);
     assert(r.get("ok")->as_bool() && r.get("count")->as_int()==1 && calls==1);
     assert(r.dump().find("secret-")==std::string::npos);
-    // Both voice agents use auto; removing only OpenAI's key must still work.
-    o.openai_key.clear();
+    // Even an explicit request with two saved keys must not trigger Google
+    // grounding or spend the user's OpenAI credit on a provider fallback.
     o.google_connect_host = "192.0.2.1";
-    r=grounded_web_search(o,"Пылевые топи","",5,nullptr,[&](const auto& req) {
-        ++calls;
-        assert(req.url.find("generativelanguage.googleapis.com")!=std::string::npos);
-        assert(req.headers.at("x-goog-api-key")=="secret-google");
-        assert(req.connect_host_override=="192.0.2.1" && req.verify_tls);
-        assert(req.max_redirects==0);
-        assert(!req.headers.count("Authorization") && req.url.find("secret")==std::string::npos);
-        return response(google);
-    });
-    assert(r.get("ok")->as_bool() && r.get("engine")->as_str()=="google_search");
-    assert(r.get("searchSuggestionsHtml")->as_str()=="<div>Google</div>");
+    const auto assert_google_blocked = [&]() {
+        auto result = grounded_web_search(o,"Пылевые топи","",5,nullptr,[&](const auto&) {
+            ++calls;
+            return response(google);
+        });
+        assert(calls == 1 && !result.get("ok")->as_bool());
+        assert(result.get("error") && result.get("error")->as_str().find("Free Tier") != std::string::npos);
+        assert(!result.get("answer") && !result.get("searchSuggestionsHtml"));
+        assert(result.dump().find("secret-") == std::string::npos);
+    };
+    o.provider="google";
+    assert_google_blocked();
+    o.openai_key.clear();
+    assert_google_blocked();
+    o.provider="auto";
+    assert_google_blocked();
     o.provider="openai";
     r=grounded_web_search(o,"x","",5,nullptr,transport);
-    assert(!r.get("ok")->as_bool() && calls==2); // explicit missing key: no cross-provider request
+    assert(!r.get("ok")->as_bool() && calls==1); // explicit missing key: no cross-provider request
     o.openai_key="secret-openai";
     for (const char* bad : {"{}", "not JSON", R"({"status":"incomplete"})",
          R"({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"invented"}]}]})"}) {
@@ -71,7 +76,7 @@ int main() {
     }
     std::atomic<bool> abort{true};
     r=grounded_web_search(o,"x","",5,&abort,transport);
-    assert(!r.get("ok")->as_bool() && calls==2);
+    assert(!r.get("ok")->as_bool() && calls==1);
     abort.store(false);
     r=grounded_web_search(o,"x","",5,&abort,[&](const auto& req){
         assert(req.abort_req==&abort); abort.store(true); return response(oa);

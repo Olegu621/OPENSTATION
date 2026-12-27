@@ -81,6 +81,7 @@ std::string user_text_for(const ErrorInfo& info);
 struct SessionParams {
     std::string instructions;
     std::string voice = kDefaultVoice;
+    std::string delivery;               // Empty for previews, announcements and connection probes.
     bool announcement = false;          // tools:[] + tool_choice:"none"
     bool transcription = true;          // audio.input.transcription
     std::string turn_mode = "manual";   // "manual" (turn_detection:null) | "server_vad" (hybrid, no auto response)

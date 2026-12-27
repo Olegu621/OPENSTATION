@@ -24,23 +24,31 @@ class WizardLaunchPolicyTest {
     }
 
     @Test
-    fun `reinstall or reflash of launcher package forces setup wizard`() {
-        assertTrue(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 1_000L, postOtaPending = false))
-        assertTrue(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 2_000L, postOtaPending = false))
-        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 1_000L, postOtaPending = false))
-        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 0L, postOtaPending = false))
+    fun `reinstall preserves setup while a fresh station still enters the wizard`() {
+        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 2_000L, false, true))
+        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 2_000L, false, true))
+        assertTrue(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 1_000L, postOtaPending = false, setupComplete = false))
+        assertTrue(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 2_000L, postOtaPending = false, setupComplete = false))
+        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 1_000L, postOtaPending = false, setupComplete = false))
+        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(0L, 0L, postOtaPending = false, setupComplete = false))
     }
 
     @Test
     fun `post ota confirmation owns the launch even after apk replacement`() {
-        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 2_000L, postOtaPending = true))
-        assertFalse(WizardLaunchPolicy.shouldOpenWizard(2, 3, postOtaPending = true))
+        assertFalse(WizardLaunchPolicy.shouldForceSetupAfterInstall(1_000L, 2_000L, postOtaPending = true, setupComplete = false))
+        assertFalse(WizardLaunchPolicy.shouldOpenWizard(2, 3, postOtaPending = true, setupComplete = true))
+        assertFalse(WizardLaunchPolicy.shouldOpenWizard(0, 3, postOtaPending = true, setupComplete = false))
     }
 
     @Test
     fun `wizard version bump reopens wizard once`() {
-        assertTrue(WizardLaunchPolicy.shouldOpenWizard(0, 3, postOtaPending = false))
-        assertTrue(WizardLaunchPolicy.shouldOpenWizard(2, 3, postOtaPending = false))
-        assertFalse(WizardLaunchPolicy.shouldOpenWizard(3, 3, postOtaPending = false))
+        assertTrue(WizardLaunchPolicy.shouldOpenWizard(0, 3, postOtaPending = false, setupComplete = false))
+        assertTrue(WizardLaunchPolicy.shouldOpenWizard(2, 3, postOtaPending = false, setupComplete = true))
+        assertFalse(WizardLaunchPolicy.shouldOpenWizard(3, 3, postOtaPending = false, setupComplete = true))
+    }
+
+    @Test
+    fun `completed setup survives missing local wizard preferences`() {
+        assertFalse(WizardLaunchPolicy.shouldOpenWizard(0, 3, postOtaPending = false, setupComplete = true))
     }
 }

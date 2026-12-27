@@ -7,6 +7,8 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.LayoutInflater
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -35,7 +37,11 @@ class SetupActivity : Activity() {
     private lateinit var connectProgress: ProgressBar
     private lateinit var statusText: TextView
     private lateinit var savedList: LinearLayout
-    private lateinit var savedEmpty: TextView
+    private lateinit var savedSection: View
+    private lateinit var bluetoothButton: Button
+    private var resumeBluetooth = false
+    private var discoveryId = 0
+    private val discoveryTimeout = Runnable { if (discovering) finishDiscovery() }
     private lateinit var discoveredSection: LinearLayout
     private lateinit var discoveredList: LinearLayout
     private lateinit var discoveredEmpty: TextView
@@ -53,6 +59,7 @@ class SetupActivity : Activity() {
     private var fromMain = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        applyStationTheme()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_setup)
 
@@ -75,6 +82,8 @@ class SetupActivity : Activity() {
 
         connectButton.setOnClickListener { connect() }
         discoverButton.setOnClickListener { discover() }
+        bluetoothButton.setOnClickListener { searchBluetooth() }
+        findViewById<View>(R.id.setupBack).setOnClickListener { finish() }
 
         hostInput.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_NEXT) {
@@ -93,7 +102,7 @@ class SetupActivity : Activity() {
             }
         }
 
-        // Automatically start Bluetooth + mDNS discovery when opened
+        // Local discovery is independent of the optional Bluetooth permission.
         discover()
     }
 
@@ -106,7 +115,8 @@ class SetupActivity : Activity() {
         connectProgress = findViewById(R.id.connectProgress)
         statusText = findViewById(R.id.statusText)
         savedList = findViewById(R.id.savedList)
-        savedEmpty = findViewById(R.id.savedEmpty)
+        savedSection = findViewById(R.id.savedSection)
+        bluetoothButton = findViewById(R.id.bluetoothButton)
         discoveredSection = findViewById(R.id.discoveredSection)
         discoveredList = findViewById(R.id.discoveredList)
         discoveredEmpty = findViewById(R.id.discoveredEmpty)
@@ -117,17 +127,31 @@ class SetupActivity : Activity() {
         findViewById<View>(R.id.checkUpdateButton)?.setOnClickListener {
             MobileUpdater.checkForUpdate(this, manual = true)
         }
-        findViewById<View>(R.id.presetMaxChip)?.setOnClickListener { selectPresetHost("station-max.local") }
-        findViewById<View>(R.id.presetMidiChip)?.setOnClickListener { selectPresetHost("station-midi.local") }
-        findViewById<View>(R.id.presetOneChip)?.setOnClickListener { selectPresetHost("station-one.local") }
+        val presets = mapOf(
+            findViewById<View>(R.id.presetMaxChip) to "station-max.local",
+            findViewById<View>(R.id.presetMidiChip) to "station-midi.local",
+            findViewById<View>(R.id.presetOneChip) to "station-one.local"
+        )
+        presets.forEach { (button, host) -> button.setOnClickListener { selectPresetHost(host) } }
+        hostInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val host = s.toString().trim()
+                presets.forEach { (button, address) -> button.isSelected = host.equals(address, ignoreCase = true) }
+            }
+        })
     }
 
     private fun selectPresetHost(host: String) {
+        if (probing) return
         hostInput.setText(host)
+        hostInput.setSelection(host.length)
+        hostInput.error = null
+        statusText.visibility = View.GONE
         if (portInput.text.toString().isBlank()) {
             portInput.setText(StationAddress.DEFAULT_PORT.toString())
         }
-        connect()
     }
 
     private fun applyPrefill() {
@@ -183,6 +207,7 @@ class SetupActivity : Activity() {
         }
 
         stopAllDiscovery()
+        if (discoveredCount == 0) discoveredEmpty.setText(R.string.setup_search_none)
         hideKeyboard()
         showBusy(true, discovering = false)
         statusText.visibility = View.GONE
@@ -282,44 +307,51 @@ class SetupActivity : Activity() {
         }
     }
 
-    private fun requestBluetoothEnable() {
-        try {
-            startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BT_ENABLE)
-        } catch (_: SecurityException) {
-            // Permission was revoked. LAN discovery remains available.
-        } catch (_: ActivityNotFoundException) {
-            // The device has no Bluetooth settings activity.
+    private fun searchBluetooth() {
+        if (probing || isFinishing || isDestroyed) return
+        when {
+            btScanner.getAdapter() == null ->
+                Toast.makeText(this, R.string.setup_bt_off, Toast.LENGTH_LONG).show()
+            !BluetoothStationClient.hasPermissions(this) ->
+                requestPermissions(BluetoothStationClient.requiredPermissions(), REQ_BT_PERM)
+            !btScanner.isAdapterEnabled() -> try {
+                startActivityForResult(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_BT_ENABLE)
+            } catch (_: ActivityNotFoundException) {
+                Toast.makeText(this, R.string.setup_bt_off, Toast.LENGTH_LONG).show()
+            } catch (_: SecurityException) {
+                explainBluetoothAccess { resumeBluetooth = true }
+            }
+            else -> {
+                stopAllDiscovery()
+                discover()
+            }
         }
     }
 
     private fun discover() {
         if (discovering || probing) return
-        if (!BluetoothStationClient.hasPermissions(this)) {
-            requestPermissions(BluetoothStationClient.requiredPermissions(), REQ_BT_PERM)
-        } else if (!btScanner.isAdapterEnabled()) {
-            requestBluetoothEnable()
-        }
-
-        discovering = true
+        val id = ++discoveryId
+        val includeBluetooth = BluetoothStationClient.hasPermissions(this) && btScanner.isAdapterEnabled()
         discoveredCount = 0
         seenDiscoveredKeys.clear()
         discoveredSection.visibility = View.VISIBLE
-        discoveredEmpty.visibility = View.GONE
+        discoveredEmpty.visibility = View.VISIBLE
+        discoveredEmpty.setText(if (includeBluetooth) R.string.start_network else R.string.setup_wifi_search)
         discoveredList.removeAllViews()
+        statusText.visibility = View.GONE
         hideKeyboard()
-        showStatus(getString(R.string.searching_hint), isError = false)
         showBusy(true, discovering = true)
-
-        if (BluetoothStationClient.hasPermissions(this) && btScanner.isAdapterEnabled()) {
+        if (includeBluetooth) {
+            // Wi-Fi discovery may fail immediately while the station has no network.
+            // Keep the BLE window alive independently until its own deadline.
             btScanner.startDiscovery()
+            discoverButton.postDelayed(discoveryTimeout, 10_000L)
         }
-
-        mdns?.stop()
         mdns = MdnsDiscovery(
             context = this,
-            onFound = { onDiscoveredLan(it) },
+            onFound = { if (id == discoveryId) onDiscoveredLan(it) },
             onFinished = {
-                if (!isFinishing && !isDestroyed && discovering) {
+                if (id == discoveryId && !includeBluetooth && !isFinishing && !isDestroyed && discovering) {
                     finishDiscovery()
                 }
             },
@@ -327,10 +359,12 @@ class SetupActivity : Activity() {
     }
 
     private fun stopAllDiscovery() {
+        discoveryId++
+        discovering = false
+        discoverButton.removeCallbacks(discoveryTimeout)
         btScanner.stopDiscovery()
         mdns?.stop()
         mdns = null
-        discovering = false
     }
 
     private fun onDiscoveredBluetooth(bt: BluetoothStationClient.DiscoveredBtStation) {
@@ -341,29 +375,22 @@ class SetupActivity : Activity() {
         discoveredEmpty.visibility = View.GONE
 
         val plat = BluetoothRpcFraming.inferStationPlatform(bt.name)
-        val badge = when (plat) {
-            "one" -> " · Станция 1 (БЕТА)"
-            "midi" -> " · Миди (БЕТА)"
-            "max" -> " · Макс"
-            else -> ""
-        }
         val row = LayoutInflater.from(this).inflate(R.layout.item_station, discoveredList, false)
-        row.findViewById<TextView>(R.id.stationName).text = bt.name + badge
-        row.findViewById<TextView>(R.id.stationAddress).text = "Bluetooth · ${bt.address}"
+        row.findViewById<TextView>(R.id.stationName).text = bt.name
+        row.findViewById<TextView>(R.id.stationAddress).text = bt.address
         row.findViewById<TextView>(R.id.stationMeta).text =
-            if (bt.hasOpenStationService) "Bluetooth LE (готова без Wi-Fi)" else "Bluetooth"
+            stationSource(plat, "Bluetooth", bt.hasOpenStationService)
         row.findViewById<View>(R.id.statusDot).setBackgroundResource(R.drawable.bg_dot_ok)
         row.findViewById<ImageButton>(R.id.deleteButton).visibility = View.GONE
         row.findViewById<ImageView>(R.id.arrowIcon).visibility = View.VISIBLE
         row.setOnClickListener {
-            selectBluetoothStation(bt.address, bt.name)
+            if (!probing) selectBluetoothStation(bt.address, bt.name)
         }
 
         val params = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
             LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { bottomMargin = dp(8) }
-        // Put Bluetooth matches at the top!
         discoveredList.addView(row, 0, params)
     }
 
@@ -375,24 +402,20 @@ class SetupActivity : Activity() {
         discoveredEmpty.visibility = View.GONE
 
         val plat = BluetoothRpcFraming.inferStationPlatform("${discovered.name} ${discovered.host}")
-        val badge = when (plat) {
-            "one" -> " · БЕТА"
-            "midi" -> " · БЕТА"
-            else -> ""
-        }
         val row = LayoutInflater.from(this).inflate(R.layout.item_station, discoveredList, false)
-        row.findViewById<TextView>(R.id.stationName).text = discovered.name + badge
+        row.findViewById<TextView>(R.id.stationName).text = discovered.name
         row.findViewById<TextView>(R.id.stationAddress).text =
             buildString {
                 if (discovered.host.contains(':')) append('[').append(discovered.host).append(']')
                 else append(discovered.host)
                 append(':').append(discovered.port)
             }
-        row.findViewById<TextView>(R.id.stationMeta).text = "Wi-Fi · ${getString(R.string.discovered_title)}"
+        row.findViewById<TextView>(R.id.stationMeta).text = stationSource(plat, "Wi-Fi")
         row.findViewById<View>(R.id.statusDot).setBackgroundResource(R.drawable.bg_dot_ok)
         row.findViewById<ImageButton>(R.id.deleteButton).visibility = View.GONE
         row.findViewById<ImageView>(R.id.arrowIcon).visibility = View.VISIBLE
         row.setOnClickListener {
+            if (probing) return@setOnClickListener
             hostInput.setText(hostForInput(discovered.host))
             portInput.setText(discovered.port.toString())
             connect()
@@ -406,22 +429,16 @@ class SetupActivity : Activity() {
     }
 
     private fun finishDiscovery() {
-        btScanner.stopDiscovery()
-        discovering = false
+        stopAllDiscovery()
         showBusy(false, discovering = false)
-        if (discoveredCount == 0) {
-            discoveredEmpty.visibility = View.VISIBLE
-            showStatus(getString(R.string.search_finished_none), isError = false)
-        } else {
-            discoveredEmpty.visibility = View.GONE
-            statusText.visibility = View.GONE
-        }
+        discoveredEmpty.visibility = if (discoveredCount == 0) View.VISIBLE else View.GONE
+        discoveredEmpty.setText(R.string.setup_search_none)
     }
 
     private fun renderSaved() {
         savedList.removeAllViews()
         val stations = store.all()
-        savedEmpty.visibility = if (stations.isEmpty()) View.VISIBLE else View.GONE
+        savedSection.visibility = if (stations.isEmpty()) View.GONE else View.VISIBLE
 
         stations.forEach { station ->
             val row = LayoutInflater.from(this).inflate(R.layout.item_station, savedList, false)
@@ -429,11 +446,13 @@ class SetupActivity : Activity() {
             row.findViewById<TextView>(R.id.stationAddress).text = station.displaySubtitle
             row.findViewById<TextView>(R.id.stationMeta).text = stationMeta(station)
             row.findViewById<View>(R.id.statusDot).setBackgroundResource(R.drawable.bg_dot_idle)
-            row.findViewById<ImageView>(R.id.arrowIcon).visibility = View.VISIBLE
-            row.findViewById<ImageButton>(R.id.deleteButton).setOnClickListener {
+            val remove = row.findViewById<ImageButton>(R.id.deleteButton)
+            remove.contentDescription = getString(R.string.setup_remove_named, station.displayName)
+            remove.setOnClickListener {
                 confirmForget(station)
             }
             row.setOnClickListener {
+                if (probing) return@setOnClickListener
                 val addr = station.address
                 if (addr != null && station.btAddress.isBlank()) {
                     hostInput.setText("${addr.scheme}://${addr.authority}")
@@ -460,6 +479,13 @@ class SetupActivity : Activity() {
         }
     }
 
+    private fun stationSource(platform: String?, transport: String, ready: Boolean = false): String {
+        val tags = mutableListOf(transport)
+        if (platform == "one" || platform == "midi") tags += getString(R.string.setup_beta)
+        if (ready) tags += getString(R.string.setup_ble_ready)
+        return tags.joinToString(" · ")
+    }
+
     private fun stationMeta(station: Station): String {
         if (station.firmware.isNotBlank()) {
             return getString(R.string.firmware_format, station.firmware)
@@ -481,6 +507,8 @@ class SetupActivity : Activity() {
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
+            .getButton(AlertDialog.BUTTON_POSITIVE)
+            .setTextColor(stationColor(R.attr.stationDanger))
     }
 
     private fun showBusy(busy: Boolean, discovering: Boolean) {
@@ -492,15 +520,18 @@ class SetupActivity : Activity() {
         portInput.isEnabled = !probing
         rememberCheck.isEnabled = !probing
         connectProgress.visibility = if (busy) View.VISIBLE else View.GONE
+        bluetoothButton.visibility = if (BluetoothStationClient.hasPermissions(this) &&
+            btScanner.isAdapterEnabled()) View.GONE else View.VISIBLE
+        bluetoothButton.isEnabled = !probing
+        discoverButton.alpha = if (busy) 0.6f else 1f
         connectButton.text = if (probing) getString(R.string.connecting) else getString(R.string.connect)
-        discoverButton.text = if (discovering) getString(R.string.discovering) else getString(R.string.discover)
+        discoverButton.setText(if (discovering) R.string.discovering else R.string.setup_refresh)
     }
 
-    private fun showError(message: String) = showStatus(message, isError = true)
-
-    private fun showStatus(message: String, isError: Boolean) {
+    private fun showError(message: String) {
         statusText.text = message
-        statusText.setTextColor(getColor(if (isError) R.color.danger else R.color.text_dim))
+        statusText.setTextColor(stationColor(R.attr.stationDanger))
+        statusText.post { statusText.requestRectangleOnScreen(android.graphics.Rect(0, 0, statusText.width, statusText.height)) }
         statusText.visibility = View.VISIBLE
     }
 
@@ -535,34 +566,24 @@ class SetupActivity : Activity() {
         permissions: Array<out String>,
         grantResults: IntArray,
     ) {
-        if (requestCode == REQ_BT_PERM && BluetoothStationClient.hasPermissions(this)) {
-            if (!btScanner.isAdapterEnabled()) requestBluetoothEnable()
-            else resumeBluetoothDiscovery()
-        }
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-    }
-
-    override fun onBackPressed() {
-        if (discovering) {
-            stopAllDiscovery()
-            finishDiscovery()
-            if (!fromMain) {
-                super.onBackPressed()
-            }
-            return
+        if (requestCode == REQ_BT_PERM && grantResults.isNotEmpty()) {
+            if (BluetoothStationClient.hasPermissions(this)) searchBluetooth()
+            else explainBluetoothAccess { resumeBluetooth = true }
         }
-        super.onBackPressed()
     }
 
-    private fun resumeBluetoothDiscovery() {
-        if (isFinishing || isDestroyed || probing) return
-        // The parallel mDNS scan may have timed out while the prompt was open.
-        if (discovering) btScanner.startDiscovery() else discover()
+    override fun onResume() {
+        super.onResume()
+        if (resumeBluetooth) {
+            resumeBluetooth = false
+            if (BluetoothStationClient.hasPermissions(this)) searchBluetooth()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode == REQ_BT_ENABLE) {
-            if (resultCode == RESULT_OK && btScanner.isAdapterEnabled()) resumeBluetoothDiscovery()
+            if (resultCode == RESULT_OK && btScanner.isAdapterEnabled()) searchBluetooth()
             return
         }
         if (requestCode == MobileUpdater.REQUEST_UNKNOWN_APP_SOURCES) {

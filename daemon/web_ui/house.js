@@ -1,6 +1,9 @@
 "use strict";
 window.createHouse = function({api,showToast,haCall,loadHome}) {
   const $=id=>document.getElementById(id);
+  const hasMatrix=()=>!["one","midi"].includes(window.__OPENSTATION_PLATFORM__);
+  const hasZigbee=()=>window.__OPENSTATION_PLATFORM__!=="one";
+  const defaultAction=()=>({op:hasMatrix()?"matrix":"say"});
   const el=(tag,text,cls="")=>{
     const n=document.createElement(tag); n.className=cls;
     if(text!=null)n.textContent=text;
@@ -178,25 +181,32 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       },1100);
     }
   }
+  // An unclaimed HA installation needs the owner's immediate attention.
+  const ownerNotice=$("haLocalOnboarding");
+  const showOnboarding=()=>{if(!ownerNotice.hidden)$("houseAssistant").open=true;};
+  new MutationObserver(showOnboarding).observe(ownerNotice,{attributes:true,attributeFilter:["hidden"]});
+  showOnboarding();
+
   function render(data){
     home=data;
     $("houseError").textContent=home.historyError?"Ошибка записи истории датчиков":"";
     $("houseHA").checked=home.ha;
-    $("houseHAStatus").textContent=({off:"Опрос отключён. Встроенный Zigbee работает независимо.",
+    $("houseHAStatus").textContent=({off:hasZigbee()?"Опрос отключён. Встроенный Zigbee работает независимо.":"Опрос Home Assistant отключён.",
       waiting:"Жду первый ответ Home Assistant…",ok:"Синхронизация каждые 30 секунд",
       error:"Нет связи с Home Assistant. Проверьте подключение ниже."})[home.haStatus];
     const tiles=$("housePresets");tiles.replaceChildren();
     for(const [id,name,speech,animation] of presets) {
       const match=home.rules.find(r=>r.trigger==="manual"&&r.name.toLowerCase()===name.toLowerCase());
       const b=button("",()=>match?.enabled?run(match.id):edit(match||{
-        name,trigger:"manual",actions:[{op:"animation",target:animation},{op:"say",text:speech}]
+        name,trigger:"manual",actions:[...(hasMatrix()?[{op:"animation",target:animation}]:[]),{op:"say",text:speech}]
       }));
       const icon=el("img");icon.src="/sprites/"+({arrival:"sun",night:"moon",cinema:"tv"})[id]+".svg";icon.alt="";
       b.append(icon,el("strong",name),el("small",match?(match.enabled?"Запустить":"Выключено"):"Настроить"));
       tiles.append(b);
     }
     const root=$("rulesList");root.replaceChildren();
-    if(!home.rules.length)root.append(el("p","Пока нет правил. Выберите готовый сценарий или создайте свой.","hint"));
+    $("rulesHint").textContent=home.rules.length?"Правила работают и при закрытом браузере.":"Выберите готовый сценарий или создайте правило.";
+    $("ruleLog").hidden=!home.log.length;
     for(const r of home.rules){
       const row=el("article",null,"house-rule");
       const sensor=home.sensors.find(s=>s.key===r.source);
@@ -229,7 +239,6 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       row.append(t,el("p",detail+" · действий "+r.actions.length,"hint"),controls);root.append(row);
     }
     $("houseLog").replaceChildren(...home.log.map(item=>el("p",stamp(item.at)+" · "+item.name+" · "+item.status)));
-    if(!home.log.length)$("houseLog").textContent="После запуска станции записей пока нет";
     const sel=$("houseSensor");
     options(sel,home.sensors.map(s=>[s.key,title(s)]),selectedSensor||sel.value);
     $("sensorBox").hidden=!home.sensors.length;$("houseEmpty").hidden=!!home.sensors.length;
@@ -327,21 +336,36 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   async function sensorChanged(){
     const seq=++chartToken;
     const sensor=home.sensors.find(s=>s.key===$("houseSensor").value);
-    if(!sensor)return;
+    if(!sensor){
+      $("houseRange").hidden=true;
+      return;
+    }
     pinState(sensorPin,"sensor:"+sensor.key,title(sensor));
     const m=kind(sensor.key);
     $("sensorValue").textContent=reading(sensor);
     $("sensorName").textContent=title(sensor);
     fitSensorName();
-    $("sensorAge").textContent=(sensor.fresh?"":"Устарело · ")+stamp(sensor.at);
+    $("sensorAge").textContent=sensor.at?(sensor.fresh?"":"Устарело · ")+stamp(sensor.at):"";
     $("sensorDisplay").disabled=!sensor.fresh;
     const hasGraph=["temperature","humidity","power","energy"].includes(m);
     $("houseRange").hidden=!hasGraph;$("chartArea").hidden=!hasGraph;
     if(!hasGraph)return;
+    // Keep an existing chart during polling only for the same signal and period.
+    const chart=$("houseChart"), period=+$("houseRange").value;
+    if(chart.dataset.source!==sensor.key || +chart.dataset.period!==period){
+      chart.dataset.source=sensor.key;
+      chart.dataset.period=period;
+      chart.style.display="none";
+      $("chartCaption").textContent="Загружаем показания…";
+    }
     try{
       const data=await post("history",{key:sensor.key});
-      if(seq===chartToken)plot(data.points,+$("houseRange").value,m,home.now);
-    }catch(e){if(seq===chartToken)$("chartCaption").textContent=e.message;}
+      if(seq===chartToken)plot(data.points,period,m,home.now);
+    }catch(e){
+      if(seq!==chartToken)return;
+      $("houseChart").style.display="none";
+      $("chartCaption").textContent=e.message;
+    }
   }
 
   const stepTypes=[["on","Включить устройство"],["off","Выключить устройство"],["brightness","Яркость лампы"],
@@ -371,12 +395,16 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     options(select,rows.length?rows:[["",empty]],existing);
     select.required=true;
   }
-  function addStep(action={op:"matrix"}){
+  function addStep(action=defaultAction()){
     const root=$("ruleSteps");
     if(root.children.length>=10)return;
     const row=el("div",null,"house-step"),line=el("div",null,"house-buttons"),params=el("div");
     const type=el("select");type.setAttribute("aria-label","Действие");
-    options(type,stepTypes,action.op);
+    // Keep an imported action visible until the owner explicitly changes it.
+    const supported=op=>(hasMatrix()||!["matrix","animation","read"].includes(op))&&(hasZigbee()||op!=="color");
+    const available=stepTypes.filter(([op])=>supported(op)||action.op===op)
+      .map(([op,label])=>[op,supported(op)?label:label+" · недоступно"]);
+    options(type,available,action.op);
     const remove=button("Убрать",()=>{row.remove();$("stepAdd").disabled=false;});
     line.append(type,remove);row.append(line,params);
     function update(step={}){
@@ -411,7 +439,9 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
           options(preset,[["","Выбрать готовую фразу"],...Array.from($("presetSpeech").options,o=>[o.value,o.value])],step.text);
           preset.onchange=()=>{input.value=preset.value;};
           input.oninput=()=>{preset.value="";};
-          params.append(preset,el("p","Без русского синтеза Android станция произносит готовые фразы. Свой текст показывается на матрице.","hint"));
+          const help=hasMatrix()?"Без русского синтеза Android станция произносит готовые фразы. Свой текст показывается на матрице."
+            :"Выберите готовую фразу. Свой текст требует поддержки синтеза речи на станции.";
+          params.append(preset,el("p",help,"hint"));
         }
         params.append(input);
       }
@@ -473,6 +503,9 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     editRev=home.rev;
     $("editorTitle").textContent=r.id?"Изменить правило":"Новое правило";
     $("ruleName").value=r.name||"";$("ruleEnabled").checked=r.enabled!==false;
+    const buttonTrigger=$("ruleTrigger").querySelector('[value="button"]');
+    buttonTrigger.hidden=!hasZigbee()&&r.trigger!=="button";
+    buttonTrigger.disabled=buttonTrigger.hidden;
     $("ruleTrigger").value=!r.trigger?"manual":["manual","time","button"].includes(r.trigger)?r.trigger:"sensor";
     $("ruleTime").value=r.time||"21:00";
     $("weekdays").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",!!((r.days??127)&+b.dataset.day)));
@@ -483,7 +516,7 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     $("ruleThreshold").value=r.threshold??25;
     triggerUI(r.trigger);
     $("ruleSteps").replaceChildren();
-    for(const s of r.actions||[{op:"matrix"}])addStep(s);
+    for(const s of r.actions||[defaultAction()])addStep(s);
     $("ruleError").textContent="";
     $("ruleDialog").showModal();
     $("ruleDialog").querySelector(".rule-body").scrollTop=0;
@@ -518,7 +551,8 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
   $("ruleSource").onchange=()=>condition();
   $("ruleButtonSource").onchange=()=>refreshButtonEvents();
   $("ruleClose").onclick=()=>$("ruleDialog").close();
-  $("sensorRule").onclick=()=>edit({trigger:"above",source:$("houseSensor").value,actions:[{op:"read",target:$("houseSensor").value}]});
+  $("sensorRule").onclick=()=>edit({trigger:"above",source:$("houseSensor").value,
+    actions:[hasMatrix()?{op:"read",target:$("houseSensor").value}:defaultAction()]});
   $("sensorDisplay").onclick=()=>post("show",{key:$("houseSensor").value}).then(()=>showToast("Отправлено на матрицу")).catch(warn);
   $("houseRange").onchange=sensorChanged;
   $("houseSensor").onchange=sensorChanged;

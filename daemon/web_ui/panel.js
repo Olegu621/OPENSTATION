@@ -105,6 +105,10 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       row.append(name,up,down);root.append(row);
     });
   }
+  const emptyDashboard=el("div",null,"dash-empty");
+  emptyDashboard.append(el("strong","Все блоки скрыты"),
+    button("Выбрать блоки",()=>$("dashEdit").click()),button("Вернуть стандартный вид",()=>$("resetWidgets").click()));
+  $("dashGrid").after(emptyDashboard);
   const defaults=()=>Object.entries(labels).map(([id,name])=>({id,name,hidden:false}));
   let widgets=defaults();
   const prev=read("widgets",[]);
@@ -123,13 +127,14 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       $("dashGrid").append(box);
     }
     const grid=$("dashGrid");
-    grid.classList.toggle("empty",widgets.every(w=>w.hidden||unsupportedWidgets.has(w.id)));
+    emptyDashboard.hidden=widgets.some(w=>!w.hidden&&!unsupportedWidgets.has(w.id));
     // Fill each row, keeping the order selected in the editor even with hidden tiles.
     let row=[];
     for(const w of widgets) {
       const tile=grid.querySelector('[data-widget="'+w.id+'"]');
       if(!tile)continue;
       tile.style.removeProperty("--span");
+      tile.classList.remove("screen-pair");
       if(w.hidden||unsupportedWidgets.has(w.id))continue;
       if(w.id==="quick"){
         tile.before(actionsHeading);
@@ -140,6 +145,9 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       if(row.length===1)tile.style.setProperty("--span","12");
       else{
         const n=row[0].dataset.widget==="music"?8:w.id==="music"?4:6;
+        if(row.every(item=>["screen","tv"].includes(item.dataset.widget))) {
+          for(const item of row)item.classList.add("screen-pair");
+        }
         row[0].style.setProperty("--span",n);
         tile.style.setProperty("--span",12-n);
         row=[];
@@ -389,7 +397,7 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
       const status=ok?"online":"offline";
       if(device.dataset.status===status)return;
       device.dataset.status=status;
-      device.textContent=ok?"Станция на связи":"Нет связи";
+      device.textContent=ok?(device.dataset.connection||"На связи"):"Нет связи";
     },
     tab(name){
       $("dashMore").classList.toggle("active",Object.keys(sections).includes(name));
@@ -398,6 +406,9 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
     },
     sync(d,populate){
       applyPlatformCapabilities(d);
+      const model=document.querySelector(".station-label");
+      const caption=d.edition||({max:"OpenStation Max", one:"OpenStation One", midi:"OpenStation Midi"})[appliedPlatform];
+      if(caption&&model&&model.textContent!==caption)model.textContent=caption;
       const cfg=d.config||{},m=d.music||{},s=cfg.ledScreen||{};
       if(d.time&&Number.isFinite(d.time.epochMs)){
         clockOffsetMs=d.time.epochMs-Date.now();

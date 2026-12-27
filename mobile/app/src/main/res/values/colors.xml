@@ -1,23 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#05070F</color>
-    <color name="bg_2">#0A1224</color>
-    <color name="card">#E60F172A</color>
-    <color name="card_solid">#0F172A</color>
-    <color name="card_soft">#CC0B1322</color>
-    <color name="stroke">#26364F</color>
-    <color name="stroke_soft">#1E2A40</color>
-    <color name="text">#F1F5F9</color>
-    <color name="text_dim">#94A3B8</color>
-    <color name="text_faint">#94A7BC</color>
-    <color name="accent">#00D4FF</color>
-    <color name="accent_2">#7C3AED</color>
-    <color name="accent_pressed">#00B8E6</color>
-    <color name="danger">#FB4268</color>
-    <color name="success">#10D281</color>
-    <color name="warning">#F5B544</color>
-    <color name="button_text">#FFFFFF</color>
+    <color name="bg">#11141D</color>
+    <color name="surface">#1B2030</color>
+    <color name="raised">#2A3244</color>
+    <color name="pressed">#394459</color>
+    <color name="field">#101521</color>
+    <color name="stroke">#454E62</color>
+    <color name="divider">#30384A</color>
+    <color name="ink">#FFFFFF</color>
+    <color name="secondary">#C1C7D2</color>
+    <color name="faint">#A6B0C4</color>
+    <color name="accent">#90D1FF</color>
+    <color name="success">#83D6AB</color>
+    <color name="warning">#FFD795</color>
+    <color name="danger">#FF968A</color>
+
+    <color name="primary">#90D1FF</color>
+    <color name="primary_pressed">#D7E6FF</color>
+    <color name="button_text">#11141D</color>
     <color name="ic_launcher_background">#080C17</color>
-    <color name="scrim">#F205070F</color>
-    <color name="row_pressed">#1A2540</color>
+
+    <color name="paper_bg">#F0F3F9</color>
+    <color name="paper_surface">#FFFFFF</color>
+    <color name="paper_raised">#E5EAF3</color>
+    <color name="paper_pressed">#D3DBEC</color>
+    <color name="paper_field">#F5F7FC</color>
+    <color name="paper_stroke">#BCC7D8</color>
+    <color name="paper_divider">#D8E0EA</color>
+    <color name="paper_ink">#111827</color>
+    <color name="paper_secondary">#46546B</color>
+    <color name="paper_faint">#546077</color>
+    <color name="paper_accent">#285478</color>
+    <color name="paper_success">#116445</color>
+    <color name="paper_warning">#865306</color>
+    <color name="paper_danger">#AD203D</color>
 </resources>

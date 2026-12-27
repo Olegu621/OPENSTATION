@@ -21,7 +21,32 @@ class AssistantMusicDuckTest {
         assertEquals(listOf(true, false), changes)
     }
 
-    @Test fun noFullVolumeGapDuringMultiTurnDialogue() {
+    @Test fun restoresMusicDuringSilentFollowUpEvenWithVoiceHeartbeats() {
+        val changes = mutableListOf<Boolean>()
+        val duck = AssistantMusicDuck { changes.add(it) }
+        duck.voice("listening", 100L, true)
+        duck.focus(true, 110L)
+        duck.voice("speaking", 2_000L, true)
+        duck.focus(false, 2_100L)
+        repeat(400) { duck.voice("listening", 2_101L + 50L * it, false) }
+        assertEquals(listOf(true, false), changes)
+        duck.voice("thinking", 22_120L, true)
+        duck.voice("speaking", 22_900L, true)
+        duck.voice("idle", 23_500L, false)
+        assertEquals(listOf(true, false, true, false), changes)
+    }
+
+    @Test fun followUpCannotReleaseSeparateDictationFocus() {
+        val changes = mutableListOf<Boolean>()
+        val duck = AssistantMusicDuck { changes.add(it) }
+        duck.focus(true, 100L)
+        duck.voice("listening", 200L, false)
+        assertEquals(listOf(true), changes)
+        duck.focus(false, 300L)
+        assertEquals(listOf(true, false), changes)
+    }
+
+    @Test fun legacyDaemonKeepsVolumeDuringMultiTurnDialogue() {
         val changes = mutableListOf<Boolean>()
         val duck = AssistantMusicDuck { changes.add(it) }
         listOf("connecting", "listening", "thinking", "speaking", "listening").forEachIndexed { i, state ->

@@ -16,9 +16,13 @@ internal class AssistantMusicDuck(private val apply: (Boolean) -> Unit) {
         refresh(now)
     }
 
-    fun voice(state: String, now: Long) {
+    fun voice(state: String, now: Long, duckHint: Boolean? = null) {
         when (state) {
-            "connecting", "listening", "thinking", "speaking" -> voiceUntil = now + TIMEOUT_MS
+            // A post-reply pause and the initial request both look like "listening".
+            // Follow the daemon's playback decision when available. Older daemons
+            // keep their previous behavior, and independent dictation focus survives.
+            "listening" -> voiceUntil = if (duckHint == false) 0L else now + TIMEOUT_MS
+            "connecting", "thinking", "speaking" -> voiceUntil = now + TIMEOUT_MS
             "idle", "error" -> voiceUntil = 0L
             else -> return
         }

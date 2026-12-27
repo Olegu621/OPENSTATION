@@ -705,23 +705,20 @@ internal class BluetoothRemoteServer(private val context: Context) {
             // Forward to openstationd on 127.0.0.1:8080
             val proxied = proxyLocalHttp(method, path, contentType, bodyStr, bodyIsB64)
             if (proxied != null) {
-                // On some Station Max 00053 builds right after boot, FocusHelper/root scan can
-                // occasionally return an empty list before WifiScanner warms up; merge with
-                // Launcher's SYSTEM-privileged WifiManager scan results when empty.
-                if (path.startsWith("/api/wifi/scan") && proxied.status == 200 && !proxied.isBase64) {
-                    val emptyNet = try {
-                        val pj = JSONObject(proxied.body)
-                        val arr = pj.optJSONArray("networks")
-                        !pj.optBoolean("ok", false) || arr == null || arr.length() == 0
-                    } catch (_: Throwable) {
+                // The driver scan covers both bands. If the daemon is still
+                // starting, Android's WifiManager may have results of its own.
+                if (method == "GET" && path.substringBefore('?') == "/api/wifi/scan") {
+                    val usable = proxied.status == 200 && !proxied.isBase64 && try {
+                        val scan = JSONObject(proxied.body)
+                        scan.optBoolean("ok") && (scan.optJSONArray("networks")?.length() ?: 0) > 0
+                    } catch (_: Exception) {
                         false
                     }
-                    if (emptyNet) {
+                    if (!usable) {
                         val refresh = !path.contains("refresh=0") && !path.contains("refresh=false")
-                        val localScan = wifiProvisioner.scanJson(refresh)
-                        val localArr = localScan.optJSONArray("networks")
-                        if (localScan.optBoolean("ok", false) && localArr != null && localArr.length() > 0) {
-                            return buildRpcResponse(reqId, 200, "application/json", localScan.toString(), false)
+                        val local = wifiProvisioner.scanJson(refresh)
+                        if (local.optBoolean("ok") && (local.optJSONArray("networks")?.length() ?: 0) > 0) {
+                            return buildRpcResponse(reqId, 200, "application/json", local.toString(), false)
                         }
                     }
                 }
@@ -771,6 +768,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
         val timeoutMs = when {
             pathWithQuery.startsWith("/api/wifi/connect") -> 28_000
             pathWithQuery.startsWith("/api/wifi/scan") -> 18_000
+            pathWithQuery.startsWith("/api/music/yandex/oauth/") -> 13_000
             pathWithQuery.startsWith("/api/assistant/") -> 25_000
             pathWithQuery.startsWith("/api/ota/") -> 25_000
             else -> 10_000

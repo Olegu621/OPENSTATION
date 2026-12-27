@@ -17,7 +17,7 @@ namespace openstation {
 // with each event. Non-JSON or non-object frames yield an empty vector.
 //
 // Per frame: "error" object -> Error (text = message, error_kind classified,
-// fatal left false); "setupComplete" present -> Ready; "goAway" present ->
+// fatal left false); valid setupComplete object without error/goAway -> Ready; goAway ->
 // GoingAway; "sessionResumptionUpdate" -> SessionResumption; "usageMetadata" ->
 // Usage; "toolCall" object -> one ToolCalls; "serverContent" -> Interrupted,
 // UserTextDelta, ModelTurnBegin + ModelAudio/ModelTextDelta per part,

@@ -2,9 +2,7 @@ package com.openstation.launcher
 
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.view.Gravity
 import android.view.View
@@ -32,9 +30,6 @@ class UpdateCompleteActivity : Activity() {
     private val launcherPrefs by lazy { getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE) }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
-    private fun background(color: Int, radius: Int, stroke: Int = Color.TRANSPARENT) = GradientDrawable().apply {
-        setColor(color); cornerRadius = dp(radius).toFloat(); if (stroke != Color.TRANSPARENT) setStroke(dp(1), stroke)
-    }
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
         text = value; textSize = size; setTextColor(color); includeFontPadding = false
         if (bold) setTypeface(typeface, Typeface.BOLD)
@@ -48,7 +43,7 @@ class UpdateCompleteActivity : Activity() {
         version = intent.getStringExtra("version").orEmpty().trim()
         notes = intent.getStringExtra("changelog").orEmpty().trim()
         val root = FrameLayout(this).apply {
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xff080f22.toInt(), 0xff172449.toInt(), 0xff111327.toInt()))
+            setBackgroundColor(UiTokens.BACKGROUND)
             setPadding(dp(56), dp(32), dp(56), dp(32))
         }
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -59,35 +54,34 @@ class UpdateCompleteActivity : Activity() {
         hero.addView(orb, FrameLayout.LayoutParams(dp(270), dp(270), Gravity.CENTER))
         val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_VERTICAL }
         row.addView(panel, LinearLayout.LayoutParams(0, -1, 0.60f))
-        val eyebrow = label("OPENSTATION  •  ОБНОВЛЕНИЕ", 13f, 0xff9ebcec.toInt(), true)
-        panel.addView(eyebrow)
-        panel.addView(label("Всё готово", 40f, Color.WHITE, true), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        panel.addView(label(if (version.isBlank()) "Я обновилась" else "Я обновилась до версии $version", 20f, 0xffd5e3ff.toInt()),
+        panel.addView(label("OpenStation", 13f, UiTokens.ACCENT, true))
+        panel.addView(label("Всё готово", 40f, UiTokens.TEXT_PRIMARY, true), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        panel.addView(label(if (version.isBlank()) "Обновление установлено" else "Установлена версия $version", 20f, UiTokens.TEXT_SECONDARY),
             LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8); bottomMargin = dp(20) })
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(22), dp(18), dp(22), dp(18))
-            background = background(0x88202f50.toInt(), 20, 0x554b75ad)
+            UiTokens.surface(this)
         }
-        card.addView(label("ЧТО НОВОГО", 13f, 0xffa9c7f4.toInt(), true))
+        card.addView(label("Что нового", 13f, UiTokens.TEXT_SECTION, true))
         val scroller = ScrollView(this).apply { isFillViewport = false; isVerticalScrollBarEnabled = true }
-        val description = if (notes.isBlank()) "Обновление установлено. Подробности доступны в разделе обновлений." else notes
-        scroller.addView(label(description, 17f, 0xffeef4ff.toInt()).apply { setLineSpacing(dp(4).toFloat(), 1f) })
+        val description = notes.ifBlank { "Подробности доступны в разделе обновлений." }
+        scroller.addView(label(description, 17f, UiTokens.TEXT_SECONDARY).apply { setLineSpacing(dp(4).toFloat(), 1f) })
         card.addView(scroller, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
         panel.addView(card, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(14) })
-        voiceHint = label("", 13f, 0xffadc4e6.toInt())
+        voiceHint = label("", 13f, UiTokens.TEXT_MUTED)
         panel.addView(voiceHint)
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        doneBtn = label("Продолжить", 17f, 0xff102044.toInt(), true).apply {
+        doneBtn = label("Продолжить", 17f, UiTokens.ACCENT, true).apply {
             gravity = Gravity.CENTER; isFocusable = true; isClickable = true
-            background = background(0xffb9d7ff.toInt(), 16)
-            setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 1f else 0.75f }
+            setBackgroundResource(R.drawable.bg_choice_tv)
+            SpatialUiKit.disableSystemHighlight(this)
             setOnClickListener { closeScreen() }
         }
         buttons.addView(doneBtn, LinearLayout.LayoutParams(dp(170), dp(52)))
-        speakBtn = label("Озвучить", 16f, Color.WHITE, true).apply {
+        speakBtn = label("Озвучить", 16f, UiTokens.TEXT_PRIMARY, true).apply {
             gravity = Gravity.CENTER; isFocusable = true; isClickable = true
-            background = background(0x66314366, 16, 0x6683b4e8)
-            setOnFocusChangeListener { v, focused -> v.alpha = if (focused) 1f else 0.7f }
+            setBackgroundResource(R.drawable.bg_choice_tv)
+            SpatialUiKit.disableSystemHighlight(this)
             setOnClickListener { announce() }
         }
         buttons.addView(speakBtn, LinearLayout.LayoutParams(dp(155), dp(52)).apply { leftMargin = dp(12) })
@@ -137,7 +131,7 @@ class UpdateCompleteActivity : Activity() {
             speakBtn.alpha = 0.5f
         }
         if (::voiceHint.isInitialized) {
-            voiceHint.text = "Переходим на главный экран…"
+            voiceHint.text = "Завершаем обновление…"
         }
         thread(isDaemon = true) {
             post("/api/setup/dismiss_ota_wizard", "{}")

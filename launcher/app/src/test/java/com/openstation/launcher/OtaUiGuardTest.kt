@@ -7,6 +7,14 @@ import org.junit.Test
 
 class OtaUiGuardTest {
     @Test
+    fun `same release with changed files is not a newer version`() {
+        assertTrue(OtaUiGuard.sameVersion(" v2.0.40 ", "2.0.40"))
+        assertFalse(OtaUiGuard.sameVersion("2.0.40", "2.0.41"))
+        assertFalse(OtaUiGuard.sameVersion(null, ""))
+        assertFalse(OtaUiGuard.sameVersion("2.0.40", null))
+    }
+
+    @Test
     fun `never shows update complete when postOta version differs from daemon version`() {
         assertFalse(OtaUiGuard.shouldLaunchUpdateComplete(true, "1.6.55", "1.6.32"))
         assertFalse(OtaUiGuard.shouldLaunchUpdateComplete(true, "", "1.6.56"))

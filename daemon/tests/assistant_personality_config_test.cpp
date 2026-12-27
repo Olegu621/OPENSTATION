@@ -42,6 +42,17 @@ int main() {
         assert(!live.commit(candidate));
         assert(live.setup_completed && live.load() && live.setup_completed);
     }
+    for (const char* delivery : {"natural", "calm", "expressive", "custom", "unknown"}) {
+        TestDirectory temp("delivery");
+        DaemonConfig initial, saved;
+        initial.path = saved.path = temp.path() + "/settings.json";
+        initial.assistant.mode = "openai";
+        initial.assistant.openai_delivery = delivery;
+        initial.sanitize_and_validate();
+        assert(initial.save() && saved.load());
+        assert(saved.assistant.mode == "openai");
+        assert(saved.assistant.openai_delivery == (std::string(delivery) == "unknown" ? "natural" : delivery));
+    }
     for (const auto& voice : voices_for("gemini")) {
         DaemonConfig c, copy;
         c.assistant.voice_name = voice.id;
@@ -229,7 +240,7 @@ int main() {
         assert(vc.led_screen.visualizer_style == "pulse_bars");
     }
 
-    // Default gemini-4-live when unset, while preserving explicit model overrides (bounded to 96 bytes).
+    // Normalize old Live model IDs and restrict both Gemini endpoints on save and reload.
     {
         DaemonConfig mc;
         mc.assistant.gemini_model.clear();
@@ -238,13 +249,45 @@ int main() {
 
         mc.assistant.gemini_model = "gemini-2.5-flash";
         mc.sanitize_and_validate();
-        assert(mc.assistant.gemini_model == "gemini-2.5-flash");
+        assert(mc.assistant.gemini_model == "gemini-4-live");
 
         json::Value patch = json::Value::make_obj();
         patch["assistant"]["geminiModel"] = json::Value::make_str("gemini-2.0-flash-exp");
         mc.from_json(patch);
         mc.sanitize_and_validate();
-        assert(mc.assistant.gemini_model == "gemini-2.0-flash-exp");
+        assert(mc.assistant.gemini_model == "gemini-4-live");
+
+        mc.from_json(parse_patch(R"({"assistant":{
+            "mode":"gemini","routing":"live",
+            "geminiModel":"models/gemini-2.5-flash-native-audio-preview",
+            "agentModel":"gemini-pro-unlisted",
+            "googleSearch":true,"geminiUrlContext":true,"geminiCodeExecution":true,
+            "geminiFallbackKeys":["backup-test-key"]
+        }})"));
+        mc.sanitize_and_validate();
+        assert(mc.assistant.gemini_model == "gemini-2.5-flash-native-audio-preview-12-2025");
+        assert(mc.assistant.agent_model == "gemini-3.6-flash");
+        assert(!mc.assistant.google_search && !mc.assistant.gemini_url_context && !mc.assistant.gemini_code_execution);
+        DaemonConfig reloaded;
+        reloaded.from_json(mc.to_json());
+        reloaded.sanitize_and_validate();
+        assert(reloaded.assistant.gemini_model == mc.assistant.gemini_model);
+        assert(reloaded.assistant.agent_model == mc.assistant.agent_model);
+        assert(!reloaded.assistant.google_search && !reloaded.assistant.gemini_url_context &&
+               !reloaded.assistant.gemini_code_execution);
+        assert(reloaded.assistant.gemini_fallback_keys == std::vector<std::string>{"backup-test-key"});
+
+        reloaded.from_json(parse_patch(R"({"assistant":{
+            "geminiModel":"models/gemini-3.8-live","agentModel":"models/gemini-3.5-flash-lite"
+        }})"));
+        reloaded.sanitize_and_validate();
+        assert(reloaded.assistant.gemini_model == "gemini-3.8-live");
+        assert(reloaded.assistant.agent_model == "gemini-3.5-flash-lite");
+
+        // A provider-specific OpenAI agent model must survive unrelated Gemini restrictions.
+        reloaded.from_json(parse_patch(R"({"assistant":{"mode":"openai","agentModel":"gpt-4o-mini"}})"));
+        reloaded.sanitize_and_validate();
+        assert(reloaded.assistant.agent_model == "gpt-4o-mini");
     }
 
     // All voices map deterministically to female vs male grammatical gender.

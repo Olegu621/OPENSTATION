@@ -112,15 +112,15 @@ object SpatialUiKit {
     fun makeGlassSurface(
         context: Context,
         radiusDp: Float = 18f,
-        normalTop: Int = Color.parseColor("#24121D34"),
-        normalBottom: Int = Color.parseColor("#160B1324"),
-        focusedTop: Int = Color.parseColor("#54223B68"),
-        focusedBottom: Int = Color.parseColor("#3415284A"),
-        selectedTop: Int = Color.parseColor("#3E1A3552"),
-        selectedBottom: Int = Color.parseColor("#24102238"),
-        normalStroke: Int = Color.parseColor("#28FFFFFF"),
-        focusedStroke: Int = Color.parseColor("#A0BAE6FD"),
-        selectedStroke: Int = Color.parseColor("#76E8C686")
+        normalTop: Int = UiTokens.SURFACE,
+        normalBottom: Int = UiTokens.SURFACE,
+        focusedTop: Int = Color.parseColor("#383C3B"),
+        focusedBottom: Int = Color.parseColor("#383C3B"),
+        selectedTop: Int = UiTokens.SELECTED,
+        selectedBottom: Int = UiTokens.SELECTED,
+        normalStroke: Int = UiTokens.BORDER,
+        focusedStroke: Int = UiTokens.TEXT_PRIMARY,
+        selectedStroke: Int = UiTokens.ACCENT
     ): Drawable {
         val r = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, radiusDp, context.resources.displayMetrics)
         val strokeNorm = dp(context, 1).coerceAtLeast(1)
@@ -146,15 +146,15 @@ object SpatialUiKit {
     ): Drawable = makeGlassSurface(
         context = context,
         radiusDp = radiusDp,
-        normalTop = Color.parseColor("#52543E1A"),
-        normalBottom = Color.parseColor("#363A2910"),
-        focusedTop = Color.parseColor("#88755622"),
-        focusedBottom = Color.parseColor("#5A4D3612"),
-        selectedTop = Color.parseColor("#6A634A1E"),
-        selectedBottom = Color.parseColor("#44423012"),
-        normalStroke = Color.parseColor("#6EE8C686"),
-        focusedStroke = Color.parseColor("#D8FDE68A"),
-        selectedStroke = Color.parseColor("#99E8C686")
+        normalTop = UiTokens.SELECTED,
+        normalBottom = UiTokens.SELECTED,
+        focusedTop = UiTokens.SELECTED,
+        focusedBottom = UiTokens.SELECTED,
+        selectedTop = UiTokens.SELECTED,
+        selectedBottom = UiTokens.SELECTED,
+        normalStroke = UiTokens.ACCENT,
+        focusedStroke = UiTokens.TEXT_PRIMARY,
+        selectedStroke = UiTokens.ACCENT
     )
 
     fun makeFrostedProgressDrawable(context: Context): Drawable {
@@ -165,7 +165,7 @@ object SpatialUiKit {
         }
         val fillShape = GradientDrawable(
             GradientDrawable.Orientation.LEFT_RIGHT,
-            intArrayOf(Color.parseColor("#7DD3FC"), Color.parseColor("#FDE68A"))
+            intArrayOf(UiTokens.BRAND, UiTokens.ACCENT)
         ).apply {
             cornerRadius = r
         }

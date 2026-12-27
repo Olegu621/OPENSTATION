@@ -2,7 +2,7 @@ package com.openstation.launcher
 
 import android.app.AlertDialog
 import android.content.Context
-import android.graphics.Color
+import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -36,7 +36,7 @@ fun timerRemainingSec(t: JSONObject, fetchedAtMs: Long): Int =
     t.optInt("remainingSec", 0) - ((SystemClock.elapsedRealtime() - fetchedAtMs) / 1000L).toInt()
 
 /**
- * LiquidGlass Timers & Alarms modal panel.
+ * Timers & Alarms modal panel.
  * Left column lists active timers, configured alarms, and any ringing-alarm Stop/Snooze banner.
  * Right column provides D-pad friendly timer/alarm creation.
  */
@@ -73,12 +73,12 @@ class TimersScreen(
     private val kindBtns = ArrayList<TextView>()
     private val left = Picker(0, 99, 10)
     private val right = Picker(0, 59, 0)
-    private val tvUnit = makeText("мин", 15f, "#94A3B8")
+    private val tvUnit = makeText("мин", 15f, UiTokens.TEXT_MUTED)
     private val days = BooleanArray(7) { it < 5 }
     private val dayBtns = ArrayList<TextView>()
     private val daysRow = LinearLayout(context)
     private var soundIdx = 0
-    private val tvSoundValue = makeText("", 14.5f, "#F8FAFC", bold = true)
+    private val tvSoundValue = makeText("", 14.5f, UiTokens.TEXT_PRIMARY, bold = true)
     private val soundRow = LinearLayout(context)
     private val btnSave: TextView
 
@@ -92,11 +92,11 @@ class TimersScreen(
     private fun dp(v: Int): Int =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
-    private fun makeText(txt: String, sizeSp: Float, colorHex: String, bold: Boolean = false): TextView =
+    private fun makeText(txt: String, sizeSp: Float, color: Int, bold: Boolean = false): TextView =
         TextView(context).apply {
             text = txt
             textSize = sizeSp
-            setTextColor(Color.parseColor(colorHex))
+            setTextColor(color)
             typeface = if (bold) Typeface.create("sans-serif-medium", Typeface.BOLD) else Typeface.DEFAULT
         }
 
@@ -105,15 +105,7 @@ class TimersScreen(
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(24), dp(20), dp(24), dp(20))
         }
-        LiquidGlassKit.applyGlass(
-            root,
-            radiusDp = 24f,
-            baseTint = Color.parseColor("#D6080D18"),
-            focusTint = Color.parseColor("#E010182C"),
-            normalStroke = Color.parseColor("#2AFFFFFF"),
-            focusStroke = Color.parseColor("#8C7DB8D6"),
-            refractStrength = 1.05f
-        )
+        UiTokens.surface(root, panel = true)
         addView(root, LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         // ---- Left column: Active Timers & Alarms ----
@@ -123,10 +115,10 @@ class TimersScreen(
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
         }
-        headRow.addView(makeText("Таймеры и будильники", 22f, "#FFFFFF", bold = true).apply {
+        headRow.addView(makeText("Таймеры и будильники", 22f, UiTokens.TEXT_PRIMARY, bold = true).apply {
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         })
-        headRow.addView(makePill("Закрыть", gold = false) { onClose() })
+        headRow.addView(makeAction("Закрыть", primary = false) { onClose() })
         leftCol.addView(headRow)
 
         leftCol.addView(ScrollView(context).apply {
@@ -137,7 +129,7 @@ class TimersScreen(
         }, LinearLayout.LayoutParams(-1, 0, 1f))
 
         leftCol.addView(
-            makeText("OK — вкл/выкл · удержание OK — удалить · BACK — закрыть", 12f, "#94A3B8"),
+            makeText("OK — вкл/выкл · удержание OK — удалить · Назад — закрыть", 12f, UiTokens.TEXT_MUTED),
             LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(8) }
         )
         root.addView(leftCol, LinearLayout.LayoutParams(0, -1, 1.15f).apply { marginEnd = dp(20) })
@@ -147,30 +139,23 @@ class TimersScreen(
             orientation = LinearLayout.VERTICAL
             setPadding(dp(18), dp(16), dp(18), dp(16))
         }
-        LiquidGlassKit.applyGlass(
-            card,
-            radiusDp = 20f,
-            baseTint = Color.parseColor("#880B1323"),
-            focusTint = Color.parseColor("#880B1323"),
-            normalStroke = Color.parseColor("#22FFFFFF"),
-            focusStroke = Color.parseColor("#8C7DB8D6")
-        )
+        UiTokens.surface(card)
 
         val kinds = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#66050912"))
-                cornerRadius = dp(16).toFloat()
+                setColor(UiTokens.SURFACE)
+                cornerRadius = resources.displayMetrics.density * UiTokens.TILE_RADIUS
             }
         }
         listOf("Таймер", "Будильник").forEachIndexed { i, txt ->
-            val b = makeText(txt, 14f, "#E2E8F0", bold = true).apply {
+            val b = makeText(txt, 14f, UiTokens.TEXT_SECONDARY, bold = true).apply {
                 id = View.generateViewId()
                 gravity = Gravity.CENTER
                 isFocusable = true
                 isClickable = true
-                setOnFocusChangeListener { _, _ -> renderKindButtons() }
+                applyChoiceStyle()
                 setOnClickListener { setKind(i == 1) }
             }
             kindBtns.add(b)
@@ -185,7 +170,7 @@ class TimersScreen(
             gravity = Gravity.CENTER
         }
         pickRow.addView(left.view)
-        pickRow.addView(makeText(":", 48f, "#94A3B8"), LinearLayout.LayoutParams(-2, -2).apply {
+        pickRow.addView(makeText(":", 48f, UiTokens.TEXT_MUTED), LinearLayout.LayoutParams(-2, -2).apply {
             marginStart = dp(10)
             marginEnd = dp(10)
         })
@@ -194,10 +179,11 @@ class TimersScreen(
         card.addView(pickRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
 
         dayNames.forEachIndexed { i, d ->
-            val b = makeText(d, 13f, "#E2E8F0", bold = true).apply {
+            val b = makeText(d, 13f, UiTokens.TEXT_SECONDARY, bold = true).apply {
                 gravity = Gravity.CENTER
                 isFocusable = true
                 isClickable = true
+                applyChoiceStyle()
                 setOnClickListener { days[i] = !days[i]; renderDays() }
             }
             dayBtns.add(b)
@@ -213,19 +199,12 @@ class TimersScreen(
             setPadding(dp(12), dp(8), dp(12), dp(8))
             isFocusable = true
             isClickable = true
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 12f,
-                baseTint = Color.parseColor("#44141E30"),
-                focusTint = Color.parseColor("#881E2E48"),
-                normalStroke = Color.parseColor("#20FFFFFF"),
-                focusStroke = Color.WHITE
-            )
+            UiTokens.surface(this)
             setOnClickListener {
                 soundIdx = (soundIdx + 1) % sounds.size
                 renderSound()
             }
-            addView(makeText("Мелодия", 13.5f, "#94A3B8"), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(makeText("Мелодия", 13.5f, UiTokens.TEXT_MUTED), LinearLayout.LayoutParams(0, -2, 1f))
             addView(tvSoundValue)
         }
         card.addView(soundRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
@@ -236,10 +215,8 @@ class TimersScreen(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.END
         }
-        btnRow.addView(makePill("Сброс", gold = false) { resetEditor() }.apply {
-            (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
-        })
-        btnSave = makePill("", gold = true) { save() }
+        btnRow.addView(makeAction("Сброс", primary = false) { resetEditor() })
+        btnSave = makeAction("", primary = true) { save() }
         btnRow.addView(btnSave, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
         card.addView(btnRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
 
@@ -314,16 +291,18 @@ class TimersScreen(
         }
     }
 
-    private fun makePill(label: String, gold: Boolean, onClick: () -> Unit): TextView {
-        return makeText(label, 13.5f, if (gold) "#0B0F17" else "#E2E8F0", bold = true).apply {
+    private fun View.applyChoiceStyle() {
+        setBackgroundResource(R.drawable.bg_choice_tv)
+        SpatialUiKit.disableSystemHighlight(this)
+    }
+
+    private fun makeAction(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+        return makeText(label, 13.5f, if (primary) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY, bold = true).apply {
             gravity = Gravity.CENTER
             setPadding(dp(16), dp(8), dp(16), dp(8))
             isFocusable = true
             isClickable = true
-            setBackgroundResource(if (gold) R.drawable.bg_pill_gold else R.drawable.bg_pill)
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
-            }
+            applyChoiceStyle()
             setOnClickListener { onClick() }
         }
     }
@@ -339,25 +318,21 @@ class TimersScreen(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#44EF4444"))
-                    setStroke(dp(1), Color.parseColor("#AAFCA5A5"))
-                    cornerRadius = dp(16).toFloat()
-                }
+                UiTokens.surface(this, marked = true)
             }
             val isTimer = ringing.optBoolean("isTimer", false)
             val rTitle = ringing.optString("label").ifBlank { if (isTimer) "Таймер сработал!" else "Звонит будильник" }
-            val rTv = makeText(rTitle, 15f, "#FFFFFF", bold = true).apply {
-                SpriteIcons.setStart(this, if (isTimer) R.drawable.ic_sp_timer else R.drawable.ic_sp_alarm, 18, 8)
+            val rTv = makeText(rTitle, 15f, UiTokens.TEXT_PRIMARY, bold = true).apply {
+                SpriteIcons.setStart(this, if (isTimer) R.drawable.ic_sp_timer else R.drawable.ic_sp_alarm, 18, 8, UiTokens.ACCENT)
             }
             ringBox.addView(
                 rTv,
                 LinearLayout.LayoutParams(0, -2, 1f)
             )
-            ringBox.addView(makePill("Стоп", gold = true) {
+            ringBox.addView(makeAction("Стоп", primary = true) {
                 post("/api/alarms/stop", "{}")
             })
-            ringBox.addView(makePill("+5 мин", gold = false) {
+            ringBox.addView(makeAction("+5 мин", primary = false) {
                 post("/api/alarms/snooze", JSONObject().put("minutes", 5).toString())
             }.apply {
                 layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) }
@@ -371,26 +346,19 @@ class TimersScreen(
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14), dp(12), dp(14), dp(12))
             }
-            LiquidGlassKit.applyGlass(
-                box,
-                radiusDp = 16f,
-                baseTint = Color.parseColor("#550E2A47"),
-                focusTint = Color.parseColor("#77143A60"),
-                normalStroke = Color.parseColor("#4438BDF8"),
-                focusStroke = Color.WHITE
-            )
+            UiTokens.surface(box)
             val row = LinearLayout(context).apply { gravity = Gravity.CENTER_VERTICAL }
             val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            val tvRem = makeText("", 24f, "#FFFFFF", bold = true)
+            val tvRem = makeText("", 24f, UiTokens.TEXT_PRIMARY, bold = true)
             val name = t.optString("label").ifBlank { "Таймер" }
             col.addView(tvRem)
             col.addView(
-                makeText("$name · из ${formatTimerDuration(t.optInt("totalSec"))}", 12.5f, "#CBD5E1"),
+                makeText("$name · из ${formatTimerDuration(t.optInt("totalSec"))}", 12.5f, UiTokens.TEXT_SECONDARY),
                 LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) }
             )
             row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
             val id = t.optInt("id")
-            row.addView(makePill("Отмена", gold = false) {
+            row.addView(makeAction("Отмена", primary = false) {
                 post("/api/timers/cancel", JSONObject().put("id", id).toString())
             })
             box.addView(row)
@@ -398,6 +366,8 @@ class TimersScreen(
             val pb = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
                 progress = 1000
+                progressTintList = ColorStateList.valueOf(UiTokens.BRAND)
+                progressBackgroundTintList = ColorStateList.valueOf(UiTokens.BORDER)
             }
             box.addView(pb, LinearLayout.LayoutParams(-1, dp(5)).apply { topMargin = dp(8) })
             timerRows.add(TimerRow(t, tvRem, pb))
@@ -413,31 +383,19 @@ class TimersScreen(
                 setPadding(dp(14), dp(12), dp(14), dp(12))
                 isFocusable = true
                 isClickable = true
-                LiquidGlassKit.applyGlass(
-                    this,
-                    radiusDp = 16f,
-                    baseTint = Color.parseColor(if (on) "#66121E33" else "#440B101B"),
-                    focusTint = Color.parseColor("#881D2F4F"),
-                    normalStroke = Color.parseColor(if (on) "#3A38BDF8" else "#18FFFFFF"),
-                    focusStroke = Color.WHITE
-                )
+                UiTokens.surface(this)
                 setOnClickListener { setAlarmEnabled(i, !on) }
                 setOnLongClickListener { confirmDelete(i); true }
             }
             val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-            col.addView(makeText(a.optString("time"), 24f, if (on) "#FFFFFF" else "#64748B", bold = true))
+            col.addView(makeText(a.optString("time"), 24f, if (on) UiTokens.TEXT_PRIMARY else UiTokens.TEXT_MUTED, bold = true))
             col.addView(
-                makeText(alarmSubtitle(a), 12.5f, if (on) "#CBD5E1" else "#64748B"),
+                makeText(alarmSubtitle(a), 12.5f, if (on) UiTokens.TEXT_SECONDARY else UiTokens.TEXT_MUTED),
                 LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(2) }
             )
             row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(makeText(if (on) "ВКЛ" else "ВЫКЛ", 12f, if (on) "#6EE7B7" else "#64748B", bold = true).apply {
+            row.addView(makeText(if (on) "ВКЛ" else "ВЫКЛ", 12f, if (on) UiTokens.ACTIVE else UiTokens.TEXT_MUTED, bold = true).apply {
                 setPadding(dp(10), dp(4), dp(10), dp(4))
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor(if (on) "#2410B981" else "#1864748B"))
-                    setStroke(dp(1), Color.parseColor(if (on) "#6610B981" else "#3364748B"))
-                    cornerRadius = dp(999).toFloat()
-                }
             })
             listCol.addView(row, itemLp())
         }
@@ -446,9 +404,9 @@ class TimersScreen(
             val assistantName = LiveOrbState.effectiveName()
             listCol.addView(
                 makeText(
-                    "Нет активных таймеров и будильников.\nСоздайте справа или скажите «$assistantName, поставь таймер на 5 минут».",
+                    "Таймеров и будильников пока нет.\nНастройте время справа или скажите «$assistantName, поставь таймер на 5 минут».",
                     14f,
-                    "#94A3B8"
+                    UiTokens.TEXT_MUTED
                 ).apply { setLineSpacing(dp(4).toFloat(), 1.0f) }
             )
         }
@@ -532,24 +490,23 @@ class TimersScreen(
         dlg.setOnDismissListener { if (activeDeleteDialog === dlg) activeDeleteDialog = null }
         activeDeleteDialog = dlg
         dlg.show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE)?.apply {
+            applyChoiceStyle()
+            isAllCaps = false
+            setTextColor(UiTokens.ACCENT)
+        }
+        dlg.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
+            applyChoiceStyle()
+            isAllCaps = false
+            setTextColor(UiTokens.TEXT_PRIMARY)
+        }
     }
 
     private fun renderKindButtons() {
         kindBtns.forEachIndexed { i, b ->
             val sel = (i == 1) == isAlarm
-            val focused = b.isFocused
-            b.background = GradientDrawable().apply {
-                setColor(Color.parseColor(when {
-                    sel -> "#FFE8C686"
-                    focused -> "#3D1E2E48"
-                    else -> "#00000000"
-                }))
-                if (focused) {
-                    setStroke(dp(2), Color.parseColor(if (sel) "#FFFFFFFF" else "#FFE8C686"))
-                }
-                cornerRadius = dp(12).toFloat()
-            }
-            b.setTextColor(Color.parseColor(if (sel) "#0B0F17" else "#E2E8F0"))
+            b.isSelected = sel
+            b.setTextColor(if (sel) UiTokens.ACCENT else UiTokens.TEXT_SECONDARY)
         }
     }
 
@@ -559,7 +516,7 @@ class TimersScreen(
         resetEditor()
         daysRow.visibility = if (alarm) View.VISIBLE else View.GONE
         soundRow.visibility = if (alarm) View.VISIBLE else View.GONE
-        tvUnit.text = if (alarm) "" else "мин"
+        tvUnit.visibility = if (alarm) View.GONE else View.VISIBLE
         btnSave.text = if (alarm) "Сохранить будильник" else "Запустить таймер"
         renderDays()
     }
@@ -577,15 +534,8 @@ class TimersScreen(
     private fun renderDays() {
         dayBtns.forEachIndexed { i, b ->
             val active = days[i]
-            LiquidGlassKit.applyGlass(
-                b,
-                radiusDp = 10f,
-                baseTint = Color.parseColor(if (active) "#8838BDF8" else "#33141E30"),
-                focusTint = Color.parseColor(if (active) "#BB38BDF8" else "#66243652"),
-                normalStroke = Color.parseColor(if (active) "#997DD3FC" else "#20FFFFFF"),
-                focusStroke = Color.WHITE
-            )
-            b.setTextColor(Color.parseColor(if (active) "#FFFFFF" else "#94A3B8"))
+            b.isSelected = active
+            b.setTextColor(if (active) UiTokens.ACCENT else UiTokens.TEXT_SECONDARY)
         }
     }
 
@@ -616,7 +566,7 @@ class TimersScreen(
     }
 
     private inner class Picker(private var min: Int, private var max: Int, var value: Int) {
-        private val tv = makeText("", 52f, "#FFFFFF").apply { gravity = Gravity.CENTER }
+        private val tv = makeText("", 52f, UiTokens.TEXT_PRIMARY).apply { gravity = Gravity.CENTER }
         private val tvUp = android.widget.ImageView(context).apply {
             setImageResource(R.drawable.ic_sp_arrow_up)
             scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
@@ -640,6 +590,7 @@ class TimersScreen(
             setPadding(dp(8), dp(6), dp(8), dp(6))
             isFocusable = true
             isClickable = true
+            applyChoiceStyle()
             addView(tvUp)
             addView(tv, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(2); bottomMargin = dp(2) })
             addView(tvDown)
@@ -679,22 +630,10 @@ class TimersScreen(
         }
 
         private fun applyPickerChrome() {
-            LiquidGlassKit.applyGlass(
-                view,
-                radiusDp = 18f,
-                baseTint = Color.parseColor(if (editing) "#661B2F4D" else "#330D1728"),
-                focusTint = Color.parseColor(if (editing) "#AA233C63" else "#881A2C47"),
-                normalStroke = Color.parseColor(if (editing) "#FFE8C686" else "#24FFFFFF"),
-                focusStroke = Color.parseColor(if (editing) "#FFE8C686" else "#FFFFFFFF")
-            )
-            if (editing) {
-                val activeCol = Color.parseColor("#FFE8C686")
-                tvUp.setColorFilter(activeCol)
-                tvDown.setColorFilter(activeCol)
-            } else {
-                tvUp.clearColorFilter()
-                tvDown.clearColorFilter()
-            }
+            view.isSelected = editing
+            val arrowTint = if (editing) UiTokens.ACCENT else UiTokens.TEXT_SECONDARY
+            tvUp.setColorFilter(arrowTint)
+            tvDown.setColorFilter(arrowTint)
         }
 
         fun set(min: Int, max: Int, value: Int) {

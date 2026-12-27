@@ -26,7 +26,6 @@ class NewYearOverlayView(context: Context) : View(context) {
         const val BULB_COUNT = 14
         const val MAX_SNOW_COUNT = 140
         const val TWO_PI = (PI * 2.0).toFloat()
-        const val FRAME_INTERVAL_MS = 33L
         val BULB_COLORS = intArrayOf(
             0xFFFFD27D.toInt(),
             0xFFFFB65C.toInt(),
@@ -56,14 +55,21 @@ class NewYearOverlayView(context: Context) : View(context) {
     private val rnd = Random(1223)
 
     private val bulbX = FloatArray(BULB_COUNT)
+    private val wireY = FloatArray(BULB_COUNT)
     private val bulbOffsetY = FloatArray(BULB_COUNT)
     private val bulbPhase = FloatArray(BULB_COUNT)
     private val bulbSize = FloatArray(BULB_COUNT)
 
-    private val snowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val snowCorePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-        color = Color.rgb(255, 248, 230)
+    private val snowPaint = Paint(Paint.FILTER_BITMAP_FLAG)
+    private val flakeSprite by lazy {
+        val image = Bitmap.createBitmap(40, 40, Bitmap.Config.ARGB_8888)
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        val canvas = Canvas(image)
+        paint.color = Color.argb(80, 255, 236, 196)
+        canvas.drawCircle(20f, 20f, 19f, paint)
+        paint.color = Color.rgb(255, 248, 230)
+        canvas.drawCircle(20f, 20f, 10f, paint)
+        image
     }
     private val wirePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -75,7 +81,7 @@ class NewYearOverlayView(context: Context) : View(context) {
     private val garlandPath = Path()
 
     // Pre-rendered radial glow bitmaps (one per bulb color) to avoid per-frame RadialGradient GC churn.
-    private val glowBitmaps: Array<Bitmap> = Array(BULB_COLORS.size) { idx ->
+    private val glowBitmaps by lazy { Array(BULB_COLORS.size) { idx ->
         val size = 96
         val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val c = Canvas(bmp)
@@ -99,17 +105,9 @@ class NewYearOverlayView(context: Context) : View(context) {
         }
         c.drawCircle(size * 0.5f, size * 0.5f, size * 0.5f, p)
         bmp
-    }
+    } }
 
     private val dstRect = android.graphics.RectF()
-
-    private val tickRunnable = object : Runnable {
-        override fun run() {
-            if (!shouldAnimate()) return
-            invalidate()
-            postDelayed(this, FRAME_INTERVAL_MS)
-        }
-    }
 
     init {
         isClickable = false
@@ -128,46 +126,26 @@ class NewYearOverlayView(context: Context) : View(context) {
         garlandEnabled = garland
         visibility = if (effectEnabled) VISIBLE else GONE
         if (changed) {
-            if (effectEnabled) {
-                startNs = SystemClock.elapsedRealtimeNanos()
-                lastFrameSec = 0f
-                if (width > 0 && height > 0) ensureScene(width, height)
-            }
-            updateAnimationLoop()
+            startNs = SystemClock.elapsedRealtimeNanos()
+            lastFrameSec = 0f
             invalidate()
         }
     }
 
     fun setHostActive(active: Boolean) {
+        if (hostActive == active) return
         hostActive = active
-        updateAnimationLoop()
+        if (active && effectEnabled) invalidate()
     }
 
-    private fun shouldAnimate(): Boolean =
-        effectEnabled && hostActive && visibility == VISIBLE && isAttachedToWindow
-
-    private fun updateAnimationLoop() {
-        removeCallbacks(tickRunnable)
-        if (shouldAnimate()) {
-            startNs = SystemClock.elapsedRealtimeNanos()
-            lastFrameSec = 0f
-            post(tickRunnable)
-        }
-    }
-
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        updateAnimationLoop()
-    }
-
-    override fun onDetachedFromWindow() {
-        removeCallbacks(tickRunnable)
-        super.onDetachedFromWindow()
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && effectEnabled && hostActive) invalidate()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        if (w > 0 && h > 0) ensureScene(w, h)
+        if (effectEnabled && w > 0 && h > 0) ensureScene(w, h)
     }
 
     private fun ensureScene(w: Int, h: Int) {
@@ -197,7 +175,8 @@ class NewYearOverlayView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (!effectEnabled || width <= 0 || height <= 0) return
+        if (!effectEnabled || width <= 0 || height <= 0 || !isShown || windowVisibility != VISIBLE) return
+        if (hostActive) postInvalidateOnAnimation()
         ensureScene(width, height)
         val t = ((SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000_000.0).toFloat()
         val dt = (t - lastFrameSec).coerceIn(0f, 0.05f)
@@ -218,13 +197,15 @@ class NewYearOverlayView(context: Context) : View(context) {
             }
         }
 
+        val sprite = flakeSprite
         for (i in 0 until snowCount) {
             val twinkle = 0.75f + 0.25f * sin(t * 1.8f + flakePhase[i])
             val a = (flakeAlpha[i] * twinkle).coerceIn(0f, 1f)
-            snowPaint.color = Color.argb((a * 90f).toInt(), 255, 236, 196)
-            canvas.drawCircle(flakeX[i], flakeY[i], flakeR[i] * 1.9f, snowPaint)
-            snowCorePaint.alpha = (a * 235f).toInt()
-            canvas.drawCircle(flakeX[i], flakeY[i], flakeR[i], snowCorePaint)
+            // A single filtered sprite combines the halo and core at their composite alpha.
+            snowPaint.alpha = ((325f - 83f * a) * a).toInt()
+            val r = flakeR[i] * 2f
+            dstRect.set(flakeX[i] - r, flakeY[i] - r, flakeX[i] + r, flakeY[i] + r)
+            canvas.drawBitmap(sprite, null, dstRect, snowPaint)
         }
 
         if (!garlandEnabled) return
@@ -235,30 +216,29 @@ class NewYearOverlayView(context: Context) : View(context) {
 
         canvas.save()
         canvas.rotate(swayDeg, w * 0.5f, 0f)
-        garlandPath.reset()
+        garlandPath.rewind()
         garlandPath.moveTo(0.04f * w, topShift + 10f * density + swayTop)
         for (i in 0 until BULB_COUNT) {
             val x = bulbX[i]
             val waveY = topShift + (12f + 6f * sin(t * 0.7f + x / w * 5f)) * density
-            garlandPath.lineTo(x, waveY + bulbOffsetY[i] * 0.55f + swayTop)
+            wireY[i] = waveY + bulbOffsetY[i] * 0.55f + swayTop
+            garlandPath.lineTo(x, wireY[i])
         }
         garlandPath.lineTo(0.96f * w, topShift + 10f * density + swayTop)
         canvas.drawPath(garlandPath, wirePaint)
 
+        val lights = glowBitmaps
         for (i in 0 until BULB_COUNT) {
             val x = bulbX[i]
-            val waveY = topShift + (12f + 6f * sin(t * 0.7f + x / w * 5f)) * density
-            var phaseNorm = (t * 2.6f - bulbPhase[i]) % TWO_PI
-            if (phaseNorm < 0f) phaseNorm += TWO_PI
-            val pulse = 0.52f + 0.48f * (0.5f + 0.5f * sin(phaseNorm))
-            val bobY = sin(phaseNorm) * 2.2f * density
-            val y = waveY + bulbOffsetY[i] * 0.55f + swayTop + bobY
+            val phase = sin(t * 2.6f - bulbPhase[i])
+            val pulse = 0.52f + 0.48f * (0.5f + 0.5f * phase)
+            val y = wireY[i] + phase * 2.2f * density
             val r = bulbSize[i] * (1.18f + 0.34f * pulse)
             val colorIdx = i % BULB_COLORS.size
             val glowR = r * 3.1f
             glowPaint.alpha = (235f * pulse).toInt().coerceIn(0, 255)
             dstRect.set(x - glowR, y - glowR, x + glowR, y + glowR)
-            canvas.drawBitmap(glowBitmaps[colorIdx], null, dstRect, glowPaint)
+            canvas.drawBitmap(lights[colorIdx], null, dstRect, glowPaint)
 
             bulbPaint.color = blendBright(BULB_COLORS[colorIdx], pulse)
             canvas.drawOval(x - r * 0.78f, y - r * 0.85f, x + r * 0.78f, y + r * 1.05f, bulbPaint)

@@ -1,9 +1,33 @@
 #pragma once
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include "assistant/conversation_input.hpp"
 
 namespace openstation {
+
+// Follow-up starts when the station finishes its reply. A partial input
+// transcript or a tool call is already an interaction, but neither is a reply.
+class ListeningPhase {
+    bool after_reply_ = false;
+public:
+    bool after_reply() const { return after_reply_; }
+    void reply_drained() { after_reply_ = true; }
+    void command_started() { after_reply_ = false; }
+
+    // Manual-turn ASR can arrive after an answer and belongs to the previous input.
+    // Moving either clock on that notification would silently extend the pause.
+    bool transcript_refreshes_window(bool manual_turn, bool accepting_input) {
+        if (!after_reply_) return true;
+        if (manual_turn || !accepting_input) return false;
+        command_started();
+        return true;
+    }
+};
+
+inline int listening_wait_seconds(int follow_up_sec, bool after_reply) {
+    return after_reply ? std::clamp(follow_up_sec, 0, 30) : 8;
+}
 
 // The follow-up timeout controls when speech can start, not how long a
 // provider may wait for its end marker. Do not extend an already closed
@@ -27,10 +51,12 @@ inline bool finishing_live_input(bool openai, bool speaking, bool pending, int r
 // already in progress may finish, but even continuous noise has a hard limit.
 inline bool openai_listening_deadline_expired(std::chrono::steady_clock::duration idle,
                                              std::chrono::steady_clock::duration elapsed,
-                                             int follow_up_sec, bool had_interaction,
+                                             int follow_up_sec, bool after_reply,
                                              bool speech_pending, bool finishing = false) {
-    const int wait = had_interaction ? std::max(1, follow_up_sec) : std::max(8, follow_up_sec);
-    if (elapsed >= std::chrono::seconds(std::max(30, wait))) return true;
+    const int wait = listening_wait_seconds(follow_up_sec, after_reply);
+    if (!wait) return true;
+    // Leave room for a phrase that begins near the end of a long wait.
+    if (elapsed >= std::chrono::seconds(std::max(30, wait + 10))) return true;
     return !finishing && (idle >= std::chrono::seconds(wait) ||
            (!speech_pending && elapsed >= std::chrono::seconds(wait)));
 }
@@ -39,18 +65,18 @@ inline bool openai_listening_deadline_expired(std::chrono::steady_clock::duratio
 // unconfirmed interval, while a recognized word starts a fresh interval.
 inline bool listening_deadline_expired(std::chrono::steady_clock::duration idle,
                                        std::chrono::steady_clock::duration unconfirmed,
-                                       int follow_up_sec, bool had_interaction,
+                                       int follow_up_sec, bool after_reply,
                                        bool user_speaking = false) {
-    if (had_interaction && follow_up_sec <= 0) return true;
-    const int wait_sec = had_interaction ? std::max(1, follow_up_sec) : std::max(8, follow_up_sec);
+    if (after_reply && follow_up_sec <= 0) return true;
+    const int wait_sec = listening_wait_seconds(follow_up_sec, after_reply);
     // Bound the extra time granted to noise without shortening a configured
     // follow-up window. The idle and unconfirmed clocks start together.
-    int unconfirmed_sec = had_interaction ? std::max(5, wait_sec + 2)
+    int unconfirmed_sec = after_reply ? std::max(5, wait_sec + 2)
                                           : std::max(12, wait_sec * 2);
-    if (had_interaction && wait_sec <= 1) {
+    if (after_reply && wait_sec <= 1) {
         unconfirmed_sec = user_speaking ? 4 : 2;
     } else if (user_speaking) {
-        unconfirmed_sec = had_interaction ? wait_sec + 4
+        unconfirmed_sec = after_reply ? wait_sec + 4
                                           : std::max(unconfirmed_sec, 20);
     }
     return idle >= std::chrono::seconds(wait_sec) ||
@@ -69,26 +95,48 @@ inline bool speech_window_expired(int64_t elapsed_ms,
     return !has_pending_speech && (since_last_speech_ms < 0 || since_last_speech_ms >= grace_ms);
 }
 
+// Buffered speech recognition must not charge the time spent waiting for
+// the first syllable to the utterance. Keep only a short pre-roll of silence.
+struct ChatInputWindow {
+    static constexpr int64_t max_speech_ms = 30000;
+    static constexpr size_t pre_roll_samples = 16000 / 2;
+    static constexpr size_t max_samples = 16000 * (max_speech_ms / 1000 + 1);
+    int64_t first_word_ms = -1;
+    int64_t last_word_ms = -1;
+
+    bool started() const { return first_word_ms >= 0; }
+    void voice(int64_t at) {
+        if (!started()) first_word_ms = at;
+        last_word_ms = std::max(last_word_ms, at);
+    }
+    bool done(int64_t now, int64_t start, int silence_ms, bool followup, int wait_ms, int64_t since_voice) const {
+        if (started()) return (now - last_word_ms >= silence_ms && now - start >= 650)
+                               || now - first_word_ms >= max_speech_ms;
+        if (followup) return now - start >= std::clamp(wait_ms, 0, 30000);
+        return speech_window_expired(now - start, since_voice, false);
+    }
+};
+
 // Extends idle deadline smoothly (+1500 ms, e.g. 4s -> 5.5s) while recent voice activity
 // falls within grace_ms, without changing base deadline behavior when quiet.
 inline bool listening_deadline_expired_with_speech_grace(
     std::chrono::steady_clock::duration idle,
     std::chrono::steady_clock::duration unconfirmed,
     int follow_up_sec,
-    bool had_interaction,
+    bool after_reply,
     bool user_speaking,
     int64_t since_recent_voice_ms,
     int64_t extra_grace_ms = 1500,
     bool finishing = false) {
     if (finishing) idle = std::chrono::steady_clock::duration::zero();
     // Do not inflate a 1-second follow-up setting into ~3-4 seconds with a fixed 1.5s grace.
-    const int64_t scaled_grace = (had_interaction && follow_up_sec <= 1) ? 0
-        : (had_interaction && follow_up_sec == 2) ? std::min<int64_t>(extra_grace_ms, 500)
+    const int64_t scaled_grace = (after_reply && follow_up_sec <= 1) ? 0
+        : (after_reply && follow_up_sec == 2) ? std::min<int64_t>(extra_grace_ms, 500)
         : extra_grace_ms;
-    if (follow_up_sec > 0 && scaled_grace > 0 && since_recent_voice_ms >= 0 && since_recent_voice_ms <= 1500) {
+    if ((!after_reply || follow_up_sec > 0) && scaled_grace > 0 && since_recent_voice_ms >= 0 && since_recent_voice_ms <= 1500) {
         const auto granted = std::chrono::milliseconds(std::clamp<int64_t>(scaled_grace, 0, 2000));
         idle = (idle > granted) ? (idle - granted) : std::chrono::steady_clock::duration::zero();
     }
-    return listening_deadline_expired(idle, unconfirmed, follow_up_sec, had_interaction, user_speaking);
+    return listening_deadline_expired(idle, unconfirmed, follow_up_sec, after_reply, user_speaking);
 }
 }

@@ -1,4 +1,6 @@
+#include "assistant/gemini_free_tier.hpp"
 #include "assistant/agent_runner.hpp"
+#include "assistant/agent_action.hpp"
 
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/cloud_chat.hpp"
@@ -19,7 +21,7 @@ namespace {
 
 constexpr const char* kDefaultAgentModel = "gemini-3.6-flash";
 constexpr const char* kFallbackLiteModel = "gemini-3.5-flash-lite";
-constexpr const char* kFallbackLegacyModel = "gemini-2.5-flash";
+constexpr const char* kFallbackLegacyModel = "gemini-2.5-flash-lite";
 
 int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -284,6 +286,25 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             "Глубокая диагностика, логи, настройки Android/Linux и установка APK (нужен Режим Агента)."
         },
         AgentProfile{
+            "artist", "Художник", "star", 4, "low", false, false,
+            {"draw_tv", "draw_led_icon"},
+            "Рисуй только на запрошенном устройстве. Для телевизора и слова «экран» используй draw_tv. "
+            "Для матрицы или экранчика станции используй draw_led_icon. Для дрона выбери icon='drone'. "
+            "Прочие изображения рисуй как icon='custom', pixels из строк одинаковой длины через |. "
+            "На ТВ до 64×64, на матрице до 25×16. Палитра r g b c y w, точка — фон. "
+            "Сохраняй читаемый силуэт и контраст. Получив ошибку, сообщи о ней, не утверждай, что рисунок показан.",
+            4096, "Пиксельные рисунки на телевизоре и матрице станции."
+        },
+        AgentProfile{
+            "radio", "Радио", "music", 5, "low", false, false,
+            {"radio_control"},
+            "Находи радиостанции через radio_control(search) и запускай через radio_control(play). "
+            "Если по названию есть несколько похожих станций, уточни выбор. "
+            "Для воспроизведения передавай только название станции или URL из результата поиска. "
+            "Не заменяй станцию подборкой песен. Не подтверждай воспроизведение до начала эфира.",
+            2048, "Поиск станций и управление интернет-радио."
+        },
+        AgentProfile{
             "screen",
             "Экран и ТВ-навигатор",
             "tv",
@@ -293,6 +314,9 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             false,
             {"look_at_screen", "manage_apps", "remote_control", "type_text", "tv_hdmi_cec", "play_video"},
             "Ты — автономный агент управления экраном Android TV (OpenStation Max). "
+            "Составные запросы внутри YouTube или SmartTube выполняй только через manage_apps: "
+            "open, select по кнопке поиска, type в пустом поле, key=center с его текстом, inspect, "
+            "затем select по точному заголовку. Уже выполненные шаги не повторяй. "
             "Цикл: посмотри экран (look_at_screen или manage_apps(inspect/open)) -> выполни точное действие "
             "(select/type/key/remote_control/type_text/play_video) -> проверь результат по экрану или mediaSession/playbackVerified. "
             "Если на экране оплата, подписка, удаление, вход в аккаунт или ввод кода (или userActionRequired=true) — "
@@ -357,7 +381,9 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             "Подбирай музыку, альбомы, плейлисты, видео и фильмы; при необходимости найди точное название через web_search, "
             "запусти воспроизведение (music_control / ym_play_exact / play_video / radio_control) и проверь, что оно началось. "
             "Для паузы/продолжения/перемотки Bluetooth передавай service='bluetooth' в music_control. "
-            "Если первый сервис не нашёл трек — попробуй подходящий запасной или честно сообщи. "
+            "Сервис только по явной просьбе пользователя, иначе передай music_control без service. "
+            "Детские песни запускай через play_query, радио — только по названию станции или прямой просьбе. "
+            "При ошибке не подменяй провайдера. "
             "Ответь кратко (1-2 фразы) по-русски.",
             4096,
             "Кросс-сервисный подбор музыки, видео, кино, радио и Bluetooth-управления."
@@ -634,14 +660,15 @@ std::string llm_compact_text(const LlmCompactRequest& req,
     if (abort_req && abort_req->load()) return {};
     AgentHttpTransportFn transport = http_transport ? http_transport : AgentHttpTransportFn(http_perform);
 
-    // 1. Prefer Gemini REST with key rotation across primary + fallback keys.
-    auto active_pool = pool ? pool : std::make_shared<GeminiKeyPool>();
-    active_pool->configure(req.assistant.gemini_api_key, req.assistant.gemini_fallback_keys);
-    auto pick = active_pool->pick_key();
-    if (!pick.key.empty()) {
+    // Never use a saved project instead of the selected provider.
+    if (req.assistant.mode == "gemini" && req.assistant.routing == "live") {
+        auto active_pool = pool ? pool : std::make_shared<GeminiKeyPool>();
+        active_pool->configure(req.assistant.gemini_api_key, {});
+        auto pick = active_pool->pick_key();
+        if (pick.key.empty()) return {};
+        if (gemini_free::access.status(pick.key) != gemini_free::Denial::none) return {};
         std::vector<std::string> models;
-        std::string primary = strip_models_prefix(req.assistant.agent_model);
-        if (primary.empty()) primary = kDefaultAgentModel;
+        const std::string primary = gemini_free::text(req.assistant.agent_model);
         models.push_back(primary);
         if (primary != kFallbackLiteModel) models.push_back(kFallbackLiteModel);
         if (primary != kFallbackLegacyModel) models.push_back(kFallbackLegacyModel);
@@ -715,6 +742,7 @@ std::string llm_compact_text(const LlmCompactRequest& req,
                         }
                     }
                 }
+                if (hres.status_code != 200 && gemini_free::access.reject(pick.key, hres.body) != gemini_free::Denial::none) return {};
                 if (GeminiKeyPool::is_quota_error(hres.status_code, hres.body)) {
                     active_pool->report_quota_error(pick.index, GeminiKeyPool::is_daily_quota_error(hres.body));
                     continue;
@@ -724,7 +752,8 @@ std::string llm_compact_text(const LlmCompactRequest& req,
         }
     }
 
-    // 2. Fallback to configured OpenAI-compatible cloud endpoint.
+    if (req.assistant.routing != "cloud") return {};
+    // The user explicitly selected the cloud endpoint.
     const std::string base = cloud_chat::effective_base_url(
         req.assistant.cloud_provider, req.assistant.cloud_workspace, req.assistant.cloud_base_url);
     const std::string api_key = cloud_chat::sanitize_key(req.assistant.cloud_api_key);
@@ -874,8 +903,8 @@ const AgentProfile* find_agent_profile(std::string_view id) {
         {"планировщик", "planner"}, {"утро", "planner"}, {"сводка", "planner"},
         {"брифинг", "planner"}, {"morning", "planner"}, {"briefing", "planner"},
         {"спотифай", "spotify"}, {"soundcloud", "spotify"}, {"саундклауд", "spotify"},
-        {"qobuz", "spotify"}, {"tidal", "spotify"}, {"radio", "spotify"},
-        {"радио", "spotify"}, {"bluetooth", "spotify"}, {"блютуз", "spotify"},
+        {"qobuz", "spotify"}, {"tidal", "spotify"}, {"radio", "radio"},
+        {"художник", "artist"}, {"рисунок", "artist"}, {"радио", "radio"}, {"bluetooth", "spotify"}, {"блютуз", "spotify"},
         {"диагностика", "diagnostics"}, {"диагност", "diagnostics"}, {"поддержка", "diagnostics"},
         {"diag", "diagnostics"}, {"support", "diagnostics"}, {"health", "diagnostics"},
         {"пк", "pc"}, {"комп", "pc"}, {"компьютер", "pc"},
@@ -914,6 +943,7 @@ json::Value agent_profiles_to_json(bool agent_mode_enabled) {
         Value item = Value::make_obj();
         item["id"] = Value::make_str(p.id);
         item["title"] = Value::make_str(p.title);
+        item["role"] = Value::make_str(agent_action::role_for(p.id));
         item["description"] = Value::make_str(p.description);
         item["icon"] = Value::make_str(p.led_icon);
         item["maxSteps"] = Value::make_int(p.max_steps);
@@ -1388,14 +1418,21 @@ AgentRunResult AgentOrchestrator::execute_loop(const AgentProfile& profile,
          task_id.c_str(), profile.id.c_str(), background ? 1 : 0, goal.c_str());
     emit_agent_event("start", task_id, profile.id, profile.title + ": " + goal, 0, profile.max_steps);
 
-    const bool has_gemini_key = !trim_copy(exec_cfg.assistant.gemini_api_key).empty() ||
-                                !exec_cfg.assistant.gemini_fallback_keys.empty();
+    const bool gemini_live = exec_cfg.assistant.mode == "gemini" && exec_cfg.assistant.routing == "live";
+    const bool has_gemini_key = gemini_live && !trim_copy(exec_cfg.assistant.gemini_api_key).empty();
     if (has_gemini_key && gemini_key_pool_) {
-        gemini_key_pool_->configure(exec_cfg.assistant.gemini_api_key, exec_cfg.assistant.gemini_fallback_keys);
+        gemini_key_pool_->configure(exec_cfg.assistant.gemini_api_key, {});
     }
-    AgentRunResult res = has_gemini_key
-        ? run_gemini_rest(profile, task_id, goal, exec_cfg, external_abort, t0_ms, fallback_to_live_on_exhaust)
-        : run_openai_compat(profile, task_id, goal, exec_cfg, external_abort, t0_ms);
+    AgentRunResult res;
+    const auto denied = gemini_free::access.status(exec_cfg.assistant.gemini_api_key);
+    if (has_gemini_key && denied != gemini_free::Denial::none)
+        res.error = gemini_free::message(denied);
+    else if (has_gemini_key)
+        res = run_gemini_rest(profile, task_id, goal, exec_cfg, external_abort, t0_ms, fallback_to_live_on_exhaust);
+    else if (gemini_live)
+        res.error = "Для агента нужен основной ключ Gemini Free Tier.";
+    else
+        res = run_openai_compat(profile, task_id, goal, exec_cfg, external_abort, t0_ms);
 
     res.background = background;
     res.task_id = task_id;
@@ -1426,7 +1463,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
     AgentRunResult res;
     auto active_pool = gemini_key_pool_;
     if (!active_pool) active_pool = std::make_shared<GeminiKeyPool>();
-    active_pool->configure(exec_cfg.assistant.gemini_api_key, exec_cfg.assistant.gemini_fallback_keys);
+    active_pool->configure(exec_cfg.assistant.gemini_api_key, {});
     auto key_pick = active_pool->pick_key();
     if (key_pick.key.empty()) {
         res.error = "Не задан Gemini API Key для агента-исполнителя.";
@@ -1455,8 +1492,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
         contents.push(std::move(user_turn));
     }
 
-    std::string cur_model = strip_models_prefix(exec_cfg.assistant.agent_model);
-    if (cur_model.empty()) cur_model = kDefaultAgentModel;
+    std::string cur_model = gemini_free::text(exec_cfg.assistant.agent_model);
     if (is_model_in_cooldown(cur_model)) {
         if (fallback_to_live_on_exhaust) {
             LOGI("AgentRunner", "Model %s is in cooldown; handing off immediately to Gemini 4 Live", cur_model.c_str());
@@ -1550,6 +1586,13 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
                 active_pool->report_success(key_pick.index);
                 res.model_used = cur_model;
                 return true;
+            }
+            if (http_res.status_code != 200) {
+                const auto d = gemini_free::access.reject(key_pick.key, http_res.body);
+                if (d != gemini_free::Denial::none) {
+                    res.error = gemini_free::message(d);
+                    return false;
+                }
             }
             if (http_res.status_code == 400 && allow_thinking &&
                 (contains_ci(http_res.body, "thinking") || contains_ci(http_res.body, "thinkingLevel"))) {
@@ -1940,16 +1983,16 @@ AgentRunResult AgentOrchestrator::run_openai_compat(const AgentProfile& profile,
     std::string api_key;
     std::string model;
 
-    if (!trim_copy(ac.openai_api_key).empty()) {
+    if (ac.mode == "openai" && !trim_copy(ac.openai_api_key).empty()) {
         url = "https://api.openai.com/v1/chat/completions";
         api_key = trim_copy(ac.openai_api_key);
         const std::string custom = strip_models_prefix(ac.agent_model);
         model = (!custom.empty() && custom.rfind("gemini-", 0) != 0) ? custom : "gpt-4o-mini";
-    } else if (!trim_copy(ac.cloud_api_key).empty() || ac.routing == "cloud") {
+    } else if (ac.routing == "cloud") {
         url = cloud_chat::endpoint(ac.cloud_provider, ac.cloud_workspace, ac.cloud_base_url);
         api_key = trim_copy(ac.cloud_api_key);
         model = cloud_chat::model(ac.cloud_provider, ac.cloud_model);
-    } else if (!trim_copy(ac.pc_address).empty() && !trim_copy(ac.pc_model).empty()) {
+    } else if (ac.routing == "pc" && !trim_copy(ac.pc_address).empty() && !trim_copy(ac.pc_model).empty()) {
         std::string addr = trim_copy(ac.pc_address);
         if (addr.rfind("http://", 0) != 0 && addr.rfind("https://", 0) != 0) addr = "http://" + addr;
         while (!addr.empty() && addr.back() == '/') addr.pop_back();

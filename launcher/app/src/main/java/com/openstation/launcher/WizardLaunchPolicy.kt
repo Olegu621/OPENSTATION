@@ -24,16 +24,16 @@ internal object WizardLaunchPolicy {
         dismissedWizardVersion: Int,
         currentWizardVersion: Int,
         postOtaPending: Boolean,
-    ): Boolean = !postOtaPending && dismissedWizardVersion < currentWizardVersion
+        setupComplete: Boolean = false,
+    ): Boolean = !postOtaPending && dismissedWizardVersion < currentWizardVersion &&
+        (!setupComplete || dismissedWizardVersion > 0)
 
-    /**
-     * Flashing OpenStation again reinstalls the launcher APK, which changes the package
-     * update timestamp even when the version code is unchanged. OTA updates set
-     * postOtaPending and keep their own confirmation screen.
-     */
+    /** A package update must preserve a completed setup. A reflash with a fresh
+     * daemon configuration still gets the wizard. OTA owns its confirmation. */
     fun shouldForceSetupAfterInstall(
         seenUpdateTime: Long,
         currentUpdateTime: Long,
         postOtaPending: Boolean,
-    ): Boolean = !postOtaPending && currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime
+        setupComplete: Boolean,
+    ): Boolean = !setupComplete && !postOtaPending && currentUpdateTime > 0L && seenUpdateTime != currentUpdateTime
 }

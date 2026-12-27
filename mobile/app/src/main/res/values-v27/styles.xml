@@ -3,4 +3,8 @@
     <style name="Theme.OpenStation" parent="Theme.OpenStation.Base">
         <item name="android:windowLightNavigationBar">false</item>
     </style>
+    <style name="Theme.OpenStation.Paper" parent="Theme.OpenStation.PaperBase">
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">@color/paper_bg</item>
+    </style>
 </resources>

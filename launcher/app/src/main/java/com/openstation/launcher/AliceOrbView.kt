@@ -335,7 +335,7 @@ class AliceOrbView @JvmOverloads constructor(
     private var curTintStrength = 0f
     private var curTintColor = Color.WHITE
     private var curAuraAlpha = 0f
-    private var curAuraColor = Color.parseColor("#38BDF8")
+    private var curAuraColor = UiTokens.ACTIVE
     private var levitatePhase = 0f
 
     // Cached offscreen GPU bitmaps for the obsidian sphere shell + top-left glossy studio sheen
@@ -530,9 +530,9 @@ class AliceOrbView @JvmOverloads constructor(
                 tgtEnergy = (0.45f + mic * 0.55f).coerceIn(0f, 1f)
                 tgtVoice = (0.35f + mic * 0.65f).coerceIn(0f, 1f)
                 tgtTintStr = 0.34f + mic * 0.24f
-                tgtTintCol = if (mic > 0.25f) Color.parseColor("#A7F3D0") else Color.parseColor("#BAE6FD")
+                tgtTintCol = if (mic > 0.25f) UiTokens.ACTIVE else UiTokens.TEXT_PRIMARY
                 tgtAuraAlpha = 0.38f + mic * 0.36f
-                tgtAuraCol = if (mic > 0.25f) Color.parseColor("#2DD4BF") else Color.parseColor("#38BDF8")
+                tgtAuraCol = if (mic > 0.25f) UiTokens.ACTIVE else UiTokens.TEXT_SECONDARY
             }
             "thinking" -> {
                 val osc = (sin(totalTime * 4.0f) + 1f) * 0.5f
@@ -540,18 +540,18 @@ class AliceOrbView @JvmOverloads constructor(
                 tgtEnergy = 0.68f + osc * 0.24f
                 tgtVoice = 0.62f
                 tgtTintStr = 0.30f
-                tgtTintCol = if (osc > 0.5f) Color.parseColor("#FDE68A") else Color.parseColor("#DDD6FE")
+                tgtTintCol = UiTokens.TEXT_PRIMARY
                 tgtAuraAlpha = 0.42f + osc * 0.22f
-                tgtAuraCol = if (osc > 0.5f) Color.parseColor("#E8C686") else Color.parseColor("#A855F7")
+                tgtAuraCol = blendColor(UiTokens.TEXT_SECONDARY, UiTokens.ACCENT, osc)
             }
             "speaking" -> {
                 tgtScale = 1.015f + tts * 0.095f
                 tgtEnergy = (0.50f + tts * 0.50f).coerceIn(0f, 1f)
                 tgtVoice = (0.40f + tts * 0.60f).coerceIn(0f, 1f)
                 tgtTintStr = 0.26f + tts * 0.26f
-                tgtTintCol = if (tts > 0.35f) Color.parseColor("#E0E7FF") else Color.parseColor("#BAE6FD")
+                tgtTintCol = if (tts > 0.35f) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY
                 tgtAuraAlpha = 0.40f + tts * 0.38f
-                tgtAuraCol = if (tts > 0.35f) Color.parseColor("#C084FC") else Color.parseColor("#38BDF8")
+                tgtAuraCol = blendColor(UiTokens.ACCENT, UiTokens.BRAND, tts.coerceIn(0f, 1f))
             }
             "error" -> {
                 tgtScale = 0.99f + sin(totalTime * 6.5f) * 0.018f
@@ -568,9 +568,9 @@ class AliceOrbView @JvmOverloads constructor(
                     tgtEnergy = (0.30f + mTot * 0.70f).coerceIn(0f, 1f)
                     tgtVoice = 0f
                     tgtTintStr = 0.08f * mTot
-                    tgtTintCol = Color.parseColor("#F1F5F9")
+                    tgtTintCol = UiTokens.TEXT_PRIMARY
                     tgtAuraAlpha = 0.14f + bass * 0.20f
-                    tgtAuraCol = Color.parseColor("#CBD5E1")
+                    tgtAuraCol = UiTokens.TEXT_SECONDARY
                 } else {
                     // Pure monochrome matte obsidian & chrome liquid wave aesthetic
                     tgtScale = 1.0f + sin(totalTime * 1.15f) * 0.008f
@@ -579,7 +579,7 @@ class AliceOrbView @JvmOverloads constructor(
                     tgtTintStr = 0f
                     tgtTintCol = Color.WHITE
                     tgtAuraAlpha = compactGlowBoost.coerceIn(0f, 1f) * 0.14f
-                    tgtAuraCol = Color.parseColor("#94A3B8")
+                    tgtAuraCol = UiTokens.TEXT_MUTED
                 }
             }
         }
@@ -617,9 +617,9 @@ class AliceOrbView @JvmOverloads constructor(
         if (curAuraAlpha > 0.02f) {
             val auraR = min(baseDim * 0.50f, sphereR * (1.17f + curEnergy * 0.12f))
             val qA = ((curAuraAlpha * 165f).toInt().coerceIn(0, 185) + 4) and 0xF8
-            val qR = (Color.red(curAuraColor) + 4) and 0xF8
-            val qG = (Color.green(curAuraColor) + 4) and 0xF8
-            val qB = (Color.blue(curAuraColor) + 4) and 0xF8
+            val qR = auraChannel(Color.red(curAuraColor))
+            val qG = auraChannel(Color.green(curAuraColor))
+            val qB = auraChannel(Color.blue(curAuraColor))
             if (qA > 4) {
                 val rgb = (qR shl 16) or (qG shl 8) or qB
                 if (cachedAuraRgb != rgb) {

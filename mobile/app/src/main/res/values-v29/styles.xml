@@ -4,4 +4,9 @@
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:forceDarkAllowed">false</item>
     </style>
+    <style name="Theme.OpenStation.Paper" parent="Theme.OpenStation.PaperBase">
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">@color/paper_bg</item>
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
 </resources>

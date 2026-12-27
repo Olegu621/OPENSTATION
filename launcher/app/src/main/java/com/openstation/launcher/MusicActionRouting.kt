@@ -4,6 +4,18 @@ import java.util.Locale
 
 /** An explicit service must not be redirected to another player's active session. */
 internal object MusicActionRouting {
+    private val streamProviders = setOf("qobuz", "tidal", "navidrome")
+    private val localProviders = listOf("yandex", "radio", "soundcloud") + streamProviders
+
+    /** A missing or malformed selection must never turn into a global stop. */
+    fun otherLocalProviders(selection: String): List<String> {
+        val selected = selection.trim().lowercase(Locale.ROOT)
+        if (selected == "spotify" || (selected.startsWith("plugin:") && selected.length > 7))
+            return localProviders
+        if (selected !in localProviders) return emptyList()
+        return localProviders - selected
+    }
+
     private val idleStartActions = setOf(
         "PLAY", "PLAY_PAUSE", "TOGGLE", "RESUME", "PLAY_ONLY"
     )
@@ -49,7 +61,6 @@ internal object MusicActionRouting {
         val act = action.trim().uppercase(Locale.ROOT)
         if (act !in soundCloudActions) return false
         val active = activeStreamProvider.trim().lowercase(Locale.ROOT)
-        val isStream = { p: String -> p == "qobuz" || p == "tidal" || p == "navidrome" }
-        return isStream(svc) || (isStream(active) && svc.isEmpty())
+        return svc in streamProviders || (active in streamProviders && svc.isEmpty())
     }
 }

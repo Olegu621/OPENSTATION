@@ -1,4 +1,5 @@
 #pragma once
+#include "assistant/gemini_free_tier.hpp"
 #include <algorithm>
 #include <cctype>
 #include <string>
@@ -9,6 +10,7 @@ namespace openstation::cloud_chat {
 // Keep custom model IDs. Legacy Chat / Reasoner names no longer identify
 // supported API models on DeepSeek's default endpoint; Flash is suitable for short spoken replies.
 inline std::string model(std::string_view provider, const std::string& id) {
+    if (provider == "gemini_openai") return gemini_free::text(id);
     if (provider == "deepseek" &&
         (id.empty() || id == "deepseek-chat" || id == "deepseek-reasoner"))
         return "deepseek-flash";

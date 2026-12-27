@@ -1,5 +1,6 @@
 #include "ota/ota_manager.hpp"
 #include "ota/apk_path.hpp"
+#include "ota/download_progress.hpp"
 #include "ota/ota_health.hpp"
 #include "ota/ota_trial.hpp"
 #include "platform/device_profile.hpp"
@@ -1261,7 +1262,9 @@ bool OtaManager::download_verified_artifact(const OtaArtifactInfo& art,
                                              std::string& out_err,
                                              int progress_start, int progress_end) {
     out_err = "Нет ответа от GitHub";
+    size_t attempt = 0;
     for (const auto& u : urls) {
+        ++attempt;
         if (stop_req_.load()) {
             out_err = "Операция остановлена";
             return false;
@@ -1275,22 +1278,23 @@ bool OtaManager::download_verified_artifact(const OtaArtifactInfo& art,
         req.verify_tls = true;
         req.abort_req = &stop_req_;
         if (progress_start >= 0 && art.size > 0) {
-            req.on_body_progress = [this, &art, progress_start, progress_end](size_t received) {
-                const auto bounded = std::min<int64_t>(static_cast<int64_t>(received), art.size);
-                const int pct = progress_start + static_cast<int>((progress_end - progress_start) * bounded / art.size);
-                bool changed = false;
+            // Each mirror starts from zero. The visible byte count belongs to
+            // this request even when an earlier request got further.
+            req.on_body_progress = [this, &art, attempt, progress_start, progress_end,
+                                    last_pct = -1, last_mb = int64_t{-1}](size_t received) mutable {
+                const auto p = ota_download_progress(art.size, received, progress_start, progress_end);
+                if (p.percent == last_pct && p.megabytes == last_mb) return;
+                last_pct = p.percent;
+                last_mb = p.megabytes;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    if (state_ == "downloading" && pct > progress_pct_) {
-                        progress_pct_ = pct;
-                        progress_text_ = "Скачивание " + art.file_name + ": " +
-                            std::to_string(bounded / (1024 * 1024)) + " из " +
-                            std::to_string((art.size + 1024 * 1024 - 1) / (1024 * 1024)) + " МБ";
-                        changed = true;
-                    }
+                    if (state_ != "downloading") return;
+                    progress_pct_ = p.percent;
+                    progress_text_ = p.describe(art.file_name, attempt);
                 }
-                if (changed) emit_status();
+                emit_status();
             };
+            if (attempt > 1) req.on_body_progress(0);
         }
         HttpClientResponse r = http_perform(req);
         if (!r.ok || r.status_code != 200) {
@@ -1746,8 +1750,9 @@ void OtaManager::run_check_sync(bool auto_startup) {
             progress_pct_ = 100;
             if (update_available_) {
                 state_ = "available";
-                progress_text_ = "Доступна версия v" + latest_version_ + " (" +
-                                 std::to_string(changed_components_.size()) + " комп.)";
+                progress_text_ = compare_semver(latest_version_, installed_version_) == 0
+                    ? "Доступна другая сборка v" + latest_version_
+                    : "Доступно обновление до v" + latest_version_;
                 LOGI("OTA", "Update available: v%s (installed v%s, changed=%zu)",
                      latest_version_.c_str(), installed_version_.c_str(), changed_components_.size());
             } else {

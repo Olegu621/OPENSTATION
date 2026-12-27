@@ -17,7 +17,8 @@ internal data class ZigbeeTvDevice(
     val color: String? = null,
     val colorTemp: Int? = null,
     val colorMode: String = "",
-    val readings: String = ""
+    val readings: String = "",
+    val room: String = ""
 ) {
     val canSwitch get() = online && (category == "light" || category == "plug" || category == "switch")
     val canDim get() = online && category == "light" && supportsBrightness

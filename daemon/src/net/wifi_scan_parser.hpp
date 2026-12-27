@@ -63,13 +63,13 @@ inline std::string classify_wifi_security_flags(std::string_view caps) {
     std::string u;
     u.reserve(caps.size());
     for (unsigned char c : caps) u.push_back(static_cast<char>(std::toupper(c)));
+    if (u.find("EAP") != std::string::npos || u.find("802.1X") != std::string::npos) return "EAP";
     if (u.find("SAE") != std::string::npos || u.find("WPA3") != std::string::npos) {
         return (u.find("PSK") != std::string::npos) ? "WPA2/WPA3" : "WPA3";
     }
     if (u.find("WPA2") != std::string::npos || u.find("RSN") != std::string::npos) return "WPA2";
     if (u.find("WPA") != std::string::npos) return "WPA";
     if (u.find("WEP") != std::string::npos) return "WEP";
-    if (u.find("EAP") != std::string::npos) return "EAP";
     return "OPEN";
 }
 
@@ -160,12 +160,11 @@ inline void parse_iw_scan_output(const std::string& text,
     int rssi = -85;
     int freq = 2412;
     bool privacy = false;
-    bool rsn = false;
-    bool sae = false;
+    std::string flags;
 
     auto flush = [&]() {
         if (!in_bss || ssid.empty()) return;
-        const std::string sec = sae ? "WPA2/WPA3" : (rsn ? "WPA2" : (privacy ? "WEP" : "OPEN"));
+        const std::string sec = classify_wifi_security_flags(flags + (privacy ? " WEP" : ""));
         upsert_wifi_scan_network(by_ssid, ssid, rssi, freq, sec);
     };
 
@@ -178,8 +177,7 @@ inline void parse_iw_scan_output(const std::string& text,
             rssi = -85;
             freq = 2412;
             privacy = false;
-            rsn = false;
-            sae = false;
+            flags.clear();
             continue;
         }
         if (!in_bss) continue;
@@ -193,9 +191,9 @@ inline void parse_iw_scan_output(const std::string& text,
         } else if (t.rfind("capability:", 0) == 0 && t.find("Privacy") != std::string::npos) {
             privacy = true;
         } else if (t.rfind("RSN:", 0) == 0 || t.rfind("WPA:", 0) == 0) {
-            rsn = true;
-        } else if (t.find("Authentication suites:") != std::string::npos && t.find("SAE") != std::string::npos) {
-            sae = true;
+            flags += t.rfind("RSN:", 0) == 0 ? " RSN" : " WPA";
+        } else if (t.find("Authentication suites:") != std::string::npos) {
+            flags += " " + t;
         }
     }
     flush();

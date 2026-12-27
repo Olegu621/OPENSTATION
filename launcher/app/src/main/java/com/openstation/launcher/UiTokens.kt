@@ -1,35 +1,56 @@
 package com.openstation.launcher
 
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.view.View
+import kotlin.math.roundToInt
 
-/**
- * Shared look of the home screens: one card style, one accent, one text hierarchy.
- * Values are in dp / sp where they are sizes.
- */
+/** Keep text legible over both bright custom wallpapers and the default night sky. */
 object UiTokens {
-    // Cards (large containers) and tiles (focusable controls inside them)
-    const val CARD_RADIUS = 22f
-    const val TILE_RADIUS = 16f
+    const val CARD_RADIUS = 12f
+    const val TILE_RADIUS = 8f
     const val GAP = 14
+    val TEXT_PRIMARY = Color.parseColor("#FFFFFF")
+    val TEXT_SECONDARY = Color.parseColor("#DBE3F0")
+    val TEXT_MUTED = Color.parseColor("#C1C7D2")
+    val TEXT_SECTION = Color.parseColor("#E4EAF4")
+    val ACCENT = Color.parseColor("#90D1FF")
+    val ACTIVE = Color.parseColor("#9CDBBF")
+    private val PANEL = Color.parseColor("#FA191F2E")
+    private val TILE = Color.parseColor("#ED232C3C")
+    val BACKGROUND = Color.parseColor("#11141D")
+    val SURFACE = Color.parseColor("#1B2030")
+    val BRAND = Color.parseColor("#90D1FF")
+    val BORDER = Color.parseColor("#454E62")
+    private val FOCUS = Color.parseColor("#354258")
+    val SELECTED = Color.parseColor("#284264")
 
-    val CARD_TINT = Color.parseColor("#54090E1A")
-    val CARD_FOCUS_TINT = Color.parseColor("#76131D30")
-    val CARD_STROKE = Color.parseColor("#18FFFFFF")
-
-    val TILE_TINT = Color.parseColor("#3A0A1120")
-    val TILE_FOCUS_TINT = Color.parseColor("#8A1E3354")
-    val TILE_STROKE = Color.parseColor("#16FFFFFF")
-
-    val FOCUS_STROKE = Color.parseColor("#B37DD3FC")
-
-    // Text hierarchy
-    val TEXT_PRIMARY = Color.parseColor("#F1F5F9")
-    val TEXT_SECONDARY = Color.parseColor("#CBD5E1")
-    val TEXT_MUTED = Color.parseColor("#94A3B8")
-    val TEXT_SECTION = Color.parseColor("#8FA3BF")
-
-    val ACCENT = Color.parseColor("#7DD3FC")
-
-    // Focused tiles grow subtly so the remote's position reads cleanly without edge clipping.
-    const val FOCUS_SCALE = 1.02f
+    /** Use an inset focus line so a grid or a scrolling parent never crops the cue. */
+    fun surface(view: View, panel: Boolean = false, marked: Boolean = false, clear: Boolean = false) {
+        val density = view.resources.displayMetrics.density
+        fun face(fill: Int, line: Int, thickness: Int) = GradientDrawable().apply {
+            cornerRadius = density * (if (panel) CARD_RADIUS else TILE_RADIUS)
+            setColor(fill)
+            setStroke((density * thickness).roundToInt().coerceAtLeast(1), line)
+        }
+        val fill = when {
+            clear -> Color.TRANSPARENT
+            panel -> PANEL
+            marked -> SELECTED
+            else -> TILE
+        }
+        val edge = when {
+            marked -> ACCENT
+            clear -> Color.TRANSPARENT
+            else -> BORDER
+        }
+        view.background = if (panel) face(fill, edge, 1) else StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), face(SELECTED, ACCENT, 2))
+            addState(intArrayOf(android.R.attr.state_focused), face(if (marked) SELECTED else FOCUS, TEXT_PRIMARY, 2))
+            addState(intArrayOf(android.R.attr.state_selected), face(SELECTED, ACCENT, 1))
+            addState(intArrayOf(), face(fill, edge, 1))
+        }
+        SpatialUiKit.disableSystemHighlight(view)
+    }
 }

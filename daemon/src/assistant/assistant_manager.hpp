@@ -146,6 +146,14 @@ public:
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
+    void on_gemini_route_ready(const std::string& api_key, const std::string& ip, bool changed, bool fresh);
+    bool gemini_warm_ready() const { return warm_ready_flag_.load(); }
+    std::string effective_gemini_live_model(const std::string& model) const {
+        if (gemini_live4_fallback_.load() &&
+            (model.empty() || model == "gemini-4-live" || model == "models/gemini-4-live"))
+            return "gemini-3.8-live";
+        return model.empty() ? "gemini-4-live" : model;
+    }
 
     // --- Host API v3: runtime profile override (never persisted to config.json) ---
     void set_profile_override(const AssistantProfile& profile);
@@ -223,6 +231,7 @@ private:
     void announcement_worker_loop();
     void start_warm_worker();
     void stop_warm_worker();
+    bool report_gemini_location(const TlsWsClient& ws, const std::string& reason);
     void warm_gemini_loop();
     std::string build_warm_gemini_key(const AssistantConfig& c, bool use_proxy, bool google_search) const;
     bool take_warm_gemini(const std::string& key,
@@ -290,6 +299,8 @@ private:
     FollowUpOnset followup_onset_;  // protected by tx_mu_
     std::atomic<uint64_t> tx_pcm_epoch_{0};
     std::deque<std::string> tx_texts_;
+    bool text_queue_closed_ = true; // guarded by tx_mu_ during worker shutdown
+    std::atomic<bool> text_only_session_{false};
     std::atomic<bool> uncommitted_speech_{false};
     std::atomic<int> speech_run_frames_{0};
     std::atomic<int64_t> named_reply_stop_until_ms_{0};
@@ -378,6 +389,7 @@ private:
     // Guard to avoid self-retriggering right after a session ends
     std::atomic<int64_t> wake_suppress_until_ms_{0};
     std::atomic<bool> last_vqe_input_{false};
+    std::atomic<int64_t> last_wake_reference_ms_{0};
 
     // Host API v3: runtime profile override + announcement queue.
     mutable std::mutex profile_mu_;
@@ -423,6 +435,8 @@ private:
     bool warm_probing_ = false;
     std::atomic<bool> warm_ready_flag_{false};
     int64_t warm_next_try_ms_ = 0;
+    std::atomic<int64_t> warm_location_until_ms_{0};
+    std::atomic<uint64_t> warm_route_generation_{0};
     int warm_fail_count_ = 0;
     std::atomic<uint64_t> warm_hits_{0};
     mutable std::mutex key_pool_mu_;

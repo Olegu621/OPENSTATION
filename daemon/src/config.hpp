@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <set>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -222,6 +223,7 @@ struct AssistantConfig {
     std::string openai_api_key;
     std::string openai_model = "gpt-realtime-2.1-mini";
     std::string openai_voice = "marin";
+    std::string openai_delivery = "natural"; // Both Realtime logins. "custom" leaves voice direction to the user.
     std::string openai_proxy_host;     // personal SNI relay host; "" = direct route only
     std::string openai_turn_mode = "manual"; // manual (turn_detection:null + commit) | server_vad
     bool openai_transcription = true;  // input_audio_transcription for live transcripts and local intents
@@ -304,6 +306,27 @@ struct HomeAssistantConfig {
 struct YandexIotConfig {
     bool enabled = false;
     std::string token; // Yandex Smart Home OAuth token (api.iot.yandex.net); never exposed via status JSON
+    std::set<std::string> disabled_device_ids;
+
+    static bool valid_id(const std::string& id) {
+        if (id.empty() || id.size() > 128) return false;
+        for (unsigned char c : id) {
+            const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    bool allows_device(const std::string& id) const {
+        return valid_id(id) && disabled_device_ids.count(id) == 0;
+    }
+    bool set_device_enabled(const std::string& id, bool allow) {
+        if (!valid_id(id)) return false;
+        if (allow) disabled_device_ids.erase(id);
+        else disabled_device_ids.insert(id);
+        return true;
+    }
 };
 
 struct TuyaLocalDevice {

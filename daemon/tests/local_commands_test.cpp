@@ -203,6 +203,19 @@ int main() {
         assert(make_chat_request(reloaded.assistant, "привет", creq));
         assert(creq.url == "https://api.groq.com/openai/v1/chat/completions");
         assert(cloud_chat::models_endpoint("groq", "", "") == "https://api.groq.com/openai/v1/models");
+        // The Gemini OpenAI-compatible endpoint uses the same restricted text-model set as REST.
+        assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"gemini_openai","cloudApiKey":"test-gemini","cloudModel":"gemini-unlisted-pro"}})",patch));
+        reloaded.from_json(patch);
+        assert(reloaded.assistant.cloud_model == "gemini-3.6-flash");
+        assert(make_chat_request(reloaded.assistant, "привет", creq));
+        assert(creq.url == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+        assert(creq.headers.at("Authorization") == "Bearer test-gemini");
+        json::Value gemini_body;
+        assert(json::Parser::parse(creq.body, gemini_body));
+        assert(gemini_body.get("model")->as_str() == "gemini-3.6-flash");
+        assert(!gemini_body.get("tools") && !gemini_body.get("googleSearch"));
+        assert(cloud_chat::model("gemini_openai", "models/gemini-3.5-flash-lite") == "gemini-3.5-flash-lite");
+        assert(cloud_chat::model("groq", "llama-3.3-70b-versatile") == "llama-3.3-70b-versatile");
         // Keyless LAN Ollama and SSRF loopback protection
         assert(json::Parser::parse(R"({"assistant":{"cloudProvider":"ollama","cloudBaseUrl":"http://192.168.1.50:11434/v1","cloudModel":"qwen2.5:7b"}})",patch));
         reloaded.from_json(patch);

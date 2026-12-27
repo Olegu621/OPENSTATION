@@ -28,16 +28,6 @@ inline std::string lower_utf8_ascii(std::string s) {
     return s;
 }
 
-inline bool is_safe_id(const std::string& id) {
-    if (id.empty() || id.size() > 128) return false;
-    for (unsigned char c : id) {
-        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
-        if (!ok) return false;
-    }
-    return true;
-}
-
 inline std::string str_field(const json::Value& obj, const char* key) {
     if (!obj.is_obj()) return {};
     const auto* v = obj.get(key);
@@ -51,7 +41,7 @@ inline json::Value err_result_body(const std::string& msg) {
     return out;
 }
 
-inline json::Value normalize_user_info(const json::Value& raw) {
+inline json::Value normalize_user_info(const json::Value& raw, const YandexIotConfig& cfg, bool manage) {
     using json::Value;
     Value out = Value::make_obj();
     out["ok"] = Value::make_bool(true);
@@ -79,6 +69,10 @@ inline json::Value normalize_user_info(const json::Value& raw) {
             if (!d.is_obj()) continue;
             Value item = Value::make_obj();
             const std::string id = str_field(d, "id");
+            if (!YandexIotConfig::valid_id(id)) continue;
+            const bool allowed = cfg.allows_device(id);
+            if (!allowed && !manage) continue;
+            if (manage) item["enabledForStation"] = Value::make_bool(allowed);
             const std::string room_id = str_field(d, "room");
             item["id"] = Value::make_str(id);
             item["name"] = Value::make_str(str_field(d, "name"));
@@ -194,7 +188,8 @@ inline json::Value normalize_user_info(const json::Value& raw) {
 template <typename HttpFn>
 inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
                                                   HttpFn http_fn,
-                                                  const std::atomic<bool>* abort_req = nullptr) {
+                                                  const std::atomic<bool>* abort_req = nullptr,
+                                                  bool manage = false) {
     YandexIotResult res;
     if (!cfg.enabled || cfg.token.empty()) {
         res.http_status = 400;
@@ -235,7 +230,7 @@ inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
         return res;
     }
     res.http_status = 200;
-    res.body = yandex_iot_detail::normalize_user_info(parsed);
+    res.body = yandex_iot_detail::normalize_user_info(parsed, cfg, manage);
     return res;
 }
 
@@ -253,9 +248,15 @@ inline YandexIotResult yandex_iot_control_with(const YandexIotConfig& cfg,
         res.body = yandex_iot_detail::err_result_body("API-токен Яндекс Умного дома не настроен.");
         return res;
     }
-    if (!yandex_iot_detail::is_safe_id(device_id) || capability_type.empty() || instance.empty()) {
+    if (!YandexIotConfig::valid_id(device_id) || capability_type.empty() || instance.empty()) {
         res.http_status = 400;
         res.body = yandex_iot_detail::err_result_body("Некорректные параметры команды Яндекс IoT.");
+        return res;
+    }
+    // The launcher, HTTP clients and voice tools may still hold an old device ID.
+    if (!cfg.allows_device(device_id)) {
+        res.http_status = 403;
+        res.body = yandex_iot_detail::err_result_body("Управление этим устройством отключено на станции.");
         return res;
     }
     using json::Value;
@@ -325,7 +326,7 @@ inline YandexIotResult yandex_iot_run_scenario_with(const YandexIotConfig& cfg,
         res.body = yandex_iot_detail::err_result_body("API-токен Яндекс Умного дома не настроен.");
         return res;
     }
-    if (!yandex_iot_detail::is_safe_id(scenario_id)) {
+    if (!YandexIotConfig::valid_id(scenario_id)) {
         res.http_status = 400;
         res.body = yandex_iot_detail::err_result_body("Некорректный ID сценария Яндекс IoT.");
         return res;

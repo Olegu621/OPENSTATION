@@ -41,6 +41,7 @@ struct MusicPlaybackState {
     bool shuffle = false;
     bool always_shuffle = false;
     std::string repeat_mode = "off"; // "off", "all", "track"
+    bool yandex_account_known = false;
     bool has_auth = false;
     std::string user_login;
     bool has_plus = false;
@@ -51,6 +52,21 @@ struct MusicPlaybackState {
     uint64_t remote_seq = 0;
     std::string remote_source;
     int64_t updated_ms = 0;
+
+    // The launcher also sends snapshots for other players with their own (sometimes synthetic) account.
+    bool update_yandex_account(const json::Value& v, const std::string& player) {
+        if (player == "radio" || player == "soundcloud" || player == "qobuz" || player == "tidal" ||
+            player == "navidrome" || player == "spotify" || player == "external") return false;
+        const auto* auth = v.get("hasAuth");
+        if (!auth || !auth->is_bool()) return false;
+        yandex_account_known = true;
+        has_auth = auth->as_bool(false);
+        const auto* login = v.get("userLogin");
+        const auto* plus = v.get("hasPlus");
+        user_login = has_auth && login && login->is_str() ? login->as_str() : "";
+        has_plus = has_auth && plus && plus->as_bool(false);
+        return true;
+    }
 
     json::Value to_json() const;
     void update_from_json(const json::Value& v, int64_t now_ms);

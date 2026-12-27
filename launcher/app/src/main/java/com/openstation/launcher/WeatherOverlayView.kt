@@ -59,7 +59,7 @@ class WeatherOverlayView @JvmOverloads constructor(
         visibility = GONE
         isFocusable = true
         isFocusableInTouchMode = true
-        setBackgroundColor(Color.parseColor("#E60A0D14")) // Semi-transparent frosted obsidian
+        setBackgroundColor(Color.parseColor("#E6141515"))
 
         // Add animated canvas
         addView(particleCanvas, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
@@ -70,9 +70,9 @@ class WeatherOverlayView @JvmOverloads constructor(
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(48, 36, 48, 36)
             val gd = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.parseColor("#33161B22"))
+                setColor(UiTokens.SURFACE)
                 cornerRadius = 24f
-                setStroke(2, Color.parseColor("#4D38BDF8"))
+                setStroke(2, UiTokens.BORDER)
             }
             background = gd
         }
@@ -85,7 +85,7 @@ class WeatherOverlayView @JvmOverloads constructor(
         // City & Location
         tvCity = TextView(context).apply {
             textSize = 20f
-            setTextColor(Color.parseColor("#94A3B8"))
+            setTextColor(UiTokens.TEXT_MUTED)
             typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setPadding(0, 0, 0, 8)
@@ -98,14 +98,14 @@ class WeatherOverlayView @JvmOverloads constructor(
             setTextColor(Color.WHITE)
             typeface = Typeface.create("sans-serif-black", Typeface.BOLD)
             gravity = Gravity.CENTER
-            setShadowLayer(16f, 0f, 6f, Color.parseColor("#6600D4FF"))
+            setShadowLayer(16f, 0f, 6f, Color.parseColor("#66000000"))
         }
         cardContainer.addView(tvTemp)
 
         // Condition text
         tvCondition = TextView(context).apply {
             textSize = 24f
-            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextColor(UiTokens.TEXT_PRIMARY)
             typeface = Typeface.create("sans-serif", Typeface.NORMAL)
             gravity = Gravity.CENTER
             setPadding(0, 8, 0, 16)
@@ -115,7 +115,7 @@ class WeatherOverlayView @JvmOverloads constructor(
         // Auto-dismiss hint
         tvHint = TextView(context).apply {
             textSize = 13f
-            setTextColor(Color.parseColor("#64748B"))
+            setTextColor(UiTokens.TEXT_MUTED)
             text = "Нажмите любую кнопку на пульте для закрытия"
             gravity = Gravity.CENTER
         }
@@ -225,6 +225,7 @@ class WeatherOverlayView @JvmOverloads constructor(
             var extra: Float = 0f
         )
 
+        private val segments = FloatArray(45 * 4)
         private val particles = Array(45) {
             Particle(0f, 0f, 0f, 0f, 2f, 0.5f)
         }
@@ -285,11 +286,16 @@ class WeatherOverlayView @JvmOverloads constructor(
             resetParticles()
         }
 
+        override fun onWindowVisibilityChanged(visibility: Int) {
+            super.onWindowVisibilityChanged(visibility)
+            if (running && visibility == VISIBLE) invalidate()
+        }
+
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
             val w = width.toFloat()
             val h = height.toFloat()
-            if (w <= 0 || h <= 0) return
+            if (w <= 0 || h <= 0 || !isShown || windowVisibility != VISIBLE) return
 
             val now = SystemClock.uptimeMillis()
             val dt = if (lastTimeMs == 0L) 0.016f else ((now - lastTimeMs) * 0.001f).coerceIn(0.005f, 0.05f)
@@ -333,20 +339,22 @@ class WeatherOverlayView @JvmOverloads constructor(
                 val ang = Math.toRadians((angleBase + i * 30f).toDouble())
                 val r1 = baseR * 1.15f
                 val r2 = baseR * (1.45f + sin(timeMs * 0.003 + i) * 0.15f).toFloat()
-                val x1 = cx + cos(ang).toFloat() * r1
-                val y1 = cy + sin(ang).toFloat() * r1
-                val x2 = cx + cos(ang).toFloat() * r2
-                val y2 = cy + sin(ang).toFloat() * r2
-                canvas.drawLine(x1, y1, x2, y2, rayPaint)
+                val dx = cos(ang).toFloat()
+                val dy = sin(ang).toFloat()
+                segments[i * 4] = cx + dx * r1
+                segments[i * 4 + 1] = cy + dy * r1
+                segments[i * 4 + 2] = cx + dx * r2
+                segments[i * 4 + 3] = cy + dy * r2
             }
+            canvas.drawLines(segments, 0, 12 * 4, rayPaint)
         }
 
         private fun drawRain(canvas: Canvas, w: Float, h: Float, dt: Float) {
             val speedScale = (dt * 60f).coerceIn(0.5f, 2.0f)
-            pPaint.color = Color.parseColor("#8038BDF8")
+            pPaint.color = 0x8038BDF8.toInt()
             pPaint.strokeWidth = 2.5f
             pPaint.style = Paint.Style.STROKE
-
+            var offset = 0
             for (p in particles) {
                 p.x += p.vx * speedScale
                 p.y += p.vy * speedScale
@@ -354,9 +362,12 @@ class WeatherOverlayView @JvmOverloads constructor(
                     p.y = -20f
                     p.x = Random.nextFloat() * w
                 }
-                val tailY = p.y - p.size
-                canvas.drawLine(p.x, tailY, p.x + p.vx * 0.5f, p.y, pPaint)
+                segments[offset++] = p.x
+                segments[offset++] = p.y - p.size
+                segments[offset++] = p.x + p.vx * 0.5f
+                segments[offset++] = p.y
             }
+            canvas.drawLines(segments, pPaint)
         }
 
         private fun drawSnow(canvas: Canvas, w: Float, h: Float, dt: Float) {
@@ -378,7 +389,7 @@ class WeatherOverlayView @JvmOverloads constructor(
 
         private fun drawClouds(canvas: Canvas, w: Float, h: Float, dt: Float) {
             val speedScale = (dt * 60f).coerceIn(0.5f, 2.0f)
-            pPaint.color = Color.parseColor("#2694A3B8")
+            pPaint.color = 0x2694A3B8
             pPaint.style = Paint.Style.FILL
 
             for (p in particles) {

@@ -1,3 +1,6 @@
+#include "assistant/gemini_free_tier.hpp"
+#include "assistant/gemini_location.hpp"
+#include "assistant/gemini_refusal.hpp"
 #include "assistant/listening_deadline.hpp"
 #include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
@@ -9,6 +12,7 @@
 #include "assistant/fast_wake.hpp"
 #include <sys/resource.h>
 #include "assistant/short_music_command.hpp"
+#include "assistant/voice_intent.hpp"
 #include "assistant/artist_request.hpp"
 #include "assistant/volume_command.hpp"
 #include "assistant/command_transcript_gate.hpp"
@@ -370,7 +374,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
     {
         std::lock_guard<std::mutex> kplk(key_pool_mu_);
         if (!gemini_key_pool_) gemini_key_pool_ = std::make_shared<GeminiKeyPool>();
-        gemini_key_pool_->configure(cfg.gemini_api_key, cfg.gemini_fallback_keys);
+        gemini_key_pool_->configure(cfg.gemini_api_key, {});
     }
     {
         std::lock_guard<std::mutex> slk(stock_mu_);
@@ -411,8 +415,8 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
         const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
         const bool playback = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
         const bool alarm_ringing_now = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
-        // Audio admission already checked VQE at capture time. A delayed Sherpa
-        // result must not be discarded because capture has since fallen back to ALSA.
+        // The local detector checked the reference at capture time. Do not
+        // reject a delayed result because playback has since gone silent.
         const bool reply_tail = allow_voice_reply_tail(idle, playback, c.voice_commands_enabled(), session_abort_.load());
         if (steady_now_ms() < wake_suppress_until_ms_.load() && !reply_tail && !alarm_ringing_now) return;
         const bool reply_pending = st == AssistantState::Speaking || st == AssistantState::Thinking ||
@@ -470,6 +474,7 @@ bool AssistantManager::start(const AssistantConfig& cfg, AssistantCallbacks cb) 
 
 void AssistantManager::stop() {
     stop_warm_worker();
+    last_wake_reference_ms_.store(0);
     announce_stop_.store(true);
     compact_abort_.store(true);
     announce_cv_.notify_all();
@@ -594,7 +599,7 @@ void AssistantManager::set_gemini_key_pool(std::shared_ptr<GeminiKeyPool> pool) 
     }
     std::lock_guard<std::mutex> kplk(key_pool_mu_);
     gemini_key_pool_ = pool ? std::move(pool) : std::make_shared<GeminiKeyPool>();
-    gemini_key_pool_->configure(snap.gemini_api_key, snap.gemini_fallback_keys);
+    gemini_key_pool_->configure(snap.gemini_api_key, {});
 }
 
 json::Value AssistantManager::gemini_key_pool_status_json() const {
@@ -680,6 +685,9 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
         if (cfg.mode != cfg_.mode || cfg.enabled != cfg_.enabled ||
             cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode || cfg.echo_guard != cfg_.echo_guard)
             invalidate_full_barge();
+        if (stop_cur || reload_wake || cfg.voice_barge_in_mode != cfg_.voice_barge_in_mode ||
+            cfg.echo_guard != cfg_.echo_guard || cfg.wake_word_enabled != cfg_.wake_word_enabled)
+            last_wake_reference_ms_.store(0);
         const bool unload_giga_asr = !cfg.giga_am_asr_enabled && cfg_.giga_am_asr_enabled;
         cfg_ = cfg;
         sens = mic_sensitivity_;
@@ -690,7 +698,7 @@ void AssistantManager::update_config(const AssistantConfig& cfg) {
     {
         std::lock_guard<std::mutex> kplk(key_pool_mu_);
         if (!gemini_key_pool_) gemini_key_pool_ = std::make_shared<GeminiKeyPool>();
-        gemini_key_pool_->configure(cfg.gemini_api_key, cfg.gemini_fallback_keys);
+        gemini_key_pool_->configure(cfg.gemini_api_key, {});
     }
     if (reload_wake) {
         std::lock_guard<std::mutex> slk(stock_mu_);
@@ -737,6 +745,7 @@ void AssistantManager::set_wyoming_local_kws(bool enabled) {
 
 void AssistantManager::set_mic_muted(bool muted) {
     if (mic_muted_.exchange(muted) == muted) return;
+    last_wake_reference_ms_.store(0);
     invalidate_full_barge();
     if (muted) {
         if (remote_turn_.load() && cb_.stop_remote_capture) cb_.stop_remote_capture();
@@ -760,8 +769,8 @@ void AssistantManager::set_mic_muted(bool muted) {
 
 void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms,
                                       bool vqe_input, float raw_rms, float raw_noise, bool echo_aligned) {
-    if (remote_turn_.load()) return;
-    if (!samples || count == 0 || !running_.load() || mic_muted_.load()) {
+    if (remote_turn_.load() || !samples || count == 0 || !running_.load() || mic_muted_.load()) {
+        last_wake_reference_ms_.store(0);
         return;
     }
 
@@ -781,13 +790,16 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
 
     const AssistantState st = state_.load();
     const bool physical_playback = cb_.is_playback_or_tail_active && cb_.is_playback_or_tail_active();
-    // Hardware VQE can keep recording through the wake chime. The chime is
-    // feedback, not an assistant reply whose echo should discard the command.
-    const bool playback_active = physical_playback && !(vqe_input && wake_input_phase_.load() &&
-        (st == AssistantState::Connecting || st == AssistantState::Listening));
+    const int64_t now_ms = steady_now_ms();
+    const bool wake_command = wake_input_phase_.load() &&
+        (st == AssistantState::Connecting || st == AssistantState::Listening);
+    const bool drained = cb_.speaker_fifo_active && !cb_.speaker_fifo_active();
+    const auto capture = wake_capture_policy(now_ms, last_wake_reference_ms_.load(),
+        physical_playback, drained, vqe_input, echo_aligned, wake_command);
+    last_wake_reference_ms_.store(capture.last_reference_ms);
+    const bool playback_active = capture.guard_playback;
     const bool reply_active = (st == AssistantState::Speaking || st == AssistantState::Thinking);
     const bool reply_guard_active = is_playback_or_reply_guard_active(playback_active, reply_active);
-    const int64_t now_ms = steady_now_ms();
     last_mic_rms_.store(rms);
     last_noise_rms_.store(noise_rms, std::memory_order_relaxed);
     last_vqe_input_.store(vqe_input, std::memory_order_relaxed);
@@ -852,14 +864,14 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     const bool idle = st == AssistantState::Idle || st == AssistantState::Error;
     // Audio can outlive the provider's Speaking state. Keep reference checking
     // enabled for that tail and for Thinking when listening for a local stop.
-    const bool vqe_reply = should_allow_wake_interrupt(reply_active || playback_active, vqe_input);
+    const bool local_reply = should_allow_wake_interrupt(reply_active || playback_active, capture.local_echo_checked);
     const bool command_barge = c.voice_commands_enabled();
-    const bool command_listening = command_barge && (!playback_active || vqe_input) &&
+    const bool command_listening = command_barge && (!playback_active || capture.local_echo_checked) &&
         (st == AssistantState::Listening || st == AssistantState::Thinking || st == AssistantState::Connecting);
-    const bool wake_during_reply = vqe_reply && command_barge;
+    const bool wake_during_reply = local_reply && command_barge;
     const bool alarm_ringing = cb_.is_alarm_ringing && cb_.is_alarm_ringing();
-    if (idle || vqe_reply || command_listening) {
-        const bool reply_tail = vqe_input && allow_voice_reply_tail(
+    if (idle || local_reply || command_listening) {
+        const bool reply_tail = capture.local_echo_checked && allow_voice_reply_tail(
             idle, playback_active, command_barge, session_abort_.load());
         if (idle && !reply_tail && !alarm_ringing && (now_ms < wake_suppress_until_ms_.load() || playback_active)) return;
 
@@ -883,7 +895,10 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             capture_end_sample = pre_end_sample_;
         }
 
-        if ((idle || wake_during_reply) && stock_cfg && (alarm_ringing || now_ms >= wake_suppress_until_ms_.load())) {
+        // Only Sherpa compares local detections against the playback PCM.
+        const bool stock_playback_ok = !physical_playback || vqe_input;
+        if ((idle || wake_during_reply) && stock_cfg && stock_playback_ok &&
+            (alarm_ringing || now_ms >= wake_suppress_until_ms_.load())) {
             const size_t active = stock_phrase_index(c);
             bool health_changed = false;
             bool fallback_now = false;
@@ -975,7 +990,9 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
             ((idle || wake_during_reply) &&
              (!stock_active ? (c.wake_word_enabled || (idle && c.quick_commands)) : (idle && c.quick_commands)))) {
             wake_word_.set_paused(false);
-            wake_word_.feed_audio_16k(samples, count, noise_rms, wake_during_reply || alert_stop_listen, capture_end_sample, music);
+            const bool check_echo = wake_during_reply || alert_stop_listen ||
+                (physical_playback && capture.local_echo_checked && command_listening);
+            wake_word_.feed_audio_16k(samples, count, noise_rms, check_echo, capture_end_sample, music);
         } else if ((!idle && !wake_during_reply) || stock_active) {
             wake_word_.set_paused(true);
         }
@@ -983,6 +1000,10 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     } else {
         wake_word_.set_paused(true);
     }
+
+    // Keep local wake-word controls alive, but don't collect room audio or
+    // trigger a full barge-in for a conversation opened from the text field.
+    if (text_only_session_.load()) return;
 
     // Keep local KWS above this branch. Continuation stays behind the pending onset.
     bool staged_continuation = false, staged_overflow = false;
@@ -1036,7 +1057,6 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // A new playback burst, mute or session change discards the candidate.
     if (st == AssistantState::Speaking &&
         (uses_openai(c) || (c.mode == "gemini" && (c.routing == "live" || c.routing == "chatgpt_oauth")))) {
-        const bool drained = cb_.speaker_fifo_active && !cb_.speaker_fifo_active();
         std::lock_guard<std::mutex> lk(tx_mu_);
         if (state_.load() == st && session_seq_.load() == capture_sid &&
             full_capture_epoch_.load() == capture_epoch) {
@@ -1339,31 +1359,6 @@ bool AssistantManager::send_text_prompt(const std::string& text, const std::stri
         set_error(std::string(active_provider_label(c)) + " API ключ не задан", true);
         return false;
     }
-    if (!uses_openai(c) && is_active()) {
-        bool native_open = false;
-        if (uses_chatgpt_oauth(c)) {
-            std::lock_guard<std::mutex> handoff(native_interrupt_mu_);
-            native_open = native_session_open_;
-        }
-        if ((c.routing != "live" && !native_open) || (c.routing == "live" && c.gemini_api_key.empty())) {
-            stop_session("new_text");
-            return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
-        }
-    }
-    if (is_active() && !session_abort_.load()) {
-        invalidate_full_barge();
-        if (cb_.clear_playback) cb_.clear_playback();
-        {
-            std::lock_guard<std::mutex> lk(tx_mu_);
-            tx_texts_.push_back(clean);
-            tx_pcm_.clear();
-        }
-        tx_cv_.notify_one();
-        append_history("user", shown, false); // memory records it when actually sent
-        emit_event("message", "user", shown);
-        return true;
-    }
-
     return start_session_internal(TriggerSource::Text, clean, "text", 0, nullptr, SessionStyle::Normal, 0, shown);
 }
 
@@ -1607,6 +1602,47 @@ bool AssistantManager::start_session_internal(TriggerSource src,
             (cfg_.routing != c.routing || cfg_.listener != c.listener)))
             return false;
     }
+    const bool web_text = live_text_only(src == TriggerSource::Text, style == SessionStyle::Normal, announcement);
+    // Serialize the choice of enqueue vs. fresh session with other starts.
+    // The worker can finish concurrently, so recheck admission under tx_mu_.
+    if (web_text && is_active() && !session_abort_.load()) {
+        // Decide what "stop" refers to while the reply is still audible. Waiting
+        // behind that reply would route the same word to the alarm or music.
+        if (state_.load() == AssistantState::Speaking && short_voice_stop(initial_text, c.kws_keywords)) {
+            stop_session("text_stop_reply");
+            append_history("user", display_text, false);
+            emit_event("message", "user", display_text);
+            return true;
+        }
+        bool native_open = false;
+        if (uses_chatgpt_oauth(c)) {
+            std::lock_guard<std::mutex> handoff(native_interrupt_mu_);
+            native_open = native_session_open_;
+        }
+        if (!uses_openai(c) && !native_open && (c.routing != "live" || c.gemini_api_key.empty())) {
+            stop_session("new_text");
+        } else {
+            if (!text_only_session_.load()) {
+                invalidate_full_barge();
+                if (cb_.clear_playback) cb_.clear_playback();
+            }
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                if (!text_queue_closed_ && is_active() && !session_abort_.load()) {
+                    tx_texts_.push_back(initial_text);
+                    tx_pcm_.clear();
+                    queued = true;
+                }
+            }
+            if (queued) {
+                tx_cv_.notify_one();
+                append_history("user", display_text, false);
+                emit_event("message", "user", display_text);
+                return true;
+            }
+        }
+    }
     if (announcement && is_active()) return false;
     if (recovered && (src != TriggerSource::WakeWord || is_active() || mic_muted_ ||
                       recovered->epoch != quick_epoch_.load())) return false;
@@ -1629,6 +1665,7 @@ bool AssistantManager::start_session_internal(TriggerSource src,
             if (native_session_open_) {
                 std::lock_guard<std::mutex> playback_lock(playback_mu_);
                 name_interrupt_pending_.store(true);
+                text_only_session_.store(false); // explicit wake-name handoff to voice on this socket
                 initial_wake_command_.store(false);
                 named_reply_stop_until_ms_.store(steady_now_ms() + 5000);
                 if (cb_.clear_playback) cb_.clear_playback();
@@ -1772,6 +1809,8 @@ bool AssistantManager::start_session_internal(TriggerSource src,
         followup_onset_.clear();
         tx_pcm_ = std::move(snap_pre);
         tx_texts_.clear();
+        text_queue_closed_ = false;
+        text_only_session_.store(web_text);
         if (src == TriggerSource::Text && !initial_text.empty()) {
             tx_texts_.push_back(initial_text);
         }
@@ -2039,10 +2078,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
         effective.gemini_code_execution = false;
     }
     if (thinking_config_disabled_.load()) effective.gemini_thinking_level = "minimal";
-    if (gemini_live4_fallback_.load() &&
-        (effective.gemini_model.empty() || effective.gemini_model == "gemini-4-live" || effective.gemini_model == "models/gemini-4-live")) {
-        effective.gemini_model = "gemini-3.8-live";
-    }
+    effective.gemini_model = effective_gemini_live_model(effective.gemini_model);
     const std::string sys_text = build_session_prompt(effective, style);
     Value decls = build_tool_decls(effective, "gemini",
         cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr());
@@ -2108,10 +2144,9 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
                                                               int vad_silence_ms) {
     set_state(AssistantState::Listening);
     const auto start = steady_now_ms();
-    int64_t last_word = 0;
+    ChatInputWindow speech;
     const bool remote = src == TriggerSource::Remote;
     const int silence_stop_ms = std::clamp(vad_silence_ms, 650, 2000);
-    const int init_wait_ms = is_followup ? std::clamp(followup_wait_ms, 2000, 10000) : 3500;
     std::vector<int16_t> collected;
     collected.reserve(16000 * 6);
     bool checked_prebuf = false;
@@ -2127,7 +2162,7 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
             end = remote_end_pending_.load();
         }
         if (!batch.empty()) {
-            const size_t max_samples = 16000 * 15;
+            const size_t max_samples = ChatInputWindow::max_samples;
             if (collected.size() < max_samples) {
                 const size_t keep = std::min(batch.size(), max_samples - collected.size());
                 collected.insert(collected.end(), batch.begin(), batch.begin() + static_cast<ptrdiff_t>(keep));
@@ -2137,11 +2172,11 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
         if (!checked_prebuf) {
             checked_prebuf = true;
             // If speech was already captured during Realtime fallback / wake pre-roll (>450 ms),
-            // seed last_word from recent speech so VAD silence ends promptly instead of stalling 3.5-5.5s.
+            // Seed VAD from recent speech so pre-buffered input can finish promptly.
             if (!is_followup && !remote && collected.size() >= 7200) {
                 const int64_t pre_speech = last_speech_ms_.load();
                 if (pre_speech > 0 && now - pre_speech < 10000) {
-                    last_word = pre_speech;
+                    speech.voice(pre_speech);
                 }
             }
         }
@@ -2151,20 +2186,16 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
             continue;
         }
         const auto activity = last_speech_ms_.load();
-        if (activity >= start) last_word = std::max(last_word, activity);
-        if (last_word && now - last_word >= silence_stop_ms && now - start >= 650) break;
+        if (activity >= start) speech.voice(activity);
         const auto voice_activity = last_voice_ms_.load();
         const int64_t since_voice_ms = (voice_activity >= start) ? (now - voice_activity) : -1;
-        if (is_followup) {
-            if (!last_word && now - start >= init_wait_ms) return {};
-            if (now - start >= 12500) break;
-        } else {
-            if ((!last_word && speech_window_expired(now - start, since_voice_ms, false, init_wait_ms, 5500, 1200)) ||
-                now - start >= 12500) break;
+        if (speech.done(now, start, silence_stop_ms, is_followup, followup_wait_ms, since_voice_ms)) break;
+        if (is_followup && !speech.started() && collected.size() > ChatInputWindow::pre_roll_samples) {
+            collected.erase(collected.begin(), collected.end() - ChatInputWindow::pre_roll_samples);
         }
     }
     if (!running_ || session_abort_ || mic_muted_) return {};
-    if (is_followup && !last_word) return {};
+    if (is_followup && !speech.started()) return {};
     return collected;
 }
 
@@ -2311,7 +2342,9 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
                 }
                 LOGI("Assistant", "Cloud tool call [%s]: %s", call_id.c_str(), tool_name.c_str());
                 SessionToolCallScope scope;
-                tool_res = cb_.execute_tool(tool_name, args_obj, &session_abort_);
+                std::string routed_tool = tool_name;
+                voice_intent::route(text, routed_tool, args_obj);
+                tool_res = cb_.execute_tool(routed_tool, args_obj, &session_abort_);
                 if (tool_res.is_obj()) {
                     if (tool_name == "stop_assistant" ||
                         (tool_name == "music_control" &&
@@ -2387,7 +2420,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 } else if (!giga_am_avail && !deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
-                    const int fu_ms = std::clamp(cfg.follow_up_sec, 1, 10) * 1000;
+                    const int fu_ms = listening_wait_seconds(cfg.follow_up_sec, auto_followup) * 1000;
                     std::vector<int16_t> pcm = capture_voice_for_chat(src, auto_followup, fu_ms, cfg.vad_silence_ms);
                     if (session_abort_ || !running_ || mic_muted_) return true;
                     if (pcm.empty()) {
@@ -2600,6 +2633,8 @@ std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
     add(google_search ? "1" : "0");
     (void)use_proxy;
     add(c.gemini_proxy_host);
+    if (c.gemini_proxy_host == "smart-auto")
+        add(std::to_string(warm_route_generation_.load()));
     add(affective_dialog_disabled_.load() ? "1" : "0");
     add(proactivity_disabled_.load() ? "1" : "0");
     add(extra_tools_disabled_.load() ? "1" : "0");
@@ -2634,6 +2669,28 @@ void AssistantManager::invalidate_warm_gemini(bool reset_backoff) {
             warm_fail_count_ = 0;
             warm_next_try_ms_ = 0;
         }
+    }
+    warm_cv_.notify_all();
+}
+
+void AssistantManager::on_gemini_route_ready(const std::string& api_key, const std::string& ip,
+                                               bool changed, bool fresh) {
+    if (api_key.empty() || ip.empty()) return;
+    // Serialize the new pin with standby publication. A periodic cache
+    // hit must not extend Live validity or clear a refusal/backoff.
+    {
+        std::lock_guard<std::mutex> lk(warm_mu_);
+        if (gemini_location_ip_rejected(ip)) return;
+        if (fresh) remember_gemini_setup(ip);
+        set_smart_auto_preferred_ip(ip);
+        set_proxy_route_preferred(true);
+        if (!fresh) return;
+        gemini_free::access.ready(api_key);
+        const bool paused = warm_location_until_ms_.exchange(0) != 0;
+        if (changed || paused) warm_route_generation_.fetch_add(1);
+        warm_fail_count_ = 0;
+        warm_next_try_ms_ = 0;
+        warm_invalidate_req_.store(true);
     }
     warm_cv_.notify_all();
 }
@@ -2706,6 +2763,26 @@ bool AssistantManager::take_warm_gemini(const std::string& key,
     return taken;
 }
 
+// A location retry must not resolve the rejected peer again or launch
+// a new DNS scan while the user is speaking. The idle worker handles misses.
+static std::string gemini_location_retry_ip() {
+    auto ip = recent_gemini_setup_ip();
+    if (ip.empty() || gemini_location_ip_rejected(ip)) ip = cached_gemini_alternative_ip();
+    return ip;
+}
+
+bool AssistantManager::report_gemini_location(const TlsWsClient& ws, const std::string& reason) {
+    if (!gemini_location_rejected(reason)) return false;
+    // Let the user start a real session immediately. Background retries
+    // wait for the rejected endpoint to expire or another setup to succeed.
+    warm_location_until_ms_.store(steady_now_ms() + 15 * 60 * 1000);
+    // The global selector might already be serving another connection.
+    const auto peer = ws.connected_ip();
+    if (!peer.empty()) reject_gemini_location_ip(peer);
+    if (cb_.on_geo_blocked) cb_.on_geo_blocked();
+    return true;
+}
+
 void AssistantManager::warm_gemini_loop() {
     constexpr int64_t kMaxWarmAgeMs = 8LL * 60LL * 1000LL;
     constexpr int64_t kWarmPingIntervalMs = 25LL * 1000LL;
@@ -2740,7 +2817,7 @@ void AssistantManager::warm_gemini_loop() {
             c = cfg_;
         }
         const bool config_eligible =
-            c.enabled && !uses_openai(c) && !c.gemini_api_key.empty() &&
+            c.enabled && !uses_openai(c) && !c.gemini_api_key.empty() && gemini_free::access.can_warm(c.gemini_api_key) &&
             c.wake_word_enabled && !mic_muted_.load() && c.routing == "live";
 
         if (!config_eligible) {
@@ -2771,13 +2848,27 @@ void AssistantManager::warm_gemini_loop() {
         }
         GeminiKeyPool::Pick warm_pick;
         if (warm_pool) {
-            warm_pool->configure(c.gemini_api_key, c.gemini_fallback_keys);
-            warm_pick = warm_pool->pick_key();
-            if (!warm_pick.key.empty()) c.gemini_api_key = warm_pick.key;
+            warm_pool->configure(c.gemini_api_key, {});
+            warm_pick = warm_pool->pick_available();
+            if (warm_pick.key.empty()) {
+                close_standby("quota_cooldown");
+                std::unique_lock<std::mutex> lk(warm_mu_);
+                warm_cv_.wait_for(lk, std::chrono::seconds(1));
+                continue;
+            }
+            c.gemini_api_key = warm_pick.key;
         }
+        bool refused = false;
+        auto stop_on_refusal = [&](GeminiRefusal why) {
+            if (why == GeminiRefusal::None) return false;
+            refused = true;
+            note_gemini_refusal(why, c.gemini_api_key, warm_pool.get(), warm_pick.index);
+            return true;
+        };
         const bool has_proxy_cfg = !c.gemini_proxy_host.empty();
         bool use_proxy = (use_proxy_host_.load() || is_proxy_route_preferred()) && has_proxy_cfg;
         bool google_search = c.google_search && !search_quota_unsupported_.load();
+        const auto generation = warm_route_generation_.load();
         const std::string want_key = build_warm_gemini_key(c, use_proxy, google_search);
         const int64_t now_ms = steady_now_ms();
 
@@ -2802,7 +2893,7 @@ void AssistantManager::warm_gemini_loop() {
                     warm_probing_ = true;
                 }
             } else {
-                need_connect = (now_ms >= warm_next_try_ms_);
+                need_connect = now_ms >= warm_next_try_ms_ && now_ms >= warm_location_until_ms_.load();
             }
         }
 
@@ -2821,11 +2912,24 @@ void AssistantManager::warm_gemini_loop() {
                 std::string rerr;
                 const WsRecvStatus rst = probe_ws->recv_frame(frame, 20, rerr);
                 if (rst == WsRecvStatus::Closed || rst == WsRecvStatus::Error) {
+                    const auto reason = !frame.close_reason.empty() ? frame.close_reason :
+                        (frame.payload.size() > 2 ? frame.payload.substr(2) : rerr);
+                    if (gemini_free::access.reject(c.gemini_api_key, reason) == gemini_free::Denial::none &&
+                        !report_gemini_location(*probe_ws, reason))
+                        stop_on_refusal(gemini_refusal(0, reason));
                     peer_dropped = true;
                 } else if (rst == WsRecvStatus::Frame &&
-                           (frame.opcode == 0x01 || frame.opcode == 0x02) &&
-                           frame.payload.find("\"goAway\"") != std::string::npos) {
-                    peer_dropped = true;
+                           (frame.opcode == 0x01 || frame.opcode == 0x02)) {
+                    for (const auto& ev : parse_gemini_server_json(frame.payload)) {
+                        if (ev.kind == live::LiveEvent::Kind::GoingAway) peer_dropped = true;
+                        if (ev.kind != live::LiveEvent::Kind::Error) continue;
+                        if (gemini_free::access.reject(c.gemini_api_key, ev.text) != gemini_free::Denial::none ||
+                            report_gemini_location(*probe_ws, ev.text) ||
+                            stop_on_refusal(gemini_refusal(ev.provider_code, ev.text))) {
+                            peer_dropped = true;
+                            break;
+                        }
+                    }
                 }
             }
             {
@@ -2900,22 +3004,32 @@ void AssistantManager::warm_gemini_loop() {
         bool affective_in_setup = setup_has_affective(setup_msg);
         std::string setup_json_str = setup_msg.dump(-1);
         const std::string ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(c.gemini_api_key);
-        auto warm_effective_model = [&]() -> std::string {
-            if (gemini_live4_fallback_.load() &&
-                (c.gemini_model.empty() || c.gemini_model == "gemini-4-live" || c.gemini_model == "models/gemini-4-live")) {
-                return "gemini-3.8-live";
-            }
-            return c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
-        };
         std::string err;
-        bool connected = use_proxy
-            ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000, warm_effective_model())
-            : ws->connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
-
         bool setup_ok = false;
         bool tried_alt = false;
+        bool smart_denied = false;
+        std::string retry_ip;
+        auto report_location = [&](const std::string& reason) {
+            if (!report_gemini_location(*ws, reason)) return false;
+            smart_denied = c.gemini_proxy_host == "smart-auto";
+            return true;
+        };
         auto attempt_setup = [&]() -> bool {
-            if (!connected) return false;
+            WsUpgradeInfo upgrade;
+            GeminiRefusal refusal = GeminiRefusal::None;
+            const bool connected = use_proxy && retry_ip.empty()
+                ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000,
+                                     effective_gemini_live_model(c.gemini_model), &refusal)
+                : ws->connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000,
+                              retry_ip, false, {}, &upgrade, true);
+            if (!connected) {
+                const auto reason = err + " " + upgrade.body_prefix;
+                if (gemini_free::access.reject(c.gemini_api_key, reason) == gemini_free::Denial::none &&
+                    !report_location(reason))
+                    stop_on_refusal(refusal != GeminiRefusal::None ? refusal :
+                                    gemini_refusal(upgrade.status, upgrade.body_prefix));
+                return false;
+            }
             if (!ws->send_text(setup_json_str)) return false;
             const int64_t deadline = steady_now_ms() + 10000;
             while (!warm_stop_.load() && running_.load() && !warm_yield_.load() &&
@@ -2932,11 +3046,10 @@ void AssistantManager::warm_gemini_loop() {
                     err = !rerr.empty()
                         ? rerr
                         : ("close_" + std::to_string(frame.close_code) + (creason.empty() ? "" : (": " + creason)));
-                    if (warm_pool && warm_pick.index >= 0 &&
-                        (frame.close_code == 1011 || frame.close_code == 1013 ||
-                         GeminiKeyPool::is_quota_error(0, err))) {
-                        warm_pool->report_quota_error(warm_pick.index, GeminiKeyPool::is_daily_quota_error(err));
-                    }
+                    const auto reason = creason + " " + err;
+                    if (gemini_free::access.reject(c.gemini_api_key, reason) != gemini_free::Denial::none ||
+                        report_location(reason) || stop_on_refusal(gemini_refusal(0, creason)))
+                        return false;
                     const bool feature_or_geo =
                         contains_ci(err, "location") || contains_ci(err, "region") || contains_ci(err, "country") ||
                         contains_ci(err, "affective") || contains_ci(err, "proactiv") ||
@@ -2956,8 +3069,14 @@ void AssistantManager::warm_gemini_loop() {
                 if (frame.opcode == 0x01 || frame.opcode == 0x02) {
                     const auto events = parse_gemini_server_json(frame.payload);
                     for (const auto& ev : events) {
+                        if (ev.kind == live::LiveEvent::Kind::Error &&
+                            (gemini_free::access.reject(c.gemini_api_key, ev.text) != gemini_free::Denial::none ||
+                             report_location(ev.text) || stop_on_refusal(gemini_refusal(ev.provider_code, ev.text)))) {
+                            err = ev.text;
+                            return false;
+                        }
                         if (ev.kind == live::LiveEvent::Kind::Ready) {
-                            if (warm_pool && warm_pick.index >= 0) warm_pool->report_success(warm_pick.index);
+                            // Publish only after rechecking the route under warm_mu_.
                             return true;
                         }
                     }
@@ -2967,19 +3086,19 @@ void AssistantManager::warm_gemini_loop() {
         };
 
         setup_ok = attempt_setup();
-        if (!setup_ok && has_proxy_cfg && !tried_alt &&
+        if (smart_denied) retry_ip = gemini_location_retry_ip();
+        if (!setup_ok && !refused && generation == warm_route_generation_.load() &&
+            gemini_free::access.can_warm(c.gemini_api_key) && has_proxy_cfg && !tried_alt &&
+            (!smart_denied || !retry_ip.empty()) &&
             !warm_stop_.load() && running_.load() && !warm_yield_.load() && !mic_muted_.load() && !is_active()) {
             tried_alt = true;
             ws->close();
-            use_proxy = !use_proxy;
+            use_proxy = smart_denied || !use_proxy;
             err.clear();
             // Rebuild setup payload so any fallback toggle flipped during attempt 1 matches final_key.
             setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
             affective_in_setup = setup_has_affective(setup_msg);
             setup_json_str = setup_msg.dump(-1);
-            connected = use_proxy
-                ? connect_best_proxy(*ws, c.gemini_proxy_host, ws_path, kCaBundlePath, err, 8000, warm_effective_model())
-                : ws->connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
             setup_ok = attempt_setup();
         }
         clear_abort_target();
@@ -2988,12 +3107,15 @@ void AssistantManager::warm_gemini_loop() {
             ws->close();
             if (!warm_stop_.load() && running_.load() && !warm_yield_.load() && !mic_muted_.load()) {
                 std::lock_guard<std::mutex> lk(warm_mu_);
+                if (generation != warm_route_generation_.load()) continue;
                 const int idx = std::min(warm_fail_count_, static_cast<int>(sizeof(kBackoffMs) / sizeof(kBackoffMs[0])) - 1);
                 const int delay_ms = kBackoffMs[idx];
                 warm_fail_count_++;
-                warm_next_try_ms_ = steady_now_ms() + delay_ms;
-                LOGW("Assistant", "Gemini Live pre-warm failed (%s); retry in %ds",
-                     err.empty() ? "aborted/timeout" : err.c_str(), delay_ms / 1000);
+                const int64_t failed_at = steady_now_ms();
+                warm_next_try_ms_ = failed_at + delay_ms;
+                const int64_t retry_at = std::max(warm_next_try_ms_, warm_location_until_ms_.load());
+                LOGW("Assistant", "Gemini Live pre-warm failed, retry in %llds",
+                     static_cast<long long>((retry_at - failed_at + 999) / 1000));
             }
             continue;
         }
@@ -3005,7 +3127,13 @@ void AssistantManager::warm_gemini_loop() {
         {
             std::lock_guard<std::mutex> lk(warm_mu_);
             if (!warm_stop_.load() && running_.load() && !warm_yield_.load() &&
-                !mic_muted_.load() && !is_active()) {
+                !mic_muted_.load() && !is_active() && generation == warm_route_generation_.load() &&
+                !gemini_location_ip_rejected(ws->connected_ip())) {
+                warm_location_until_ms_.store(0);
+                if (c.gemini_proxy_host == "smart-auto") {
+                    remember_gemini_setup(ws->connected_ip());
+                    if (use_proxy) set_smart_auto_preferred_ip(ws->connected_ip());
+                }
                 use_proxy_host_.store(use_proxy);
                 displaced_ws = std::move(warm_.ws);
                 warm_.ws = std::move(ws);
@@ -3029,6 +3157,7 @@ void AssistantManager::warm_gemini_loop() {
             if (ws->is_connected()) ws->send_close(1000);
             ws->close();
         } else {
+            if (warm_pool && warm_pick.index >= 0) warm_pool->report_success(warm_pick.index);
             LOGI("Assistant", "Gemini Live pre-warmed and ready (via=%s, total=%lldms)",
                  use_proxy ? c.gemini_proxy_host.c_str() : "direct",
                  static_cast<long long>(ready_ms - t0));
@@ -3143,7 +3272,9 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if(fast_wake::question(partial)) return {};
                 if(now-start>2200 && !fast_wake::name_only(partial) && !fast_wake::possible_light(partial)) return {};
                 if(now-start<fast_wake::pause_ms || now-last<fast_wake::pause_ms) {
-                    if(now-start>fast_wake::wait_ms) {quiet_timeout=true;return {};}
+                    // Long commands belong to Live. Preserve the queued PCM instead of
+                    // treating someone who is still talking as a silent wake.
+                    if(now-start>fast_wake::wait_ms) return {};
                     continue;
                 }
                 {
@@ -3184,6 +3315,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         finish_routed_turn();
         return;
     }
+    if (!openai) {
+        const auto d = gemini_free::access.status(cfg_snap.gemini_api_key);
+        if (d != gemini_free::Denial::none) {
+            set_error(gemini_free::message(d), false);
+            finish_routed_turn();
+            return;
+        }
+    }
     struct WarmYieldGuard {
         std::atomic<bool>& yield;
         std::mutex& mu;
@@ -3211,6 +3350,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     bool cur_use_proxy = openai ? false : ((use_proxy_host_.load() || is_proxy_route_preferred()) && has_proxy_cfg);
     bool cur_google_search = openai ? false : (cfg_snap.google_search && !search_quota_unsupported_.load());
     bool retried_route = false;
+    std::string location_retry_ip;
+    auto prepare_location_retry = [&]() {
+        if (retried_route || !has_proxy_cfg) return false;
+        if (cfg_snap.gemini_proxy_host != "smart-auto") return true;
+        location_retry_ip = gemini_location_retry_ip();
+        return !location_retry_ip.empty();
+    };
     bool retried_search = false;
     bool used_warm = false;
     bool retried_warm = false;
@@ -3227,7 +3373,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             session_key_pool = gemini_key_pool_;
         }
         if (session_key_pool) {
-            session_key_pool->configure(cfg_snap.gemini_api_key, cfg_snap.gemini_fallback_keys);
+            session_key_pool->configure(cfg_snap.gemini_api_key, {});
             gemini_pick = session_key_pool->pick_key();
             if (!gemini_pick.key.empty()) {
                 cfg_snap.gemini_api_key = gemini_pick.key;
@@ -3367,6 +3513,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     bool stop_after_turn = false;
     bool self_stop_requested = false;
     bool had_interaction = false;
+    ListeningPhase listening_phase;
     std::string search_question; // current user turn only; never use a stale previous question
     uint64_t active_context_turn = 0; // the sent/transcribed user request, not a queued UI prompt
     std::vector<std::pair<std::string, std::string>> pending_context_receipts;
@@ -3378,7 +3525,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     // transcript arrives later than the short acoustic stop grace window.
     bool input_interrupted_reply = steady_now_ms() < named_reply_stop_until_ms_.load();
     auto begin_context_input = [&]() {
-        if (openai) command_gate.reset();
+        command_gate.begin_audio_input(openai, last_voice_ms_.load());
         { std::lock_guard<std::mutex> lock(hist_mu_); command_has_context = !conversation_.snapshot().empty(); }
         search_question.clear();
         active_context_turn = 0;
@@ -3548,6 +3695,24 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     };
 
     bool fatal_error = false;
+    auto rotate_or_stop = [&](GeminiRefusal refusal, bool before_turn) {
+        const bool available = note_gemini_refusal(refusal, cfg_snap.gemini_api_key,
+                                                   session_key_pool.get(), gemini_pick.index);
+        if (available && before_turn && !session_abort_.load() && running_.load() &&
+            gemini_key_rotations < gemini_pick.total_keys - 1) {
+            const auto next = session_key_pool->pick_available(GeminiKeyPool::wall_now_sec(), gemini_pick.index);
+            if (!next.key.empty() && next.key != cfg_snap.gemini_api_key) {
+                gemini_pick = next;
+                ++gemini_key_rotations;
+                cfg_snap.gemini_api_key = next.key;
+                ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(next.key);
+                return true;
+            }
+        }
+        set_error(gemini_refusal_message(refusal), false);
+        fatal_error = true;
+        return false;
+    };
     std::string pending_voice_greeting, command_error_reply;
     bool command_error_mode = false;
     bool command_retry_requested = false, retry_prompt_active = false;
@@ -3598,6 +3763,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         std::string connect_host = cur_use_proxy ? cfg_snap.gemini_proxy_host : "";
         err.clear();
         bool connected = false;
+        GeminiRefusal refusal = GeminiRefusal::None;
         if (warm_active) {
             connected = ws.is_connected();
         } else if (openai_oauth_realtime) {
@@ -3622,34 +3788,42 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             connected = ws.connect(openai_rt::kHost, openai_rt::kPort, ws_path, kCaBundlePath, err, 8000,
                                    "", false, extra_headers, &upgrade_info, /*fetch_error_body=*/true);
         } else {
-            std::string probe_model = eff_cfg.gemini_model.empty() ? "gemini-4-live" : eff_cfg.gemini_model;
-            if (gemini_live4_fallback_.load() &&
-                (probe_model == "gemini-4-live" || probe_model == "models/gemini-4-live")) {
-                probe_model = "gemini-3.8-live";
-            }
-            connected = cur_use_proxy
-                ? connect_best_proxy(ws, connect_host, ws_path, kCaBundlePath, err, 8000, probe_model)
-                : ws.connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000);
+            const auto probe_model = effective_gemini_live_model(eff_cfg.gemini_model);
+            upgrade_info = WsUpgradeInfo{};
+            connected = cur_use_proxy && location_retry_ip.empty()
+                ? connect_best_proxy(ws, connect_host, ws_path, kCaBundlePath, err, 8000, probe_model, &refusal)
+                : ws.connect(kGeminiHost, kGeminiPort, ws_path, kCaBundlePath, err, 8000,
+                             location_retry_ip, false, {}, &upgrade_info, true);
         }
         if (!connected) {
             if (session_abort_.load() || !running_.load()) {
                 break;
             }
-            if (!openai && session_key_pool && gemini_pick.index >= 0 &&
-                gemini_key_rotations < std::max(1, gemini_pick.total_keys - 1) &&
-                GeminiKeyPool::is_quota_error(upgrade_info.status, err)) {
-                const int failed_idx = gemini_pick.index;
-                if (session_key_pool->report_quota_error(failed_idx, GeminiKeyPool::is_daily_quota_error(err))) {
-                    const auto next_pick = session_key_pool->pick_key(GeminiKeyPool::wall_now_sec(), failed_idx);
-                    if (!next_pick.key.empty() && next_pick.index != failed_idx) {
-                        LOGW("Assistant", "Gemini connect quota error on key #%d (%s); rotating to key #%d",
-                             failed_idx, err.c_str(), next_pick.index);
-                        gemini_pick = next_pick;
-                        ++gemini_key_rotations;
-                        cfg_snap.gemini_api_key = gemini_pick.key;
-                        ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
+            if (!openai) {
+                const auto reason = err + " " + upgrade_info.body_prefix;
+                const auto d = gemini_free::access.reject(cfg_snap.gemini_api_key, reason);
+                if (d != gemini_free::Denial::none) {
+                    set_error(gemini_free::message(d), false);
+                    fatal_error = true;
+                    break;
+                }
+                if (report_gemini_location(ws, reason)) {
+                    if (prepare_location_retry()) {
+                        retried_route = true;
+                        cur_use_proxy = !location_retry_ip.empty() || !cur_use_proxy;
                         continue;
                     }
+                    set_error("Gemini недоступен в текущем регионе.", src != TriggerSource::Text);
+                    fatal_error = true;
+                    break;
+                }
+            }
+            if (!openai) {
+                if (refusal == GeminiRefusal::None)
+                    refusal = gemini_refusal(upgrade_info.status, upgrade_info.body_prefix);
+                if (refusal != GeminiRefusal::None) {
+                    if (rotate_or_stop(refusal, !had_interaction)) continue;
+                    break;
                 }
             }
             if (openai_oauth_realtime && !had_interaction) {
@@ -3696,6 +3870,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             params.turn_mode = cfg_snap.openai_turn_mode;
             params.vad_silence_ms = cfg_snap.vad_silence_ms;
             params.instructions = build_session_prompt(cfg_snap, style);
+            if (!params.announcement && (style == SessionStyle::Normal || style == SessionStyle::Greet)) {
+                std::lock_guard<std::mutex> lk(profile_mu_);
+                if (!profile_override_active_ || profile_override_.human_speech)
+                    params.delivery = cfg_snap.openai_delivery;
+            }
             params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg_snap, "openai",
                                                                           cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr()));
             if (command_error_mode) params.instructions = "Произнеси только переданную короткую фразу ошибки, дословно. Не добавляй объяснений.";
@@ -3742,10 +3921,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         bool silent_turn = false;
         bool model_spoke_this_turn = false;
         bool session_done = false;
+        bool text_in_flight = !pending_voice_greeting.empty();
+        bool text_dispatched = false; // per connection, survives the gap between replies
         model_turn_done = false;
         awaiting_playback_drain = false;
         stop_after_turn = false;
         had_interaction = false;
+        listening_phase.command_started();
         go_away_received = false;
         barge_suppress_old_turn = false;
         barge_suppress_deadline_ms = 0;
@@ -3809,9 +3991,25 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             listen_idle_since = std::chrono::steady_clock::now();
             listen_unconfirmed_since = listen_idle_since;
             turn_closed_ms = 0; // the mic is open again after an interruption
+            listening_phase.command_started();
             set_state(AssistantState::Listening);
         };
 
+        // Report the rejected peer even if there is no alternate route.
+        // Share the existing retry budget and never replay an active turn.
+        auto handle_location = [&](const std::string& reason) {
+            if (openai || !report_gemini_location(ws, reason)) return false;
+            const bool unused_warm = warm_active && !had_interaction && !model_spoke_this_turn;
+            if ((!setup_complete || unused_warm) && running_.load() &&
+                !session_abort_.load() && prepare_location_retry()) {
+                retry_alternate = true;
+            } else {
+                if (running_.load() && !session_abort_.load())
+                    set_error("Gemini недоступен в текущем регионе.", src != TriggerSource::Text);
+                fatal_error = true;
+            }
+            return true;
+        };
         auto dispatch_event_raw = [&](const live::LiveEvent& ev) -> bool {
             using json::Value;
             switch (ev.kind) {
@@ -3836,37 +4034,17 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     return true;
                 }
                 const std::string& em = ev.text.empty() ? std::string("Gemini API error") : ev.text;
-                // Two independent hints, as in the legacy handler: a message may match both.
-                const bool geo_hint = contains_ci(em, "location") || contains_ci(em, "region") ||
-                                      contains_ci(em, "country") || contains_ci(em, "unavailable");
-                const bool quota_hint = contains_ci(em, "quota") || contains_ci(em, "billing") ||
-                                        contains_ci(em, "plan") || GeminiKeyPool::is_quota_error(0, em);
-                if (!setup_complete && !retried_route && has_proxy_cfg && geo_hint) {
-                    if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
-                    if (cb_.on_geo_blocked) cb_.on_geo_blocked();
-                    LOGW("Assistant", "Pre-setup JSON error (%s); retrying via '%s'",
-                         em.c_str(), !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
-                    retry_alternate = true;
+                if (auto d = gemini_free::access.reject(cfg_snap.gemini_api_key, em); d != gemini_free::Denial::none) {
+                    set_error(gemini_free::message(d), false);
+                    fatal_error = true;
                     return false;
                 }
-                if (!openai && session_key_pool && gemini_pick.index >= 0 &&
-                    gemini_key_rotations < std::max(0, gemini_pick.total_keys - 1) &&
-                    GeminiKeyPool::is_quota_error(0, em) && !model_spoke_this_turn) {
-                    const int failed_idx = gemini_pick.index;
-                    if (session_key_pool->report_quota_error(failed_idx, GeminiKeyPool::is_daily_quota_error(em))) {
-                        const auto next_pick = session_key_pool->pick_key(GeminiKeyPool::wall_now_sec(), failed_idx);
-                        if (!next_pick.key.empty() && next_pick.index != failed_idx) {
-                            LOGW("Assistant", "Gemini API quota error on key #%d (%s); rotating to key #%d",
-                                 failed_idx, em.c_str(), next_pick.index);
-                            gemini_pick = next_pick;
-                            ++gemini_key_rotations;
-                            cfg_snap.gemini_api_key = gemini_pick.key;
-                            ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
-                            retry_rotate_key = true;
-                            return false;
-                        }
-                    }
+                if (handle_location(em)) return false;
+                if (const auto why = gemini_refusal(ev.provider_code, em); why != GeminiRefusal::None) {
+                    retry_rotate_key = rotate_or_stop(why, !setup_complete && !had_interaction);
+                    return false;
                 }
+                const bool quota_hint = contains_ci(em, "billing") || contains_ci(em, "plan");
                 if (!setup_complete && !retried_search && cur_google_search && quota_hint) {
                     LOGW("Assistant", "Pre-setup quota error (%s); retrying without googleSearch", em.c_str());
                     retry_without_search = true;
@@ -3930,6 +4108,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     const std::string& id = call.id;
                     std::string name = call.name;
                     json::Value args = call.args;
+                    voice_intent::route(request, name, args);
                     if (name == "device_power" && args.is_obj()) {
                         const auto* dp_act = args.get("action");
                         if (dp_act && dp_act->is_str()) {
@@ -4086,8 +4265,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
 
                     json::Value fr = json::Value::make_obj();
                     if (!id.empty()) fr["id"] = json::Value::make_str(id);
-                    fr["name"] = json::Value::make_str(name);
-                    if (!openai && is_non_blocking_tool_name(name)) {
+                    // Wire replies must refer to the original model function even
+                    // when the current request unambiguously corrected its target.
+                    fr["name"] = json::Value::make_str(call.name);
+                    if (!openai && is_non_blocking_tool_name(call.name)) {
                         const bool use_silent = should_use_silent_scheduling(
                             name, res, model_spoke_this_turn, tool_error_seen);
                         fr["scheduling"] = json::Value::make_str(use_silent ? "SILENT" : "WHEN_IDLE");
@@ -4166,8 +4347,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     silent_turn = false;
                     model_spoke_this_turn = false;
                     had_interaction = true;
-                    listen_idle_since = std::chrono::steady_clock::now();
-                    listen_unconfirmed_since = listen_idle_since;
+                    const bool input_open = state_.load() == AssistantState::Listening && !awaiting_playback_drain;
+                    if (listening_phase.transcript_refreshes_window(openai, input_open)) {
+                        listen_idle_since = std::chrono::steady_clock::now();
+                        listen_unconfirmed_since = listen_idle_since;
+                    }
                     if (!ev.item_id.empty() && ev.item_id != live_user_item_id) {
                         flush_live_user();
                         live_user_item_id = ev.item_id;
@@ -4506,7 +4690,66 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             session_done = true;
             return true;
         };
+        auto initial_address = [&]() {
+            return src == TriggerSource::WakeWord && initial_wake_command_.load() &&
+                   !announcement && !command_error_mode && !retry_prompt_active && !input_interrupted_reply;
+        };
+        const std::string wake_keywords = is_alisa_name(cfg_snap.name) && stock_phrase_index(cfg_snap) == 1
+            ? "яндекс" : cfg_snap.kws_keywords;
+        auto discard_wake_event = [&](const live::LiveEvent& ev) -> bool {
+            // A speculative tool must neither actuate the station nor leave
+            // a blocking function call outstanding on the Live connection.
+            if (ev.kind != live::LiveEvent::Kind::ToolCalls || ev.calls.empty()) return true;
+            using json::Value;
+            auto result = Value::make_obj();
+            result["ok"] = Value::make_bool(false);
+            result["error"] = Value::make_str("Ожидается команда после обращения");
+            if (openai) {
+                std::vector<std::pair<std::string, Value>> results;
+                for (const auto& call : ev.calls) results.emplace_back(call.id, result);
+                std::vector<std::string> tx;
+                if (proto) proto->send_tool_results(results, false, tx);
+                return send_frames(tx);
+            }
+            auto responses = Value::make_arr();
+            for (const auto& call : ev.calls) {
+                auto response = Value::make_obj();
+                if (!call.id.empty()) response["id"] = Value::make_str(call.id);
+                response["name"] = Value::make_str(call.name);
+                if (is_non_blocking_tool_name(call.name)) response["scheduling"] = Value::make_str("SILENT");
+                response["response"] = result;
+                responses.push(std::move(response));
+            }
+            auto body = Value::make_obj();
+            body["functionResponses"] = std::move(responses);
+            auto msg = Value::make_obj();
+            msg["toolResponse"] = std::move(body);
+            return ws.send_text(msg.dump(-1));
+        };
         auto flush_command_gate = [&]() -> bool {
+            if (command_gate.ignore_initial_address(initial_address(), wake_keywords, openai, steady_now_ms())) {
+                // Stay in the initial listening window, even with follow-up
+                // disabled. Do not clear PCM or voice captured during ASR.
+                LOGI("Assistant", "Wake name only, waiting for the first command");
+                {
+                    std::lock_guard<std::mutex> lk(hist_mu_);
+                    live_user_text_.clear();
+                    last_user_text_.clear();
+                }
+                live_user_item_id.clear();
+                search_question.clear();
+                music_speech.reset();
+                had_interaction = false;
+                turn_closed_ms = 0;
+                listen_idle_since = listen_unconfirmed_since = std::chrono::steady_clock::now();
+                set_state(AssistantState::Listening);
+                auto pending = std::move(command_gate.held);
+                command_gate.bytes = 0;
+                for (const auto& event : pending) {
+                    if (command_gate.ignore_wake_event(event) && !discard_wake_event(event)) return false;
+                }
+                return true;
+            }
             command_gate.resolved = true;
             if (command_gate.text.empty() || !command_gate.ready(openai, steady_now_ms()))
                 artist_context.clear();
@@ -4565,12 +4808,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     barge_suppress_deadline_ms = 0;
                 }
             }
-            const bool gate_enabled = !announcement && !command_error_mode && (cb_.short_music_command || cb_.execute_tool) && (!openai || cfg_snap.openai_transcription);
+            const bool gate_enabled = !announcement && !command_error_mode &&
+                (cb_.short_music_command || cb_.execute_tool || initial_address()) && (!openai || cfg_snap.openai_transcription);
             if (ev.kind == K::Interrupted || ev.kind == K::TurnDropped) {
                 artist_context.clear();
                 command_gate.reset();
                 search_question.clear();
             }
+            if (command_gate.ignore_wake_event(ev)) return discard_wake_event(ev);
             if (gate_enabled && ev.kind == K::UserTextDelta) {
                 command_gate.input(ev, steady_now_ms());
                 if (!dispatch_music_event(ev)) return false;
@@ -4579,6 +4824,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             if (gate_enabled && !command_gate.resolved && CommandTranscriptGate::output(ev.kind)) {
                 if (!command_gate.stash(ev, steady_now_ms())) {
                     if (!flush_command_gate()) return false;
+                    if (command_gate.ignore_wake_event(ev)) return discard_wake_event(ev);
                     return dispatch_music_event(ev);
                 }
                 return resolve_command_gate();
@@ -4615,7 +4861,16 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if (ev.kind == live::LiveEvent::Kind::Ready) {
                     if (setup_complete) continue; // duplicate Ready must not replay history
                     setup_complete = true;
+                    if (!openai) {
+                        warm_location_until_ms_.store(0);
+                        if (cfg_snap.gemini_proxy_host == "smart-auto") {
+                            remember_gemini_setup(ws.connected_ip());
+                            if (cur_use_proxy) set_smart_auto_preferred_ip(ws.connected_ip());
+                        }
+                        location_retry_ip.clear();
+                    }
                     if (!openai && session_key_pool && gemini_pick.index >= 0) {
+                        gemini_free::access.ready(cfg_snap.gemini_api_key);
                         session_key_pool->report_success(gemini_pick.index);
                     }
                     if (!announcement && !command_error_mode && !replay_context.empty() &&
@@ -4683,7 +4938,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         auto fail_frame = [&]() {
             if (!retry_warm_cold && !retry_alternate && !retry_without_search && !retry_without_affective &&
                 !retry_without_proactivity && !retry_without_extra_tools && !retry_without_thinking &&
-                !retry_without_resume && !retry_fallback_model &&
+                !retry_without_resume && !retry_fallback_model && !retry_rotate_key &&
                 !switch_voice_now && !switch_persona_now && !session_done && !silent_turn &&
                 !session_abort_.load()) {
                 if (openai && running_.load() && state_.load() != AssistantState::Idle) {
@@ -4881,6 +5136,18 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     }
                     LOGI("Assistant", "Gemini WebSocket closed cleanly (code=%u, reason=%s)",
                          frame.close_code, close_reason.c_str());
+                    if (auto d = gemini_free::access.reject(cfg_snap.gemini_api_key, close_reason); d != gemini_free::Denial::none) {
+                        set_error(gemini_free::message(d), false);
+                        fatal_error = true;
+                        session_done = true;
+                        break;
+                    }
+                    if (handle_location(close_reason)) break;
+                    if (const auto why = gemini_refusal(0, close_reason); why != GeminiRefusal::None) {
+                        retry_rotate_key = rotate_or_stop(why, !setup_complete && !had_interaction);
+                        session_done = !retry_rotate_key;
+                        break;
+                    }
                     if (warm_active && !had_interaction && !model_spoke_this_turn &&
                         !retried_warm && !session_abort_.load() && running_.load()) {
                         LOGW("Assistant", "Warm Gemini socket closed (code=%u) before first reply; retrying cold connect",
@@ -4888,34 +5155,14 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         retry_warm_cold = true;
                         break;
                     }
-                    // Pre-setup geo-block check must run BEFORE disabling optional features
-                    // or downgrading gemini-4-live (e.g. "User location is not supported").
-                    const bool is_geo_block =
-                        contains_ci(close_reason, "location") ||
-                        contains_ci(close_reason, "region") ||
-                        contains_ci(close_reason, "country");
                     const bool can_fallback =
                         !setup_complete && !retried_route && has_proxy_cfg &&
                         !session_abort_.load() && running_.load() &&
-                        (frame.close_code == 1007 || frame.close_code == 1006 || frame.close_code == 0 ||
-                         is_geo_block);
-                    auto do_route_fallback = [&]() {
-                        if (cur_use_proxy) invalidate_proxy_selection(cfg_snap.gemini_proxy_host);
-                        if (cb_.on_geo_blocked) cb_.on_geo_blocked();
-                        LOGW("Assistant", "Pre-setup close (code=%u) via '%s'; retrying via '%s'",
-                             frame.close_code,
-                             cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost,
-                             !cur_use_proxy ? cfg_snap.gemini_proxy_host.c_str() : kGeminiHost);
-                        retry_alternate = true;
-                    };
-                    if (is_geo_block && can_fallback) {
-                        do_route_fallback();
-                        break;
-                    }
+                        (frame.close_code == 1006 || frame.close_code == 0);
                     // Pre-setup 1007 fallback for specifically named optional Gemini 4 Live features
                     // runs before model downgrade so e.g. "proactivity is not supported for this model"
                     // only turns off proactivity instead of dropping gemini-4-live.
-                    if (!setup_complete && frame.close_code == 1007 && !is_geo_block &&
+                    if (!setup_complete && frame.close_code == 1007 &&
                         !session_abort_.load() && running_.load()) {
                         const bool mentions_resume =
                             contains_ci(close_reason, "sessionresumption") ||
@@ -4984,7 +5231,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         contains_ci(close_reason, "codeexecution") || contains_ci(close_reason, "code execution") ||
                         contains_ci(close_reason, "thinking") || contains_ci(close_reason, "sessionresumption");
                     const bool can_fallback_model =
-                        !setup_complete && !retried_live_model && is_live4_req && !is_geo_block && !feature_reason &&
+                        !setup_complete && !retried_live_model && is_live4_req && !feature_reason &&
                         !session_abort_.load() && running_.load() &&
                         (frame.close_code == 1008 ||
                          contains_ci(close_reason, "not found") ||
@@ -5006,7 +5253,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         break;
                     }
                     // Generic pre-setup 1007 fallback cascade for optional Gemini 4 Live features.
-                    if (!setup_complete && frame.close_code == 1007 && !is_geo_block &&
+                    if (!setup_complete && frame.close_code == 1007 &&
                         !session_abort_.load() && running_.load()) {
                         if (!used_resume_handle.empty() && !retried_resume) {
                             retried_resume = true;
@@ -5049,28 +5296,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         }
                     }
                     if (can_fallback) {
-                        do_route_fallback();
+                        retry_alternate = true;
                         break;
-                    }
-                    if (!openai && session_key_pool && gemini_pick.index >= 0 &&
-                        gemini_key_rotations < std::max(0, gemini_pick.total_keys - 1) &&
-                        !model_spoke_this_turn && !session_abort_.load() && running_.load() &&
-                        (frame.close_code == 1011 || frame.close_code == 1013 ||
-                         GeminiKeyPool::is_quota_error(0, close_reason))) {
-                        const int failed_idx = gemini_pick.index;
-                        if (session_key_pool->report_quota_error(failed_idx, GeminiKeyPool::is_daily_quota_error(close_reason))) {
-                            const auto next_pick = session_key_pool->pick_key(GeminiKeyPool::wall_now_sec(), failed_idx);
-                            if (!next_pick.key.empty() && next_pick.index != failed_idx) {
-                                LOGW("Assistant", "Gemini Live quota close (code=%u, reason=%s) on key #%d; rotating to key #%d",
-                                     frame.close_code, close_reason.c_str(), failed_idx, next_pick.index);
-                                gemini_pick = next_pick;
-                                ++gemini_key_rotations;
-                                cfg_snap.gemini_api_key = gemini_pick.key;
-                                ws_path = std::string(kGeminiWsPathPrefix) + url_encode_query(cfg_snap.gemini_api_key);
-                                retry_rotate_key = true;
-                                break;
-                            }
-                        }
                     }
                     bool can_disable_search =
                         !setup_complete && !retried_search && cur_google_search &&
@@ -5094,6 +5321,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     break;
                 }
                 if (rst == WsRecvStatus::Error) {
+                    if (handle_location(rerr)) break;
                     if (warm_active && !had_interaction && !model_spoke_this_turn &&
                         !retried_warm && !session_abort_.load() && running_.load()) {
                         LOGW("Assistant", "Warm Gemini socket read error (%s) before first reply; retrying cold connect",
@@ -5154,9 +5382,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 std::string t;
                 {
                     std::lock_guard<std::mutex> lk(tx_mu_);
-                    if (tx_texts_.empty()) break;
+                    if (tx_texts_.empty() || (text_only_session_.load() && text_in_flight)) break;
                     t = std::move(tx_texts_.front());
                     tx_texts_.pop_front();
+                    text_dispatched = true;
+                    text_in_flight = true;
                 }
                 const bool service_text = initial_service_text_pending;
                 initial_service_text_pending = false;
@@ -5228,7 +5458,8 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     keep_continuation_prefix(tx_pcm_, !openai && state_.load() == AssistantState::Listening);
                 }
             }
-            if (!routed_text && !announcement && !command_error_mode && !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
+            if (!text_only_session_.load() && !routed_text && !announcement && !command_error_mode &&
+                !(src == TriggerSource::Text && !had_interaction) && !waiting_reply) {
                 std::vector<int16_t> pcm_batch;
                 uint64_t batch_epoch = 0;
                 {
@@ -5315,7 +5546,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                                 audio_sent_since_end = false;
                                 uncommitted_speech_.store(false);
                                 if (openai && end_committed) {
-                                    listen_unconfirmed_since = std::chrono::steady_clock::now();
+                                    // An echo may be discarded by TurnDropped. In that case the
+                                    // original post-reply deadline is still authoritative.
+                                    if (!listening_phase.after_reply())
+                                        listen_unconfirmed_since = std::chrono::steady_clock::now();
                                     set_state(AssistantState::Thinking);
                                 }
                             }
@@ -5384,7 +5618,20 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         retry_prompt_active = false;
                         LOGI("Assistant", "Retry prompt finished: opening follow-up (%ds)", cfg_snap.follow_up_sec);
                     }
-                    if (routed_text || stop_after_turn || go_away_received || cfg_snap.follow_up_sec <= 0) {
+                    AfterLiveReply next;
+                    {
+                        std::lock_guard<std::mutex> lk(tx_mu_);
+                        next = after_live_reply(text_only_session_.load(), !tx_texts_.empty(),
+                                                routed_text || stop_after_turn || go_away_received,
+                                                cfg_snap.follow_up_sec);
+                        if (next == AfterLiveReply::Close && tx_texts_.empty()) text_queue_closed_ = true;
+                    }
+                    if (next == AfterLiveReply::NextText) {
+                        text_in_flight = false;
+                        set_state(AssistantState::Thinking);
+                        continue;
+                    }
+                    if (next == AfterLiveReply::Close) {
                         LOGI("Assistant", "Session complete after turn (stop=%d, goAway=%d)",
                              stop_after_turn ? 1 : 0, go_away_received ? 1 : 0);
                         session_done = true;
@@ -5429,6 +5676,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                                  echo_tracker_.learned);
                         }
                     }
+                    listening_phase.reply_drained();
                     listen_idle_since = now;
                     listen_unconfirmed_since = now;
                     {
@@ -5484,18 +5732,19 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 const bool awaiting_model = awaiting_live_answer(turn_closed_ms, model_audio_ms, now_ms);
                 const bool pending = uncommitted_speech_.load();
                 const auto elapsed = now - listen_unconfirmed_since;
+                const bool after_reply = listening_phase.after_reply();
                 const bool finishing = finishing_live_input(
                     openai, speaking_now, pending, speech_run_frames_.load(), cur_voice_ms,
                     last_audio_end_ms, model_audio_ms, now_ms, cfg_snap.vad_silence_ms,
                     std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(),
-                    std::max(had_interaction ? 1 : 8, cfg_snap.follow_up_sec));
+                    listening_wait_seconds(cfg_snap.follow_up_sec, after_reply));
                 const bool listen_expired = openai
                     ? openai_listening_deadline_expired(now - listen_idle_since, now - listen_unconfirmed_since,
-                                                       cfg_snap.follow_up_sec, had_interaction,
+                                                       cfg_snap.follow_up_sec, after_reply,
                                                        pending, finishing)
                     : listening_deadline_expired_with_speech_grace(
                           now - listen_idle_since, now - listen_unconfirmed_since,
-                          cfg_snap.follow_up_sec, had_interaction,
+                          cfg_snap.follow_up_sec, after_reply,
                           !speaking_now && (recent_speech || awaiting_model),
                           since_recent_voice_ms, 1500, finishing);
                 // An already submitted turn has a bounded response window
@@ -5629,6 +5878,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             fatal_error = false;
             retried_route = false;
+            location_retry_ip.clear();
             continue;
         }
         if (retry_warm_cold && running_.load() && !session_abort_.load()) {
@@ -5659,7 +5909,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         if (retry_alternate && !retried_route && has_proxy_cfg && running_.load() && !session_abort_.load()) {
             ws.close();
             retried_route = true;
-            cur_use_proxy = !cur_use_proxy;
+            cur_use_proxy = !location_retry_ip.empty() || !cur_use_proxy;
             continue;
         }
         if (retry_without_search && !retried_search && cur_google_search && running_.load() && !session_abort_.load()) {
@@ -5670,9 +5920,32 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             cur_google_search = false;
             continue;
         }
+        // A silent action or a provider-requested disconnect can finish a
+        // turn without passing through the ordinary playback drain above.
+        // Only unsent prompts remain in tx_texts_; never replay a tool call.
+        if (session_done && text_dispatched && !fatal_error && text_only_session_.load() && running_ && !session_abort_) {
+            bool pending;
+            {
+                std::lock_guard<std::mutex> lk(tx_mu_);
+                pending = !tx_texts_.empty();
+                text_queue_closed_ = !pending;
+            }
+            if (pending) {
+                ws.close();
+                if (!remint_oauth_realtime()) break;
+                replay_context = snapshot_context();
+                command_error_mode = false;
+                set_state(AssistantState::Thinking);
+                continue;
+            }
+        }
         break;
     }
 
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        text_queue_closed_ = true;
+    }
     flush_live_user();
     flush_live_model();
 
@@ -5862,7 +6135,7 @@ json::Value AssistantManager::get_status_json() {
             Value gm = Value::make_arr();
             gm.push(Value::make_str("gemini-4-live"));
             gm.push(Value::make_str("gemini-3.8-live"));
-            gm.push(Value::make_str("gemini-2.5-flash-native-audio-preview"));
+            gm.push(Value::make_str("gemini-2.5-flash-native-audio-preview-12-2025"));
             g["models"] = std::move(gm);
             g["defaultModel"] = Value::make_str("gemini-4-live");
             g["defaultVoice"] = Value::make_str(default_voice("gemini"));

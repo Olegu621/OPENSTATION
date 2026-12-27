@@ -7,6 +7,20 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MusicActionRoutingTest {
+    @Test fun pinningAnAlreadyPlayingProviderKeepsItsOwnSession() {
+        val local = setOf("yandex", "radio", "soundcloud", "qobuz", "tidal", "navidrome")
+        for (selected in local) {
+            val others = MusicActionRouting.otherLocalProviders(selected)
+            assertEquals(local - selected, others.toSet())
+            assertFalse(others.contains(selected))
+        }
+        assertEquals(local - "radio", MusicActionRouting.otherLocalProviders(" RADIO ").toSet())
+        for (remote in listOf("spotify", "plugin:player"))
+            assertEquals(local, MusicActionRouting.otherLocalProviders(remote).toSet())
+        for (invalid in listOf("", " ", "unknown", "plugin:"))
+            assertTrue(MusicActionRouting.otherLocalProviders(invalid).isEmpty())
+    }
+
     @Test fun streamSeekRespectsUnitsAndBoundaries() {
         assertEquals(1500L, MusicActionRouting.streamSeekMs(false, 1500, 7, 0))
         assertEquals(7000L, MusicActionRouting.streamSeekMs(false, -1, 7, 0))

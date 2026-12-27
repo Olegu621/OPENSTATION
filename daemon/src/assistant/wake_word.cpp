@@ -342,7 +342,18 @@ void WakeWordEngine::feed_playback_16k(const int16_t* samples, size_t count) {
 json::Value WakeWordEngine::get_status_json() {
     using json::Value;
     Value obj = Value::make_obj();
-    obj["ready"] = Value::make_bool(ready_.load());
+    WakeGraphDiagnostics graph;
+    bool ready;
+    std::string status;
+    {
+        std::lock_guard<std::mutex> lk(stat_mu_);
+        ready = ready_.load();
+        status = status_str_;
+        graph = graph_status_;
+    }
+    obj["ready"] = Value::make_bool(ready);
+    obj["status"] = Value::make_str(std::move(status));
+    graph.write(obj);
     obj["paused"] = Value::make_bool(paused_.load());
     obj["vadSpeech"] = Value::make_bool(vad_speech_active_.load());
     obj["detections"] = Value::make_int(static_cast<int64_t>(detections_.load()));
@@ -358,18 +369,11 @@ json::Value WakeWordEngine::get_status_json() {
         std::lock_guard<std::mutex> lk(q_mu_);
         obj["queuedAudioMs"] = Value::make_int(static_cast<int64_t>(pcm_q_.size() / 16));
     }
-    {
+    if (!graph.loaded) {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        const bool calibrated = use_idle_calibration(settings_.idle_guard, settings_.threshold, settings_.score);
-        obj["idleGuard"] = Value::make_bool(settings_.idle_guard);
-        obj["effectiveThreshold"] = Value::make_num(wake_threshold(
-            calibrated ? .3065f : settings_.threshold, settings_.mic_sensitivity));
-        obj["idleScore"] = Value::make_num(calibrated ? idle_name_score(settings_.keywords, settings_.mic_sensitivity) : settings_.score);
+        graph.idle_guard = settings_.idle_guard;
     }
-    {
-        std::lock_guard<std::mutex> lk(stat_mu_);
-        obj["status"] = Value::make_str(status_str_);
-    }
+    obj["idleGuard"] = Value::make_bool(graph.idle_guard);
     obj["gigaEzh"] = giga_ezh_.get_status_json();
     return obj;
 }
@@ -435,6 +439,7 @@ void WakeWordEngine::worker_loop() {
     PendingMusicCmd pending_music;
     bool mic_reply_graph = false;
     bool mic_music_graph = false;
+    WakeGraphDiagnostics graph;
     size_t submitted = 0;
     auto make_normal_stream = [&]() {
         return has_stop_graph && !normal_keywords.empty()
@@ -448,7 +453,8 @@ void WakeWordEngine::worker_loop() {
         const auto* stream = !reply && !words.empty()
             ? g_sherpa.createKwsStreamWithKeywords(kws, words.c_str()) : make_normal_stream();
         bool actual_music = use_music && (stream != nullptr);
-        if (!stream && !reply && !words.empty()) {
+        const bool fallback = !stream && !reply && !words.empty();
+        if (fallback) {
             stream = make_normal_stream();
             actual_music = false;
         }
@@ -458,6 +464,11 @@ void WakeWordEngine::worker_loop() {
         mic_reply_graph = reply;
         mic_music_graph = actual_music;
         submitted = 0;
+        graph.select(reply, actual_music, fallback);
+        if (ready_.load()) {
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            graph_status_ = graph;
+        }
         return true;
     };
     std::shared_ptr<RecoveryCheck> recovery;
@@ -485,7 +496,12 @@ void WakeWordEngine::worker_loop() {
         if (kws) { g_sherpa.destroyKws(kws); kws = nullptr; }
         if (vad) { g_sherpa.destroyVad(vad); vad = nullptr; }
         giga_ezh_.unload();
-        ready_.store(false);
+        graph = {};
+        {
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            graph_status_ = {};
+            ready_.store(false);
+        }
         vad_speech_active_.store(false);
     };
 
@@ -640,6 +656,9 @@ void WakeWordEngine::worker_loop() {
                 LOGE("WakeWord", "Failed to create KeywordSpotter (check tokens/keywords)");
                 return false;
             }
+            graph = WakeGraphDiagnostics::from_keywords(
+                {kws_cfg.keywords_threshold, kws_cfg.keywords_score}, cur.idle_guard,
+                has_stop_graph, kw_buf, normal_keywords, idle_keywords, music_keywords);
             if (!fresh_mic_stream(during_reply_.load())) {
                 destroy_engines();
                 set_status("error: createKwsStream failed");
@@ -656,13 +675,18 @@ void WakeWordEngine::worker_loop() {
         } else {
             giga_ezh_.unload();
         }
-        ready_.store(true);
-        set_status((cur.kws_enabled || giga_ezh_.is_loaded()) ? "listening" : "vad_only");
-        LOGI("WakeWord", "Initialized (sherpa %s, kws=%s, quick=%s, kwsThr=%.2f, vadThr=%.2f, sens=%d%%)",
+        const bool listening = cur.kws_enabled || giga_ezh_.is_loaded();
+        {
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            graph_status_ = graph;
+            status_str_ = listening ? "listening" : "vad_only";
+            ready_.store(true);
+        }
+        LOGI("WakeWord", "Initialized (sherpa %s, kws=%s, quick=%s, graph=%s, kwsThr=%.4f, vadThr=%.2f, sens=%d%%)",
              g_sherpa.getVersion ? g_sherpa.getVersion() : "?",
              cur.kws_enabled ? "on" : "off",
              cur.quick_commands ? "on" : "off",
-             eff_kws_thr, vad_thr, cur.mic_sensitivity);
+             graph.name, graph.effective.threshold, vad_thr, cur.mic_sensitivity);
         return true;
     };
 
@@ -755,7 +779,11 @@ void WakeWordEngine::worker_loop() {
     WakeIdleGate idle_gate;
     WakeAddressHistory address;
     WakeKeywordCooldown keyword_cooldown;
-    std::array<float, 40000> recent_audio{};
+    // Only the supplementary "name + stop" stream needs to replay the
+    // preceding name. Keep 40 windows (1.28 s), independent of the longer
+    // assistant pre-roll, so a call after prolonged silence doesn't enqueue
+    // 2.5 seconds of duplicate inference at once.
+    std::array<float, 40 * kVadWin> recent_audio{};
     size_t recent_head = 0, recent_count = 0;
     auto clear_stop_stream = [&] {
         if (stop_stream) g_sherpa.destroyOnlineStream(stop_stream);
@@ -1038,7 +1066,10 @@ void WakeWordEngine::worker_loop() {
                 g_sherpa.streamAccept(stop_stream, 16000, win, static_cast<int32_t>(kVadWin));
                 stop_last_sample = processed_samples;
                 stop_samples_left -= std::min(stop_samples_left, kVadWin);
-                while (g_sherpa.isKwsReady(kws, stop_stream)) {
+                // Interleave this replay with incoming microphone windows.
+                // A stale generation must not finish a name after mute/reset.
+                if (running_ && !paused_ && worker_generation == queue_generation_.load() &&
+                    g_sherpa.isKwsReady(kws, stop_stream)) {
                     g_sherpa.decodeKws(kws, stop_stream);
                     const auto* res = g_sherpa.getKwsResult(kws, stop_stream);
                     std::string hit = res && res->keyword ? res->keyword : "";
@@ -1053,7 +1084,6 @@ void WakeWordEngine::worker_loop() {
                             pending_wake = std::move(hit);
                             pending_was_during_reply = true;
                         } else emit_wake(hit, now, window_end_sample, audio_ms);
-                        break;
                     }
                 }
                 if (!stop_samples_left) clear_stop_stream();

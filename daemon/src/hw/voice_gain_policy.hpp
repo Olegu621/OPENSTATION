@@ -3,6 +3,12 @@
 #include <cstddef>
 
 namespace openstation {
+// Android's MIC preset may already include vendor noise reduction. Keep
+// WebRTC VAD and echo cancellation, but avoid stacking very-high NS on it.
+inline int capture_ns_level(bool vendor_input, bool clarity) {
+    return vendor_input || clarity ? 1 : 3;
+}
+
 // Target post-AGC RMS for VQE / AAudio voice capture (~ -21..-18 dBFS for clean cloud ASR
 // and wake detection without overdriving idle room hiss).
 inline float vqe_target_rms(float sensitivity) {

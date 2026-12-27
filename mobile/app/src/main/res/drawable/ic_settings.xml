@@ -6,16 +6,16 @@
     <path
         android:fillColor="#00000000"
         android:pathData="M4,7 H20 M4,12 H20 M4,17 H20"
-        android:strokeColor="#94A3B8"
+        android:strokeColor="?attr/stationSecondary"
         android:strokeLineCap="round"
         android:strokeWidth="1.6" />
     <path
-        android:fillColor="#00D4FF"
+        android:fillColor="?attr/stationAccent"
         android:pathData="M9,7 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
     <path
-        android:fillColor="#7C3AED"
+        android:fillColor="?attr/stationInk"
         android:pathData="M15,12 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
     <path
-        android:fillColor="#00D4FF"
+        android:fillColor="?attr/stationAccent"
         android:pathData="M10,17 m-1.6,0 a1.6,1.6 0 1,0 3.2,0 a1.6,1.6 0 1,0 -3.2,0" />
 </vector>

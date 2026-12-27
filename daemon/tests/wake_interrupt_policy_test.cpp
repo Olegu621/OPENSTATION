@@ -6,6 +6,26 @@
 
 int main() {
     using namespace openstation;
+    // Real sequence at the speaker boundary. No lock, acquired software
+    // reference, silence after the last sample, command after the chime.
+    auto p = wake_capture_policy(1000, 0, true, false, false, false, false);
+    assert(!p.local_echo_checked && p.guard_playback && p.last_reference_ms == 0);
+    p = wake_capture_policy(1100, p.last_reference_ms, true, false, false, true, false);
+    assert(p.local_echo_checked && p.guard_playback && p.last_reference_ms == 1100);
+    p = wake_capture_policy(1451, p.last_reference_ms, true, true, false, false, false);
+    assert(p.local_echo_checked && p.guard_playback && p.last_reference_ms == 1100);
+    p = wake_capture_policy(1799, p.last_reference_ms, true, true, false, false, true);
+    assert(p.local_echo_checked && !p.guard_playback && p.last_reference_ms == 1100);
+    p = wake_capture_policy(1800, p.last_reference_ms, true, true, false, false, true);
+    assert(!p.local_echo_checked && p.guard_playback && p.last_reference_ms == 0);
+    // An unverified new playback burst, clock reset, or the end of playback
+    // must not borrow the previous reference. A live software lock is local only.
+    assert(wake_capture_policy(1200, 1100, true, false, false, true, true).guard_playback);
+    assert(wake_capture_policy(1200, 1100, true, false, false, false, true).last_reference_ms == 0);
+    assert(wake_capture_policy(1000, 1100, true, true, false, false, true).last_reference_ms == 0);
+    assert(wake_capture_policy(1200, 1100, false, true, false, false, false).last_reference_ms == 0);
+    assert(!wake_capture_policy(1200, 0, true, false, true, false, true).guard_playback);
+    assert(!wake_capture_policy(1200, 0, true, true, false, false, true).local_echo_checked);
     // A reply freezes speech activity; a decoded, echo-checked name must still interrupt.
     assert(wake_keyword_action(false, true, true, false, true) == WakeKeywordAction::Interrupt);
     // Modes and active listening retain their existing contract.

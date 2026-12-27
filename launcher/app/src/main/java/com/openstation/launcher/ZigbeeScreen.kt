@@ -6,7 +6,10 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.SpannableString
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
@@ -22,7 +25,7 @@ import java.util.Locale
 import kotlin.concurrent.thread
 import kotlin.math.roundToInt
 
-/** Native TV controls for the station's local Zigbee coordinator. Only OK sends a command. */
+/** Native TV controls for Zigbee and Yandex devices. Only OK sends a command. */
 class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLayout(context) {
     private val ui = Handler(Looper.getMainLooper())
     private val poll = Runnable { request() }
@@ -33,13 +36,19 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     private var devices = emptyList<ZigbeeTvDevice>()
     private var selected: ZigbeeTvDevice? = null
 
-    private val network = label("Подключаемся к Zigbee…", 14)
+    private val network = label("Подключаемся…", 14)
     private val message = label("", 13)
     private val refresh = button("Обновить") { request() }
-    private val close = button("Закрыть", onClose)
+    private val close = button("К обзору") { returnHome() }
     private val list = column()
+    private val deviceList = ScrollView(context).apply {
+        isFocusable = false
+        isVerticalScrollBarEnabled = false
+        visibility = GONE
+        addView(list)
+    }
     private val panel = column()
-    private val title = label("Устройства Zigbee", 19, true)
+    private val title = label("Устройства", 19, true)
     private val state = label("", 14)
     private val power = button("") { selected?.let { send(it.powerCommand) } }
     private val editor = ZigbeeTvEditor()
@@ -63,9 +72,41 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     private val controls = listOf(listOf(power), listOf(brightness), swatches,
         listOf(hue), listOf(saturation), listOf(temperature))
 
+    private val editorRoot = column()
+    private var lastActions = emptyList<HomeScene>()
+    private var webAddress: String? = null
+    private val overview = StationHomeScreen(context, ::editDevice, { request() }, ::runScene)
+
+    private fun editDevice(device: ZigbeeTvDevice) {
+        if (devices.none { it.ieee == device.ieee }) return
+        overview.visibility = GONE
+        editorRoot.visibility = VISIBLE
+        rows[device.ieee]?.requestFocus()
+        showDevice(device)
+        (controls.firstOrNull { it.first().isShown }?.first() ?: rows[device.ieee] ?: close).requestFocus()
+    }
+
+    private fun returnHome() {
+        editorRoot.visibility = GONE
+        overview.visibility = VISIBLE
+        overview.focusFirst()
+    }
+
+    private fun runScene(scene: HomeScene) {
+        if (sending || scene !in lastActions) return
+        val body = if (scene.revision == null) JSONObject().put("scenarioId", scene.id)
+        else JSONObject().put("op", "run").put("id", scene.id).put("rev", scene.revision)
+        overview.notice("Запускаем сценарий…")
+        request(body)
+    }
+
     init {
-        val root = column().apply { setPadding(dp(22), dp(16), dp(22), dp(14)) }
-        LiquidGlassKit.applyGlass(root, radiusDp = 24f, baseTint = Color.parseColor("#EE080D18"))
+        addView(overview, LayoutParams(-1, -1))
+        val root = editorRoot.apply {
+            visibility = GONE
+            setPadding(dp(42), dp(28), dp(42), dp(22))
+        }
+        TvStage.backdrop(root, TvStage.Style.HOUSE)
         addView(root, LayoutParams(-1, -1))
         root.addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -75,11 +116,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             addView(close, RowParams(-2, dp(38)).apply { marginStart = dp(8) })
         })
         root.addView(LinearLayout(context).apply {
-            addView(ScrollView(context).apply {
-                isFocusable = false
-                isVerticalScrollBarEnabled = false
-                addView(list)
-            }, RowParams(dp(274), -1).apply { marginEnd = dp(14) })
+            addView(deviceList, RowParams(dp(274), -1).apply { marginEnd = dp(14) })
             addView(ScrollView(context).apply {
                 isFillViewport = true
                 isFocusable = false
@@ -87,7 +124,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             }, RowParams(0, -1, 1f))
         }, RowParams(-1, 0, 1f).apply { topMargin = dp(14) })
         root.addView(message, RowParams(-1, dp(26)))
-        LiquidGlassKit.applyGlass(panel, radiusDp = 19f, baseTint = Color.parseColor("#451B2E49"))
+        UiTokens.surface(panel)
         panel.setPadding(dp(15), dp(12), dp(15), dp(12))
         panel.addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
@@ -124,16 +161,18 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
     }
 
     fun focusFirst() {
-        (rows.values.firstOrNull() ?: refresh).requestFocus()
+        if (overview.isShown) overview.focusFirst() else (rows.values.firstOrNull() ?: refresh).requestFocus()
     }
 
     fun backToDevices(): Boolean {
-        if (!panel.hasFocus()) return false
-        return rows[selected?.ieee]?.requestFocus() == true
+        if (overview.visibility == VISIBLE) return overview.upOneLevel()
+        returnHome()
+        return true
     }
 
     // Keep arrow navigation predictable even with nested ScrollViews.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (overview.visibility == VISIBLE) return super.dispatchKeyEvent(event)
         val key = event.keyCode
         if (key !in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT) return super.dispatchKeyEvent(event)
         if (event.action != KeyEvent.ACTION_DOWN) return true
@@ -200,7 +239,10 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
 
     private fun showDevice(device: ZigbeeTvDevice?, reset: Boolean = true, confirmedCommand: String? = null) {
         selected = device
-        rows.forEach { (id, row) -> row.isSelected = id == device?.ieee }
+        rows.forEach { (id, row) ->
+            row.isSelected = id == device?.ieee
+            row.setTextColor(if (row.isSelected) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY)
+        }
         power.visibility = if (device?.canSwitch == true) VISIBLE else GONE
         brightness.visibility = if (device?.canDim == true) VISIBLE else GONE
         palette.visibility = if (device?.canSetRgb == true) VISIBLE else GONE
@@ -208,10 +250,16 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         saturation.visibility = palette.visibility
         temperature.visibility = if (device?.canSetWhite == true) VISIBLE else GONE
         if (device == null) {
-            title.text = "Устройства Zigbee"
-            state.maxLines = 4
+            title.text = "Нет устройств"
+            panel.gravity = Gravity.CENTER_VERTICAL
+            title.gravity = Gravity.CENTER
+            state.gravity = Gravity.CENTER
+            state.maxLines = 6
             return
         }
+        panel.gravity = Gravity.TOP
+        title.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+        state.gravity = Gravity.START
         title.text = device.name
         power.text = when (device.on) {
             true -> "Выключить"
@@ -253,12 +301,14 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         devices = (zbList + yList)
             .filter { it.ieee.isNotBlank() }.distinctBy { it.ieee }
             .sortedWith(compareBy({ it.name.lowercase() }, { it.ieee }))
+        if (status.has("home") || status.has("yandexScenes")) lastActions = HomeScene.from(status)
+        overview.update(devices, lastActions, webAddress, true)
         val yCount = yList.size
         network.text = when {
             !status.optBoolean("hardwarePresent", ready) && yCount == 0 -> "Модуль Zigbee не найден"
             !ready && yCount == 0 -> "Модуль Zigbee недоступен"
-            yCount > 0 && zbList.isEmpty() -> "Яндекс Умный дом    ·    Устройств: $yCount"
-            yCount > 0 -> "Zigbee ${zbList.count { it.online }}/${zbList.size}    ·    Яндекс IoT: $yCount"
+            yCount > 0 && zbList.isEmpty() -> "Яндекс    ·    Устройств: $yCount"
+            yCount > 0 -> "Zigbee ${zbList.count { it.online }}/${zbList.size}    ·    Яндекс: $yCount"
             else -> "Zigbee    ·    В сети ${devices.count { it.online }} из ${devices.size}"
         }
         val focused = findFocus()
@@ -266,6 +316,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         val current = devices.firstOrNull { it.ieee == previousId } ?: devices.firstOrNull()
         val rebuild = rows.keys.toList() != devices.map { it.ieee }
         val restore = (rebuild && list.hasFocus()) || (panel.hasFocus() && current?.ieee != previousId)
+        deviceList.visibility = if (devices.isEmpty()) GONE else VISIBLE
         if (rebuild) {
             rows.clear()
             list.removeAllViews()
@@ -289,18 +340,25 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         }
         devices.forEach { d ->
             val row = rows.getValue(d.ieee)
-            val text = "${d.name.take(28)}\n${d.summary()}"
-            if (row.text.toString() != text) row.text = text
+            val name = d.name.take(28)
+            val text = "$name\n${d.summary()}"
+            if (row.text.toString() != text) {
+                val statusColor = if (d.online && d.on == true) UiTokens.ACTIVE else UiTokens.TEXT_MUTED
+                row.text = SpannableString(text).apply {
+                    setSpan(ForegroundColorSpan(statusColor), name.length + 1, length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
         }
         showDevice(current, reset = previousId != current?.ieee,
             confirmedCommand = confirmed?.takeIf { it.optString("ieee") == current?.ieee }?.optString("command"))
         if (current == null) {
             state.text = when {
-                !ready -> "Проверьте доступность Zigbee в веб-панели станции."
-                else -> "Пока нет устройств. Добавьте их в разделе «Умный дом» веб-панели станции."
+                StationCapabilities.isStationOne -> "Подключите устройства Яндекс в разделе «Умный дом» веб-панели. Затем выберите «Обновить»."
+                !ready -> "Проверьте доступность Zigbee в разделе «Умный дом» веб-панели станции."
+                else -> "Здесь появятся ваши устройства. Добавьте их в разделе «Умный дом» веб-панели и нажмите «Обновить»."
             }
         }
-        when {
+        if (editorRoot.visibility == VISIBLE) when {
             restore || focused?.isShown == false -> (rows[current?.ieee] ?: refresh).requestFocus()
             previousId == null && current != null && focused == refresh -> focusFirst()
         }
@@ -315,7 +373,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             focused == power -> "OK  ${power.text}    ·    Назад  К устройствам"
             panel.hasFocus() -> "← →  Изменить    ·    OK  Применить    ·    Назад  К устройствам"
             list.hasFocus() && controls.any { it.first().isShown } -> "↑ ↓  Выбрать устройство    ·    OK  Управление    ·    Назад  Закрыть"
-            else -> "Данные обновляются автоматически    ·    Назад  Закрыть"
+            else -> "Данные обновляются автоматически    ·    Назад  К обзору"
         }
     }
 
@@ -338,14 +396,18 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         val ticket = ++generation
         thread(isDaemon = true, name = "ZigbeeTV") {
             val result = runCatching { fetch(body) }.getOrNull()
+            val address = runCatching { SetupAddress.webUrl(LocalNetworkAddress.find(context)) }.getOrNull()
             ui.post {
                 if (ticket != generation || !isAttachedToWindow) return@post
                 reading = false
                 sending = false
-                if (result?.optJSONArray("devices") != null || result?.optJSONArray("yandexDevices") != null) {
+                webAddress = address
+                val scene = body?.has("scenarioId") == true || body?.optString("op") == "run"
+                if (result != null && (result.has("devices") || result.has("yandexDevices") || result.has("home"))) {
                     applyStatus(result, body?.takeIf { result.optBoolean("ok") })
                 } else {
                     network.text = "Нет связи со станцией"
+                    overview.update(emptyList(), emptyList(), webAddress, false)
                     if (devices.isEmpty()) {
                         state.text = "Проверьте подключение и нажмите «Обновить»."
                     } else {
@@ -355,12 +417,18 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
                 if (body != null && result?.optBoolean("ok") != true) {
                     message.text = "Не удалось подтвердить команду. Проверьте состояние устройства."
                 }
+                if (scene) overview.notice(if (result?.optBoolean("ok") == true) "Сценарий запущен" else "Запуск не подтверждён. Проверьте устройства.")
                 ui.postDelayed(poll, 5000L)
             }
         }
     }
 
     private fun fetch(body: JSONObject?): JSONObject {
+        if (body != null && (body.has("scenarioId") || body.optString("op") == "run")) {
+            val path = if (body.has("scenarioId")) "yandex-iot/action" else "home"
+            val response = httpJson("http://127.0.0.1:8080/api/$path", body)
+            return fetchMergedStatus().put("ok", response.optBoolean("ok", false))
+        }
         if (body != null && body.optString("ieee").startsWith("yiot:")) {
             val devId = body.optString("ieee").removePrefix("yiot:")
             val cmd = body.optString("command")
@@ -401,8 +469,10 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             val y = httpJson("http://127.0.0.1:8080/api/yandex-iot/status", null)
             if (y.optBoolean("ok") && y.optBoolean("enabled")) {
                 zb.put("yandexDevices", y.optJSONArray("devices"))
+                zb.put("yandexScenes", y.optJSONArray("scenarios"))
             }
         }
+        runCatching { zb.put("home", httpJson("http://127.0.0.1:8080/api/home", null)) }
         return zb
     }
 
@@ -448,7 +518,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             color = null,
             colorTemp = null,
             colorMode = "",
-            readings = ""
+            readings = "", room = room
         )
     }
 
@@ -481,7 +551,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
             supportsColorTemp = d.optBoolean("supportsColorTemp"),
             color = s.optString("color").uppercase().takeIf { it.matches(Regex("#[0-9A-F]{6}")) },
             colorTemp = s.optInt("colorTemp").takeIf { it in 153..500 },
-            colorMode = s.optString("colorMode"), readings = readings.joinToString("   ·   ")
+            colorMode = s.optString("colorMode"), readings = readings.joinToString("   ·   "), room = d.optString("room")
         )
     }
 
@@ -494,7 +564,7 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
         gravity = Gravity.CENTER_VERTICAL
-        setTextColor(Color.parseColor(if (bold) "#F8FAFC" else "#C6D7EC"))
+        setTextColor(if (bold) UiTokens.TEXT_PRIMARY else UiTokens.TEXT_SECONDARY)
         if (bold) typeface = Typeface.DEFAULT_BOLD
     }
 
@@ -504,14 +574,14 @@ class ZigbeeScreen(context: Context, private val onClose: () -> Unit) : FrameLay
         isFocusable = true
         setOnClickListener { action() }
         setOnFocusChangeListener { _, _ -> hint() }
-        LiquidGlassKit.applyGlass(this, radiusDp = 13f, baseTint = Color.parseColor("#47152A43"),
-            focusTint = Color.parseColor("#D32C6398"), focusStroke = Color.WHITE)
+        setBackgroundResource(R.drawable.bg_choice_tv)
+        SpatialUiKit.disableSystemHighlight(this)
     }
 
     private fun dot(color: String, size: Int) = GradientDrawable().apply {
         shape = GradientDrawable.OVAL
         setColor(Color.parseColor(color))
-        setStroke(dp(1), Color.parseColor("#60FFFFFF"))
+        setStroke(dp(1), (UiTokens.TEXT_PRIMARY and 0x00FFFFFF) or 0x60000000)
         setBounds(0, 0, dp(size), dp(size))
     }
 }

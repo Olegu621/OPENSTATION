@@ -353,11 +353,10 @@ void DaemonConfig::sanitize_and_validate() {
            (assistant.gemini_api_key.back() == '\n' || assistant.gemini_api_key.back() == '\r' || assistant.gemini_api_key.back() == ' ')) {
         assistant.gemini_api_key.pop_back();
     }
-    // Default to gemini-4-live if unset, while preserving explicit overrides.
-    if (assistant.gemini_model.empty()) {
-        assistant.gemini_model = "gemini-4-live";
-    }
-    utf8_truncate(assistant.gemini_model, 96);
+    assistant.gemini_model = gemini_free::live(assistant.gemini_model);
+    assistant.google_search = false;
+    assistant.gemini_url_context = false;
+    assistant.gemini_code_execution = false;
     {
         std::string clean_am;
         clean_am.reserve(assistant.agent_model.size());
@@ -367,6 +366,9 @@ void DaemonConfig::sanitize_and_validate() {
             if (clean_am.size() >= 96) break;
         }
         assistant.agent_model = clean_am.empty() ? std::string("gemini-3.6-flash") : std::move(clean_am);
+        if ((assistant.mode == "gemini" && assistant.routing == "live") ||
+            assistant.agent_model.rfind("gemini-", 0) == 0)
+            assistant.agent_model = gemini_free::text(assistant.agent_model);
     }
     {
         std::string clean_proxy;
@@ -416,6 +418,9 @@ void DaemonConfig::sanitize_and_validate() {
         }
         if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
             assistant.openai_voice = "marin";
+        }
+        if (!is_one_of(assistant.openai_delivery, {"natural", "calm", "expressive", "custom"})) {
+            assistant.openai_delivery = "natural";
         }
         if (assistant.openai_proxy_host == "smart-auto") {
             // Smart DNS only resolves the Gemini endpoint; it is not a route for api.openai.com.
@@ -862,6 +867,7 @@ json::Value DaemonConfig::to_json() const {
     ast["openaiApiKey"] = Value::make_str(assistant.openai_api_key);
     ast["openaiModel"] = Value::make_str(assistant.openai_model);
     ast["openaiVoice"] = Value::make_str(assistant.openai_voice);
+    ast["openaiDelivery"] = Value::make_str(assistant.openai_delivery);
     ast["openaiProxyHost"] = Value::make_str(assistant.openai_proxy_host);
     ast["openaiTurnMode"] = Value::make_str(assistant.openai_turn_mode);
     ast["openaiTranscription"] = Value::make_bool(assistant.openai_transcription);
@@ -947,6 +953,9 @@ json::Value DaemonConfig::to_json() const {
     Value yiot = Value::make_obj();
     yiot["enabled"] = Value::make_bool(yandex_iot.enabled);
     yiot["token"] = Value::make_str(yandex_iot.token);
+    Value disabled_ids = Value::make_arr();
+    for (const auto& id : yandex_iot.disabled_device_ids) disabled_ids.push(Value::make_str(id));
+    yiot["disabledDeviceIds"] = std::move(disabled_ids);
     root["yandexIot"] = std::move(yiot);
 
     Value ty = Value::make_obj();
@@ -1266,10 +1275,6 @@ void DaemonConfig::from_json(const json::Value& v) {
         const auto* ao = ast->get("agentOrchestrator");
         if (ao && ao->is_bool()) {
             assistant.agent_orchestrator = ao->as_bool();
-        } else if (assistant.gemini_model == "gemini-3.8-live") {
-            // One-time upgrade for pre-v2.0.25 configs: promote legacy default 3.8-live -> 4-live
-            // (runtime auto-fallback to 3.8-live protects keys without 4-live access).
-            assistant.gemini_model = "gemini-4-live";
         }
         if (auto* x = ast->get("agentModel"); x && x->is_str() && !x->as_str().empty()) assistant.agent_model = x->as_str();
         if (auto* x = ast->get("geminiProxyHost"); x && x->is_str()) assistant.gemini_proxy_host = x->as_str();
@@ -1315,6 +1320,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("openaiApiKey"); x && x->is_str() && !x->as_str().empty()) assistant.openai_api_key = x->as_str();
         if (auto* x = ast->get("openaiModel"); x && x->is_str() && !x->as_str().empty()) assistant.openai_model = x->as_str();
         if (auto* x = ast->get("openaiVoice"); x && x->is_str() && !x->as_str().empty()) assistant.openai_voice = x->as_str();
+        if (auto* x = ast->get("openaiDelivery"); x && x->is_str()) assistant.openai_delivery = x->as_str();
         if (auto* x = ast->get("openaiProxyHost"); x && x->is_str()) assistant.openai_proxy_host = x->as_str();
         if (auto* x = ast->get("openaiTurnMode"); x && x->is_str() && !x->as_str().empty()) assistant.openai_turn_mode = x->as_str();
         if (auto* x = ast->get("openaiTranscription"); x && x->is_bool()) assistant.openai_transcription = x->as_bool();
@@ -1420,8 +1426,16 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* yiot = v.get("yandexIot"); yiot && yiot->is_obj()) {
         if (auto* x = yiot->get("enabled"); x && x->is_bool()) yandex_iot.enabled = x->as_bool();
+        if (const auto* ids = yiot->get("disabledDeviceIds"); ids && ids->is_arr()) {
+            yandex_iot.disabled_device_ids.clear();
+            for (const auto& id : ids->arr_val) {
+                if (id.is_str()) yandex_iot.set_device_enabled(id.as_str(), false);
+            }
+        }
         if (auto* clr = yiot->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
             yandex_iot.token.clear();
+            yandex_iot.disabled_device_ids.clear();
+            yandex_iot.enabled = false;
         } else if (auto* x = yiot->get("token"); x && x->is_str() && !x->as_str().empty()) {
             yandex_iot.token = x->as_str();
         }

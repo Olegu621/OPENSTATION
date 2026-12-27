@@ -72,6 +72,7 @@ struct LiveEvent {
     int64_t usage_cached = 0;
     int64_t usage_thoughts = 0;
     json::Value payload;
+    int provider_code = 0; // HTTP-style error code for a Gemini JSON error frame
 };
 
 inline const char* kind_name(LiveEvent::Kind k) {

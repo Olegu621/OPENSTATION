@@ -20,7 +20,8 @@ data class YmTrack(
     val permalinkUrl: String = "",
     internal val localPath: String? = null, // never serialized to the TV/web status
     val restored: Boolean = false,
-    val credits: List<YmArtist> = emptyList()
+    val credits: List<YmArtist> = emptyList(),
+    internal val spoken: Boolean = false
 ) {
     val displayTitle: String get() = if (restored) "↺ $title" else title
     val stableId: String
@@ -108,6 +109,7 @@ data class YmTrack(
                 title = fullTitle,
                 artists = artistsStr,
                 credits = credits.toList(),
+                spoken = SearchTrackWave.isSpoken(obj),
                 album = albumName,
                 albumId = albumId,
                 coverUri = cover,

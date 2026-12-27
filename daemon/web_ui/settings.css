@@ -10,9 +10,6 @@ body:not(.simple-panel) .settings-fold > summary,
 
 #tab-alice > .grid-2, #tab-remote > .grid-2, #tab-sound > .grid-2 {align-items:start}
 #tab-remote .stack > .tv-tools {margin:0}
-.simple-panel .settings-chat {display:contents}
-.simple-panel #tab-alice > .grid-2 > .card {order:2}
-.simple-panel #assistantRoute {grid-column:1/-1;order:3}
 .simple-panel #assistantRoute .settings-fold:first-child {border-top:0}
 .simple-panel #assistantRoute .settings-fold:first-child > summary {padding-top:2px}
 .simple-panel #assistantRoute .settings-fold:last-child:not([open]) > summary {padding-bottom:2px}

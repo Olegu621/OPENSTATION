@@ -7,6 +7,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
  * The JavaScript bridge starts numbering HTTP requests at 1 on every new page. */
 internal class StationPanel {
     class Page {
+        @Volatile var liveAssets: Boolean = false
         val responses = ConcurrentHashMap<Int, String>()
         val telemetry = ConcurrentLinkedQueue<String>()
     }

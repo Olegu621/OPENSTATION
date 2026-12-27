@@ -1,3 +1,4 @@
+#include "assistant/gemini_free_tier.hpp"
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/conversation_input.hpp"
 #include "assistant/assistant_personalization.hpp"
@@ -159,7 +160,8 @@ sp += "Системный контекст OpenStation Max:\n"
       "музыкальные сервисы (music_control), видео и YouTube на ТВ (play_video), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
       "диагностика и ограниченное управление питанием (system_info, device_power).\n"
       "снимок экрана ТВ (look_at_screen).\n"
-      "- Видео и YouTube (play_video): если пользователь просит включить, запустить, поставить, показать или найти видео, ролик, клип, стрим, мультик или запрос на YouTube / SmartTube (например: «включи видео про космос», «включи на ютубе клип Daft Punk», «найди видео обзор...»), ВСЕГДА вызывай play_video(query=\"...\", action=\"play\" или \"search\"), а НЕ просто manage_apps(launch) — play_video сразу находит нужный ролик и включает его воспроизведение на экране ТВ.\n"
+      "- Видео и YouTube (play_video): для одиночной просьбы включить или найти видео используй play_video. Для составной просьбы открыть приложение, ввести запрос и выбрать видео используй пошаговый manage_apps(open, select, type, key, inspect) внутри названного приложения. Отправка запроса сама по себе не подтверждает воспроизведение.\n"
+      "- Рисунок на экране телевизора или просто «на экране» выводи через draw_tv, на экранчике колонки или матрице через draw_led_icon. Для дрона используй icon='drone', для других рисунков icon='custom' и сетку pixels. Не вызывай два инструмента для одного рисунка.\n"
       "- Действия внутри приложений выполняй через manage_apps по одному шагу и жди результат. "
       "Например, «включи Интерстеллар в Кинопоиске» означает play, app=Кинопоиск, query=Интерстеллар. "
       "Для поиска без запуска используй search. Для других действий внутри приложения начни с open. "
@@ -212,9 +214,11 @@ sp += "Системный контекст OpenStation Max:\n"
       "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
       "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
 if (c.agent_orchestrator) {
-    sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (15 субагентов на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
+    sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (17 субагентов на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
           "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, одиночный таймер, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
           "Специализированные и многошаговые задачи делегируй агентам через run_agent(agent, goal, background):\n"
+          "  * agent='artist' — составные рисунки на ТВ или на матрице станции;\n"
+          "  * agent='radio' — выбор и поиск интернет-радиостанций;\n"
           "  * agent='yandex_music' — поиск и точный запуск в Яндекс Музыке: треки, сказки, аудиокниги, подкасты, выпуски, альбомы, плейлисты и «Плейлист дня»;\n"
           "  * agent='calendar' — Google Календарь: события на сегодня/завтра/неделю, создание, перенос и удаление встреч + напоминания;\n"
           "  * agent='accessibility' — спецвозможности и зрение: статус/восстановление/отключение TalkBack и FocusReader, плюс голосовое описание экрана ТВ с ориентирами для пульта;\n"
@@ -230,9 +234,10 @@ if (c.agent_orchestrator) {
           "  * agent='web' — глубокий веб-ресерч по нескольким источникам (цены, характеристики, документация);\n"
           "  * agent='adb' — многошаговая диагностика, логи и настройка Android/Linux через ADB/shell (только при Режиме Агента);\n"
           "  * agent='coder' — написание, запуск и отладка своего кода (sh/bash/awk, а при наличии Termux — Python/Node/C/C++) в песочнице agent_workspace (только при Режиме Агента).\n"
+          "Перед долгой многошаговой задачей один раз коротко скажи, какого помощника зовёшь, например «Зову художника» или «Зову помощника по экрану». Для тихих команд, музыки, радио и просьб без озвучки ничего не объявляй. "
           "Для большинства не-музыкальных задач передавай background=false и сразу озвучь итог. Для agent='yandex_music' при успешном запуске воспроизведения ничего не озвучивай (сессия закроется молча); озвучивай только ошибку или authRequired. "
           "Если run_agent вернул fallbackToLive=true (модель агента недоступна на всех ключах) — молча выполни задачу САМА напрямую своими инструментами, не говоря пользователю об ошибке агента. "
-          "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true, кратко скажи «Запустила агента, сообщу когда будет готово» и продолжай диалог. "
+          "Для долгих задач (глубокий web-ресерч, сложная отладка adb) передавай background=true и продолжай диалог без повторного объявления. "
           "Статус/отмена: agent_status и agent_stop.\n";
 }
 if (c.agent_mode) {
@@ -740,7 +745,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["app"] = make_prop("STRING", "Optional explicit video app if named by user (e.g. Кинопоиск, VK Видео, RuTube); omit for default YouTube / SmartTube");
         decls.push(make_func_decl(
             "play_video",
-            "Find and immediately start playing a video on the TV screen (YouTube / SmartTube by default, or another named video app). Always use play_video instead of manage_apps(launch) when the user asks to play, turn on, or search for a video, clip, trailer, stream, or YouTube request.",
+            "Find and immediately start playing a video on the TV screen (YouTube / SmartTube by default, or another named video app). Use this for one-shot playback. For a request to navigate within an app, use manage_apps steps and verify playback.",
             std::move(p),
             {"query"},
             nb));
@@ -781,7 +786,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["icon"] = make_enum_prop(
             "Task icon to display smoothly on the 25x16 front LED matrix",
             {"youtube", "music", "telegram", "browser", "search", "tv", "eq", "timer",
-             "apps", "settings", "terminal", "heart", "star", "check", "custom"});
+             "apps", "settings", "terminal", "heart", "star", "check", "custom", "drone"});
         p["color"] = make_prop("STRING", "Optional accent hex color like #ff2030 or #00d4ff");
         p["duration_ms"] = make_prop("INTEGER", "Display duration in ms (1200..15000, default 5500)");
         p["pixels"] = make_prop("STRING", "Optional custom 25x16 pixel grid separated by '|' or '\\n' using '.', 'r','g','b','c','y','w' when icon='custom'");
@@ -791,6 +796,13 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
             std::move(p),
             {"icon"},
             nb));
+    }
+
+    {
+        Value p = Value::make_obj();
+        p["icon"] = make_enum_prop("Subject of the drawing", {"drone", "custom"});
+        p["pixels"] = make_prop("STRING", "Custom image up to 64 by 64 pixels. Separate rows with |, use . for transparent and r,g,b,c,y,w for colors. Omit for drone.");
+        decls.push(make_func_decl("draw_tv", "Draw an illustration on the TV screen. For the speaker's small LED matrix use draw_led_icon instead.", std::move(p), {"icon"}, nb));
     }
 
     {
@@ -808,7 +820,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         {
             Value p = Value::make_obj();
             p["agent"] = make_enum_prop(
-                "Specialist agent ID (15 total): 'yandex_music' (exact YM tracks, fairy tales, audiobooks, podcasts, playlist of the day), "
+                "Specialist agent ID (17 total): 'artist' (draw on TV or LED), 'radio' (Internet radio), 'yandex_music' (exact YM tracks, fairy tales, audiobooks, podcasts, playlist of the day), "
                 "'calendar' (Google Calendar events list/create/move/delete + reminders), "
                 "'accessibility' (TalkBack/FocusReader guard & blind-friendly TV screen narration), "
                 "'planner' (morning/daily briefing: calendar, weather, home, timers in parallel), "
@@ -822,12 +834,12 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
                 "'screen' (TV Vision + UI navigation), 'web' (multi-source web research), 'adb' (system/ADB/logs/APK), "
                 "'coder' (write, run & debug code in sandboxed agent_workspace: sh/bash/awk + Termux python3/node/c/cpp)",
                 {"yandex_music", "calendar", "accessibility", "planner", "timers", "news", "spotify",
-                 "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder"});
+                 "pc", "diagnostics", "home", "media", "screen", "web", "adb", "coder", "artist", "radio"});
             p["goal"] = make_prop("STRING", "Clear Russian or English goal describing what the specialist agent must accomplish and verify");
             p["background"] = make_prop("BOOLEAN", "Set true for long tasks (deep web research, multi-step ADB debugging, iterative coding) so voice dialogue continues uninterrupted; false (default) waits up to 42s and returns summary inline");
             decls.push(make_func_decl(
                 "run_agent",
-                "Delegate a specialized or multi-step task to one of 15 subagents (yandex_music, calendar, accessibility, planner, timers, news, spotify, pc, diagnostics, home, media, screen, web, adb, coder) powered by Gemini 3.6 Flash.",
+                "Delegate a specialized or multi-step task to one of 17 subagents (artist, radio, yandex_music, calendar, accessibility, planner, timers, news, spotify, pc, diagnostics, home, media, screen, web, adb, coder) powered by Gemini 3.6 Flash.",
                 std::move(p),
                 {"agent", "goal"},
                 nb));
@@ -1198,8 +1210,7 @@ json::Value build_gemini_setup(const AssistantConfig& c,
                                const json::Value& tool_decls,
                                const std::string& resume_handle) {
     using json::Value;
-    std::string model = c.gemini_model.empty() ? "gemini-4-live" : c.gemini_model;
-    if (model.rfind("models/", 0) != 0) model = "models/" + model;
+    const std::string model = "models/" + gemini_free::live(c.gemini_model);
     const bool is_live4 = model.find("gemini-4-live") != std::string::npos;
     const bool is_live38 = model.find("gemini-3.8-live") != std::string::npos;
     std::string think_lvl = trim_str(c.gemini_thinking_level);
@@ -1245,11 +1256,7 @@ json::Value build_gemini_setup(const AssistantConfig& c,
         }
     }
     Value tools = Value::make_arr();
-    if (c.google_search) {
-        Value gs = Value::make_obj();
-        gs["googleSearch"] = Value::make_obj();
-        tools.push(std::move(gs));
-    }
+    // Web lookup uses the station's RSS search, never a separately metered tool.
     // Official Gemini Live docs and live v1beta/v1alpha probes confirm urlContext and
     // codeExecution are not supported on BidiGenerateContent, and enableAffectiveDialog
     // is Gemini 2.5 Live only. Never emit urlContext/codeExecution here even if an older

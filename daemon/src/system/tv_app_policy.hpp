@@ -266,6 +266,7 @@ struct Screen {
     std::vector<Item> items;
     bool secret = false;
     bool readable = false;
+    int width = 0, height = 0;
     const Item* focused() const {
         const Item* found = nullptr;
         for (const auto& i : items) if (i.focused) {
@@ -408,13 +409,18 @@ inline Screen read_screen(const std::string& xml, const std::string& pkg) {
                 desc.find("search") != std::string::npos || hint.find("поиск") != std::string::npos ||
                 hint.find("search") != std::string::npos || label == "поиск" || label == "search";
         }
-        if (!i.focused && !i.editor && i.text.empty() && i.description.empty()) continue;
         int l,t,r,b;
         if (std::sscanf(attr(tag,"bounds").c_str(),"[%5d,%5d][%5d,%5d]",&l,&t,&r,&b) == 4 &&
             l >= 0 && t >= 0 && r > l && b > t && r <= 8192 && b <= 8192) {
+            // Use the top-level app bounds, not a guessed 1080p resolution.
+            if (l == 0 && t == 0 && stack.size() <= 1 && !screen.width) {
+                screen.width = r;
+                screen.height = b;
+            }
             i.x = (l+r)/2;
             i.y = (t+b)/2;
         }
+        if (!i.focused && !i.editor && i.text.empty() && i.description.empty()) continue;
         screen.items.push_back(std::move(i));
     }
     if (!stack.empty()) return {};

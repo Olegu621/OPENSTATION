@@ -4,10 +4,34 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="same-origin">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const apply = name => { root.dataset.osmTheme = name === "light" ? "light" : "dark"; };
+      try { apply(localStorage.getItem("osm_theme")); } catch (_) {}
+      window.addEventListener("storage", event => {
+        if (event.key === "osm_theme" || event.key === null) apply(event.newValue);
+      });
+      // The native panel can also switch themes when WebView storage is unavailable.
+      if (parent === window) return;
+      try {
+        const panel = parent.document.documentElement;
+        const sync = () => { if (panel.dataset.osmTheme) apply(panel.dataset.osmTheme); };
+        const observer = new MutationObserver(sync);
+        sync();
+        window.addEventListener("pageshow", () => {
+          sync();
+          observer.observe(panel, { attributeFilter: ["data-osm-theme"] });
+        });
+        window.addEventListener("pagehide", () => observer.disconnect());
+      } catch (_) {}
+    })();
+  </script>
   <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
   <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/interface.css">
   <link rel="stylesheet" href="/spotify.css">
   <script defer src="/spotify.js"></script>
   <title>Spotify · OpenStation</title>
@@ -16,7 +40,7 @@
   <main class="sp-layout">
     <section class="card sp-player" aria-label="Плеер Spotify">
       <div class="sp-art">
-        <svg viewBox="0 0 48 48" width="55" height="55" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="21" fill="currentColor"/><path d="M12 20c10-3 19-1 25 3m-23 4c8-2 15-1 20 2m-18 4c6-1 11 0 15 2" stroke="#071812" stroke-width="2.8" stroke-linecap="round"/></svg>
+        <svg viewBox="0 0 48 48" width="55" height="55" fill="none" aria-hidden="true"><circle cx="24" cy="24" r="21" fill="currentColor"/><path d="M12 20c10-3 19-1 25 3m-23 4c8-2 15-1 20 2m-18 4c6-1 11 0 15 2" stroke="var(--raised)" stroke-width="2.8" stroke-linecap="round"/></svg>
         <img id="spCover" alt="" hidden>
       </div>
       <div class="sp-now-playing">
@@ -41,12 +65,12 @@
     </section>
     <section class="card sp-library" aria-label="Каталог Spotify">
       <div class="sp-header">
-        <div class="seg-group" aria-label="Разделы Spotify">
+        <div role="group" class="seg-group" aria-label="Разделы Spotify">
           <button type="button" class="seg active" data-section="search" aria-pressed="true">Поиск</button>
           <button type="button" class="seg" data-section="playlists" aria-pressed="false">Плейлисты</button>
           <button type="button" class="seg" data-section="saved" aria-pressed="false">Избранное</button>
         </div>
-        <button type="button" class="btn btn-sm" id="spAccountToggle" aria-controls="spAccount" aria-expanded="true">Подключение</button>
+        <button type="button" class="btn btn-sm sp-account-toggle" id="spAccountToggle" aria-controls="spAccount" aria-expanded="true">Подключение</button>
       </div>
       <p class="hint sp-notice" id="spNotice" role="status" hidden></p>
       <p class="hint sp-notice" id="spApiStatus" role="status" hidden></p>
@@ -98,13 +122,13 @@
           <button class="btn btn-sm" id="spLogout" type="button">Выйти из Spotify</button>
         </div>
       </div>
-      <div id="spCatalog" hidden>
+      <div id="spCatalog" class="sp-catalog" hidden>
         <form id="spSearch" class="input-send-row">
           <label class="sp-sr-only" for="spQuery">Поиск в Spotify</label>
           <input id="spQuery" type="search" placeholder="Название трека или исполнитель" maxlength="120" required>
           <button class="btn btn-accent" type="submit">Найти</button>
         </form>
-        <div id="spTypes" class="seg-group" aria-label="Тип результата">
+        <div id="spTypes" role="group" class="seg-group" aria-label="Тип результата">
           <button class="seg active" type="button" data-kind="track" aria-pressed="true">Треки</button>
           <button class="seg" type="button" data-kind="album" aria-pressed="false">Альбомы</button>
           <button class="seg" type="button" data-kind="playlist" aria-pressed="false">Плейлисты</button>

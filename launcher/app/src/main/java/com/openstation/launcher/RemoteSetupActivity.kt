@@ -3,7 +3,6 @@ package com.openstation.launcher
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +21,8 @@ import android.widget.TextView
 class RemoteSetupActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private lateinit var statusTv: TextView
+    private lateinit var pairingHint: TextView
+    private val pairingSteps = "Зажмите «Домой» и «Громкость −» примерно на 5 секунд.\nКогда индикатор замигает, отпустите кнопки."
     private lateinit var scanDot: View
     private lateinit var scanDotBg: GradientDrawable
     private lateinit var scanBadgeTv: TextView
@@ -41,13 +42,10 @@ class RemoteSetupActivity : Activity() {
 
         val root = FrameLayout(this).apply {
             val wall = LiquidGlassKit.sharpWallpaper
-            background = if (wall != null) {
-                BitmapDrawable(resources, wall)
+            if (wall != null) {
+                background = BitmapDrawable(resources, wall)
             } else {
-                GradientDrawable(
-                    GradientDrawable.Orientation.TL_BR,
-                    intArrayOf(Color.parseColor("#030509"), Color.parseColor("#0A1526"))
-                )
+                setBackgroundColor(UiTokens.BACKGROUND)
             }
         }
 
@@ -56,24 +54,12 @@ class RemoteSetupActivity : Activity() {
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(dp(34), dp(28), dp(34), dp(26))
         }
-        LiquidGlassKit.applyGlass(
-            card,
-            radiusDp = 26f,
-            baseTint = Color.parseColor("#6A09111E"),
-            focusTint = Color.parseColor("#6A09111E"),
-            normalStroke = Color.parseColor("#2AFFFFFF"),
-            focusStroke = Color.parseColor("#8C7DB8D6")
-        )
+        UiTokens.surface(card, panel = true)
 
         val badgeRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(12), dp(5), dp(14), dp(5))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#220EA5E9"))
-                setStroke(dp(1), Color.parseColor("#5538BDF8"))
-                cornerRadius = dp(999).toFloat()
-            }
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -84,7 +70,7 @@ class RemoteSetupActivity : Activity() {
 
         scanDotBg = GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#38BDF8"))
+            setColor(UiTokens.BRAND)
         }
         scanDot = View(this).apply {
             background = scanDotBg
@@ -93,8 +79,8 @@ class RemoteSetupActivity : Activity() {
             }
         }
         scanBadgeTv = TextView(this).apply {
-            text = "ПОИСК BLUETOOTH LE ПУЛЬТА"
-            setTextColor(Color.parseColor("#7DD3FC"))
+            text = "Поиск по Bluetooth"
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 11f
             letterSpacing = 0.09f
             typeface = Typeface.DEFAULT_BOLD
@@ -105,33 +91,30 @@ class RemoteSetupActivity : Activity() {
 
         card.addView(TextView(this).apply {
             text = "Подключение пульта"
-            setTextColor(Color.WHITE)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 25f
             gravity = Gravity.CENTER
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         })
 
-        card.addView(TextView(this).apply {
-            text = "Удерживайте кнопки «Домой» и «Громкость −» на пульте ~5 сек, пока индикатор не начнёт мигать.\nСтанция подключит пульт автоматически."
-            setTextColor(Color.parseColor("#CBD5E1"))
+        pairingHint = TextView(this).apply {
+            text = pairingSteps
+            setTextColor(UiTokens.TEXT_SECONDARY)
             textSize = 14.5f
             gravity = Gravity.CENTER
             setLineSpacing(dp(4).toFloat(), 1.0f)
             maxWidth = dp(520)
             setPadding(0, dp(10), 0, dp(16))
-        })
+        }
+        card.addView(pairingHint)
 
         statusTv = TextView(this).apply {
-            text = "Подготовка BLE-адаптера…"
-            setTextColor(Color.parseColor("#E0F2FE"))
+            text = "Подготовка Bluetooth…"
+            setTextColor(UiTokens.TEXT_PRIMARY)
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(12), dp(18), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#330D1B2E"))
-                setStroke(dp(1), Color.parseColor("#4438BDF8"))
-                cornerRadius = dp(14).toFloat()
-            }
+            UiTokens.surface(this)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -146,12 +129,12 @@ class RemoteSetupActivity : Activity() {
             gravity = Gravity.CENTER
         }
 
-        btnRetry = makeGlassPill("Повторить поиск", primary = true) {
+        btnRetry = makeAction("Повторить поиск", primary = true) {
             StationAudioService.instance?.bleRemoteManager?.stopScan()
-            setScanVisual("scanning", "Повторное сканирование BLE-эфира…")
+            setScanVisual("scanning", "Ищем пульт ещё раз…")
             startSearch(0, forceScan = true)
         }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_refresh, 16, 6)
+            SpriteIcons.setStart(this, R.drawable.ic_refresh, 16, 6, UiTokens.ACCENT)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -160,18 +143,18 @@ class RemoteSetupActivity : Activity() {
             }
         }
 
-        val btnForget = makeGlassPill("Забыть и заново", primary = false) {
+        val btnForget = makeAction("Забыть и найти", primary = false) {
             val mgr = StationAudioService.instance?.bleRemoteManager
             if (mgr == null) {
                 setScanVisual("error", "Служба пульта ещё запускается.")
-                return@makeGlassPill
+                return@makeAction
             }
-            setScanVisual("scanning", "Очищаю старое сопряжение и запускаю поиск…")
+            setScanVisual("scanning", "Удаляем старое подключение и ищем пульт…")
             mgr.forgetBondedRemotes { _, _ ->
                 if (active) startSearch(0, forceScan = true)
             }
         }.apply {
-            SpriteIcons.setStart(this, R.drawable.ic_sp_broom, 16, 6)
+            SpriteIcons.setStart(this, R.drawable.ic_sp_broom, 16, 6, UiTokens.TEXT_PRIMARY)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -180,7 +163,7 @@ class RemoteSetupActivity : Activity() {
             }
         }
 
-        btnClose = makeGlassPill("Закрыть", primary = false) {
+        btnClose = makeAction("Закрыть", primary = false) {
             finish()
         }
 
@@ -200,27 +183,18 @@ class RemoteSetupActivity : Activity() {
         btnClose.requestFocus()
     }
 
-    private fun makeGlassPill(label: String, primary: Boolean, onClick: () -> Unit): TextView {
+    private fun makeAction(label: String, primary: Boolean, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             textSize = 14f
             gravity = Gravity.CENTER
             typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor(if (primary) "#F0F9FF" else "#FFE8C686"))
+            setTextColor(if (primary) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY)
             setPadding(dp(22), dp(11), dp(22), dp(11))
             isFocusable = true
             isClickable = true
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 999f,
-                baseTint = Color.parseColor(if (primary) "#550EA5E9" else "#44172033"),
-                focusTint = Color.parseColor(if (primary) "#9938BDF8" else "#77263452"),
-                normalStroke = Color.parseColor(if (primary) "#6638BDF8" else "#44E8C686"),
-                focusStroke = Color.WHITE
-            )
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(100).start()
-            }
+            setBackgroundResource(R.drawable.bg_choice_tv)
+            SpatialUiKit.disableSystemHighlight(this)
             setOnClickListener { onClick() }
         }
     }
@@ -242,13 +216,18 @@ class RemoteSetupActivity : Activity() {
 
     private fun setScanVisual(state: String, detail: String) {
         statusTv.text = detail
+        pairingHint.text = when (state) {
+            "connected" -> "Проверьте стрелки на пульте.\nВыберите «Закрыть» и нажмите OK."
+            "not_found" -> "Поднесите пульт ближе к станции.\nПроверьте, что батарейки заряжены."
+            else -> pairingSteps
+        }
         when (state) {
             "connected" -> {
                 stopDotPulse()
-                scanDotBg.setColor(Color.parseColor("#10B981"))
-                scanBadgeTv.text = "ПУЛЬТ ПОДКЛЮЧЁН"
-                scanBadgeTv.setTextColor(Color.parseColor("#6EE7B7"))
-                statusTv.setTextColor(Color.parseColor("#6EE7B7"))
+                scanDotBg.setColor(UiTokens.ACTIVE)
+                scanBadgeTv.text = "Bluetooth"
+                scanBadgeTv.setTextColor(UiTokens.ACTIVE)
+                statusTv.setTextColor(UiTokens.ACTIVE)
                 val mgr = StationAudioService.instance?.bleRemoteManager
                 val st = mgr?.getRemoteStatus()
                 if (st != null && st.batteryPct >= 0 && !detail.contains("%")) {
@@ -257,17 +236,17 @@ class RemoteSetupActivity : Activity() {
             }
             "not_found", "error" -> {
                 stopDotPulse()
-                scanDotBg.setColor(Color.parseColor("#F59E0B"))
-                scanBadgeTv.text = "НУЖЕН ПОВТОР ПОИСКА"
-                scanBadgeTv.setTextColor(Color.parseColor("#FDE68A"))
-                statusTv.setTextColor(Color.parseColor("#FDE68A"))
+                scanDotBg.setColor(UiTokens.BRAND)
+                scanBadgeTv.text = "Повторите поиск"
+                scanBadgeTv.setTextColor(UiTokens.ACCENT)
+                statusTv.setTextColor(UiTokens.ACCENT)
                 btnRetry.requestFocus()
             }
             else -> {
-                scanDotBg.setColor(Color.parseColor("#38BDF8"))
-                scanBadgeTv.text = "ПОИСК BLUETOOTH LE ПУЛЬТА"
-                scanBadgeTv.setTextColor(Color.parseColor("#7DD3FC"))
-                statusTv.setTextColor(Color.parseColor("#E0F2FE"))
+                scanDotBg.setColor(UiTokens.BRAND)
+                scanBadgeTv.text = "Поиск по Bluetooth"
+                scanBadgeTv.setTextColor(UiTokens.TEXT_SECONDARY)
+                statusTv.setTextColor(UiTokens.TEXT_PRIMARY)
                 if (dotAnimator == null) startDotPulse()
             }
         }

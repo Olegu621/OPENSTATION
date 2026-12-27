@@ -1,5 +1,6 @@
 #pragma once
 #include "assistant/live_event.hpp"
+#include "assistant/wake_recovery_policy.hpp"
 #include <deque>
 #include <string>
 namespace openstation {
@@ -7,6 +8,14 @@ namespace openstation {
 // Gemini's older models omit finished: require a response boundary and a quiet
 // transcription interval. OpenAI always supplies a replacement final transcript.
 class CommandTranscriptGate {
+    int64_t ignored_wake_at_ = 0;
+    bool ignored_wake_done_ = false;
+    bool waiting_for_next_output_ = false;
+    void start_next_input() {
+        const bool after_address = ignored_wake_at_ || waiting_for_next_output_;
+        reset();
+        waiting_for_next_output_ = after_address;
+    }
 public:
     std::string text;
     bool resolved=false, final=false;
@@ -14,6 +23,11 @@ public:
     size_t bytes=0;
     std::deque<live::LiveEvent> held;
     void reset(){*this=CommandTranscriptGate();}
+    void begin_audio_input(bool openai, int64_t last_voice) {
+        // Gemini may send a transcript before our own audioStreamEnd. Only
+        // *fresh* voice makes that boundary a new request without a transcript.
+        if (openai || (ignored_wake_at_ && last_voice > ignored_wake_at_)) start_next_input();
+    }
     void input(const live::LiveEvent& e,int64_t now){
         if(e.user_text_final)text=e.text;else text+=e.text;
         final=e.user_text_final||e.user_text_finished;
@@ -31,6 +45,44 @@ public:
     }
     bool ready(bool openai,int64_t now) const {
         return final||(!openai&&first_output&&!text.empty()&&now-last_input>=500);
+    }
+    // The pre-roll deliberately includes the wake word. Only a settled first
+    // address may be ignored. Never guess from missing ASR or a changing prefix.
+    bool ignore_initial_address(bool initial_wake, const std::string& keywords,
+                                bool openai, int64_t now) {
+        if (!initial_wake || !ready(openai, now) || text.empty() ||
+            text.find_first_of("0123456789") != std::string::npos) return false;
+        const auto words = SentencePieceTokenizer{}.normalize_spoken_phrase(text);
+        const auto name = recovery_wake_prefix(words, keywords);
+        if (name.empty() || (words != name && words != name + " " + name)) return false;
+        ignored_wake_at_ = now;
+        waiting_for_next_output_ = false;
+        resolved = true;
+        return true;
+    }
+    bool ignore_wake_event(const live::LiveEvent& e) {
+        using K = live::LiveEvent::Kind;
+        // A new transcript can precede both completion flags from the
+        // ignored wake. Do not close this input before its own reply starts.
+        if (waiting_for_next_output_ && output(e.kind)) {
+            if (e.kind == K::TurnDone) return true;
+            waiting_for_next_output_ = false;
+        }
+        if (!ignored_wake_at_) return false;
+        if (e.kind == K::UserTextDelta) {
+            if (e.text.empty()) return true; // trailing finished flag
+            start_next_input(); // a command after a pause needs no second wake word
+            return false;
+        }
+        if (!output(e.kind)) return false;
+        if (e.kind == K::TurnDone) {
+            // Gemini can report generationComplete and turnComplete separately.
+            ignored_wake_done_ = true;
+            return true;
+        }
+        if (!ignored_wake_done_) return true;
+        reset(); // a new response can arrive ahead of its transcript
+        return false;
     }
     // A speculative response may arrive before the last words of a command.
     // Once we run out of time, forward the provider response without ever

@@ -13,13 +13,17 @@
 using openstation::json::Value;
 
 int main() {
-    // 1. All 15 built-in specialist profiles exist, have aliases, and clean tool allowlists
+    // 1. All 17 built-in specialist profiles exist, have aliases, and clean tool allowlists
     const auto profiles = openstation::all_agent_profiles();
-    assert(profiles.size() == 15);
+    assert(profiles.size() == 17);
     for (const char* id : {"adb", "screen", "web", "home", "media", "yandex_music", "news", "timers",
-                           "calendar", "accessibility", "planner", "spotify", "diagnostics", "pc", "coder"}) {
+                           "calendar", "accessibility", "planner", "spotify", "diagnostics", "pc", "coder", "artist", "radio"}) {
         assert(openstation::find_agent_profile(id) != nullptr);
     }
+    assert(openstation::find_agent_profile("художник")->id == "artist");
+    assert(openstation::find_agent_profile("радио")->id == "radio");
+    assert(openstation::find_agent_profile("artist")->allowed_tools == std::vector<std::string>({"draw_tv", "draw_led_icon"}));
+    assert(openstation::find_agent_profile("radio")->allowed_tools == std::vector<std::string>({"radio_control"}));
     assert(openstation::find_agent_profile("календарь")->id == "calendar");
     assert(openstation::find_agent_profile("зрение")->id == "accessibility");
     assert(openstation::find_agent_profile("talkback")->id == "accessibility");
@@ -205,9 +209,9 @@ int main() {
     assert(!denied_coder.ok);
     assert(denied_coder.error.find("Режим Агента") != std::string::npos);
 
-    // 6. Status JSON includes all 15 profiles and recent history
+    // 6. Status JSON includes all 17 profiles and recent history
     const Value st = orch.status_json(true);
-    assert(st.get("profiles")->arr_val.size() == 15);
+    assert(st.get("profiles")->arr_val.size() == 17);
     assert(st.get("recent")->arr_val.size() == 1);
 
     // 6b. Coder agent writes, hits dangerous content block, fixes, runs, and verifies output
@@ -310,18 +314,18 @@ int main() {
         assert(ym_res.summary.find("Машкины страшилки") != std::string::npos);
     }
 
-    // 8. GeminiKeyPool rotates primary free key -> paid backup on 429 and auto-returns after cooldown & Pacific midnight
+    // 8. The general pool still expires cooldowns, but Gemini requests configure only the primary key.
     {
         auto pool = std::make_shared<openstation::GeminiKeyPool>();
-        pool->configure("FREE-KEY-1", {"PAID-KEY-2"});
+        pool->configure("FREE-KEY-1", {"SECOND-TEST-KEY"});
         const int64_t t0 = 1797930000; // arbitrary UTC epoch
         auto p0 = pool->pick_key(t0);
         assert(p0.index == 0 && p0.key == "FREE-KEY-1" && !p0.using_fallback);
 
-        // Daily quota hit on primary -> rotates to paid backup
+        // Exercise the standalone cooldown logic with two synthetic slots.
         assert(pool->report_quota_error(0, true, t0));
         auto p1 = pool->pick_key(t0 + 60);
-        assert(p1.index == 1 && p1.key == "PAID-KEY-2" && p1.using_fallback);
+        assert(p1.index == 1 && p1.key == "SECOND-TEST-KEY" && p1.using_fallback);
 
         // After 15m cooldown expires -> automatically returns to primary free key!
         auto p2 = pool->pick_key(t0 + 905);
@@ -333,12 +337,17 @@ int main() {
         auto p3 = pool->pick_key(after_midnight);
         assert(p3.index == 0 && p3.key == "FREE-KEY-1" && !p3.using_fallback);
 
-        // End-to-end inside AgentOrchestrator: 429 on FREE-KEY-1 rotates to PAID-KEY-2 keeping gemini-3.6-flash!
+        // A previously populated shared pool must not leak a different project into the request.
         auto live_pool = std::make_shared<openstation::GeminiKeyPool>();
+        live_pool->configure("FREE-KEY-1", {"PAID-KEY-2"});
         int rot_calls = 0;
         std::vector<std::string> seen_keys;
         auto rot_http = [&](const openstation::HttpClientRequest& req) -> openstation::HttpClientResponse {
             ++rot_calls;
+            assert(req.url == std::string("https://generativelanguage.googleapis.com/v1beta/models/") +
+                              (rot_calls == 1 ? "gemini-3.6-flash" : "gemini-3.5-flash-lite") + ":generateContent");
+            assert(req.body.find("\"googleSearch\"") == std::string::npos);
+            assert(!req.headers.count("Authorization") && req.max_redirects == 0);
             auto it = req.headers.find("x-goog-api-key");
             seen_keys.push_back(it != req.headers.end() ? it->second : "");
             openstation::HttpClientResponse r;
@@ -357,10 +366,55 @@ int main() {
         ncfg.assistant = acfg;
         ncfg.assistant.gemini_api_key = "FREE-KEY-1";
         ncfg.assistant.gemini_fallback_keys = {"PAID-KEY-2"};
+        ncfg.assistant.agent_model = "models/gemini-unlisted-pro";
         const auto nres = news_orch.run_sync("news", "Главные новости сегодня", ncfg);
         assert(nres.ok);
-        assert(nres.model_used == "gemini-3.6-flash");
-        assert(seen_keys.size() == 2 && seen_keys[0] == "FREE-KEY-1" && seen_keys[1] == "PAID-KEY-2");
+        assert(nres.model_used == "gemini-3.5-flash-lite");
+        assert(seen_keys.size() == 2 && seen_keys[0] == "FREE-KEY-1" && seen_keys[1] == "FREE-KEY-1");
+        assert(live_pool->pick_key().total_keys == 1);
+    }
+
+    // A project rejection ends the entire attempt, including the Live fallback
+    // and later compaction. A saved key for another service is never implicit consent.
+    {
+        openstation::AgentExecConfig cfg;
+        cfg.assistant = acfg;
+        cfg.assistant.gemini_api_key = "DENIED-PROJECT";
+        cfg.assistant.gemini_fallback_keys = {"PAID-KEY-2"};
+        cfg.assistant.openai_api_key = "SAVED-OPENAI";
+        cfg.assistant.cloud_provider = "deepseek";
+        cfg.assistant.cloud_model = "deepseek-flash";
+        cfg.assistant.cloud_api_key = "SAVED-CLOUD";
+        int calls = 0;
+        auto reject = [&](const openstation::HttpClientRequest& req) {
+            ++calls;
+            assert(req.headers.at("x-goog-api-key") == "DENIED-PROJECT");
+            assert(req.url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent");
+            openstation::HttpClientResponse r;
+            r.ok = true;
+            r.status_code = 403;
+            r.body = R"({"error":{"message":"The Gemini API free tier is not available for this project."}})";
+            return r;
+        };
+        openstation::AgentOrchestrator blocked(stop, mock_tool, nullptr, reject);
+        const auto first = blocked.run_sync("news", "Новости", cfg, nullptr, true);
+        assert(!first.ok && !first.fallback_to_live && calls == 1);
+        assert(first.error.find("Google AI Studio") != std::string::npos);
+        assert(first.error.find("DENIED-PROJECT") == std::string::npos);
+        const auto retry = blocked.run_sync("news", "Ещё новости", cfg);
+        assert(!retry.ok && retry.error == first.error && calls == 1);
+        openstation::LlmCompactRequest summary;
+        summary.assistant = cfg.assistant;
+        summary.payload = "Test history";
+        summary.instructions = "Compress";
+        assert(openstation::llm_compact_text(summary, nullptr, reject, nullptr).empty());
+        assert(calls == 1);
+        cfg.assistant.gemini_api_key.clear();
+        const auto no_primary = blocked.run_sync("news", "Новости", cfg);
+        assert(!no_primary.ok && !no_primary.error.empty() && calls == 1);
+        summary.assistant = cfg.assistant;
+        assert(openstation::llm_compact_text(summary, nullptr, reject, nullptr).empty());
+        assert(calls == 1);
     }
 
     // 9. Root Wi-Fi scan parsers (wpa_cli + iw + dumpsys wifi) decode Cyrillic SSIDs & merge 2.4/5 GHz
@@ -378,6 +432,21 @@ int main() {
         assert(home.rssi == -54);
         assert(home.security == "WPA2/WPA3");
 
+        std::map<std::string, openstation::WifiScanNetwork> iw_nets;
+        openstation::parse_iw_scan_output(
+            "BSS 01\n\tfreq: 2437\n\tsignal: -62.00 dBm\n\tSSID: \\xd0\\x94\\xd0\\xbe\\xd0\\xbc\n"
+            "\tcapability: ESS Privacy\n\tRSN: * Version: 1\n\t* Authentication suites: PSK\n"
+            "BSS 02\n\tfreq: 5180\n\tsignal: -44.00 dBm\n\tSSID: Дом\n\tRSN:\n\t* Authentication suites: PSK SAE\n"
+            "BSS 03\n\tSSID: \\x00\\x00\n"
+            "BSS 04\n\tSSID: Office\n\tRSN:\n\t* Authentication suites: IEEE 802.1X\n"
+            "BSS 05\n\tSSID: Guest\n"
+            "BSS 06\n\tSSID: Modern\n\tRSN:\n\t* Authentication suites: SAE\n", iw_nets);
+        assert(iw_nets.size() == 4);
+        const auto& merged = iw_nets.at("Дом");
+        assert(merged.rssi == -44 && merged.has24 && merged.has5 && merged.security == "WPA2/WPA3");
+        assert(iw_nets.at("Guest").open && iw_nets.at("Office").security == "EAP");
+        assert(iw_nets.at("Modern").security == "WPA3" && !iw_nets.at("Modern").open);
+
         std::map<std::string, openstation::WifiScanNetwork> ds_nets;
         openstation::parse_dumpsys_wifi_scan_results(
             "Latest scan results:\n"
@@ -387,12 +456,14 @@ int main() {
         assert(ds_nets.size() == 1 && ds_nets.begin()->second.ssid == "Office5G");
     }
 
-    // 10. Real LLM semantic compaction helper (Gemini 429 key rotation -> model fallback, plus OpenAI-compat)
+    // 10. Compaction may switch free models on quota exhaustion, never projects.
     {
         auto cpool = std::make_shared<openstation::GeminiKeyPool>();
         int lc_calls = 0;
         auto lc_http = [&](const openstation::HttpClientRequest& req) -> openstation::HttpClientResponse {
             ++lc_calls;
+            assert(req.headers.at("x-goog-api-key") == "KEY-A");
+            if (lc_calls == 1) assert(req.url.find("gemini-3.6-flash:generateContent") != std::string::npos);
             openstation::HttpClientResponse r;
             r.ok = true;
             if (lc_calls == 1) {
@@ -408,15 +479,36 @@ int main() {
         openstation::LlmCompactRequest lreq;
         lreq.assistant = acfg;
         lreq.assistant.gemini_api_key = "KEY-A";
-        lreq.assistant.gemini_fallback_keys = {};
+        lreq.assistant.gemini_fallback_keys = {"PAID-KEY-2"};
+        lreq.assistant.agent_model = "gemini-unlisted-pro";
         lreq.instructions = "Compress.";
         lreq.payload = "Long history...";
         std::string used_mdl;
         const std::string out = openstation::llm_compact_text(lreq, cpool, lc_http, nullptr, &used_mdl);
         assert(out.find("джаз") != std::string::npos && used_mdl == "gemini-3.5-flash-lite");
 
-        // OpenAI-compatible fallback when no Gemini key is set
+        assert(lc_calls == 2);
+        // No retries for a project that needs verification, even if a cloud key is also stored.
+        lreq.assistant.gemini_api_key = "UNVERIFIED-KEY";
+        lreq.assistant.cloud_api_key = "SAVED-CLOUD";
+        lreq.assistant.cloud_model = "deepseek-flash";
+        int verification_calls = 0;
+        auto verify_http = [&](const openstation::HttpClientRequest& req) {
+            ++verification_calls;
+            assert(req.headers.at("x-goog-api-key") == "UNVERIFIED-KEY");
+            openstation::HttpClientResponse r;
+            r.ok = true;
+            r.status_code = 403;
+            r.body = R"({"error":{"details":[{"reason":"FREE_TIER_VERIFICATION_REQUIRED"}]}})";
+            return r;
+        };
+        assert(openstation::llm_compact_text(lreq, cpool, verify_http, nullptr).empty());
+        assert(openstation::llm_compact_text(lreq, cpool, verify_http, nullptr).empty());
+        assert(verification_calls == 1);
+
+        // A deliberately selected cloud provider remains available.
         openstation::LlmCompactRequest oreq;
+        oreq.assistant.routing = "cloud";
         oreq.assistant.cloud_provider = "deepseek";
         oreq.assistant.cloud_model = "deepseek-flash";
         oreq.assistant.cloud_api_key = "sk-test";

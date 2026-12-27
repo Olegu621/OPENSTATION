@@ -13,5 +13,8 @@ internal object SetupAddress {
 
     fun webUrl(ip: String): String? = if (isUsableIpv4(ip)) "http://$ip:8080" else null
 
-    fun wizardUrl(ip: String): String? = webUrl(ip)?.plus("/#wizard")
+    fun wizardUrl(ip: String, step: Int = 1): String? {
+        if (step !in 1..7) return null
+        return webUrl(ip)?.plus(if (step == 1) "/#wizard" else "/#wizard/$step")
+    }
 }

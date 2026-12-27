@@ -1,16 +1,15 @@
 package com.openstation.launcher
 
-import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.Dialog
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
@@ -19,6 +18,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.RelativeSizeSpan
+import android.text.style.StyleSpan
 import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
@@ -27,8 +31,6 @@ import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
-import android.view.animation.LinearInterpolator
-import android.view.animation.OvershootInterpolator
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -51,9 +53,9 @@ class SetupWizardActivity : Activity() {
         const val EXTRA_POST_OTA_VER = "post_ota_version"
         private const val TOTAL_STEPS = 7
         private const val OPENAI_MODE_HINT =
-            "Платный бэкенд OpenAI Realtime. Нужен API-ключ тарифа не ниже Build и доступ из поддерживаемой страны. Подписчики Pro/Business могут забрать бесплатные API-кредиты: ChatGPT → Settings → Billing."
-        private const val OPENAI_ACCOUNT_RISK =
-            "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск."
+            "Для Realtime нужен ключ OpenAI. Подписка ChatGPT оплачивается отдельно."
+        private const val OPENAI_KEY_HINT =
+            "Проверьте доступ к OpenAI Realtime. Удобнее всего вставить ключ через панель на телефоне."
         private const val OPENAI_KEY_PLACEHOLDER = "sk-proj-..."
         private const val PROVIDER_PATCH_GRACE_MS = 4000L
         private const val TZ_PATCH_GRACE_MS = 18_000L
@@ -107,7 +109,6 @@ class SetupWizardActivity : Activity() {
     private var postOtaVersion = ""
     private var initialSetupCompleted: Boolean? = null
     private var lastQrUrl: String? = null
-    private var lastQrBitmap: Bitmap? = null
     private var hasQrState = false
     private var lastKwsDetections = -1
     private var progressAnim: ValueAnimator? = null
@@ -115,7 +116,6 @@ class SetupWizardActivity : Activity() {
     // Stage chrome & navigation
     private lateinit var rootFrame: FrameLayout
     private lateinit var shellContainer: LinearLayout
-    private lateinit var auroraView: WizardAuroraCanvasView
     private lateinit var headerOtaBadge: TextView
     private lateinit var stepRail: WizardStepRailView
     private lateinit var stepStage: FrameLayout
@@ -129,7 +129,10 @@ class SetupWizardActivity : Activity() {
     // Screen 1: Remote control
     private lateinit var remoteHeroView: WizardHeroGlyphView
     private lateinit var tvRemoteStatus: TextView
-    private lateinit var tvRemoteAutoPill: TextView
+    private lateinit var tvRemoteConnection: TextView
+    private lateinit var tvRemoteHelp: TextView
+    private lateinit var btnBuzz: TextView
+    private lateinit var btnPair: TextView
     private lateinit var ivQrScreen1: ImageView
     private lateinit var tvQrUrlScreen1: TextView
 
@@ -146,7 +149,7 @@ class SetupWizardActivity : Activity() {
     // Screen 3: OTA Update
     private lateinit var otaHeroView: WizardHeroGlyphView
     private lateinit var tvOtaTitle: TextView
-    private lateinit var tvOtaVersionPill: TextView
+    private lateinit var tvOtaVersion: TextView
     private lateinit var tvOtaStatus: TextView
     private lateinit var btnOtaCheck: TextView
     private lateinit var btnOtaInstall: TextView
@@ -161,20 +164,21 @@ class SetupWizardActivity : Activity() {
     private lateinit var tvPersonalityLabel: TextView
     private lateinit var btnStep4WakeToggle: TextView
     private lateinit var btnStep4AgentToggle: TextView
-    private lateinit var llStep4RightCol: LinearLayout
+    private lateinit var btnVoice: TextView
     private lateinit var llStep4ProviderRow: LinearLayout
     private lateinit var tvStep4ProviderLabel: TextView
     private lateinit var tvStep4ProviderHint: TextView
-    private lateinit var llStep4VoiceRow: LinearLayout
     private val namePills = LinkedHashMap<String, TextView>()
     private val wakePills = LinkedHashMap<String, TextView>()
     private val providerPills = LinkedHashMap<String, TextView>()
-    private val voicePills = LinkedHashMap<String, TextView>()
     private val promptPills = LinkedHashMap<String, TextView>()
 
     // Screen 5: Yandex Music & Audio
     private lateinit var musicHeroView: WizardHeroGlyphView
+    private lateinit var tvMusicHint: TextView
     private lateinit var tvMusicStatus: TextView
+    private lateinit var btnMusicLogin: TextView
+    private lateinit var btnMyWave: TextView
     private val routePills = LinkedHashMap<String, TextView>()
     private val eqPills = LinkedHashMap<String, TextView>()
 
@@ -187,11 +191,7 @@ class SetupWizardActivity : Activity() {
     private lateinit var btnAutoBri: TextView
 
     // Screen 7: Finish & Summary
-    private lateinit var wizardOrbFinish: AliceOrbView
-    private lateinit var tvFinBadgeRemote: TextView
-    private lateinit var tvFinBadgeNet: TextView
-    private lateinit var tvFinBadgeAlice: TextView
-    private lateinit var tvFinBadgeMedia: TextView
+    private val summaryTiles = ArrayList<TextView>(TOTAL_STEPS - 1)
 
     // Cached state from daemon
     private var curIp = ""
@@ -213,6 +213,8 @@ class SetupWizardActivity : Activity() {
     private var curOtaBusy = false
     private var curOtaLatest = ""
     private var curOtaUpdateAvailable = false
+    private var otaInstallRequested = false
+    private var awaitingOtaBoot = false
     private var curOtaPct = 0
     private var curOtaProgressText = ""
     private var curOtaChangelog = ""
@@ -221,14 +223,12 @@ class SetupWizardActivity : Activity() {
     private var curAssistantName = "Алиса"
     private var curWakePhrase = "alisa"
     private var curWakeEngine = "kws"
-    private var curStockFallback = false
     private var curAvailableWakePhrases: Set<String> = emptySet()
     private var curVoice = "Aoede"
     private var curProxyHost = "ai-pool.comss.one"
     private var curProvider = AssistantPersonalities.PROVIDER_GEMINI
     private var curProviders: List<ProviderOption> = emptyList()
     private var curVoiceOptions: List<VoiceOption> = emptyList()
-    private var voicePillsWrapLimit = -1
     private var publishedVoices: List<VoiceOption> = emptyList()
     private var publishedVoiceProvider = ""
     private var curVoiceGender = ""
@@ -242,7 +242,6 @@ class SetupWizardActivity : Activity() {
     private var curAudioRms = 0
     private var curAudioNoise = 0
     private var curMusicLoggedIn = false
-    private var curMusicUser = ""
     private var curMusicPlus = false
     private var curRoute = "speakers"
     private var curEq = "balanced"
@@ -253,10 +252,13 @@ class SetupWizardActivity : Activity() {
     private var activePromptPreset = ""
     private var wizardResumed = false
     private var savingSetup = false
+    private val changes = WizardChanges()
+    private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { job ->
+        Thread(job, "WizardSettings").apply { isDaemon = true }
+    }
     private var remoteAutoSearching = false
     private var initialWindowFocusHandled = false
-    private var remoteSearchDetail = "Ищем пульт по Bluetooth LE..."
-    private val spriteAnimators = ArrayList<ValueAnimator>()
+    private var remoteSearchDetail = "Ищем пульт по Bluetooth…"
     private val remoteRetryRunnable =
         Runnable {
             if (wizardResumed && !isFinishing && !isDestroyed && currentStep == 1 && !remoteAutoSearching) {
@@ -275,11 +277,11 @@ class SetupWizardActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setBackgroundDrawable(null)
-        LiquidGlassKit.ensureInitialized(this)
         manualLaunch = intent?.getBooleanExtra(EXTRA_MANUAL, false) ?: false
         postOtaVersion = intent?.getStringExtra(EXTRA_POST_OTA_VER)?.trim().orEmpty()
         StationAudioService.ensureStarted(this)
-
+        currentStep = savedInstanceState?.getInt("step", 1)?.coerceIn(1, TOTAL_STEPS) ?: 1
+        prevStep = currentStep
         buildUi()
         runEntranceAnimation()
         updateStepUi(focusContent = true, animateTransition = false)
@@ -289,6 +291,11 @@ class SetupWizardActivity : Activity() {
                 btnNext.requestFocus()
             }
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt("step", currentStep)
+        super.onSaveInstanceState(outState)
     }
 
     override fun onNewIntent(intent: Intent?) {
@@ -322,14 +329,7 @@ class SetupWizardActivity : Activity() {
         super.onResume()
         wizardResumed = true
         StationAudioService.ensureStarted(this)
-        auroraView.startAnimations()
-        remoteHeroView.startAnimations()
-        wifiHeroView.startAnimations()
-        otaHeroView.startAnimations()
-        musicHeroView.startAnimations()
-        waveView.startAnimations()
-        ledRingPreview.startAnimations()
-        spriteAnimators.forEach { if (!it.isRunning) it.start() }
+        ledRingPreview.setPreviewActive(currentStep == 6)
         handler.removeCallbacks(pollRunnable)
         if (!savingSetup) handler.post(pollRunnable)
         scheduleRemoteScan()
@@ -339,14 +339,7 @@ class SetupWizardActivity : Activity() {
         wizardResumed = false
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(remoteRetryRunnable)
-        auroraView.stopAnimations()
-        remoteHeroView.stopAnimations()
-        wifiHeroView.stopAnimations()
-        otaHeroView.stopAnimations()
-        musicHeroView.stopAnimations()
-        waveView.stopAnimations()
-        ledRingPreview.stopAnimations()
-        spriteAnimators.forEach { it.cancel() }
+        ledRingPreview.setPreviewActive(false)
         remoteAutoSearching = false
         dismissActiveDialog()
         try {
@@ -356,6 +349,11 @@ class SetupWizardActivity : Activity() {
         super.onPause()
     }
 
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (savingSetup) return true
+        return super.dispatchKeyEvent(event)
+    }
+
     override fun onKeyDown(
         keyCode: Int,
         event: KeyEvent?,
@@ -363,9 +361,7 @@ class SetupWizardActivity : Activity() {
         if (keyCode == KeyEvent.KEYCODE_BACK) {
             if ((event?.repeatCount ?: 0) > 0) return true
             if (currentStep > 1) {
-                prevStep = currentStep
-                currentStep--
-                updateStepUi(focusContent = true, animateTransition = true)
+                goToStep(currentStep - 1)
                 return true
             }
             dismissWizardAndFinish(markSkipped = true)
@@ -414,60 +410,20 @@ class SetupWizardActivity : Activity() {
         shellContainer
             .animate()
             .alpha(0f)
-            .scaleX(0.96f)
-            .scaleY(0.96f)
-            .setDuration(220L)
+            .setDuration(150L)
             .withEndAction { finish() }
             .start()
     }
 
     private fun runEntranceAnimation() {
-        stepRail.alpha = 0f
-        stepRail.translationY = -dp(14).toFloat()
         stepStage.alpha = 0f
-        stepStage.scaleX = 0.97f
-        stepStage.scaleY = 0.97f
-
-        stepRail
-            .animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(380L)
-            .setInterpolator(DecelerateInterpolator(2f))
-            .start()
-        stepStage
-            .animate()
-            .alpha(1f)
-            .scaleX(1f)
-            .scaleY(1f)
-            .setStartDelay(60L)
-            .setDuration(420L)
-            .setInterpolator(DecelerateInterpolator(2.1f))
-            .start()
+        stepStage.animate().alpha(1f).setDuration(160L).start()
     }
 
     private fun buildUi() {
-        rootFrame = FrameLayout(this)
-
-        val ivBg =
-            ImageView(this).apply {
-                LiquidGlassKit.ensureInitialized(this@SetupWizardActivity)
-                val wall = LiquidGlassKit.sharpWallpaper
-                if (wall != null && !wall.isRecycled) {
-                    setImageBitmap(wall)
-                } else {
-                    setImageResource(R.drawable.wall_alpine_twilight)
-                }
-                scaleType = ImageView.ScaleType.CENTER_CROP
-                alpha = 0.14f
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-        auroraView =
-            WizardAuroraCanvasView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-        rootFrame.addView(ivBg)
-        rootFrame.addView(auroraView)
+        rootFrame = FrameLayout(this).apply {
+            setBackgroundColor(WizardColors.canvas)
+        }
 
         shellContainer =
             LinearLayout(this).apply {
@@ -479,7 +435,6 @@ class SetupWizardActivity : Activity() {
             }
         rootFrame.addView(shellContainer)
 
-        // ===== CLEAN TOP BAR =====
         val header =
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -494,35 +449,23 @@ class SetupWizardActivity : Activity() {
                 gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
+        brandRow.addView(OpenStationMark(this), LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+            marginEnd = dp(7)
+        })
         brandRow.addView(
             TextView(this).apply {
                 text = if (StationCapabilities.isBeta) "${StationCapabilities.editionName} (Beta)" else StationCapabilities.editionName
-                setTextColor(Color.parseColor("#F5DFB0"))
-                textSize = 16.5f
+                setTextColor(WizardColors.text)
+                textSize = 15.5f
                 typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
             },
         )
         headerOtaBadge =
             TextView(this).apply {
-                if (postOtaVersion.isNotEmpty()) {
-                    SpriteIcons.setBadge(this, R.drawable.ic_sp_rocket, "OTA v$postOtaVersion", 13, 5, Color.parseColor("#0B0F17"))
-                } else {
-                    text = "v$curFwVersion"
-                }
-                setTextColor(Color.parseColor(if (postOtaVersion.isNotEmpty()) "#0B0F17" else "#6EE7B7"))
-                textSize = 10f
-                typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(8), dp(2), dp(8), dp(2))
-                background =
-                    GradientDrawable().apply {
-                        cornerRadius = dp(999).toFloat()
-                        if (postOtaVersion.isNotEmpty()) {
-                            setColor(Color.parseColor("#E8C686"))
-                        } else {
-                            setColor(Color.parseColor("#2410B981"))
-                            setStroke(dp(1), Color.parseColor("#5510B981"))
-                        }
-                    }
+                text = postOtaVersion.ifEmpty { curFwVersion }
+                setTextColor(WizardColors.muted)
+                textSize = 11.5f
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
                 layoutParams =
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         marginStart = dp(8)
@@ -532,6 +475,7 @@ class SetupWizardActivity : Activity() {
 
         val railWrap =
             HorizontalScrollView(this).apply {
+                isFocusable = false
                 isHorizontalScrollBarEnabled = false
                 isFillViewport = false
                 clipChildren = false
@@ -544,13 +488,9 @@ class SetupWizardActivity : Activity() {
         stepRail =
             WizardStepRailView(
                 this,
-                arrayOf("1. Пульт", "2. Сеть", "3. OTA", "4. Алиса", "5. Музыка", "6. Свет", "7. Финал"),
+                arrayOf("Пульт", "Сеть", "Обновления", "Помощник", "Музыка", "Свет", "Итоги"),
             ) { targetStep ->
-                if (targetStep != currentStep) {
-                    prevStep = currentStep
-                    currentStep = targetStep
-                    updateStepUi(focusContent = true, animateTransition = true)
-                }
+                goToStep(targetStep)
             }
         railWrap.addView(
             stepRail,
@@ -558,7 +498,7 @@ class SetupWizardActivity : Activity() {
         )
 
         val btnSkip =
-            makeActionPill("Пропустить") {
+            makeActionButton(if (manualLaunch) "Закрыть" else "Позже") {
                 dismissWizardAndFinish(markSkipped = true)
             }
         header.addView(brandRow)
@@ -566,7 +506,6 @@ class SetupWizardActivity : Activity() {
         header.addView(btnSkip)
         shellContainer.addView(header)
 
-        // ===== DEDICATED SCREEN STAGE (No persistent sidebar, full-width slide) =====
         stepStage =
             FrameLayout(this).apply {
                 clipChildren = false
@@ -590,7 +529,6 @@ class SetupWizardActivity : Activity() {
         }
         shellContainer.addView(stepStage)
 
-        // ===== CLEAN BOTTOM NAVIGATION BAR =====
         val footer =
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -601,14 +539,10 @@ class SetupWizardActivity : Activity() {
             }
 
         btnPrev =
-            makeActionPill("Назад") {
-                if (currentStep > 1) {
-                    prevStep = currentStep
-                    currentStep--
-                    updateStepUi(focusContent = true, animateTransition = true)
-                }
+            makeActionButton("Назад") {
+                goToStep(currentStep - 1)
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_left, 14, 5)
+                SpriteIcons.setStart(this, R.drawable.ic_sp_arrow_left, 14, 5, WizardColors.text)
             }
 
         val footerMidCol =
@@ -619,32 +553,22 @@ class SetupWizardActivity : Activity() {
             }
         tvStepCounter =
             TextView(this).apply {
-                text = "Экран 1 из $TOTAL_STEPS"
-                setTextColor(Color.parseColor("#CBD5E1"))
-                textSize = 11.5f
+                text = "Шаг 1 из $TOTAL_STEPS"
+                setTextColor(WizardColors.muted)
+                textSize = 12f
                 gravity = Gravity.CENTER
             }
         val track =
             FrameLayout(this).apply {
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#2AFFFFFF"))
-                        cornerRadius = dp(999).toFloat()
-                    }
+                setBackgroundColor(WizardColors.border)
                 layoutParams =
-                    LinearLayout.LayoutParams(dp(220), dp(4)).apply {
+                    LinearLayout.LayoutParams(dp(220), dp(3)).apply {
                         topMargin = dp(4)
                     }
             }
         footerProgressFill =
             View(this).apply {
-                background =
-                    GradientDrawable(
-                        GradientDrawable.Orientation.LEFT_RIGHT,
-                        intArrayOf(Color.parseColor("#38BDF8"), Color.parseColor("#E8C686")),
-                    ).apply {
-                        cornerRadius = dp(999).toFloat()
-                    }
+                setBackgroundColor(WizardColors.signal)
                 layoutParams = FrameLayout.LayoutParams(dp(220) / TOTAL_STEPS, ViewGroup.LayoutParams.MATCH_PARENT)
             }
         track.addView(footerProgressFill)
@@ -655,32 +579,18 @@ class SetupWizardActivity : Activity() {
             TextView(this).apply {
                 text = "Далее"
                 val dRight =
-                    SpriteIcons.scaledDrawable(this@SetupWizardActivity, R.drawable.ic_sp_arrow_right, 14, Color.parseColor("#0B0F17"))
+                    SpriteIcons.scaledDrawable(this@SetupWizardActivity, R.drawable.ic_sp_arrow_right, 14, WizardColors.canvas)
                 setCompoundDrawablesRelative(null, null, dRight, null)
                 compoundDrawablePadding = dp(5)
-                setTextColor(Color.parseColor("#0B0F17"))
+                setTextColor(WizardColors.canvas)
                 textSize = 13.5f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
                 setPadding(dp(26), dp(9), dp(26), dp(9))
-                setBackgroundResource(R.drawable.bg_pill_gold)
+                background = primaryBackground()
                 isFocusable = true
                 isClickable = true
-                setOnFocusChangeListener { v, hasFocus ->
-                    v
-                        .animate()
-                        .scaleX(if (hasFocus) 1.07f else 1f)
-                        .scaleY(if (hasFocus) 1.07f else 1f)
-                        .setDuration(120L)
-                        .start()
-                }
-                setOnClickListener {
-                    if (currentStep < TOTAL_STEPS) {
-                        prevStep = currentStep
-                        currentStep++
-                        updateStepUi(focusContent = true, animateTransition = true)
-                    }
-                }
+                setOnClickListener { goToStep(currentStep + 1) }
             }
 
         btnFinish =
@@ -688,23 +598,15 @@ class SetupWizardActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER
                 setPadding(dp(28), dp(10), dp(28), dp(10))
-                setBackgroundResource(R.drawable.bg_pill_gold)
+                background = primaryBackground()
                 visibility = View.GONE
                 isFocusable = true
                 isClickable = true
-                setOnFocusChangeListener { v, hasFocus ->
-                    v
-                        .animate()
-                        .scaleX(if (hasFocus) 1.07f else 1f)
-                        .scaleY(if (hasFocus) 1.07f else 1f)
-                        .setDuration(120L)
-                        .start()
-                }
                 setOnClickListener { completeSetupAndClose() }
                 addView(
                     TextView(this@SetupWizardActivity).apply {
-                        SpriteIcons.setBadge(this, R.drawable.ic_sp_sparkle, "Начать работу", 15, 6, Color.parseColor("#0B0F17"))
-                        setTextColor(Color.parseColor("#0B0F17"))
+                        text = "На главный экран"
+                        setTextColor(WizardColors.canvas)
                         textSize = 14f
                         typeface = Typeface.DEFAULT_BOLD
                     },
@@ -720,25 +622,35 @@ class SetupWizardActivity : Activity() {
         setContentView(rootFrame)
     }
 
-    private fun makeGlassScreenContainer(horizontal: Boolean = true): LinearLayout =
+    private fun primaryBackground(): StateListDrawable {
+        fun button(color: Int) = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(6).toFloat()
+        }
+        return StateListDrawable().apply {
+            addState(intArrayOf(-android.R.attr.state_enabled), button(WizardColors.muted))
+            addState(intArrayOf(android.R.attr.state_pressed), button(WizardColors.accent))
+            addState(intArrayOf(android.R.attr.state_focused), button(WizardColors.text))
+            addState(intArrayOf(), button(WizardColors.signal))
+        }
+    }
+
+    private fun makeScreenContainer(horizontal: Boolean = true): LinearLayout =
         LinearLayout(this).apply {
             orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(34), dp(24), dp(34), dp(24))
-            LiquidGlassKit.applyGlass(
-                this,
-                radiusDp = 28f,
-                baseTint = Color.parseColor("#AE080F1D"),
-                normalStroke = Color.parseColor("#34FFFFFF"),
-            )
+            setPadding(dp(30), dp(18), dp(30), dp(18))
+            background = GradientDrawable().apply {
+                setColor(WizardColors.panel)
+                cornerRadius = dp(10).toFloat()
+            }
             layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
 
-    // ===== SCREEN 1: REMOTE CONTROL =====
     private fun buildScreen1Remote(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val heroCol =
             LinearLayout(this).apply {
@@ -751,12 +663,12 @@ class SetupWizardActivity : Activity() {
             }
         remoteHeroView =
             WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.REMOTE).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(188), dp(188)).apply { bottomMargin = dp(10) }
+                layoutParams = LinearLayout.LayoutParams(dp(198), dp(198)).apply { bottomMargin = dp(10) }
             }
         tvRemoteStatus =
-            makeStatusBadge("Автопоиск пульта BLE...").apply {
+            makeStatusBadge("Проверяем пульт…").apply {
                 maxLines = 3
-                SpriteIcons.setStart(this, R.drawable.ic_sp_antenna, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_sp_antenna, 15, 6, WizardColors.accent)
             }
         heroCol.addView(remoteHeroView)
         heroCol.addView(tvRemoteStatus)
@@ -768,13 +680,9 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        rightCol.addView(makeScreenTitle("Шаг 1 · Подключение пульта"))
-        rightCol
-            .addView(
-                makeScreenSub(
-                    "Поиск уже идёт сам — нажимать ничего не нужно! Удерживайте «Домой» и «Громкость −» ~5 сек, пока индикатор не начнёт мигать.",
-                ),
-            )
+        rightCol.addView(makeScreenTitle("Пульт станции"))
+        tvRemoteHelp = makeScreenSub("Зажмите «Домой» и «Громкость −» на 5 секунд, пока не замигает индикатор. Если пульта нет, переходите дальше.")
+        rightCol.addView(tvRemoteHelp)
 
         val btnRow =
             LinearLayout(this).apply {
@@ -787,43 +695,36 @@ class SetupWizardActivity : Activity() {
                         bottomMargin = dp(16)
                     }
             }
-        tvRemoteAutoPill =
+        tvRemoteConnection =
             TextView(this).apply {
-                SpriteIcons.setBadge(this, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6)
-                setTextColor(Color.parseColor("#7DD3FC"))
+                SpriteIcons.setBadge(this, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6, WizardColors.accent)
+                setTextColor(WizardColors.accent)
                 textSize = 12.5f
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(dp(14), dp(9), dp(14), dp(9))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#240EA5E9"))
-                        setStroke(dp(1), Color.parseColor("#6638BDF8"))
-                        cornerRadius = dp(999).toFloat()
-                    }
+                setPadding(0, dp(9), 0, dp(9))
                 layoutParams =
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
                         marginEnd = dp(10)
                     }
             }
-        btnRow.addView(tvRemoteAutoPill)
-        btnRow.addView(
-            makeActionPill("Искать пульт") {
+        btnRow.addView(tvRemoteConnection)
+        btnPair = makeActionButton("Искать пульт") {
                 startRemoteAutoPair(forceScan = true)
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6, WizardColors.text)
                 (layoutParams as? LinearLayout.LayoutParams)?.marginEnd = dp(8)
-            },
-        )
-        btnRow.addView(
-            makeActionPill("Зуммер") {
+            }
+        btnRow.addView(btnPair)
+        btnBuzz = makeActionButton("Найти по звуку") {
                 triggerRemoteBuzz()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_bell, 15, 6)
-            },
-        )
+                SpriteIcons.setStart(this, R.drawable.ic_sp_bell, 15, 6, WizardColors.text)
+                visibility = View.GONE
+            }
+        btnRow.addView(btnBuzz)
         rightCol.addView(btnRow)
 
-        val qrTuple = makeCompactQrBox("Телефон работает как пульт и клавиатура")
+        val qrTuple = makeCompactQrBox("Откройте настройки на телефоне в той же сети")
         ivQrScreen1 = qrTuple.first
         tvQrUrlScreen1 = qrTuple.second
         rightCol.addView(qrTuple.third)
@@ -833,9 +734,8 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 2: WI-FI & NETWORK =====
     private fun buildScreen2Wifi(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val heroCol =
             LinearLayout(this).apply {
@@ -850,7 +750,7 @@ class SetupWizardActivity : Activity() {
             WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.WIFI).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(12) }
             }
-        tvWifiStatus = makeStatusBadge("Проверка сети...")
+        tvWifiStatus = makeStatusBadge("Проверяем сеть…").apply { maxLines = 2 }
         heroCol.addView(wifiHeroView)
         heroCol.addView(tvWifiStatus)
 
@@ -861,8 +761,8 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        rightCol.addView(makeScreenTitle("Шаг 2 · Сеть и часовой пояс"))
-        rightCol.addView(makeScreenSub("Подключение (Ethernet/LAN или Wi-Fi) нужно для Алисы, музыки и обновлений; часовой пояс — для часов и будильников."))
+        rightCol.addView(makeScreenTitle("Сеть и время"))
+        rightCol.addView(makeScreenSub("Проверьте подключение и местное время. От часового пояса зависит, когда сработает будильник."))
 
         val btnRow =
             LinearLayout(this).apply {
@@ -875,7 +775,7 @@ class SetupWizardActivity : Activity() {
                     }
             }
         btnWifiOpenSettings =
-            makeActionPill("Выбрать сеть Wi-Fi", goldHighlight = true) {
+            makeActionButton("Выбрать сеть Wi-Fi") {
                 try {
                     val intentAction = if (curEthernetActive) Settings.ACTION_WIRELESS_SETTINGS else Settings.ACTION_WIFI_SETTINGS
                     startActivity(Intent(intentAction).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -883,17 +783,30 @@ class SetupWizardActivity : Activity() {
                     Toast.makeText(this, "Откройте настройки сети вручную", Toast.LENGTH_SHORT).show()
                 }
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_hw_wifi, 15, 6, Color.parseColor("#0B0F17"))
+                SpriteIcons.setStart(this, R.drawable.ic_hw_wifi, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
             }
         btnRow.addView(btnWifiOpenSettings)
 
         btnWifiDnsToggle =
-            makeActionPill("DNS: Авто") {
-                val useComss = curDnsMode != "hostname" || curDnsHost != "dns.comss.one"
-                applyPrivateDns(if (useComss) "hostname" else "opportunistic", if (useComss) "dns.comss.one" else "")
+            makeActionButton("DNS: Авто") {
+                val useComss = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", true)
+                showOptionPicker(
+                    title = "Частный DNS",
+                    subtitle = "Меняйте этот параметр, только если он нужен для вашей сети.",
+                    labels = listOf("Автоматически", "Сервер dns.comss.one"),
+                    selected = when {
+                        useComss -> 1
+                        curDnsMode == "opportunistic" -> 0
+                        else -> -1
+                    },
+                    anchor = btnWifiDnsToggle,
+                ) { index ->
+                    if (index == 1) applyPrivateDns("hostname", "dns.comss.one")
+                    else applyPrivateDns("opportunistic", "")
+                }
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_shield, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_sp_shield, 15, 6, WizardColors.text)
             }
         btnRow.addView(btnWifiDnsToggle)
         rightCol.addView(btnRow)
@@ -909,16 +822,16 @@ class SetupWizardActivity : Activity() {
                     }
             }
         btnWifiTimezone =
-            makeActionPill("Часовой пояс: Авто") {
+            makeActionButton("Часовой пояс: Авто") {
                 openTimezonePickerDialog()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_timer, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_sp_timer, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
             }
         tvWifiTimeNow =
             TextView(this).apply {
                 text = ""
-                setTextColor(Color.parseColor("#94A3B8"))
+                setTextColor(WizardColors.muted)
                 textSize = 11.5f
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
@@ -927,7 +840,7 @@ class SetupWizardActivity : Activity() {
         tzRow.addView(tvWifiTimeNow)
         rightCol.addView(tzRow)
 
-        val qrTuple = makeCompactQrBox("Мастер в телефоне — удобно вставить API-ключ")
+        val qrTuple = makeCompactQrBox("Настроить сеть и время с телефона")
         ivQrScreen2 = qrTuple.first
         tvQrUrlScreen2 = qrTuple.second
         rightCol.addView(qrTuple.third)
@@ -937,9 +850,8 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 3: OTA UPDATE =====
     private fun buildScreen3Ota(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val heroCol =
             LinearLayout(this).apply {
@@ -954,9 +866,9 @@ class SetupWizardActivity : Activity() {
             WizardHeroGlyphView(this, WizardHeroGlyphView.Mode.OTA).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(12) }
             }
-        tvOtaVersionPill = makeStatusBadge("${StationCapabilities.editionName} v$curFwVersion")
+        tvOtaVersion = makeStatusBadge("${StationCapabilities.editionName} v$curFwVersion")
         heroCol.addView(otaHeroView)
-        heroCol.addView(tvOtaVersionPill)
+        heroCol.addView(tvOtaVersion)
 
         val rightCol =
             LinearLayout(this).apply {
@@ -965,24 +877,22 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        tvOtaTitle = makeScreenTitle("Шаг 3 · Обновление прошивки (OTA)")
+        tvOtaTitle = makeScreenTitle("Обновления")
         rightCol.addView(tvOtaTitle)
-        rightCol.addView(makeScreenSub("Станция проверяет и устанавливает обновления напрямую с GitHub без ПК."))
+        rightCol.addView(makeScreenSub("Во время установки станция перезагрузится. Оставьте её подключённой к питанию."))
 
         tvOtaStatus =
             TextView(this).apply {
                 text = "Текущая версия: v$curFwVersion"
-                setTextColor(Color.parseColor("#E2E8F0"))
+                setTextColor(WizardColors.text)
                 textSize = 12.5f
                 maxLines = 4
                 ellipsize = TextUtils.TruncateAt.END
                 setPadding(dp(14), dp(11), dp(14), dp(11))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#240F1C33"))
-                        setStroke(dp(1), Color.parseColor("#4438BDF8"))
-                        cornerRadius = dp(14).toFloat()
-                    }
+                background = GradientDrawable().apply {
+                    setColor(WizardColors.canvas)
+                    cornerRadius = dp(6).toFloat()
+                }
                 layoutParams =
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = dp(12)
@@ -997,25 +907,47 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
             }
         btnOtaCheck =
-            makeActionPill("Проверить обновления", goldHighlight = true) {
+            makeActionButton("Проверить обновления") {
                 postAsync("http://127.0.0.1:8080/api/ota/check", "{}")
-                Toast.makeText(this, "Проверяем обновления на GitHub...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Проверяем обновления…", Toast.LENGTH_SHORT).show()
                 handler.postDelayed({ pollDaemonStatus() }, 450L)
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6, Color.parseColor("#0B0F17"))
+                SpriteIcons.setStart(this, R.drawable.ic_refresh, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(10)
             }
 
         btnOtaInstall =
-            makeActionPill("Установить обновление", goldHighlight = true) {
-                btnOtaInstall.isEnabled = false
-                postAsync("http://127.0.0.1:8080/api/ota/install", """{"force":false}""")
-                Toast.makeText(this, "Запускаем установку OTA...", Toast.LENGTH_SHORT).show()
-                try {
-                    startActivity(Intent(this, OtaProgressActivity::class.java))
-                } catch (_: Throwable) {}
+            makeActionButton("Установить обновление") {
+                val target = curOtaLatest
+                val prompt = otaInstallPrompt(this, curFwVersion, target, false) {
+                    if (target != curOtaLatest || !curOtaUpdateAvailable || curOtaBusy ||
+                        awaitingOtaBoot || otaInstallRequested || changes.saving
+                    ) {
+                        Toast.makeText(this, "Проверьте статус обновления ещё раз.", Toast.LENGTH_SHORT).show()
+                        return@otaInstallPrompt
+                    }
+                    otaInstallRequested = true
+                    btnOtaInstall.isEnabled = false
+                    thread(isDaemon = true) {
+                        val ok = httpPostJson("http://127.0.0.1:8080/api/ota/install", """{"force":false}""") {
+                            it.optBoolean("ok")
+                        }
+                        handler.post {
+                            otaInstallRequested = false
+                            if (isFinishing || isDestroyed || !wizardResumed) return@post
+                            if (ok) {
+                                startActivity(Intent(this, OtaProgressActivity::class.java).putExtra("targetVersion", target))
+                            } else {
+                                Toast.makeText(this, "Не удалось запустить установку.", Toast.LENGTH_LONG).show()
+                                pollDaemonStatus()
+                            }
+                        }
+                    }
+                }.create()
+                showTrackedDialog(prompt)
+                if (prompt.isShowing) focusOtaCancel(prompt)
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_download, 15, 6, Color.parseColor("#0B0F17"))
+                SpriteIcons.setStart(this, R.drawable.ic_sp_download, 15, 6, WizardColors.text)
                 visibility = View.GONE
             }
 
@@ -1028,9 +960,8 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 4: ALICE & ADB AGENT =====
     private fun buildScreen4Alice(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val heroCol =
             LinearLayout(this).apply {
@@ -1054,13 +985,7 @@ class SetupWizardActivity : Activity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER_HORIZONTAL
-                setPadding(dp(12), dp(8), dp(12), dp(8))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#32081224"))
-                        setStroke(dp(1), Color.parseColor("#3038BDF8"))
-                        cornerRadius = dp(14).toFloat()
-                    }
+                setPadding(dp(12), dp(4), dp(12), dp(4))
                 layoutParams =
                     LinearLayout.LayoutParams(dp(265), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(10)
@@ -1068,11 +993,11 @@ class SetupWizardActivity : Activity() {
             }
         waveView =
             WizardWaveformView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24))
             }
         waveBox.addView(waveView)
 
-        tvAliceStatus = makeStatusBadge("Проверка Алисы...")
+        tvAliceStatus = makeStatusBadge("Проверяем помощника…")
         heroCol.addView(orbWrap)
         heroCol.addView(waveBox)
         heroCol.addView(tvAliceStatus)
@@ -1084,16 +1009,15 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        llStep4RightCol = rightCol
-        tvAliceHeading = makeScreenTitle("Шаг 4 · Ассистент «Алиса»")
+        tvAliceHeading = makeScreenTitle("Голосовой помощник")
         rightCol.addView(tvAliceHeading)
 
-        tvStep4ProviderLabel = makeSubLabel("Бэкенд ассистента")
+        tvStep4ProviderLabel = makeSubLabel("Сервис")
         llStep4ProviderRow = makeChoiceRow()
         tvStep4ProviderHint = TextView(this).apply {
             text = OPENAI_MODE_HINT
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.5f
+            setTextColor(WizardColors.muted)
+            textSize = 11.5f
             setPadding(0, dp(2), 0, dp(4))
             visibility = View.GONE
         }
@@ -1103,29 +1027,29 @@ class SetupWizardActivity : Activity() {
         tvStep4ProviderLabel.visibility = View.GONE
         llStep4ProviderRow.visibility = View.GONE
 
-        rightCol.addView(makeSubLabel("Имя и слово активации · Gemini 4 Live (с 7 агентами) · ChatGPT OAuth — в веб-панели"))
+        rightCol.addView(makeSubLabel("Имя помощника"))
         val nameRow = makeChoiceRow()
         listOf("Алиса", "Джарвис", "Пятница", "Макс").forEach { n ->
-            val p = makeChoicePill(n) { applyAssistantNameChoice(n) }
+            val p = makeChoiceButton(n) { applyAssistantNameChoice(n) }
             namePills[n] = p
             nameRow.addView(p)
         }
         val customNamePill =
-            makeChoicePill("Своё") { openAssistantNameDialog() }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_edit, 13, 5)
+            makeChoiceButton("Своё") { openAssistantNameDialog() }.apply {
+                SpriteIcons.setStart(this, R.drawable.ic_sp_edit, 13, 5, WizardColors.text)
             }
         namePills["custom"] = customNamePill
         nameRow.addView(customNamePill)
-        rightCol.addView(nameRow)
+        rightCol.addView(scrollableRow(nameRow))
 
-        tvStep4WakePhraseLabel = makeSubLabel("Слово активации (штатный споттер, для имени «Алиса»)")
+        tvStep4WakePhraseLabel = makeSubLabel("На какое слово откликаться")
         rightCol.addView(tvStep4WakePhraseLabel)
         llStep4WakePhraseRow = makeChoiceRow()
         listOf("alisa" to "Алиса", "yandex" to "Яндекс").forEach { (id, lbl) ->
             val p =
-                makeChoicePill(lbl) {
+                makeChoiceButton(lbl) {
                     val phraseRu = if (id == "yandex") "яндекс" else "алиса"
-                    if (!curAvailableWakePhrases.contains(phraseRu)) return@makeChoicePill
+                    if (!curAvailableWakePhrases.contains(phraseRu)) return@makeChoiceButton
                     curWakePhrase = id
                     pushConfigPatch(JSONObject().put("assistant", JSONObject().put("wakePhrase", id)), "Слово активации: $lbl")
                     syncChoicesHighlight()
@@ -1135,24 +1059,20 @@ class SetupWizardActivity : Activity() {
         }
         rightCol.addView(llStep4WakePhraseRow)
 
-        rightCol.addView(makeSubLabel("Голос ассистента"))
-        llStep4VoiceRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            clipChildren = false
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(2)
-            }
-        }
-        rightCol.addView(llStep4VoiceRow)
         curVoiceOptions = AssistantPersonalities.geminiWizardVoices
-        renderVoicePills()
+        btnVoice = makeActionButton("Выбрать голос") { openVoicePickerDialog() }.apply {
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            (layoutParams as LinearLayout.LayoutParams).topMargin = dp(6)
+        }
+        rightCol.addView(btnVoice)
 
         tvPersonalityLabel = makeSubLabel("Характер общения")
         rightCol.addView(tvPersonalityLabel)
         val promptRow = makeChoiceRow()
         AssistantPersonalities.presets.forEach { (key, label, fullPrompt) ->
             val p =
-                makeChoicePill(label) {
+                makeChoiceButton(label) {
                     activePromptPreset = key
                     pushConfigPatch(JSONObject().put("assistant", JSONObject().put("systemPrompt", fullPrompt)), "Характер: $label")
                     syncChoicesHighlight()
@@ -1172,24 +1092,23 @@ class SetupWizardActivity : Activity() {
                     }
             }
         actRow.addView(
-            makeActionPill("Ключ", goldHighlight = true) {
+            makeActionButton("Ключ API") {
                 openApiKeyDialog()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_key, 15, 6, Color.parseColor("#0B0F17"))
+                SpriteIcons.setStart(this, R.drawable.ic_key, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
             },
         )
         actRow.addView(
-            makeActionPill("Проверить") {
+            makeActionButton("Проверить связь") {
                 testAssistantConnection()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_bolt, 15, 6)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
             },
         )
 
         btnStep4WakeToggle =
-            makeActionPill("Отклик: ВКЛ") {
+            makeActionButton("Отклик: вкл.") {
                 curWakeEn = !curWakeEn
                 pushConfigPatch(
                     JSONObject().put("assistant", JSONObject().put("wakeWordEnabled", curWakeEn)),
@@ -1197,32 +1116,30 @@ class SetupWizardActivity : Activity() {
                 )
                 syncChoicesHighlight()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_hw_mic_on, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_hw_mic_on, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
             }
 
         btnStep4AgentToggle =
-            makeActionPill("Агент ADB: ВКЛ") {
+            makeActionButton("Агент ADB: вкл.") {
                 toggleAgentMode()
-            }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_robot, 15, 6)
             }
 
-        actRow.addView(btnStep4WakeToggle)
-        actRow.addView(btnStep4AgentToggle)
         rightCol.addView(scrollableRow(actRow))
+        val accessRow = makeChoiceRow()
+        accessRow.addView(btnStep4WakeToggle)
+        accessRow.addView(btnStep4AgentToggle)
+        rightCol.addView(scrollableRow(accessRow))
 
         root.addView(heroCol)
         val choices = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = true
             scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(34))
             overScrollMode = View.OVER_SCROLL_NEVER
-            // Clip the scrolled content inside the stage while allowing focus zoom within the column.
-            setPadding(dp(1), dp(1), dp(4), dp(1))
-            rightCol.setPadding(dp(6), dp(4), dp(8), dp(24))
+            isFocusable = false
+            setPadding(0, 0, dp(4), 0)
+            rightCol.setPadding(dp(6), dp(4), dp(8), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
             addView(rightCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
@@ -1230,9 +1147,8 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 5: YANDEX MUSIC & AUDIO =====
     private fun buildScreen5Music(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val leftCard =
             LinearLayout(this).apply {
@@ -1249,25 +1165,19 @@ class SetupWizardActivity : Activity() {
                 layoutParams =
                     LinearLayout.LayoutParams(dp(124), dp(124)).apply {
                         bottomMargin = dp(8)
-                        gravity = Gravity.CENTER_HORIZONTAL
+                        gravity = Gravity.START
                     }
             }
         leftCard.addView(musicHeroView)
-        leftCard.addView(makeScreenTitle("Шаг 5 · Музыка и звук"))
-        leftCard.addView(makeScreenSub("Яндекс Музыка, Spotify, SoundCloud и радио (выбор сервиса — в веб-панели)."))
+        leftCard.addView(makeScreenTitle("Яндекс Музыка"))
+        tvMusicHint = makeScreenSub("Другие сервисы и радио доступны в разделе «Музыка».")
+        leftCard.addView(tvMusicHint)
 
         tvMusicStatus =
             TextView(this).apply {
-                text = "Проверка аккаунта..."
-                setTextColor(Color.parseColor("#E2E8F0"))
+                text = "Проверяем аккаунт…"
+                setTextColor(WizardColors.text)
                 textSize = 12.5f
-                setPadding(dp(14), dp(10), dp(14), dp(10))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#2A0C192E"))
-                        setStroke(dp(1), Color.parseColor("#55A855F7"))
-                        cornerRadius = dp(12).toFloat()
-                    }
                 layoutParams =
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                         topMargin = dp(12)
@@ -1281,26 +1191,26 @@ class SetupWizardActivity : Activity() {
                 orientation = LinearLayout.HORIZONTAL
                 clipChildren = false
             }
-        ymBtns.addView(
-            makeActionPill("Войти (QR на ТВ)", goldHighlight = true) {
+        btnMusicLogin = makeActionButton("Войти по QR-коду") {
                 try {
                     startActivity(Intent(this, YandexMusicActivity::class.java).putExtra("tab", "auth"))
                 } catch (t: Throwable) {
                     Toast.makeText(this, "Ошибка запуска: ${t.message}", Toast.LENGTH_SHORT).show()
                 }
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6, Color.parseColor("#0B0F17"))
+                SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
-            },
-        )
-        ymBtns.addView(
-            makeActionPill("Моя волна") {
+                visibility = View.GONE
+            }
+        ymBtns.addView(btnMusicLogin)
+        btnMyWave = makeActionButton("Моя волна") {
                 StationAudioService.instance?.musicPlayer?.playMyWave("any", "", openUiOnAuthNeeded = true)
-                Toast.makeText(this, "Запускаем Мою волну...", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Запускаем «Мою волну»…", Toast.LENGTH_SHORT).show()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_wave, 15, 6)
-            },
-        )
+                SpriteIcons.setStart(this, R.drawable.ic_wave, 15, 6, WizardColors.text)
+                visibility = View.GONE
+            }
+        ymBtns.addView(btnMyWave)
         leftCard.addView(ymBtns)
 
         val rightCard =
@@ -1310,17 +1220,22 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.1f)
             }
-        rightCard.addView(makeScreenTitle("Звучание и Выход"))
-
-        rightCard.addView(makeSubLabel("Авто — джек, включённый ТВ или колонка"))
+        rightCard.addView(makeScreenTitle("Выход звука"))
+        rightCard.addView(makeScreenSub(
+            if (StationCapabilities.isStationOne) "В режиме «Авто» звук идёт на включённый ТВ или динамики станции."
+            else "В режиме «Авто» станция выбирает наушники, включённый ТВ или свои динамики.",
+        ))
         val rRow = makeChoiceRow()
         StationCapabilities.audioRoutes.forEach { id ->
             val lbl = StationCapabilities.routeLabel(id)
             val p =
-                makeChoicePill(lbl) {
+                makeChoiceButton(lbl) {
                     curRoute = id
-                    postAsync("http://127.0.0.1:8080/api/audio/route", JSONObject().put("route", id).toString())
-                    Toast.makeText(this, "Выход: $lbl", Toast.LENGTH_SHORT).show()
+                    writeSetting("Выход звука · $lbl", {
+                        httpPostJson("http://127.0.0.1:8080/api/audio/route", JSONObject().put("route", id).toString()) {
+                            it.optBoolean("ok")
+                        }
+                    })
                     syncChoicesHighlight()
                 }
             routePills[id] = p
@@ -1339,7 +1254,7 @@ class SetupWizardActivity : Activity() {
             chunk.forEach { id ->
                 val lbl = StationCapabilities.eqLabel(id)
                 val p =
-                    makeChoicePill(lbl) {
+                    makeChoiceButton(lbl) {
                         curEq = id
                         try {
                             startForegroundServiceCompat(
@@ -1365,9 +1280,8 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 6: 24-LED HALO & TV =====
     private fun buildScreen6Lights(): LinearLayout {
-        val root = makeGlassScreenContainer(horizontal = true)
+        val root = makeScreenContainer(horizontal = true)
 
         val heroCol =
             LinearLayout(this).apply {
@@ -1383,14 +1297,9 @@ class SetupWizardActivity : Activity() {
             FrameLayout(this).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(168), dp(168)).apply { bottomMargin = dp(8) }
             }
-        ringWrap.addView(
-            makeSpriteView(R.drawable.sprite_bork_dial_ring, 168, isFrameChild = true).apply {
-                alpha = 0.85f
-            },
-        )
         ledRingPreview =
             WizardLedRingPreviewView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(146), dp(146), Gravity.CENTER)
+                layoutParams = FrameLayout.LayoutParams(dp(168), dp(168), Gravity.CENTER)
             }
         ringWrap.addView(ledRingPreview)
 
@@ -1405,8 +1314,8 @@ class SetupWizardActivity : Activity() {
             }
         tvLedCaption =
             TextView(this).apply {
-                text = "24 RGB LED · Светомузыка"
-                setTextColor(Color.parseColor("#E8C686"))
+                text = "Светомузыка"
+                setTextColor(WizardColors.warning)
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
@@ -1427,22 +1336,15 @@ class SetupWizardActivity : Activity() {
             "#ffffff" to "Белый",
         ).forEachIndexed { idx, (hex, title) ->
             val sw =
-                View(this).apply {
-                    val sz = dp(24)
+                WizardColorSwatch(this, Color.parseColor(hex)).apply {
+                    val sz = dp(31)
                     layoutParams =
                         LinearLayout.LayoutParams(sz, sz).apply {
                             if (idx < 5) marginEnd = dp(8)
                         }
+                    contentDescription = title
                     isFocusable = true
                     isClickable = true
-                    setOnFocusChangeListener { v, hasFocus ->
-                        v
-                            .animate()
-                            .scaleX(if (hasFocus) 1.25f else 1f)
-                            .scaleY(if (hasFocus) 1.25f else 1f)
-                            .setDuration(110L)
-                            .start()
-                    }
                     setOnClickListener {
                         curRingColorHex = hex
                         pushConfigPatch(JSONObject().put("ledRing", JSONObject().put("color", hex)), "Цвет: $title")
@@ -1463,9 +1365,9 @@ class SetupWizardActivity : Activity() {
                 clipChildren = false
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-        rightCol.addView(makeScreenTitle("Шаг 6 · Подсветка и кнопка"))
+        rightCol.addView(makeScreenTitle("Подсветка и кнопка"))
 
-        rightCol.addView(makeSubLabel("Эффект LED-кольца"))
+        rightCol.addView(makeSubLabel("Эффект подсветки"))
         val ringRow = makeChoiceRow()
         listOf(
             "music" to "Светомузыка",
@@ -1476,7 +1378,7 @@ class SetupWizardActivity : Activity() {
             "off" to "Выкл",
         ).forEach { (id, lbl) ->
             val p =
-                makeChoicePill(lbl) {
+                makeChoiceButton(lbl) {
                     curRingMode = id
                     pushConfigPatch(JSONObject().put("ledRing", JSONObject().put("mode", id)), "Кольцо: $lbl")
                     syncChoicesHighlight()
@@ -1487,12 +1389,12 @@ class SetupWizardActivity : Activity() {
         }
         rightCol.addView(scrollableRow(ringRow))
 
-        rightCol.addView(makeSubLabel("Нажатие верхней кнопки корпуса"))
+        rightCol.addView(makeSubLabel("Короткое нажатие верхней кнопки"))
         val actRow = makeChoiceRow()
         listOf("assistant" to "Алиса", "wyoming" to "Home Assistant", "play_pause" to "Пауза", "led_cycle" to "Подсветка").forEach {
             (id, lbl) ->
             val p =
-                makeChoicePill(lbl) {
+                makeChoiceButton(lbl) {
                     curActShort = id
                     pushConfigPatch(JSONObject().put("input", JSONObject().put("actionShort", id)), "Кнопка: $lbl")
                     syncChoicesHighlight()
@@ -1512,27 +1414,25 @@ class SetupWizardActivity : Activity() {
                     }
             }
         btnAutoBri =
-            makeActionPill("Автояркость: ВКЛ") {
+            makeActionButton("Автояркость: вкл.") {
                 curAutoBri = !curAutoBri
                 pushConfigPatch(JSONObject().put("ledRing", JSONObject().put("autoBrightness", curAutoBri)), "Автояркость обновлена")
                 syncChoicesHighlight()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_weather_sun, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_sp_weather_sun, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
             }
         val btnCec =
-            makeActionPill("Включить ТВ (CEC)") {
+            makeActionButton("Включить ТВ") {
                 postAsync("http://127.0.0.1:8080/api/remote/cec", """{"cmd":"wakeup"}""")
-                Toast.makeText(this, "HDMI-CEC Wake отправлен ТВ", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Отправляем команду включения ТВ", Toast.LENGTH_SHORT).show()
             }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6)
+                SpriteIcons.setStart(this, R.drawable.ic_hw_tv, 15, 6, WizardColors.text)
                 (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(8)
             }
         val btnShow =
-            makeActionPill("Стартовое шоу") {
+            makeActionButton("Показать эффект") {
                 postAsync("http://127.0.0.1:8080/api/system/startup_show", """{"force":true}""")
-            }.apply {
-                SpriteIcons.setStart(this, R.drawable.ic_sp_sparkle, 15, 6)
             }
         if (resources.configuration.fontScale > 1f) {
             listOf(btnAutoBri, btnCec, btnShow).forEach { it.setPadding(dp(11), dp(8), dp(11), dp(8)) }
@@ -1547,124 +1447,58 @@ class SetupWizardActivity : Activity() {
         return root
     }
 
-    // ===== SCREEN 7: CELEBRATION FINISH =====
     private fun buildScreen7Finish(): LinearLayout {
         val root =
-            makeGlassScreenContainer(horizontal = false).apply {
+            makeScreenContainer(horizontal = false).apply {
                 gravity = Gravity.CENTER
             }
 
-        val heroTrio =
-            LinearLayout(this).apply {
+        root.addView(makeScreenTitle("Проверьте настройки"))
+        root.addView(makeScreenSub("Выберите раздел, если хотите что-то изменить.").apply {
+            gravity = Gravity.START
+            setPadding(0, dp(5), 0, dp(15))
+        })
+        val names = listOf("Пульт", "Сеть и время", "Обновления", "Помощник", "Музыка и звук", "Подсветка")
+        for (start in names.indices step 3) {
+            val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                clipChildren = false
-                layoutParams =
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(96)).apply {
-                        bottomMargin = dp(8)
-                    }
-            }
-        heroTrio.addView(
-            makeSpriteView(R.drawable.sprite_station_hero, 92, floatDp = 3.5f).apply {
-                (layoutParams as LinearLayout.LayoutParams).marginEnd = dp(16)
-            },
-        )
-        val orbWrap7 =
-            FrameLayout(this).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(88), dp(88))
-            }
-        wizardOrbFinish =
-            AliceOrbView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-        orbWrap7.addView(wizardOrbFinish)
-        heroTrio.addView(orbWrap7)
-        root.addView(heroTrio)
-
-        root.addView(
-            TextView(this).apply {
-                text = "Станция настроена и готова!"
-                setTextColor(Color.parseColor("#F5DFB0"))
-                textSize = 23f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-                gravity = Gravity.CENTER
-            },
-        )
-        root.addView(
-            TextView(this).apply {
-                text = "Нажмите «Начать работу» ниже, чтобы перейти на главный экран ТВ."
-                setTextColor(Color.parseColor("#CBD5E1"))
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setPadding(0, dp(4), 0, dp(16))
-            },
-        )
-
-        val tileRow =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams =
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        bottomMargin = dp(12)
-                    }
-            }
-        tvFinBadgeRemote = makeSummaryTile()
-        tvFinBadgeNet = makeSummaryTile()
-        tvFinBadgeAlice = makeSummaryTile()
-        tvFinBadgeMedia = makeSummaryTile()
-        listOf(tvFinBadgeRemote, tvFinBadgeNet, tvFinBadgeAlice, tvFinBadgeMedia).forEachIndexed { idx, tile ->
-            tile.layoutParams =
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    if (idx < 3) marginEnd = dp(10)
-                }
-            tileRow.addView(tile)
-        }
-        root.addView(tileRow)
-
-        val tipsRow =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    .apply { bottomMargin = dp(10) }
             }
-        listOf(
-            R.drawable.ic_hw_mic_on to "«Алиса, включи мою волну»",
-            R.drawable.ic_refresh to "«Алиса, перезагрузи демон»",
-            R.drawable.ic_sp_robot to "Gemini 4 Live + 7 агентов",
-        ).forEachIndexed { idx, (icoRes, txt) ->
-            tipsRow.addView(
-                TextView(this).apply {
-                    SpriteIcons.setBadge(this, icoRes, txt, 14, 6)
-                    setTextColor(Color.parseColor("#E2E8F0"))
-                    textSize = 11.5f
-                    gravity = Gravity.CENTER
-                    setPadding(dp(14), dp(8), dp(14), dp(8))
-                    background =
-                        GradientDrawable().apply {
-                            setColor(Color.parseColor("#1AFFFFFF"))
-                            setStroke(dp(1), Color.parseColor("#2AFFFFFF"))
-                            cornerRadius = dp(999).toFloat()
-                        }
-                    layoutParams =
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            if (idx < 2) marginEnd = dp(10)
-                        }
-                },
-            )
+            for (index in start until start + 3) {
+                val tile = makeSummaryTile().apply {
+                    text = names[index] + "\nПроверяем…"
+                    contentDescription = names[index]
+                    setOnClickListener { goToStep(index + 1) }
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
+                        if (index < start + 2) marginEnd = dp(10)
+                    }
+                }
+                summaryTiles.add(tile)
+                row.addView(tile)
+            }
+            root.addView(row)
         }
-        root.addView(tipsRow)
 
         return root
+    }
+
+    private fun goToStep(step: Int) {
+        if (savingSetup || step !in 1..TOTAL_STEPS) return
+        prevStep = currentStep
+        currentStep = step
+        updateStepUi(focusContent = true, animateTransition = prevStep != step)
     }
 
     private fun updateStepUi(
         focusContent: Boolean,
         animateTransition: Boolean = true,
     ) {
-        auroraView.setStep(currentStep, TOTAL_STEPS)
+        ledRingPreview.setPreviewActive(wizardResumed && currentStep == 6)
         stepRail.setActiveStep(currentStep)
 
-        tvStepCounter.text = "Экран $currentStep из $TOTAL_STEPS"
+        updateStepCounter()
+        btnNext.text = if (currentStep == TOTAL_STEPS - 1) "К итогам" else "Далее"
         btnPrev.visibility = if (currentStep > 1) View.VISIBLE else View.INVISIBLE
         btnNext.visibility = if (currentStep < TOTAL_STEPS) View.VISIBLE else View.GONE
         btnFinish.visibility = if (currentStep == TOTAL_STEPS) View.VISIBLE else View.GONE
@@ -1675,7 +1509,7 @@ class SetupWizardActivity : Activity() {
         if (animateTransition && startW != targetWidth) {
             progressAnim =
                 ValueAnimator.ofInt(startW, targetWidth).apply {
-                    duration = 280L
+                    duration = 180L
                     interpolator = DecelerateInterpolator(2f)
                     addUpdateListener { va ->
                         footerProgressFill.layoutParams =
@@ -1691,61 +1525,24 @@ class SetupWizardActivity : Activity() {
             footerProgressFill.requestLayout()
         }
 
-        val forward = currentStep >= prevStep
-        val slideOffset = dp(48).toFloat() * (if (forward) 1f else -1f)
-
-        screenViews.forEachIndexed { idx, view ->
+        screenViews.forEachIndexed { index, view ->
+            // The outgoing page must not receive the next D-pad or OK event.
             view.animate().cancel()
-            val isTarget = (idx + 1 == currentStep)
-            if (isTarget) {
-                view.visibility = View.VISIBLE
-                if (animateTransition) {
-                    view.alpha = 0f
-                    view.translationX = slideOffset
-                    view.scaleX = 0.975f
-                    view.scaleY = 0.975f
-                    view
-                        .animate()
-                        .alpha(1f)
-                        .translationX(0f)
-                        .scaleX(1f)
-                        .scaleY(1f)
-                        .setDuration(260L)
-                        .setInterpolator(DecelerateInterpolator(2.1f))
-                        .start()
-                } else {
-                    view.alpha = 1f
-                    view.translationX = 0f
-                    view.scaleX = 1f
-                    view.scaleY = 1f
-                }
-            } else {
-                if (animateTransition && view.visibility == View.VISIBLE) {
-                    view
-                        .animate()
-                        .alpha(0f)
-                        .translationX(-slideOffset * 0.6f)
-                        .setDuration(170L)
-                        .withEndAction {
-                            if (idx + 1 != currentStep) {
-                                view.visibility = View.GONE
-                                view.translationX = 0f
-                                view.alpha = 1f
-                            }
-                        }.start()
-                } else {
-                    view.visibility = View.GONE
-                    view.translationX = 0f
-                    view.alpha = 1f
-                }
+            val active = index + 1 == currentStep
+            view.visibility = if (active) View.VISIBLE else View.GONE
+            view.alpha = 1f
+            if (active && animateTransition) {
+                view.alpha = 0.62f
+                view.animate().alpha(1f).setDuration(115L).start()
             }
         }
 
         syncChoicesHighlight()
         scheduleRemoteScan()
         if (focusContent) {
-            handler.post {
-                if (currentStep == TOTAL_STEPS) btnFinish.requestFocus() else btnNext.requestFocus()
+            val primary = if (currentStep == TOTAL_STEPS) btnFinish else btnNext
+            if (!primary.requestFocus()) primary.post {
+                if (primary.isShown && !isFinishing && !isDestroyed) primary.requestFocus()
             }
         }
     }
@@ -1775,14 +1572,14 @@ class SetupWizardActivity : Activity() {
             map.forEach { (k, tv) ->
                 val sel = (k == selectedKey)
                 tv.isSelected = sel
-                tv.setTextColor(Color.parseColor(if (sel) "#FFE8C686" else "#E2E8F0"))
+                tv.setTextColor(if (sel) WizardColors.accent else WizardColors.text)
             }
         }
         val presetName =
             listOf("Алиса", "Джарвис", "Пятница", "Макс")
                 .firstOrNull { it.equals(curAssistantName, ignoreCase = true) }
         namePills["custom"]?.let {
-            SpriteIcons.setBadge(it, R.drawable.ic_sp_edit, if (presetName == null) curAssistantName else "Своё", 13, 5)
+            SpriteIcons.setBadge(it, R.drawable.ic_sp_edit, if (presetName == null) curAssistantName else "Своё", 13, 5, WizardColors.text)
         }
         styleMap(namePills, presetName ?: "custom")
         val isAlisa =
@@ -1798,9 +1595,12 @@ class SetupWizardActivity : Activity() {
             tv.isEnabled = available
             tv.alpha = if (available) 1f else 0.45f
             tv.isSelected = sel
-            tv.setTextColor(Color.parseColor(if (sel) "#FFE8C686" else "#E2E8F0"))
+            tv.setTextColor(if (sel) WizardColors.accent else WizardColors.text)
         }
-        styleMap(voicePills, curVoice)
+        val voiceLabel = curVoiceOptions.firstOrNull { it.id == curVoice }?.label
+            ?.takeIf { it.isNotBlank() } ?: curVoice.ifBlank { "Выбрать" }
+        btnVoice.text = "Голос · $voiceLabel  ›"
+        btnVoice.isEnabled = curVoiceOptions.isNotEmpty()
         styleMap(providerPills, curProvider)
         tvStep4ProviderHint.visibility = if (
             AssistantPersonalities.isOpenAi(curProvider) && tvStep4ProviderLabel.visibility == View.VISIBLE
@@ -1810,28 +1610,22 @@ class SetupWizardActivity : Activity() {
         styleMap(eqPills, curEq)
         styleMap(ringPills, curRingMode)
         styleMap(actionPills, curActShort)
-        SpriteIcons.setBadge(btnAutoBri, R.drawable.ic_sp_weather_sun, if (curAutoBri) "Автояркость: ВКЛ" else "Автояркость: ВЫКЛ", 15, 6)
+        SpriteIcons.setBadge(btnAutoBri, R.drawable.ic_sp_weather_sun, if (curAutoBri) "Автояркость: вкл." else "Автояркость: выкл.", 15, 6, WizardColors.text)
 
         SpriteIcons
             .setBadge(
                 btnStep4WakeToggle,
                 if (curWakeEn) R.drawable.ic_hw_mic_on else R.drawable.ic_hw_mic_off,
-                if (curWakeEn) "Отклик: ВКЛ" else "Отклик: ВЫКЛ",
+                if (curWakeEn) "Отклик: вкл." else "Отклик: выкл.",
                 15,
                 6,
+                if (curWakeEn) WizardColors.success else WizardColors.muted,
             )
-        btnStep4WakeToggle.setTextColor(Color.parseColor(if (curWakeEn) "#6EE7B7" else "#94A3B8"))
+        btnStep4WakeToggle.setTextColor(if (curWakeEn) WizardColors.success else WizardColors.muted)
 
-        SpriteIcons.setBadge(
-            btnStep4AgentToggle,
-            R.drawable.ic_sp_robot,
-            if (curAgentMode) "Агент ADB: ВКЛ" else "Агент ADB: ВЫКЛ",
-            15,
-            6,
-            tintColor = if (curAgentMode) Color.parseColor("#0B0F17") else null,
-        )
-        btnStep4AgentToggle.setBackgroundResource(if (curAgentMode) R.drawable.bg_pill_gold else R.drawable.bg_pill)
-        btnStep4AgentToggle.setTextColor(Color.parseColor(if (curAgentMode) "#0B0F17" else "#94A3B8"))
+        btnStep4AgentToggle.text = if (curAgentMode) "Агент ADB: вкл." else "Агент ADB: выкл."
+        btnStep4AgentToggle.isSelected = curAgentMode
+        btnStep4AgentToggle.setTextColor(if (curAgentMode) WizardColors.accent else WizardColors.muted)
 
         val parsedRingCol =
             try {
@@ -1851,19 +1645,15 @@ class SetupWizardActivity : Activity() {
                 "off" -> "Выкл"
                 else -> curRingMode
             }
-        tvLedCaption.text = "24 RGB LED · $ringTitleRu ($curRingColorHex)"
+        val colorName = colorSwatches.entries.firstOrNull { it.key.equals(curRingColorHex, true) }?.value?.contentDescription
+        tvLedCaption.text = when {
+            curRingMode == "off" -> "Подсветка выключена"
+            colorName != null && curRingMode in listOf("solid", "breathe", "spinner") -> "$ringTitleRu · $colorName"
+            else -> ringTitleRu
+        }
 
         colorSwatches.forEach { (hex, sw) ->
-            val selected = hex.equals(curRingColorHex, ignoreCase = true)
-            sw.background =
-                GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(hex))
-                    setStroke(
-                        dp(if (selected) 3 else 1),
-                        if (selected) Color.WHITE else Color.parseColor("#44FFFFFF"),
-                    )
-                }
+            sw.isSelected = hex.equals(curRingColorHex, ignoreCase = true)
         }
     }
 
@@ -1871,13 +1661,11 @@ class SetupWizardActivity : Activity() {
         val next = !curAgentMode
         curAgentMode = next
         syncChoicesHighlight()
-        postAsync("http://127.0.0.1:8080/api/assistant/agent_mode", JSONObject().put("enabled", next).toString())
-        Toast
-            .makeText(
-                this,
-                if (next) "Агент ADB активен" else "Агент ADB выключен",
-                Toast.LENGTH_SHORT,
-            ).show()
+        writeSetting(if (next) "Агент ADB включён" else "Агент ADB выключен", {
+            httpPostJson("http://127.0.0.1:8080/api/assistant/agent_mode", JSONObject().put("enabled", next).toString()) {
+                it.optBoolean("ok") && it.has("agentMode") && it.optBoolean("agentMode") == next
+            }
+        })
     }
 
     private fun applyAssistantNameChoice(newName: String) {
@@ -1901,30 +1689,32 @@ class SetupWizardActivity : Activity() {
     private fun genderOfVoice(voiceId: String): String =
         curVoiceOptions.firstOrNull { it.id == voiceId }?.gender.orEmpty()
 
-    private fun renderVoicePills() {
-        val focusedVoiceId = voicePills.entries.firstOrNull { it.value.isFocused }?.key
-        voicePills.clear()
-        llStep4VoiceRow.removeAllViews()
-        val pills = ArrayList<TextView>()
-        curVoiceOptions.forEach { opt ->
-            val lbl = opt.label.ifBlank { opt.id }
-            val p = makeChoicePill(lbl) {
-                curVoice = opt.id
-                curVoiceGender = opt.gender
-                curVoiceByProvider[curProvider] = opt.id
-                LiveOrbState.updateAssistantPersona(curAssistantName, opt.id, opt.gender)
-                pushConfigPatch(
-                    JSONObject().put("assistant", JSONObject().put(AssistantPersonalities.voiceKey(curProvider), opt.id)),
-                    "Голос: ${opt.id}"
-                )
-                syncChoicesHighlight()
+    private fun openVoicePickerDialog() {
+        val options = curVoiceOptions
+        val provider = curProvider
+        showOptionPicker(
+            title = "Выберите голос",
+            subtitle = "Сервис · ${AssistantPersonalities.providerLabel(provider)}",
+            labels = options.map { it.label.ifBlank { it.id } },
+            selected = options.indexOfFirst { it.id == curVoice },
+            anchor = btnVoice,
+        ) { index ->
+            val opt = options[index]
+            // A simultaneous change in the web panel may have switched the provider.
+            if (provider != curProvider || curVoiceOptions.none { it.id == opt.id }) {
+                Toast.makeText(this, "Список голосов изменился. Откройте его ещё раз.", Toast.LENGTH_SHORT).show()
+                return@showOptionPicker
             }
-            voicePills[opt.id] = p
-            pills.add(p)
-        }
-        addWrappedPills(llStep4VoiceRow, pills)
-        if (focusedVoiceId != null && currentStep == 4 && !isFinishing && !isDestroyed) {
-            (voicePills[focusedVoiceId] ?: voicePills[curVoice] ?: pills.firstOrNull())?.requestFocus()
+            if (opt.id == curVoice) return@showOptionPicker
+            curVoice = opt.id
+            curVoiceGender = opt.gender
+            curVoiceByProvider[provider] = opt.id
+            LiveOrbState.updateAssistantPersona(curAssistantName, opt.id, opt.gender)
+            pushConfigPatch(
+                JSONObject().put("assistant", JSONObject().put(AssistantPersonalities.voiceKey(provider), opt.id)),
+                "Голос: ${opt.id}",
+            )
+            syncChoicesHighlight()
         }
     }
 
@@ -1933,7 +1723,7 @@ class SetupWizardActivity : Activity() {
         llStep4ProviderRow.removeAllViews()
         val show = curProviders.size > 1
         curProviders.forEach { prov ->
-            val p = makeChoicePill(prov.label.ifBlank { AssistantPersonalities.providerLabel(prov.id) }) {
+            val p = makeChoiceButton(prov.label.ifBlank { AssistantPersonalities.providerLabel(prov.id) }) {
                 applyProviderChoice(prov.id)
             }
             providerPills[prov.id] = p
@@ -1961,7 +1751,7 @@ class SetupWizardActivity : Activity() {
                 "assistant",
                 JSONObject().put("mode", providerId).put(AssistantPersonalities.voiceKey(providerId), curVoice)
             ),
-            "Бэкенд: ${AssistantPersonalities.providerLabel(providerId)}"
+            "Сервис: ${AssistantPersonalities.providerLabel(providerId)}"
         )
         syncChoicesHighlight()
         renderAliceStatus()
@@ -1977,32 +1767,6 @@ class SetupWizardActivity : Activity() {
         )
         if (opts == curVoiceOptions) return
         curVoiceOptions = opts
-        renderVoicePills()
-    }
-
-    private fun voiceRowWidth() = with(llStep4RightCol) { width - paddingLeft - paddingRight }
-
-    private fun addWrappedPills(container: LinearLayout, pills: List<TextView>, availablePx: Int = 0) {
-        val limit = when {
-            availablePx > 0 -> availablePx
-            llStep4RightCol.width > 0 -> voiceRowWidth()
-            else -> resources.displayMetrics.widthPixels - dp(290) - dp(24) - dp(72)
-        }
-        voicePillsWrapLimit = limit
-        var row: LinearLayout? = null
-        var used = 0
-        pills.forEach { p ->
-            p.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            val margin = (p.layoutParams as? ViewGroup.MarginLayoutParams)?.marginEnd ?: 0
-            val w = p.measuredWidth + margin
-            if (row == null || (used > 0 && used + w > limit)) {
-                row = makeChoiceRow()
-                container.addView(row)
-                used = 0
-            }
-            row!!.addView(p)
-            used += w
-        }
     }
 
     private fun openAssistantNameDialog() {
@@ -2032,12 +1796,12 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun renderDynamicAssistantTexts() {
-        tvAliceHeading.text = "Шаг 4 · Ассистент «$curAssistantName»"
+        tvAliceHeading.text = "Помощник «$curAssistantName»"
     }
 
     private fun renderAliceStatus() {
         if (tvAliceStatus.tag == "testing" || tvAliceStatus.tag == "test_err") return
-        tvAliceStatus.maxLines = 1
+        tvAliceStatus.maxLines = 2
         val activeWakeLabel = if (
             (curAssistantName.equals("Алиса", true) || curAssistantName.equals("Alisa", true)) &&
             curWakeEngine == "stock" &&
@@ -2046,12 +1810,12 @@ class SetupWizardActivity : Activity() {
         val providerLabel = curProviders.firstOrNull { it.id == curProvider }?.label?.ifBlank { null }
             ?: AssistantPersonalities.providerLabel(curProvider)
         when {
-            !curHasKey -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_dot_idle, "Нужен ключ $providerLabel", 10, 6)
-            curKwsReady -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check,
-                "Готова · отклик «$activeWakeLabel»" + if (curStockFallback) " (резерв KWS)" else "", 14, 6)
-            else -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Ключ задан · кнопка Action", 14, 6)
+            !curHasKey -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_dot_idle, "Нужен ключ $providerLabel", 10, 6, WizardColors.warning)
+            !curWakeEn -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_hw_mic_off, "Отклик на голос выключен", 14, 6, WizardColors.text)
+            curKwsReady -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Скажите «$activeWakeLabel»", 14, 6, WizardColors.success)
+            else -> SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Ключ сохранён", 14, 6, WizardColors.success)
         }
-        tvAliceStatus.setTextColor(Color.parseColor(if (curHasKey) "#6EE7B7" else "#FDE68A"))
+        tvAliceStatus.setTextColor(if (curHasKey) WizardColors.success else WizardColors.warning)
     }
 
     private fun openApiKeyDialog() {
@@ -2063,12 +1827,12 @@ class SetupWizardActivity : Activity() {
             EditText(this).apply {
                 hint = if (isOpenAi) (info?.keyPlaceholder?.ifBlank { OPENAI_KEY_PLACEHOLDER } ?: OPENAI_KEY_PLACEHOLDER)
                 else "Вставьте ключ Gemini API (AIza... или AQ...)"
-                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 setSingleLine(true)
             }
         val title = if (isOpenAi) "Ключ OpenAI API" else "Ключ Google Gemini Live API"
-        val message = if (isOpenAi) (info?.warning?.ifBlank { OPENAI_ACCOUNT_RISK } ?: OPENAI_ACCOUNT_RISK)
-        else "Удобно вставить через QR-код с экрана Wi-Fi."
+        val message = if (isOpenAi) (info?.warning?.ifBlank { OPENAI_KEY_HINT } ?: OPENAI_KEY_HINT)
+        else "Ключ можно вставить с телефона. Откройте QR-код на шаге «Сеть»."
         val dlg =
             AlertDialog
                 .Builder(this)
@@ -2078,17 +1842,20 @@ class SetupWizardActivity : Activity() {
                 .setPositiveButton("Сохранить и проверить") { _, _ ->
                     val k = et.text?.toString()?.trim() ?: ""
                     if (k.isNotEmpty()) {
-                        curHasKey = true
-                        tvAliceStatus.tag = null
                         pushConfigPatch(
                             JSONObject().put(
                                 "assistant",
                                 JSONObject().put("enabled", true).put("mode", provider)
                                     .put(AssistantPersonalities.apiKeyField(provider), k),
                             ),
-                            "Ключ сохранён, проверяем...",
-                        )
-                        handler.postDelayed({ testAssistantConnection(overrideKey = k) }, 300L)
+                            "Ключ сохранён",
+                        ) {
+                            if (curProvider == provider && wizardResumed && !savingSetup) {
+                                curHasKey = true
+                                tvAliceStatus.tag = null
+                                testAssistantConnection(overrideKey = k)
+                            }
+                        }
                     }
                 }.setNegativeButton("Отмена", null)
                 .create()
@@ -2099,8 +1866,8 @@ class SetupWizardActivity : Activity() {
         val provider = curProvider
         val isOpenAi = AssistantPersonalities.isOpenAi(provider)
         tvAliceStatus.tag = "testing"
-        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_hourglass, "Проверка связи (${AssistantPersonalities.providerLabel(provider)})...", 14, 6)
-        tvAliceStatus.setTextColor(Color.parseColor("#E8C686"))
+        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_hourglass, "Проверяем связь с ${AssistantPersonalities.providerLabel(provider)}…", 14, 6, WizardColors.warning)
+        tvAliceStatus.setTextColor(WizardColors.warning)
         thread(isDaemon = true) {
             try {
                 val body = JSONObject().put("provider", provider)
@@ -2131,18 +1898,18 @@ class SetupWizardActivity : Activity() {
                     if (ok) {
                         tvAliceStatus.maxLines = 1
                         tvAliceStatus.tag = "test_ok"
-                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Связь работает ($ms мс)", 14, 6)
-                        tvAliceStatus.setTextColor(Color.parseColor("#6EE7B7"))
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_check, "Связь работает ($ms мс)", 14, 6, WizardColors.success)
+                        tvAliceStatus.setTextColor(WizardColors.success)
                     } else if (kind == "geo") {
                         tvAliceStatus.maxLines = 4
                         tvAliceStatus.tag = "test_err"
-                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, err.ifBlank { "нет ответа" }, 14, 6)
-                        tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, err.ifBlank { "нет ответа" }, 14, 6, WizardColors.error)
+                        tvAliceStatus.setTextColor(WizardColors.error)
                     } else {
                         tvAliceStatus.maxLines = 1
                         tvAliceStatus.tag = "test_err"
-                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка: ${err.ifBlank { "нет ответа" }}", 14, 6)
-                        tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
+                        SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка: ${err.ifBlank { "нет ответа" }}", 14, 6, WizardColors.error)
+                        tvAliceStatus.setTextColor(WizardColors.error)
                     }
                 }
             } catch (t: Throwable) {
@@ -2150,8 +1917,8 @@ class SetupWizardActivity : Activity() {
                     if (isFinishing || isDestroyed) return@post
                     tvAliceStatus.maxLines = 1
                     tvAliceStatus.tag = "test_err"
-                    SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка теста: ${t.message}", 14, 6)
-                    tvAliceStatus.setTextColor(Color.parseColor("#FCA5A5"))
+                    SpriteIcons.setBadge(tvAliceStatus, R.drawable.ic_sp_cross, "Ошибка теста: ${t.message}", 14, 6, WizardColors.error)
+                    tvAliceStatus.setTextColor(WizardColors.error)
                 }
             }
         }
@@ -2161,21 +1928,10 @@ class SetupWizardActivity : Activity() {
         mode: String,
         host: String,
     ) {
-        thread(isDaemon = true) {
-            val payload = JSONObject().put("mode", mode).put("host", host).toString()
-            // The daemon returns HTTP 200 with ok=false when Android rejects the DNS change.
-            val ok = httpPostJson("http://127.0.0.1:8080/api/system/dns", payload) { it.optBoolean("ok") }
-            handler.post {
-                if (isFinishing || isDestroyed) return@post
-                val message = when {
-                    !ok -> "Не удалось изменить Private DNS."
-                    host.isNotBlank() -> "Private DNS: $host"
-                    else -> "Private DNS: Авто"
-                }
-                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-                pollDaemonStatus()
-            }
-        }
+        val payload = JSONObject().put("mode", mode).put("host", host).toString()
+        writeSetting(if (host.isBlank()) "DNS · авто" else "DNS · $host", {
+            httpPostJson("http://127.0.0.1:8080/api/system/dns", payload) { it.optBoolean("ok") }
+        })
     }
 
     private fun timezoneShortLabel(rawTz: String): String {
@@ -2185,130 +1941,36 @@ class SetupWizardActivity : Activity() {
     }
 
     private fun openTimezonePickerDialog() {
-        if (isFinishing || isDestroyed) return
-        dismissActiveDialog()
-        val dlg = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        dlg.window?.setBackgroundDrawable(GradientDrawable().apply { setColor(Color.parseColor("#CC070B14")) })
-
-        val outer =
-            FrameLayout(this).apply {
-                setPadding(dp(36), dp(24), dp(36), dp(24))
-                layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-            }
-        val card =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(22), dp(18), dp(22), dp(16))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#F2111827"))
-                        setStroke(dp(1), Color.parseColor("#3DFFFFFF"))
-                        cornerRadius = dp(20).toFloat()
-                    }
-                layoutParams =
-                    FrameLayout.LayoutParams(dp(520), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
-            }
-
-        card.addView(
-            TextView(this).apply {
-                text = "Выбор часового пояса"
-                setTextColor(Color.parseColor("#F8FAFC"))
-                textSize = 18f
-                typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            },
-        )
-        val curSummary =
-            buildString {
-                if (curLocalHHMM.isNotBlank()) append("Сейчас на станции: $curLocalHHMM")
-                if (curTimezone.isNotBlank()) {
-                    if (isNotEmpty()) append(" · ")
-                    append(curTimezone)
-                }
-                if (isEmpty()) append("Выберите город или автоопределение по IP")
-            }
-        card.addView(
-            TextView(this).apply {
-                text = curSummary
-                setTextColor(Color.parseColor("#94A3B8"))
-                textSize = 12f
-                setPadding(0, dp(3), 0, dp(12))
-            },
-        )
-
-        val scroll =
-            ScrollView(this).apply {
-                isVerticalScrollBarEnabled = true
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-            }
-        val listBox =
-            LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                clipChildren = false
-                clipToPadding = false
-                setPadding(dp(2), dp(2), dp(2), dp(4))
-            }
-
         val normCur = normalizeTimezoneId(curTimezone)
-        var initialFocus: View? = null
-        TIMEZONE_PRESETS.forEach { preset ->
-            val isSelected =
-                if (preset.id.isEmpty()) curAutoTimezone else (!curAutoTimezone && normCur == preset.id)
-            val rowBtn =
-                TextView(this).apply {
-                    text = if (isSelected) "✓  ${preset.fullLabel}" else preset.fullLabel
-                    setTextColor(Color.parseColor(if (isSelected) "#0B0F17" else "#F8FAFC"))
-                    textSize = 13.5f
-                    typeface = if (isSelected) Typeface.DEFAULT_BOLD else Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                    setPadding(dp(16), dp(10), dp(16), dp(10))
-                    setBackgroundResource(if (isSelected) R.drawable.bg_pill_gold else R.drawable.bg_pill)
-                    isFocusable = true
-                    isFocusableInTouchMode = true
-                    layoutParams =
-                        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                            bottomMargin = dp(7)
-                        }
-                    setOnFocusChangeListener { v, hasFocus ->
-                        v.animate().scaleX(if (hasFocus) 1.015f else 1f).scaleY(if (hasFocus) 1.015f else 1f).setDuration(110L).start()
-                    }
-                    setOnClickListener {
-                        dlg.dismiss()
-                        if (preset.id.isEmpty()) {
-                            applyTimezone("", auto = true, toastLabel = "Авто (по IP)")
-                        } else {
-                            applyTimezone(preset.id, auto = false, toastLabel = preset.fullLabel)
-                        }
-                    }
-                }
-            if (isSelected && initialFocus == null) initialFocus = rowBtn
-            listBox.addView(rowBtn)
+        val current = TIMEZONE_PRESETS.indexOfFirst {
+            if (it.id.isEmpty()) curAutoTimezone else !curAutoTimezone && normCur == it.id
         }
-        scroll.addView(listBox)
-        card.addView(scroll)
-
-        val closeBtn =
-            makeActionPill("Закрыть") { dlg.dismiss() }.apply {
-                layoutParams =
-                    LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(10)
-                        gravity = Gravity.END
-                    }
-            }
-        card.addView(closeBtn)
-        outer.addView(card)
-        dlg.setContentView(outer)
-        showTrackedDialog(dlg) {
-            if (!isFinishing && !isDestroyed && currentStep == 2) {
-                btnWifiTimezone.requestFocus()
-            }
-        }
-        (initialFocus ?: listBox.getChildAt(0))?.let { target ->
-            target.post {
-                target.requestFocus()
-                scroll.requestChildRectangleOnScreen(target, android.graphics.Rect(0, 0, target.width, target.height), false)
-            }
+        showOptionPicker(
+            title = "Часовой пояс",
+            subtitle = if (curLocalHHMM.isNotBlank()) "Сейчас на станции $curLocalHHMM" else "Выберите город или автоопределение",
+            labels = TIMEZONE_PRESETS.map { it.fullLabel },
+            selected = current,
+            anchor = btnWifiTimezone,
+        ) { index ->
+            val preset = TIMEZONE_PRESETS[index]
+            applyTimezone(preset.id, auto = preset.id.isEmpty(), toastLabel = preset.fullLabel)
         }
     }
+
+    private fun showOptionPicker(
+        title: String,
+        subtitle: String,
+        labels: List<String>,
+        selected: Int,
+        anchor: View,
+        onSelect: (Int) -> Unit,
+    ) {
+        if (isFinishing || isDestroyed || labels.isEmpty()) return
+        showTrackedDialog(tvOptionPicker(title, subtitle, labels, selected, onSelect)) {
+            if (!isFinishing && !isDestroyed && anchor.isShown) anchor.requestFocus()
+        }
+    }
+
 
     private fun applyTimezone(
         tzId: String,
@@ -2322,7 +1984,9 @@ class SetupWizardActivity : Activity() {
         curAutoTimezone = auto
         if (!auto && tzId.isNotBlank()) curTimezone = tzId
         renderPolledStatus(postOtaPending = false)
-        thread(isDaemon = true) {
+        changes.begin()
+        updateStepCounter()
+        saveExecutor.execute {
             val payload =
                 if (auto) {
                     JSONObject().put("autoTimeZone", true).toString()
@@ -2343,7 +2007,10 @@ class SetupWizardActivity : Activity() {
                     resp.optBoolean("ok")
                 }
             handler.post {
-                if (isFinishing || isDestroyed || seq != tzPatchSeq) return@post
+                changes.complete(ok)
+                if (isFinishing || isDestroyed) return@post
+                updateStepCounter()
+                if (seq != tzPatchSeq) return@post
                 tzPatchPendingUntilMs = 0L
                 if (ok) {
                     curAutoTimezone = auto
@@ -2364,11 +2031,22 @@ class SetupWizardActivity : Activity() {
 
     private fun completeSetupAndClose() {
         if (savingSetup) return
+        if (changes.saving) {
+            Toast.makeText(this, "Подождите, станция сохраняет изменения.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (changes.hasFailure) {
+            changes.acknowledgeFailure()
+            updateStepCounter()
+            Toast.makeText(this, "Не все изменения сохранились. Проверьте разделы или нажмите ещё раз для выхода.", Toast.LENGTH_LONG).show()
+            return
+        }
         savingSetup = true
+        updateStepCounter()
         btnFinish.isEnabled = false
         handler.removeCallbacks(pollRunnable)
         val payload = WizardLaunchPolicy.completionPayload(manualLaunch)
-        thread(isDaemon = true) {
+        saveExecutor.execute {
             val ok = httpPostJson("http://127.0.0.1:8080/api/setup/complete", payload) {
                 it.optJSONObject("config")?.optBoolean("setupCompleted") == true
             }
@@ -2376,6 +2054,7 @@ class SetupWizardActivity : Activity() {
                 if (isFinishing || isDestroyed) return@post
                 if (!ok) {
                     savingSetup = false
+                    updateStepCounter()
                     btnFinish.isEnabled = true
                     if (wizardResumed) {
                         if (currentStep == TOTAL_STEPS) btnFinish.requestFocus()
@@ -2384,7 +2063,6 @@ class SetupWizardActivity : Activity() {
                     Toast.makeText(this, "Не удалось подтвердить настройку. Попробуйте ещё раз.", Toast.LENGTH_LONG).show()
                     return@post
                 }
-                auroraView.triggerCelebration()
                 getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                     .edit()
                     .putInt(KEY_WIZARD_DISMISSED_VER, CURRENT_WIZARD_VER)
@@ -2392,7 +2070,7 @@ class SetupWizardActivity : Activity() {
                 Toast
                     .makeText(
                         this,
-                        "Настройка завершена!",
+                        "Настройка завершена",
                         Toast.LENGTH_SHORT,
                     ).show()
                 handler.postDelayed({ if (!isFinishing && !isDestroyed) finishWithFade() }, 360L)
@@ -2439,6 +2117,7 @@ class SetupWizardActivity : Activity() {
         }
 
     private fun pollDaemonStatus() {
+        val revision = changes.pollRevision() ?: return
         if (!pollInFlight.compareAndSet(false, true)) return
         thread(isDaemon = true) {
             var conn: HttpURLConnection? = null
@@ -2449,7 +2128,7 @@ class SetupWizardActivity : Activity() {
                 val wifiOn = detectWifiEnabled()
                 if (!SetupAddress.isUsableIpv4(localIp)) {
                     handler.post {
-                        if (isFinishing || isDestroyed || !wizardResumed) return@post
+                        if (isFinishing || isDestroyed || !wizardResumed || !changes.accepts(revision) || savingSetup) return@post
                         curWifiSsid = localSsid
                         curIp = ""
                         updateQrCodes("")
@@ -2492,13 +2171,10 @@ class SetupWizardActivity : Activity() {
 
                     val sysMusicSnap = StationAudioService.instance?.musicPlayer?.getSnapshot()
                     val mLoggedIn = sysMusicSnap?.account?.loggedIn ?: (music?.optBoolean("hasAuth", false) ?: false)
-                    val mUser =
-                        sysMusicSnap?.account?.login?.ifBlank { music?.optString("userLogin", "") ?: "" }
-                            ?: (music?.optString("userLogin", "") ?: "")
                     val mPlus = sysMusicSnap?.account?.hasPlus ?: (music?.optBoolean("hasPlus", false) ?: false)
 
                     handler.post {
-                        if (isFinishing || isDestroyed || !wizardResumed) return@post
+                        if (isFinishing || isDestroyed || !wizardResumed || !changes.accepts(revision) || savingSetup) return@post
                         if (initialSetupCompleted == null) {
                             initialSetupCompleted = setupDone
                         } else if (WizardLaunchPolicy.shouldCloseAfterWebSetup(
@@ -2528,6 +2204,7 @@ class SetupWizardActivity : Activity() {
                         curOtaBusy = ota?.optBoolean("busy", false) ?: false
                         curOtaLatest = ota?.optString("latestVersion", "") ?: ""
                         curOtaUpdateAvailable = ota?.optBoolean("updateAvailable", false) ?: false
+                        awaitingOtaBoot = ota?.optBoolean("awaitingBoot") == true
                         curOtaPct = ota?.optInt("progressPct", 0) ?: 0
                         curOtaProgressText = ota?.optString("progressText", "") ?: ""
                         curOtaChangelog = ota?.optString("changelog", "") ?: ""
@@ -2536,7 +2213,6 @@ class SetupWizardActivity : Activity() {
                         curAssistantName = (astCfg?.optString("name", "") ?: "").trim().ifEmpty { "Алиса" }
                         curWakePhrase = astCfg?.optString("wakePhrase", "alisa") ?: "alisa"
                         curWakeEngine = ww?.optString("engine", "kws") ?: "kws"
-                        curStockFallback = ww?.optBoolean("stockFallback", false) == true
                         val availArr = ww?.optJSONArray("availablePhrases")
                         val availSet = LinkedHashSet<String>()
                         if (availArr != null) {
@@ -2563,7 +2239,6 @@ class SetupWizardActivity : Activity() {
                         curAutoBri = ringCfg?.optBoolean("autoBrightness", true) ?: true
                         curActShort = inCfg?.optString("actionShort", "assistant") ?: "assistant"
                         curMusicLoggedIn = mLoggedIn
-                        curMusicUser = mUser
                         curMusicPlus = mPlus
 
                         val polledProvider = AssistantPersonalities.providerOf(astCfg)
@@ -2627,24 +2302,8 @@ class SetupWizardActivity : Activity() {
         renderDynamicAssistantTexts()
 
         val otaBannerVer = postOtaVersion.ifEmpty { if (postOtaPending) curFwVersion else "" }
-        if (otaBannerVer.isNotEmpty()) {
-            SpriteIcons.setBadge(headerOtaBadge, R.drawable.ic_sp_rocket, "OTA v$otaBannerVer", 13, 5, Color.parseColor("#0B0F17"))
-            headerOtaBadge.setTextColor(Color.parseColor("#0B0F17"))
-            headerOtaBadge.background =
-                GradientDrawable().apply {
-                    setColor(Color.parseColor("#E8C686"))
-                    cornerRadius = dp(999).toFloat()
-                }
-        } else {
-            SpriteIcons.setBadge(headerOtaBadge, 0, "v$curFwVersion")
-            headerOtaBadge.setTextColor(Color.parseColor("#6EE7B7"))
-            headerOtaBadge.background =
-                GradientDrawable().apply {
-                    setColor(Color.parseColor("#2410B981"))
-                    setStroke(dp(1), Color.parseColor("#5510B981"))
-                    cornerRadius = dp(999).toFloat()
-                }
-        }
+        headerOtaBadge.text = otaBannerVer.ifEmpty { curFwVersion }
+        headerOtaBadge.setTextColor(if (otaBannerVer.isNotEmpty()) WizardColors.accent else WizardColors.muted)
 
         // Screen 1 Remote
         val remoteSt = StationAudioService.instance?.bleRemoteManager?.getRemoteStatus()
@@ -2654,27 +2313,33 @@ class SetupWizardActivity : Activity() {
         // Screen 2 Network (Ethernet LAN / Wi-Fi)
         val netOk = SetupAddress.isUsableIpv4(curIp)
         wifiHeroView.connected = netOk
+        wifiHeroView.ethernet = curEthernetActive
         when {
             netOk && curEthernetActive -> {
-                val wifiNote = if (curWifiEnabled && curWifiSsid.isNotBlank()) " (Wi-Fi тоже вкл)" else ""
-                SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "Ethernet (LAN) · $curIp$wifiNote", 14, 6)
+                SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "Подключено по кабелю · $curIp", 14, 6, WizardColors.success)
             }
-            netOk && curWifiSsid.isNotBlank() -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "$curWifiSsid · $curIp", 14, 6)
-            netOk -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "В сети · $curIp", 14, 6)
+            netOk && curWifiSsid.isNotBlank() -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "$curWifiSsid · $curIp", 14, 6, WizardColors.success)
+            netOk -> SpriteIcons.setBadge(tvWifiStatus, R.drawable.ic_sp_check, "В сети · $curIp", 14, 6, WizardColors.success)
             else -> SpriteIcons.setBadge(tvWifiStatus, 0, "Нет подключения к сети")
         }
-        tvWifiStatus.setTextColor(Color.parseColor(if (netOk) "#6EE7B7" else "#FDE68A"))
+        tvWifiStatus.setTextColor(if (netOk) WizardColors.success else WizardColors.warning)
         SpriteIcons.setStart(
             btnWifiOpenSettings,
             R.drawable.ic_hw_wifi,
             15,
             6,
-            Color.parseColor("#0B0F17"),
+            WizardColors.text,
         )
-        btnWifiOpenSettings.text = if (curEthernetActive) "Настройки сети / Wi-Fi" else "Выбрать сеть Wi-Fi"
+        btnWifiOpenSettings.text = if (curEthernetActive) "Настройки сети" else "Выбрать сеть Wi-Fi"
         val comssOn = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", ignoreCase = true)
-        SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, if (comssOn) "DNS: comss.one" else "DNS: Авто", 15, 6)
-        btnWifiDnsToggle.setTextColor(Color.parseColor(if (comssOn) "#6EE7B7" else "#E2E8F0"))
+        val dnsLabel = when {
+            comssOn -> "DNS · comss.one"
+            curDnsMode == "hostname" -> "DNS · свой сервер"
+            curDnsMode == "off" -> "DNS · выкл."
+            else -> "DNS · авто"
+        }
+        SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, dnsLabel, 15, 6, WizardColors.text)
+        btnWifiDnsToggle.setTextColor(if (comssOn) WizardColors.success else WizardColors.text)
         val tzShort = timezoneShortLabel(curTimezone)
         val tzPillText =
             if (curAutoTimezone) {
@@ -2682,35 +2347,34 @@ class SetupWizardActivity : Activity() {
             } else {
                 "Пояс: $tzShort"
             }
-        SpriteIcons.setBadge(btnWifiTimezone, R.drawable.ic_sp_timer, tzPillText, 15, 6)
-        btnWifiTimezone.setTextColor(Color.parseColor(if (!curAutoTimezone && curTimezone.isNotBlank()) "#6EE7B7" else "#E2E8F0"))
+        SpriteIcons.setBadge(btnWifiTimezone, R.drawable.ic_sp_timer, tzPillText, 15, 6, WizardColors.text)
+        btnWifiTimezone.setTextColor(if (!curAutoTimezone && curTimezone.isNotBlank()) WizardColors.success else WizardColors.text)
         tvWifiTimeNow.text =
             when {
-                curLocalHHMM.isNotBlank() && curTimezone.isNotBlank() -> "$curLocalHHMM · $curTimezone"
+                curLocalHHMM.isNotBlank() && curTimezone.isNotBlank() -> "Сейчас $curLocalHHMM"
                 curLocalHHMM.isNotBlank() -> curLocalHHMM
                 else -> ""
             }
 
         // Screen 3 OTA
-        otaHeroView.otaProgress = if (curOtaBusy) curOtaPct else 0
-        otaHeroView.connected = !curOtaUpdateAvailable && !curOtaBusy
-        otaHeroView.highlightGold = curOtaUpdateAvailable || otaBannerVer.isNotEmpty()
-        tvOtaVersionPill.text = "${StationCapabilities.editionName} v$curFwVersion"
+        val replacement = curOtaUpdateAvailable && OtaUiGuard.sameVersion(curFwVersion, curOtaLatest)
+        otaHeroView.otaProgress = if (curOtaBusy) curOtaPct else -1
+        otaHeroView.connected = !curOtaUpdateAvailable && !curOtaBusy && curOtaError.isBlank() &&
+            (curOtaState == "up_to_date" || otaBannerVer.isNotEmpty())
+        tvOtaVersion.text = "${StationCapabilities.editionName} v$curFwVersion"
         tvOtaTitle.text =
-            if (otaBannerVer.isNotEmpty()) {
-                "Шаг 3 · Обновлено до v$otaBannerVer!"
-            } else {
-                "Шаг 3 · Обновление прошивки (OTA)"
-            }
+            if (otaBannerVer.isNotEmpty() && !curOtaUpdateAvailable && !curOtaBusy) "Обновление установлено" else "Обновления"
         val (otaIco, otaMsg) =
             when {
                 curOtaBusy -> {
-                    R.drawable.ic_sp_hourglass to "${curOtaProgressText.ifBlank { "Загрузка обновления..." }} ($curOtaPct%)"
+                    R.drawable.ic_sp_hourglass to "${curOtaProgressText.ifBlank { "Загружаем обновление…" }} ($curOtaPct%)"
                 }
 
+                replacement -> R.drawable.ic_sp_download to
+                    "Доступна другая сборка v$curOtaLatest. Установка заменит изменённые компоненты."
                 curOtaUpdateAvailable && curOtaLatest.isNotBlank() -> {
                     R.drawable.ic_sp_download to
-                        "Доступна новая версия v$curOtaLatest\n${curOtaChangelog.ifBlank { "Улучшения стабильности и новые функции" }}"
+                        "Доступна версия $curOtaLatest" + curOtaChangelog.takeIf { it.isNotBlank() }?.let { "\n$it" }.orEmpty()
                 }
 
                 curOtaError.isNotBlank() -> {
@@ -2718,70 +2382,85 @@ class SetupWizardActivity : Activity() {
                 }
 
                 otaBannerVer.isNotEmpty() -> {
-                    R.drawable.ic_sp_rocket to
-                        "Установлена новая прошивка v$otaBannerVer!\nВсе новые функции уже активны — подробности доступны в веб-панели."
+                    R.drawable.ic_sp_check to
+                        "Установлена версия $otaBannerVer. Список изменений доступен в веб-панели."
                 }
 
                 curOtaState == "up_to_date" -> {
-                    R.drawable.ic_sp_check to "Установлена последняя актуальная версия (v$curFwVersion)"
+                    R.drawable.ic_sp_check to "Установлена последняя версия"
                 }
 
                 else -> {
-                    0 to "Текущая версия: v$curFwVersion · Нажмите «Проверить обновления»."
+                    0 to "Установлена версия $curFwVersion."
                 }
             }
-        SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7)
+        val otaColor = when (otaIco) {
+            R.drawable.ic_sp_check -> WizardColors.success
+            R.drawable.ic_sp_warn -> WizardColors.warning
+            else -> WizardColors.accent
+        }
+        SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7, otaColor)
         btnOtaInstall.visibility = if (curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
-        btnOtaInstall.isEnabled = !curOtaBusy
+        btnOtaInstall.text = if (replacement) "Заменить сборку" else "Установить обновление"
+        btnOtaInstall.isEnabled = !curOtaBusy && !awaitingOtaBoot && !otaInstallRequested
         btnOtaCheck.isEnabled = !curOtaBusy
         btnOtaCheck.alpha = if (curOtaBusy) 0.5f else 1f
 
         // Screen 4 Alice
-        if (currentStep == 4 && llStep4RightCol.width > 0 && voiceRowWidth() != voicePillsWrapLimit) {
-            renderVoicePills()
-        }
         renderAliceStatus()
         waveView.updateTelemetry(curAudioRms, curAudioNoise, curVadSpeech)
         lastKwsDetections = curKwsDetections
 
         // Screen 5 Music
-        if (curMusicLoggedIn) {
-            val plusStr = if (curMusicPlus) " · Плюс" else ""
-            SpriteIcons.setBadge(tvMusicStatus, R.drawable.ic_sp_check, "Вход выполнен: @${curMusicUser.ifBlank { "OK" }}$plusStr", 14, 6)
-            tvMusicStatus.setTextColor(Color.parseColor("#6EE7B7"))
+        val restoreMusicFocus = btnMyWave.isFocused || btnMusicLogin.isFocused
+        tvMusicHint.text = if (curMusicLoggedIn) {
+            "Запустите «Мою волну» или перейдите к следующему шагу."
         } else {
-            SpriteIcons.setBadge(tvMusicStatus, 0, "Аккаунт не подключён — нажмите «Войти (QR на ТВ)»")
-            tvMusicStatus.setTextColor(Color.parseColor("#FDE68A"))
+            "Войдите в аккаунт для доступа к своей музыке."
+        }
+        btnMusicLogin.visibility = if (curMusicLoggedIn) View.GONE else View.VISIBLE
+        btnMyWave.visibility = if (curMusicLoggedIn) View.VISIBLE else View.GONE
+        if (restoreMusicFocus) (if (curMusicLoggedIn) btnMyWave else btnMusicLogin).requestFocus()
+        if (curMusicLoggedIn) {
+            val plus = if (curMusicPlus) " · Плюс" else ""
+            SpriteIcons.setBadge(tvMusicStatus, R.drawable.ic_sp_check, "Аккаунт подключён$plus", 14, 6, WizardColors.success)
+            tvMusicStatus.setTextColor(WizardColors.success)
+        } else {
+            SpriteIcons.setBadge(tvMusicStatus, 0, "Войти можно и позже")
+            tvMusicStatus.setTextColor(WizardColors.muted)
         }
 
         // Screen 7 Summary Tiles
         updateSummaryTile(
-            tvFinBadgeRemote,
-            ok = remoteSt?.connected == true,
-            title = "Пульт",
-            sub = if (remoteSt?.connected == true) (remoteSt.name.ifBlank { "Yandex BLE" }) else "Через ТВ / Телефон",
-            iconRes = R.drawable.ic_sp_gamepad,
+            summaryTiles[0], remoteSt?.connected == true, "Пульт",
+            if (remoteSt?.connected == true) "Подключён" else "Можно подключить позже",
         )
         updateSummaryTile(
-            tvFinBadgeNet,
-            ok = netOk,
-            title = if (curEthernetActive) "LAN и OTA" else "Wi-Fi и OTA",
-            sub = (if (netOk) curIp else "Без сети") + " · v$curFwVersion",
-            iconRes = R.drawable.ic_hw_wifi,
+            summaryTiles[1], netOk, "Сеть и время",
+            if (netOk) listOf(if (curEthernetActive) "Кабель" else "В сети", curLocalHHMM)
+                .filter { it.isNotBlank() }.joinToString(" · ") else "Нет подключения",
         )
         updateSummaryTile(
-            tvFinBadgeAlice,
-            ok = curHasKey,
-            title = "«$curAssistantName»",
-            sub = (if (curHasKey) curVoice else "Нужен ключ") + " · " + (if (curAgentMode) "Агент ВКЛ" else "Агент выкл"),
-            iconRes = R.drawable.ic_hw_mic_on,
+            summaryTiles[2], curOtaError.isBlank() && !curOtaUpdateAvailable && !curOtaBusy, "Обновления",
+            when {
+                curOtaBusy -> "Идёт обновление · $curOtaPct%"
+                replacement -> "Другая сборка"
+                curOtaUpdateAvailable -> "Есть обновление"
+                curOtaError.isNotBlank() -> "Проверить ещё раз"
+                else -> "Версия $curFwVersion"
+            },
         )
         updateSummaryTile(
-            tvFinBadgeMedia,
-            ok = curMusicLoggedIn || curRingMode != "off",
-            title = "Музыка и Свет",
-            sub = (if (curMusicLoggedIn) "@$curMusicUser" else curRoute) + " · ${StationCapabilities.ringModeLabel(curRingMode)}",
-            iconRes = R.drawable.ic_sp_note,
+            summaryTiles[3], curHasKey, "Помощник",
+            if (curHasKey) "$curAssistantName · $curVoice" else "Нужен ключ API",
+        )
+        updateSummaryTile(
+            summaryTiles[4], curMusicLoggedIn, "Музыка и звук",
+            (if (curMusicLoggedIn) "Вход выполнен" else "Без входа") + " · " + StationCapabilities.routeLabel(curRoute),
+        )
+        updateSummaryTile(
+            summaryTiles[5], true, "Подсветка",
+            if (curRingMode == "off") "Выключена" else StationCapabilities.ringModeLabel(curRingMode),
         )
 
         syncChoicesHighlight()
@@ -2789,23 +2468,17 @@ class SetupWizardActivity : Activity() {
 
     private fun updateQrCodes(ip: String) {
         val url = SetupAddress.wizardUrl(ip)
-        if (!hasQrState || url != lastQrUrl) {
-            hasQrState = true
-            lastQrUrl = url
-            lastQrBitmap = if (url != null) QrGenerator.generateBitmap(url, 150) else null
+        if (hasQrState && url == lastQrUrl) return
+        hasQrState = true
+        lastQrUrl = url
+        fun bindCode(iv: ImageView, tv: TextView, address: String?) {
+            val bitmap = address?.let { QrGenerator.generateBitmap(it, 150) }
+            (iv.parent as? View)?.visibility = if (bitmap == null) View.GONE else View.VISIBLE
+            iv.setImageBitmap(bitmap)
+            tv.text = address ?: "Сначала подключите станцию к сети"
         }
-        val bmp = lastQrBitmap
-        val label = url ?: "Подключите Wi-Fi для QR-доступа"
-        listOf(ivQrScreen1 to tvQrUrlScreen1, ivQrScreen2 to tvQrUrlScreen2).forEach { (iv, tv) ->
-            if (bmp != null) {
-                iv.visibility = View.VISIBLE
-                iv.setImageBitmap(bmp)
-            } else {
-                iv.visibility = View.INVISIBLE
-                iv.setImageDrawable(null)
-            }
-            tv.text = label
-        }
+        bindCode(ivQrScreen1, tvQrUrlScreen1, url)
+        bindCode(ivQrScreen2, tvQrUrlScreen2, SetupAddress.wizardUrl(ip, 2))
     }
 
     private fun detectLocalIp(): String = LocalNetworkAddress.find(this)
@@ -2813,33 +2486,34 @@ class SetupWizardActivity : Activity() {
     private fun makeScreenTitle(title: String): TextView =
         TextView(this).apply {
             text = title
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 22f
+            setTextColor(WizardColors.text)
+            textSize = 24f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
             typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
         }
 
     private fun makeScreenSub(sub: String): TextView =
         TextView(this).apply {
             text = sub
-            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextColor(WizardColors.muted)
             textSize = 13f
             setPadding(0, dp(4), 0, 0)
         }
 
     private fun makeSubLabel(textStr: String): TextView =
         TextView(this).apply {
-            text = textStr.uppercase()
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10f
-            letterSpacing = 0.08f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(9), 0, dp(5))
+            text = textStr
+            setTextColor(WizardColors.muted)
+            textSize = 12f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setPadding(0, dp(7), 0, dp(4))
         }
 
     private fun scrollableRow(row: LinearLayout) = HorizontalScrollView(this).apply {
         isHorizontalScrollBarEnabled = false
-        setPadding(dp(1), 0, dp(1), 0)
-        row.setPadding(dp(5), dp(2), dp(5), dp(2))
+        isFocusable = false
+        row.setPadding(0, dp(2), dp(4), dp(2))
         addView(row)
     }
 
@@ -2856,18 +2530,13 @@ class SetupWizardActivity : Activity() {
     private fun makeStatusBadge(txt: String): TextView =
         TextView(this).apply {
             text = txt
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 12f
+            setTextColor(WizardColors.text)
+            textSize = 13f
             gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background =
-                GradientDrawable().apply {
-                    setColor(Color.parseColor("#24FFFFFF"))
-                    setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-                    cornerRadius = dp(999).toFloat()
-                }
+            setPadding(0, dp(6), 0, dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
 
     private fun makeCompactQrBox(caption: String): Triple<ImageView, TextView, LinearLayout> {
@@ -2875,13 +2544,7 @@ class SetupWizardActivity : Activity() {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(8), dp(14), dp(8))
-                background =
-                    GradientDrawable().apply {
-                        setColor(Color.parseColor("#1AFFFFFF"))
-                        setStroke(dp(1), Color.parseColor("#2AFFFFFF"))
-                        cornerRadius = dp(14).toFloat()
-                    }
+                setPadding(0, dp(6), 0, dp(6))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             }
         val whiteFrame =
@@ -2890,9 +2553,9 @@ class SetupWizardActivity : Activity() {
                 background =
                     GradientDrawable().apply {
                         setColor(Color.WHITE)
-                        cornerRadius = dp(8).toFloat()
+                        cornerRadius = dp(4).toFloat()
                     }
-                layoutParams = LinearLayout.LayoutParams(dp(64), dp(64)).apply { marginEnd = dp(12) }
+                layoutParams = LinearLayout.LayoutParams(dp(78), dp(78)).apply { marginEnd = dp(14) }
             }
         val iv =
             ImageView(this).apply {
@@ -2907,16 +2570,16 @@ class SetupWizardActivity : Activity() {
         txtCol.addView(
             TextView(this).apply {
                 text = caption
-                setTextColor(Color.parseColor("#F8FAFC"))
+                setTextColor(WizardColors.text)
                 textSize = 12f
                 typeface = Typeface.DEFAULT_BOLD
             },
         )
         val tvUrl =
             TextView(this).apply {
-                text = "Загрузка адреса..."
-                setTextColor(Color.parseColor("#38BDF8"))
-                textSize = 11.5f
+                text = "Получаем адрес…"
+                setTextColor(WizardColors.accent)
+                textSize = 12.5f
                 setPadding(0, dp(2), 0, 0)
             }
         txtCol.addView(tvUrl)
@@ -2927,16 +2590,16 @@ class SetupWizardActivity : Activity() {
 
     private fun makeSummaryTile(): TextView =
         TextView(this).apply {
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11.5f
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            gravity = Gravity.CENTER
-            background =
-                GradientDrawable().apply {
-                    setColor(Color.parseColor("#1FFFFFFF"))
-                    setStroke(dp(1), Color.parseColor("#2AFFFFFF"))
-                    cornerRadius = dp(14).toFloat()
-                }
+            setTextColor(WizardColors.text)
+            textSize = 14f
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            isFocusable = true
+            minHeight = dp(84)
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setLineSpacing(dp(4).toFloat(), 1f)
+            setPadding(dp(18), dp(12), dp(14), dp(12))
+            setBackgroundResource(R.drawable.bg_choice_tv)
         }
 
     private fun updateSummaryTile(
@@ -2944,132 +2607,60 @@ class SetupWizardActivity : Activity() {
         ok: Boolean,
         title: String,
         sub: String,
-        iconRes: Int = 0,
     ) {
-        tv.text =
-            SpriteIcons.makeInlineText(
-                this,
-                listOf(
-                    (if (ok) R.drawable.ic_sp_check else R.drawable.ic_sp_dot_idle) to " ",
-                    iconRes to (if (iconRes != 0) " $title\n$sub" else "$title\n$sub"),
-                ),
-                13,
-            )
-        tv.setTextColor(Color.parseColor(if (ok) "#D1FAE5" else "#FDE68A"))
-        tv.background =
-            GradientDrawable().apply {
-                setColor(Color.parseColor(if (ok) "#2010B981" else "#20F59E0B"))
-                setStroke(dp(1), Color.parseColor(if (ok) "#5510B981" else "#44F59E0B"))
-                cornerRadius = dp(14).toFloat()
-            }
+        val label = "$title\n$sub"
+        if (tv.text.toString() == label && tv.tag == ok) return
+        tv.tag = ok
+        tv.text = SpannableString(label).apply {
+            val flags = Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            setSpan(RelativeSizeSpan(0.9f), 0, title.length, flags)
+            setSpan(ForegroundColorSpan(WizardColors.muted), 0, title.length, flags)
+            setSpan(StyleSpan(Typeface.BOLD), title.length + 1, length, flags)
+            if (!ok) setSpan(ForegroundColorSpan(WizardColors.warning), title.length + 1, length, flags)
+        }
+        SpriteIcons.setStart(tv, if (ok) R.drawable.ic_sp_check else R.drawable.ic_sp_dot_idle,
+            17, 12, if (ok) WizardColors.success else WizardColors.warning)
+        tv.contentDescription = "$title. $sub. Изменить"
     }
 
-    private fun makeActionPill(
+    private fun makeActionButton(
         label: String,
-        goldHighlight: Boolean = false,
         onClick: () -> Unit,
     ): TextView =
         TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor(if (goldHighlight) "#0B0F17" else "#F8FAFC"))
+            setTextColor(WizardColors.text)
             textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(16), dp(8), dp(16), dp(8))
-            setBackgroundResource(if (goldHighlight) R.drawable.bg_pill_gold else R.drawable.bg_pill)
+            setPadding(dp(15), dp(9), dp(15), dp(9))
+            setBackgroundResource(R.drawable.bg_choice_tv)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             isFocusable = true
             isClickable = true
-            setOnFocusChangeListener { v, hasFocus ->
-                v
-                    .animate()
-                    .scaleX(if (hasFocus) 1.07f else 1f)
-                    .scaleY(if (hasFocus) 1.07f else 1f)
-                    .setDuration(120L)
-                    .start()
-            }
             setOnClickListener { onClick() }
         }
 
-    private fun makeChoicePill(
+    private fun makeChoiceButton(
         label: String,
         onClick: () -> Unit,
     ): TextView =
         TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11.5f
-            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(WizardColors.text)
+            textSize = 12.5f
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
             gravity = Gravity.CENTER
-            setPadding(dp(13), dp(6), dp(13), dp(6))
-            setBackgroundResource(R.drawable.bg_pill)
+            setPadding(dp(11), dp(7), dp(11), dp(7))
+            setBackgroundResource(R.drawable.bg_choice_tv)
             layoutParams =
                 LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(7)
                 }
             isFocusable = true
             isClickable = true
-            setOnFocusChangeListener { v, hasFocus ->
-                v
-                    .animate()
-                    .scaleX(if (hasFocus) 1.07f else 1f)
-                    .scaleY(if (hasFocus) 1.07f else 1f)
-                    .setDuration(110L)
-                    .start()
-            }
             setOnClickListener { onClick() }
         }
-
-    private fun makeSpriteView(
-        resId: Int,
-        sizeDp: Int,
-        spinSec: Long = 0L,
-        floatDp: Float = 0f,
-        isFrameChild: Boolean = false,
-    ): ImageView {
-        val iv =
-            ImageView(this).apply {
-                val sample = if (sizeDp <= 32) 8 else 4
-                setImageBitmap(
-                    android.graphics.BitmapFactory.decodeResource(
-                        resources,
-                        resId,
-                        android.graphics.BitmapFactory
-                            .Options()
-                            .apply { inSampleSize = sample },
-                    ),
-                )
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                layoutParams =
-                    if (isFrameChild) {
-                        FrameLayout.LayoutParams(dp(sizeDp), dp(sizeDp), Gravity.CENTER)
-                    } else {
-                        LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp))
-                    }
-            }
-        if (spinSec > 0L) {
-            val anim =
-                ObjectAnimator.ofFloat(iv, View.ROTATION, 0f, 360f).apply {
-                    duration = spinSec * 1000L
-                    repeatCount = ValueAnimator.INFINITE
-                    interpolator = LinearInterpolator()
-                }
-            spriteAnimators.add(anim)
-            anim.start()
-        }
-        if (floatDp > 0f) {
-            val amp = dp(1) * floatDp
-            val anim =
-                ObjectAnimator.ofFloat(iv, View.TRANSLATION_Y, -amp, amp).apply {
-                    duration = 2400L
-                    repeatCount = ValueAnimator.INFINITE
-                    repeatMode = ValueAnimator.REVERSE
-                }
-            spriteAnimators.add(anim)
-            anim.start()
-        }
-        return iv
-    }
 
     private fun startRemoteAutoPair(forceScan: Boolean = false) {
         handler.removeCallbacks(remoteRetryRunnable)
@@ -3088,40 +2679,40 @@ class SetupWizardActivity : Activity() {
             return
         }
         remoteAutoSearching = true
-        remoteSearchDetail = "Ищем пульт по Bluetooth LE..."
-        SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6)
-        tvRemoteStatus.setTextColor(Color.parseColor("#38BDF8"))
-        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6)
-        tvRemoteAutoPill.setTextColor(Color.parseColor("#7DD3FC"))
+        remoteSearchDetail = "Ищем пульт по Bluetooth…"
+        SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6, WizardColors.accent)
+        tvRemoteStatus.setTextColor(WizardColors.accent)
+        SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6, WizardColors.accent)
+        tvRemoteConnection.setTextColor(WizardColors.accent)
 
         mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
             handler.post {
                 if (isFinishing || isDestroyed) return@post
                 val col =
                     when (st) {
-                        "connected" -> "#6EE7B7"
-                        "error", "not_found" -> "#FDE68A"
-                        else -> "#38BDF8"
+                        "connected" -> WizardColors.success
+                        "error", "not_found" -> WizardColors.warning
+                        else -> WizardColors.accent
                     }
                 remoteSearchDetail = detail
-                SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_gamepad, detail, 15, 6)
-                tvRemoteStatus.setTextColor(Color.parseColor(col))
+                SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_gamepad, detail, 15, 6, WizardColors.text)
+                tvRemoteStatus.setTextColor(col)
                 if (st == "connected") {
                     remoteAutoSearching = false
                     handler.removeCallbacks(remoteRetryRunnable)
-                    SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_check, "Пульт подключён", 14, 6)
-                    tvRemoteAutoPill.setTextColor(Color.parseColor("#6EE7B7"))
+                    SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_check, "Пульт подключён", 14, 6, WizardColors.success)
+                    tvRemoteConnection.setTextColor(WizardColors.success)
                 } else if (st == "not_found" || st == "error") {
                     remoteAutoSearching = false
                     if (wizardResumed && currentStep == 1) {
-                        SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Повторяем поиск…", 15, 6)
-                        tvRemoteAutoPill.setTextColor(Color.parseColor("#FDE68A"))
+                        SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_antenna, "Повторяем поиск…", 15, 6, WizardColors.accent)
+                        tvRemoteConnection.setTextColor(WizardColors.warning)
                         handler.removeCallbacks(remoteRetryRunnable)
                         handler.postDelayed(remoteRetryRunnable, 1800L)
                     }
                 } else {
-                    SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_antenna, "Идёт сопряжение пульта...", 15, 6)
-                    tvRemoteAutoPill.setTextColor(Color.parseColor("#38BDF8"))
+                    SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_antenna, "Подключаем пульт…", 15, 6, WizardColors.accent)
+                    tvRemoteConnection.setTextColor(WizardColors.accent)
                 }
             }
         }
@@ -3137,7 +2728,7 @@ class SetupWizardActivity : Activity() {
             handler.post {
                 if (isFinishing || isDestroyed) return@post
                 Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
-                SpriteIcons.setBadge(tvRemoteStatus, if (ok) R.drawable.ic_sp_bell else R.drawable.ic_sp_gamepad, msg, 15, 6)
+                SpriteIcons.setBadge(tvRemoteStatus, if (ok) R.drawable.ic_sp_bell else R.drawable.ic_sp_gamepad, msg, 15, 6, WizardColors.text)
             }
         }
     }
@@ -3146,20 +2737,31 @@ class SetupWizardActivity : Activity() {
         val mgr = StationAudioService.instance?.bleRemoteManager ?: return
         val st = mgr.getRemoteStatus()
         val bat = if (st.batteryPct >= 0) " · ${st.batteryPct}%" else ""
+        val changed = btnBuzz.isShown && !st.connected && btnBuzz.isFocused
+        btnBuzz.visibility = if (st.connected) View.VISIBLE else View.GONE
+        btnPair.text = if (st.connected) "Другой пульт" else "Искать пульт"
+        if (changed) btnPair.requestFocus()
+        tvRemoteHelp.text = if (st.connected) {
+            "Выбирайте раздел стрелками, подтверждайте кнопкой ОК. «Назад» вернёт на предыдущий шаг."
+        } else {
+            "Зажмите «Домой» и «Громкость −» на 5 секунд, пока не замигает индикатор. Если пульта нет, переходите дальше."
+        }
         if (st.connected) {
             remoteAutoSearching = false
             handler.removeCallbacks(remoteRetryRunnable)
-            SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_check, "Пульт ${st.name} подключён$bat", 14, 6)
-            tvRemoteStatus.setTextColor(Color.parseColor("#6EE7B7"))
-            SpriteIcons.setBadge(tvRemoteAutoPill, R.drawable.ic_sp_check, "Пульт подключён$bat", 14, 6)
-            tvRemoteAutoPill.setTextColor(Color.parseColor("#6EE7B7"))
+            SpriteIcons.setBadge(tvRemoteStatus, 0, st.name.ifBlank { "Пульт Bluetooth" } + bat)
+            tvRemoteStatus.setTextColor(WizardColors.success)
+            SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_check, "Подключён", 14, 6, WizardColors.success)
+            tvRemoteConnection.setTextColor(WizardColors.success)
             return
         }
         if (remoteAutoSearching && currentStep == 1) {
-            SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6)
-            tvRemoteStatus.setTextColor(Color.parseColor("#38BDF8"))
+            SpriteIcons.setBadge(tvRemoteStatus, R.drawable.ic_sp_antenna, remoteSearchDetail, 15, 6, WizardColors.accent)
+            tvRemoteStatus.setTextColor(WizardColors.accent)
             return
         }
+        SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_antenna, "Нет подключения", 15, 6, WizardColors.accent)
+        tvRemoteConnection.setTextColor(WizardColors.warning)
         SpriteIcons.setBadge(
             tvRemoteStatus,
             0,
@@ -3168,18 +2770,53 @@ class SetupWizardActivity : Activity() {
                 else -> "Ожидание пульта («Домой» + «−»)"
             },
         )
-        tvRemoteStatus.setTextColor(Color.parseColor("#E8C686"))
+        tvRemoteStatus.setTextColor(WizardColors.warning)
     }
 
     private fun pushConfigPatch(
         patch: JSONObject,
         toastMsg: String,
+        onSuccess: () -> Unit = {},
     ) {
-        thread(isDaemon = true) {
-            val ok = httpPostJson("http://127.0.0.1:8080/api/config", patch.toString())
+        writeSetting(toastMsg, {
+            httpPostJson("http://127.0.0.1:8080/api/config", patch.toString()) {
+                it.optJSONObject("config") != null
+            }
+        }, onSuccess)
+    }
+
+    private fun updateStepCounter() {
+        tvStepCounter.text = when {
+            savingSetup -> "Завершаем настройку…"
+            changes.saving -> "Сохраняем изменения…"
+            changes.hasFailure -> "Часть изменений не сохранена"
+            else -> "Шаг $currentStep из $TOTAL_STEPS"
+        }
+        tvStepCounter.setTextColor(if (changes.hasFailure) WizardColors.warning else WizardColors.muted)
+    }
+
+    private fun writeSetting(
+        toastMsg: String,
+        request: () -> Boolean,
+        onSuccess: () -> Unit = {},
+    ) {
+        if (savingSetup) return
+        changes.begin()
+        updateStepCounter()
+        saveExecutor.execute {
+            val ok = runCatching { request() }.getOrDefault(false)
             handler.post {
+                changes.complete(ok)
                 if (isFinishing || isDestroyed) return@post
-                Toast.makeText(this, if (ok) toastMsg else "Не удалось подтвердить настройку.", Toast.LENGTH_SHORT).show()
+                updateStepCounter()
+                if (ok) onSuccess()
+                if (wizardResumed) {
+                    if (!ok || !changes.saving) {
+                        val msg = if (ok) toastMsg else "Не удалось сохранить изменение. Проверьте настройку ещё раз."
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                    if (!changes.saving) pollDaemonStatus()
+                }
             }
         }
     }
@@ -3221,6 +2858,7 @@ class SetupWizardActivity : Activity() {
     }
 
     override fun onDestroy() {
+        saveExecutor.shutdown()
         handler.removeCallbacksAndMessages(null)
         dismissActiveDialog()
         try {
@@ -3231,10 +2869,8 @@ class SetupWizardActivity : Activity() {
         try {
             if (::ivQrScreen1.isInitialized) ivQrScreen1.setImageDrawable(null)
             if (::ivQrScreen2.isInitialized) ivQrScreen2.setImageDrawable(null)
-            lastQrBitmap?.let { if (!it.isRecycled) it.recycle() }
         } catch (_: Throwable) {
         }
-        lastQrBitmap = null
         try {
             StationAudioService.instance?.bleRemoteManager?.stopScan()
         } catch (_: Throwable) {

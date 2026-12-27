@@ -115,7 +115,8 @@ public:
 
     // Always prefers index 0 (primary free key) whenever its cooldown has expired or
     // the Pacific daily quota window rolled over.
-    Pick pick_key(int64_t now_sec = wall_now_sec(), int exclude_index = -1) {
+    Pick pick_key(int64_t now_sec = wall_now_sec(), int exclude_index = -1,
+                  bool allow_cooled = true) {
         std::lock_guard<std::mutex> lk(mu_);
         Pick out;
         out.total_keys = static_cast<int>(slots_.size());
@@ -134,6 +135,8 @@ public:
             }
         }
 
+        // Background preconnect must wait for an available key.
+        if (!allow_cooled) return out;
         // All keys are in cooldown — pick the one closest to recovering (excluding exclude_index if possible).
         int best = -1;
         for (int i = 0; i < static_cast<int>(slots_.size()); ++i) {
@@ -151,6 +154,10 @@ public:
         return out;
     }
 
+    Pick pick_available(int64_t now_sec = wall_now_sec(), int exclude_index = -1) {
+        return pick_key(now_sec, exclude_index, false);
+    }
+
     void report_success(int index) {
         std::lock_guard<std::mutex> lk(mu_);
         if (index < 0 || index >= static_cast<int>(slots_.size())) return;
@@ -162,12 +169,14 @@ public:
 
     // Marks key `index` as rate-limited/quota-exhausted and returns true if another
     // non-cooled key is immediately available to fail over to.
-    bool report_quota_error(int index, bool is_daily_quota, int64_t now_sec = wall_now_sec()) {
+    bool report_quota_error(int index, bool is_daily_quota, int64_t now_sec = wall_now_sec(),
+                            std::string_view expected_key = {}) {
         std::lock_guard<std::mutex> lk(mu_);
         if (index < 0 || index >= static_cast<int>(slots_.size())) return false;
         expire_cooldowns_locked(now_sec);
 
         auto& s = slots_[index];
+        if (!expected_key.empty() && s.key != expected_key) return false;
         s.consecutive_hits = std::min(s.consecutive_hits + 1, 6);
         int64_t dur_sec = 120;
         if (is_daily_quota) {

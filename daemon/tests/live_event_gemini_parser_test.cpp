@@ -45,10 +45,11 @@ int main() {
 
     // --- setupComplete: the first frame Gemini sends after the client setup ---
     expect_signature(R"({"setupComplete":{}})", "ready");
-    expect_signature(R"({"setupComplete":true})", "ready");
-    // The legacy check was "key present" (any type), not truthiness.
-    expect_signature(R"({"setupComplete":null})", "ready");
-    expect_signature(R"({"setupComplete":false})", "ready");
+    expect_signature(R"({"setupComplete":{"sessionId":"abc"}})", "ready");
+    expect_signature(R"({"setupComplete":true})", "");
+    expect_signature(R"({"setupComplete":null})", "");
+    expect_signature(R"({"setupComplete":false})", "");
+    expect_signature(R"({"setupComplete":{},"goAway":{}})", "going_away");
     {
         const auto evs = parse_gemini_server_json(R"({"setupComplete":{}})");
         assert(evs.size() == 1 && evs[0].kind == Kind::Ready);
@@ -62,6 +63,7 @@ int main() {
         assert(signature(evs) == "error");
         assert(evs[0].kind == Kind::Error);
         assert(evs[0].text == "User location is not supported for the API use.");
+        assert(evs[0].provider_code == 400);
         assert(evs[0].error_kind == ErrorKind::GeoBlocked);
         assert(evs[0].fatal == false);
         assert(evs[0].before_ready == false);
@@ -82,6 +84,12 @@ int main() {
         assert(evs[0].text == "API key not valid. Please pass a valid API key.");
         evs = parse_gemini_server_json(R"({"error":{"code":500,"message":"Internal error encountered.","status":"INTERNAL"}})");
         assert(evs.size() == 1 && evs[0].error_kind == ErrorKind::None);
+
+        // A missing or generic message must not discard the provider's quota signal.
+        evs = parse_gemini_server_json(R"({"error":{"code":429}})");
+        assert(evs.size() == 1 && evs[0].provider_code == 429 && evs[0].error_kind == ErrorKind::Quota);
+        evs = parse_gemini_server_json(R"({"error":{"status":"RESOURCE_EXHAUSTED","message":"Try again later"}})");
+        assert(evs.size() == 1 && evs[0].provider_code == 429 && evs[0].error_kind == ErrorKind::Quota);
 
         // Missing / non-string message -> legacy default text.
         evs = parse_gemini_server_json(R"({"error":{"code":500}})");
@@ -264,12 +272,11 @@ int main() {
     assert(parse_gemini_server_json(R"({"a":1)").empty());
     expect_signature(R"({})", "");
 
-    // --- error AND setupComplete in one frame -> both events, error first ---
+    // A failed setup must never mark the connected peer healthy.
     {
-        auto evs = parse_gemini_server_json(R"({"error":{"message":"Internal error encountered."},"setupComplete":true})");
-        assert(signature(evs) == "error|ready");
+        auto evs = parse_gemini_server_json(R"({"error":{"message":"Internal error encountered."},"setupComplete":{}})");
+        assert(signature(evs) == "error");
         assert(evs[0].kind == Kind::Error && evs[0].error_kind == ErrorKind::None);
-        assert(evs[1].kind == Kind::Ready);
     }
 
     // --- everything at once keeps the global order ---
@@ -278,11 +285,11 @@ int main() {
             R"({"error":{"message":"quota"},"setupComplete":true,"goAway":{"timeLeft":"30s"},)"
             R"("toolCall":{"functionCalls":[{"id":"1","name":"get_device_status","args":{}}]},)"
             R"("serverContent":{"inputTranscription":{"text":"статус"},"outputTranscription":{"text":"Ок"},"turnComplete":true}})");
-        assert(signature(evs) == "error|ready|going_away|tool_calls|user_text_delta|model_text_delta|turn_done");
+        assert(signature(evs) == "error|going_away|tool_calls|user_text_delta|model_text_delta|turn_done");
         assert(evs[0].error_kind == ErrorKind::Quota);
-        assert(evs[2].text == "30s");
-        assert(evs[3].calls.size() == 1 && evs[3].calls[0].name == "get_device_status");
-        assert(evs[4].text == "статус" && evs[5].text == "Ок");
+        assert(evs[1].text == "30s");
+        assert(evs[2].calls.size() == 1 && evs[2].calls[0].name == "get_device_status");
+        assert(evs[3].text == "статус" && evs[4].text == "Ок");
     }
 
     // --- inputTranscription with finished:true and omitted text must still emit UserTextDelta ---

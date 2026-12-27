@@ -14,6 +14,86 @@ import kotlin.math.*
 /** A read-only observer until the listener explicitly chooses a transport action. */
 class MusicTvActivity : Activity() {
     private val player get() = StationAudioService.instance?.musicPlayer
+    internal var serviceId = "yandex"
+        private set
+    private var lastOwner: String? = null
+    private var awaitingLaunch = false
+    private var choosing = false
+    private var selectionId = 0
+
+    private fun activeOwner() = TvMusicServices.playing(
+        StationAudioService.instance?.activeMusicSnapshot(), StationAudioService.lastDaemonMediaSnap
+    )
+
+    private fun displayedSnapshot(ym: YandexMusicPlayer): YmPlayerSnapshot {
+        if (serviceId == "yandex") return ym.getSnapshot()
+        val state = when {
+            serviceId == "spotify" -> StationAudioService.lastSpotifySnap
+            serviceId.startsWith("plugin:") -> StationAudioService.lastExternalSnap
+            else -> StationAudioService.instance?.activeMusicSnapshot()
+        }
+        return state?.takeIf { TvMusicServices.supported(it.sourceType) == serviceId }
+            ?: YmPlayerSnapshot(sourceType = serviceId, sourceLabel = TvMusicServices.title(serviceId))
+    }
+
+    private fun selectScreen(id: String) {
+        serviceId = id
+        lastOwner = activeOwner()
+        focus = 2
+        okPending = false
+        main.removeCallbacks(longOk)
+        quiet = saver
+        idleSince = SystemClock.elapsedRealtime()
+        snapshot = player?.let(::displayedSnapshot)
+    }
+
+    internal fun pinProvider(id: String) {
+        if (choosing) return
+        val version = ++selectionId
+        choosing = true
+        io.execute {
+            val result = runCatching { providerRequest(id) }
+            main.post {
+                if (isFinishing || isDestroyed || version != selectionId) return@post
+                choosing = false
+                if (result.isFailure) {
+                    message("Не удалось закрепить плеер. Проверьте связь со станцией.")
+                    return@post
+                }
+                selectScreen(id)
+                intent.putExtra("provider", id).removeExtra("choose_provider")
+                openBrowser(1)
+                message("Основной плеер — " + TvMusicServices.title(id))
+            }
+        }
+    }
+
+    internal fun sendToService(action: String, query: String = "") {
+        val id = serviceId
+        if (id.startsWith("plugin:")) {
+            browser?.pluginCommand(action, query)
+            return
+        }
+        val state = snapshot
+        val hasTrack = state != null && (state.currentTrack != null || state.playing || state.paused || state.buffering)
+        val command = TvMusicServices.transport(action, hasTrack)
+        val data = TvMusicServices.command(id, command, query)
+        runServiceCommand(id, "control", data)
+    }
+
+    internal fun runServiceCommand(id: String, endpoint: String, payload: org.json.JSONObject) {
+        io.execute {
+            val response = runCatching { TvMusicGateway.request(endpoint, payload) }
+            main.post {
+                if (!active || isDestroyed || isFinishing || id != serviceId) return@post
+                if (id.startsWith("plugin:")) browser?.refreshPlugin()
+                val failure = response.exceptionOrNull()
+                if (failure != null) {
+                    message((failure as? TvMusicGateway.Failure)?.detail ?: "Станция не подтвердила команду")
+                }
+            }
+        }
+    }
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newFixedThreadPool(2)
     private val settings by lazy { getSharedPreferences("music_tv", MODE_PRIVATE) }
@@ -26,7 +106,7 @@ class MusicTvActivity : Activity() {
     private val previews=arrayOfNulls<Bitmap>(3)
     private var titleSince=0L
     private var titleId=""
-    private var accent = 0xff482039.toInt()
+    private var accent = UiTokens.SURFACE
     private var idleSince = 0L
     private var quiet = false
     private var focus = 2
@@ -72,8 +152,17 @@ class MusicTvActivity : Activity() {
         override fun run() {
             if (!active) return
             val p = player
-            val s = p?.getSnapshot()
-            if (browser?.visibility!=View.VISIBLE && snapshot?.currentTrack != null && s?.currentTrack == null && s?.buffering != true && !quiet) {
+            if (awaitingLaunch && p != null) routeLaunch(intent)
+            val owner = activeOwner()
+            // Follow an actual new playback session, never an old paused queue.
+            if (owner != null && owner != lastOwner && owner != serviceId && !saver &&
+                browser?.isPlayerPage == true && !choosing && hasWindowFocus()) {
+                selectScreen(owner)
+                openBrowser(1)
+            }
+            lastOwner = owner
+            val s = p?.let(::displayedSnapshot)
+            if (serviceId == "yandex" && browser?.visibility!=View.VISIBLE && snapshot?.currentTrack != null && s?.currentTrack == null && s?.buffering != true && !quiet) {
                 finish()
                 return
             }
@@ -99,7 +188,7 @@ class MusicTvActivity : Activity() {
                     oldAccent = accent
                     artwork = null
                     fadeStart = 0L
-                    accent = 0xff482039.toInt()
+                    accent = UiTokens.SURFACE
                     if (uri.isNotEmpty()) io.execute {
                         val image = runCatching { p.api.loadCoverBitmap(uri, 600) }.getOrNull()
                         if (image != null) main.post {
@@ -114,11 +203,12 @@ class MusicTvActivity : Activity() {
                         }
                     }
                 }
+                if (browser?.visibility == View.VISIBLE) browser?.renderPlayback(s, artwork)
                 val delay=settings.getInt("idle",15)
                 val browsing=browser?.visibility==View.VISIBLE
                 val busy=!hasWindowFocus() || (browsing && browser?.canStartListening!=true)
                 if (busy || !s.playing) idleSince=sampled
-                if (!quiet && s.currentTrack!=null && TvNavigation.listening(s.playing,busy,delay,sampled-idleSince)) {
+                if (serviceId == "yandex" && !quiet && s.currentTrack!=null && TvNavigation.listening(s.playing,busy,delay,sampled-idleSince)) {
                     if (browsing) closeBrowser(12)
                     else {
                         quiet=true
@@ -144,29 +234,57 @@ class MusicTvActivity : Activity() {
         root=android.widget.FrameLayout(this)
         root.addView(screen)
         setContentView(root)
-        saver=intent.getBooleanExtra("saver",false)
-        quiet=saver
-        if(!routeAccount(intent) && !saver && player?.getSnapshot()?.playing!=true) openBrowser(1)
+        StationAudioService.ensureStarted(this)
+        routeLaunch(intent)
     }
 
-    private fun routeAccount(request:Intent?):Boolean{
-        if(request?.getBooleanExtra("tv_account",false)!=true || player==null)return false
-        quiet=false
-        saver=false
-        openBrowser(TvMusicBrowser.ACCOUNT)
-        if(request.getBooleanExtra("open_login",false))browser?.startAccountQr()
-        return true
+    private fun routeLaunch(request: Intent) {
+        awaitingLaunch = player == null
+        if (awaitingLaunch) return
+        selectionId++
+        choosing = false
+        saver = request.getBooleanExtra("saver", false)
+        val account = request.getBooleanExtra("tv_account", false)
+        val id = if (account) "yandex" else TvMusicServices.target(request.getStringExtra("provider"),
+            activeOwner(), StationAudioService.preferredMusicProvider)
+        selectScreen(id)
+        if (account) {
+            openBrowser(TvMusicBrowser.ACCOUNT)
+            if (request.getBooleanExtra("open_login", false)) browser?.startAccountQr()
+        } else if (saver) {
+            browser?.suspendPage()
+            browser?.visibility = View.GONE
+            screen.visibility = View.VISIBLE
+        } else if (request.getBooleanExtra("choose_provider", false)) {
+            openBrowser(16)
+        } else if (serviceId == "yandex" && player?.getSnapshot()?.playing == true && player?.api?.hasToken() == false) {
+            // Local playback does not require the user to sign in to a music service.
+            browser?.suspendPage()
+            browser?.visibility = View.GONE
+            screen.visibility = View.VISIBLE
+        } else {
+            openBrowser(1)
+        }
     }
 
-    override fun onNewIntent(request:Intent?){
+    override fun onNewIntent(request: Intent?) {
         super.onNewIntent(request)
-        routeAccount(request)
+        if (request != null) {
+            setIntent(request)
+            routeLaunch(request)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun finish() {
+        val slide = intent?.getBooleanExtra("home_slide", false) == true && motion == 0
+        super.finish()
+        if (slide) overridePendingTransition(R.anim.home_in, R.anim.music_out)
     }
 
     override fun onResume() {
         super.onResume()
         active = true
-        if(player!=null && browser==null && !saver && player?.getSnapshot()?.playing!=true)openBrowser(1)
         idleSince = SystemClock.elapsedRealtime()
         monitor.start()
         tick.run()
@@ -211,9 +329,10 @@ class MusicTvActivity : Activity() {
         }
     }
 
-    private fun move(dx: Int, dy: Int) {
+    private fun move(dx: Int, dy: Int, repeatCount: Int = 0) {
         if(snapshot?.currentTrack==null){openBrowser(0);return}
         val count = if(!settings.getBoolean("preview",true)) 0 else ((snapshot?.queuePreview?.size ?: 0)-1).coerceIn(0,3)
+        if(dx > 0 && TvNavigation.leavePlayer(focus,count,repeatCount)){finish();return}
         if(focus==7 && dx>0){focus=21;return}
         if(focus in 21..22){
             focus=when {
@@ -251,6 +370,20 @@ class MusicTvActivity : Activity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if(event.action==KeyEvent.ACTION_DOWN) idleSince=SystemClock.elapsedRealtime()
         val key = event.keyCode
+        if (serviceId != "yandex" && !saver && key in setOf(85,87,88,126,127,86)) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                val command = when (key) {
+                    85 -> "play_pause"
+                    87 -> "next"
+                    88 -> "prev"
+                    126 -> "play"
+                    127 -> "pause"
+                    else -> "stop"
+                }
+                sendToService(command)
+            }
+            return true
+        }
         if(browser?.visibility==View.VISIBLE && key !in setOf(85,87,88,126,127,86)){
             if(browser?.key(event)==true)return true
             if(key==4 || key==111){
@@ -289,7 +422,7 @@ class MusicTvActivity : Activity() {
             19 -> move(0,-1)
             20 -> move(0,1)
             21 -> move(-1,0)
-            22 -> move(1,0)
+            22 -> move(1,0,event.repeatCount)
             4,111 -> if(asleep)quiet=false else openBrowser(1)
             23,66,160 -> if (asleep) player?.togglePlayPause() else choose()
             85,62 -> player?.togglePlayPause()
@@ -306,8 +439,8 @@ class MusicTvActivity : Activity() {
 
     private inner class Panel : View(this@MusicTvActivity) {
         private val ink = TextPaint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val gold = 0xffffda25.toInt()
-        private val soft = 0xffccc7d6.toInt()
+        private val controlAccent = TvStage.GOLD
+        private val soft = TvStage.MUTED
         private val icons = mutableMapOf<Int,android.graphics.drawable.Drawable>()
         private val controls = intArrayOf(0,R.drawable.ic_prev,0,R.drawable.ic_next,0)
         private val boxRect = RectF()
@@ -327,7 +460,7 @@ class MusicTvActivity : Activity() {
             val cached=backdrop
             if(cached!=null && backdropColor==color)return cached
             backdropColor=color
-            return RadialGradient(400f,280f,1000f,color,0xff0d0d16.toInt(),Shader.TileMode.CLAMP).also { backdrop=it }
+            return RadialGradient(400f,280f,1000f,color,UiTokens.BACKGROUND,Shader.TileMode.CLAMP).also { backdrop=it }
         }
 
         private fun Canvas.label(value: String,x:Int,y:Int,size:Int,width:Int,color:Int=Color.WHITE,bold:Boolean=false,center:Boolean=false) {
@@ -373,7 +506,7 @@ class MusicTvActivity : Activity() {
                 if(part>=1f)oldCover=null
             } else {
                 drawColor(accent)
-                label("♫",x+size/2,y+size/2+34,108,size,gold,true,true)
+                label("♫",x+size/2,y+size/2+34,108,size,controlAccent,true,true)
             }
             restore()
         }
@@ -389,7 +522,7 @@ class MusicTvActivity : Activity() {
             ink.textSize=54f;ink.typeface=Typeface.DEFAULT_BOLD
             val titleOverflow=t!=null && ink.measureText(titleNow)>638f
             val base=when {
-                !settings.getBoolean("color",true) -> 0xff252035.toInt()
+                !settings.getBoolean("color",true) -> UiTokens.SURFACE
                 fade>=1f || oldAccent==accent -> accent
                 else -> accentEvaluator.evaluate(fade,oldAccent,accent) as Int
             }
@@ -405,7 +538,7 @@ class MusicTvActivity : Activity() {
             drawRect(0f,0f,1440f,810f,ink)
             ink.shader=null
             if(!quiet){
-                label("✳  Яндекс Музыка",64,73,32,550,gold,true)
+                label("Музыка",78,80,36,550,TvStage.WHITE,true)
                 label(android.text.format.DateFormat.format("HH:mm",System.currentTimeMillis()).toString(),1260,73,30,125)
             }
             if(t==null) {
@@ -416,7 +549,14 @@ class MusicTvActivity : Activity() {
                 val drift=if(quiet && motion==0 && settings.getBoolean("oled",false))3f*sin(SystemClock.elapsedRealtime()/45000.0).toFloat() else 0f
                 if(drift!=0f)translate(drift,0f)
                 coverAt(108,105,492)
-                label(when{ s.buffering->"ЗАГРУЗКА"; !s.playing->"НА ПАУЗЕ"; s.sourceType=="my_wave"->"МОЯ ВОЛНА"; else->"СЕЙЧАС ИГРАЕТ" },700,170,22,620,gold,true)
+                label(when {
+                    s.buffering -> "ЗАГРУЗКА"
+                    !s.playing -> "НА ПАУЗЕ"
+                    s.sourceType == SearchTrackWave.SOURCE && s.repeatMode == "off" -> SearchTrackWave.NEXT
+                    s.sourceType == "my_wave" && s.sourceLabel.startsWith("Моя волна по треку · ") -> s.sourceLabel
+                    s.sourceType == "my_wave" -> "МОЯ ВОЛНА"
+                    else -> "СЕЙЧАС ИГРАЕТ"
+                },700,170,22,620,controlAccent,true)
                 val title=titleNow
                 ink.typeface=Typeface.DEFAULT_BOLD
                 ink.color=Color.WHITE
@@ -458,7 +598,7 @@ class MusicTvActivity : Activity() {
                 val y=368
                 box(702,y,620,7,!quiet && focus==5,0x44ffffff,4)
                 val progress=(620f*(s.positionMs+if(s.playing && !s.buffering)(now-sampled).coerceIn(0L,500L) else 0L)/s.durationMs.coerceAtLeast(1)).toInt().coerceIn(0,620)
-                box(702,y,progress,7,false,gold,4)
+                box(702,y,progress,7,false,controlAccent,4)
                 drawCircle(702f+progress,y+3f,8f,ink)
                 label(time(s.positionMs),702,y+39,21,145,soft)
                 label(time(s.durationMs),1255,y+39,21,100,soft)
@@ -470,9 +610,9 @@ class MusicTvActivity : Activity() {
                     controls.forEachIndexed { i,id ->
                         val x=751+130*i
                         val r=if(i==2)40 else 32
-                        box(x-r,455-r,r*2,r*2,focus==i,if(i==2)gold else Color.TRANSPARENT,r)
+                        box(x-r,455-r,r*2,r*2,focus==i,if(i==2)UiTokens.BRAND else Color.TRANSPARENT,r)
                         icons.getOrPut(id){getDrawable(id)!!.mutate()}.apply {
-                            setTint(if(i==2)Color.BLACK else if(i==0 && t.liked || i==4 && s.shuffle && !wave)gold else Color.WHITE)
+                            setTint(if(i==2)Color.BLACK else if(i==0 && t.liked || i==4 && s.shuffle && !wave)controlAccent else Color.WHITE)
                             setBounds(x-19,436,x+19,474)
                             draw(c)
                         }

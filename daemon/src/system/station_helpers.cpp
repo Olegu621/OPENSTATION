@@ -1,6 +1,9 @@
+#include "assistant/gemini_free_tier.hpp"
+#include "assistant/gemini_refusal.hpp"
 #include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
 
+#include "assistant/gemini_location.hpp"
 #include "assistant/proxy_selector.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "net/http_client.hpp"
@@ -196,9 +199,7 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
         const std::string rm = p->as_str();
         repeat_mode = (rm == "track" || rm == "one") ? "track" : (rm == "all" || rm == "context") ? "all" : "off";
     }
-    if (const auto* p = v.get("hasAuth")) has_auth = p->as_bool(has_auth);
-    if (const auto* p = v.get("userLogin"); p && p->is_str()) user_login = p->as_str();
-    if (const auto* p = v.get("hasPlus")) has_plus = p->as_bool(has_plus);
+    update_yandex_account(v, in_src);
     if (const auto* p = v.get("error"); p && p->is_str()) error = p->as_str();
     ++seq;
     updated_ms = now_ms;
@@ -889,8 +890,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
 
     std::string key = trim_ws_copy(api_key_in);
     std::string model = trim_ws_copy(model_in);
-    if (model.empty()) model = "gemini-4-live";
-    if (model.rfind("models/", 0) != 0) model = "models/" + model;
+    model = "models/" + gemini_free::live(model);
     std::string proxy_host = trim_ws_copy(proxy_host_in);
 
     Value res = Value::make_obj();
@@ -926,6 +926,9 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     std::vector<std::string> targets;
     targets.push_back("");
     if (!proxy_host.empty()) targets.push_back(proxy_host);
+    const bool smart_auto = proxy_host == "smart-auto";
+    if (smart_auto && is_proxy_route_preferred() && !cached_proxy_address(proxy_host).empty())
+        std::swap(targets.front(), targets.back());
 
     std::string last_err;
     std::string last_via = "direct";
@@ -934,20 +937,51 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
 
     for (size_t idx = 0; idx < targets.size(); ++idx) {
         const std::string& host_override = targets[idx];
-        last_via = host_override.empty() ? "direct" : host_override;
+        std::string retry_ip;
+        if (smart_auto && idx && res.get("locationRejected")) {
+            retry_ip = recent_gemini_setup_ip();
+            if (retry_ip.empty() || gemini_location_ip_rejected(retry_ip))
+                retry_ip = cached_gemini_alternative_ip();
+            if (retry_ip.empty()) break;
+        }
+        last_via = !retry_ip.empty() ? proxy_host : host_override.empty() ? "direct" : host_override;
         auto t0 = std::chrono::steady_clock::now();
 
         TlsWsClient ws;
+        auto location_denied = [&](const std::string& message) {
+            if (!gemini_location_rejected(message)) return false;
+            reject_gemini_location_ip(ws.connected_ip());
+            res["locationRejected"] = Value::make_bool(true);
+            return true;
+        };
+        WsUpgradeInfo upgrade;
         std::string err;
-        bool connected = host_override.empty()
+        GeminiRefusal refused = GeminiRefusal::None;
+        bool connected = host_override.empty() || !retry_ip.empty()
             ? ws.connect("generativelanguage.googleapis.com", 443, path,
-                         "/data/local/openstation/cacert.pem", err, 5500)
-            : connect_best_proxy(ws, host_override, path, "/data/local/openstation/cacert.pem", err, 5500);
+                         "/data/local/openstation/cacert.pem", err, 5500, retry_ip, false, {}, &upgrade, true)
+            : connect_best_proxy(ws, host_override, path, "/data/local/openstation/cacert.pem", err, 5500, {}, &refused);
         if (!connected) {
             last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - t0).count();
             last_err = err.empty() ? "TLS connect failed" : err;
             last_code = 0;
+            if (const auto denial = gemini_free::classify(upgrade.body_prefix); denial != gemini_free::Denial::none)
+                last_err = denial == gemini_free::Denial::verification
+                    ? "FREE_TIER_VERIFICATION_REQUIRED" : "FREE_TIER_UNAVAILABLE";
+            if (gemini_free::classify(last_err) != gemini_free::Denial::none) break;
+            if (location_denied(last_err) || location_denied(upgrade.body_prefix)) {
+                last_err = "User location is not supported for the API use.";
+                continue;
+            }
+            if (refused == GeminiRefusal::None)
+                refused = gemini_refusal(upgrade.status, upgrade.body_prefix);
+            if (refused != GeminiRefusal::None) {
+                last_code = upgrade.status;
+                last_err = gemini_refusal_message(refused);
+                res.obj_val.erase("locationRejected");
+                break;
+            }
             continue;
         }
         if (!ws.send_text(setup_payload)) {
@@ -971,17 +1005,26 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                 if (const auto* eo = j.get("error"); eo && eo->is_obj()) {
                     const auto* msgp = eo->get("message");
                     last_err = (msgp && msgp->is_str()) ? msgp->as_str() : "Gemini API error";
-                    last_code = 400;
-                    std::string low = last_err;
-                    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                    if (low.find("location") != std::string::npos ||
-                        low.find("region") != std::string::npos ||
-                        low.find("country") != std::string::npos) {
-                        continue;
+                    last_code = eo->get("code") ? eo->get("code")->as_int(400) : 400;
+                    if (gemini_free::classify(eo->dump(-1)) != gemini_free::Denial::none) {
+                        last_err = eo->dump(-1);
+                        break;
                     }
+                    if (location_denied(last_err)) continue;
                     break;
                 }
             }
+            if (!j.is_obj() || j.get("error") || j.get("goAway") ||
+                !j.get("setupComplete") || !j.get("setupComplete")->is_obj()) {
+                last_err = "Gemini не подтвердил готовность голосового сеанса.";
+                break;
+            }
+            gemini_free::access.ready(key, true);
+            if (smart_auto) {
+                remember_gemini_setup(ws.connected_ip());
+                if (last_via == proxy_host) set_smart_auto_preferred_ip(ws.connected_ip());
+            }
+            res.obj_val.erase("locationRejected");
             res["ok"] = Value::make_bool(true);
             res["via"] = Value::make_str(last_via);
             res["latencyMs"] = Value::make_int(last_ms);
@@ -990,17 +1033,11 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
             return res;
         } else if (st == WsRecvStatus::Closed) {
             last_code = static_cast<int>(fr.close_code);
-            std::string reason = fr.payload.size() > 2 ? fr.payload.substr(2) : rerr;
+            std::string reason = !fr.close_reason.empty() ? fr.close_reason :
+                (fr.payload.size() > 2 ? fr.payload.substr(2) : rerr);
             last_err = reason.empty() ? ("WebSocket closed (" + std::to_string(last_code) + ")") : reason;
-            std::string low = last_err;
-            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            bool geo = (last_code == 1007) ||
-                       (low.find("location") != std::string::npos) ||
-                       (low.find("country") != std::string::npos) ||
-                       (low.find("region") != std::string::npos);
-            if (!geo) {
-                break;
-            }
+            if (gemini_free::classify(last_err) != gemini_free::Denial::none) break;
+            if (!location_denied(last_err)) break;
         } else {
             last_code = 0;
             last_err = rerr.empty() ? "Timeout waiting for Gemini setupComplete" : rerr;
@@ -1011,7 +1048,9 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     res["via"] = Value::make_str(last_via);
     res["latencyMs"] = Value::make_int(last_ms);
     res["code"] = Value::make_int(last_code);
-    res["error"] = Value::make_str(last_err);
+    const auto refusal = gemini_free::access.reject(key, last_err);
+    res["kind"] = Value::make_str(gemini_free::kind(refusal));
+    res["error"] = Value::make_str(refusal == gemini_free::Denial::none ? last_err : gemini_free::message(refusal));
     return res;
 }
 
@@ -1589,6 +1628,10 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
         out_err = "Укажите Gemini API Key для голосовой диктовки";
         return false;
     }
+    if (auto d = gemini_free::access.status(key); d != gemini_free::Denial::none) {
+        out_err = gemini_free::message(d);
+        return false;
+    }
     if (pcm.empty()) {
         return true;
     }
@@ -1652,8 +1695,7 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
     const std::string body_str = body.dump(-1);
     static const char* const kSttModels[] = {
         "gemini-3.6-flash",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash",
+        "gemini-2.5-flash-lite",
         "gemini-3.5-flash-lite",
     };
 
@@ -1679,15 +1721,21 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
         const std::string url = std::string("https://generativelanguage.googleapis.com/v1beta/models/") +
                                 model + ":generateContent?key=" + key;
         resp = try_post(url, chosen_ip);
+        if (resp.status_code != 200 && gemini_free::access.reject(key, resp.body) != gemini_free::Denial::none) break;
         if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !proxy_host.empty() && chosen_ip.empty()) {
             chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
             if (!chosen_ip.empty()) resp = try_post(url, chosen_ip);
         }
+        if (resp.status_code != 200 && gemini_free::access.reject(key, resp.body) != gemini_free::Denial::none) break;
         if (resp.ok && resp.status_code == 200) break;
         if (resp.status_code != 404 && resp.status_code != 429 && resp.status_code != 503) break;
     }
 
     if (!resp.ok || resp.status_code != 200) {
+        if (auto d = gemini_free::access.status(key); d != gemini_free::Denial::none) {
+            out_err = gemini_free::message(d);
+            return false;
+        }
         out_err = resp.error.empty()
                       ? ("Ошибка Gemini STT (HTTP " + std::to_string(resp.status_code) + ")")
                       : resp.error;

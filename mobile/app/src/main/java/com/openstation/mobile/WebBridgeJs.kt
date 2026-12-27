@@ -13,6 +13,7 @@ object WebBridgeJs {
         (function () {
           if (window.__OSM_BRIDGE_ACTIVE__) return;
           window.__OSM_BRIDGE_ACTIVE__ = true;
+          window.__OSM_REMOTE_INPUT__ = true;
 
           var nativeBridge = window.OpenStationNative;
           var origFetch = window.fetch ? window.fetch.bind(window) : null;
@@ -250,38 +251,6 @@ object WebBridgeJs {
             window.WebSocket = BridgeWebSocket;
           }
 
-          // Inject convenient "Wi-Fi станции" button inside the Web Panel's System tab as well
-          function injectWifiCardIfMissing() {
-            if (!nativeBridge || document.getElementById('osmWifiSetupCard')) return;
-            var sysSec = document.getElementById('sec-system');
-            if (!sysSec) return;
-            var card = document.createElement('div');
-            card.id = 'osmWifiSetupCard';
-            card.className = 'card';
-            card.style.marginBottom = '14px';
-            card.innerHTML =
-              '<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">' +
-                '<div>' +
-                  '<h2 style="margin:0 0 4px 0;font-size:1.05rem">Wi-Fi сети станции</h2>' +
-                  '<p class="hint" style="margin:0">Поиск сетей 2.4 / 5 ГГц и ввод пароля напрямую со смартфона по Bluetooth или Wi-Fi.</p>' +
-                '</div>' +
-                '<button type="button" class="btn primary" id="osmOpenWifiBtn">Настроить Wi-Fi</button>' +
-              '</div>';
-            sysSec.insertBefore(card, sysSec.firstChild);
-            var btn = document.getElementById('osmOpenWifiBtn');
-            if (btn) {
-              btn.addEventListener('click', function () {
-                nativeBridge.openWifiSetup();
-              });
-            }
-          }
-
-          if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', injectWifiCardIfMissing);
-          } else {
-            injectWifiCardIfMissing();
-          }
-          setInterval(injectWifiCardIfMissing, 2500);
         })();
     """.trimIndent()
 }

@@ -3,6 +3,10 @@
 
 int main() {
     using namespace openstation;
+    assert(capture_ns_level(true, false) == 1);
+    assert(capture_ns_level(true, true) == 1);
+    assert(capture_ns_level(false, true) == 1);
+    assert(capture_ns_level(false, false) == 3);
     // Representative levels measured on a Max: ambient ~55, soft voice ~150.
     const float trigger = vqe_speech_trigger(55.0f, 0.8f);
     assert(64.0f < trigger);

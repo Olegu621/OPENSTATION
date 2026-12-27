@@ -19,6 +19,8 @@ struct Step {
     UinputKeys& remote;
     const std::atomic<bool>* abort;
     const std::string pkg;
+    const agent_action::Sink& display;
+    int width = 0, height = 0;
     // Leave room for returning the tool response before the 20 s session deadline.
     const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 17s;
     std::string inspected_window{};
@@ -61,26 +63,86 @@ struct Step {
         inspected_window = window();
         if (inspected_window.empty()) return {};
         // Pipe the XML directly. Do not leave app data in a file on shared storage.
-        const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(
-            deadline - std::chrono::steady_clock::now()).count();
-        if (remaining < 2) return {};
-        const auto r = run_argv_with_timeout({"/system/bin/uiautomator","dump","--compressed",
-                                             "/proc/self/fd/1"},std::min(5,int(remaining)),384*1024);
-        if (r.exit_code || r.timed_out || !unchanged()) return {};
-        return read_screen(r.output,pkg);
+        // The keyboard may publish an empty hierarchy while it commits text.
+        // Retry only the read in the very same window, never the input itself.
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            if (attempt) {
+                std::this_thread::sleep_for(110ms * attempt);
+                if (!unchanged()) return {};
+            }
+            const auto remaining = std::chrono::duration_cast<std::chrono::seconds>(
+                deadline - std::chrono::steady_clock::now()).count();
+            if (remaining < 2) return {};
+            const auto r = run_argv_with_timeout({"/system/bin/uiautomator","dump","--compressed",
+                                                 "/proc/self/fd/1"},std::min(5,int(remaining)),384*1024);
+            if (r.exit_code || r.timed_out || !unchanged()) return {};
+            if (r.output.find("</hierarchy>") == std::string::npos) {
+                // UiTestAutomationBridge may return null repeatedly while the IME has focus.
+                // A truncated large tree will not fit on a subsequent attempt either.
+                if (r.output.size() >= 384*1024 || (attempt > 0 &&
+                    r.output.find("null root node") == std::string::npos)) return {};
+                continue;
+            }
+            auto view = read_screen(r.output,pkg);
+            width = view.width;
+            height = view.height;
+            return view;
+        }
+        return {};
     }
+    // Coordinate the last part of the on-screen approach with the input event.
+    // Wait only for a delivered cue. The user can change apps or cancel at any point.
+    bool ready_after_cue(bool delivered) const {
+        if (!delivered) return !cancelled();
+        const auto until = std::chrono::steady_clock::now() + 320ms;
+        while (std::chrono::steady_clock::now() < until) {
+            if (cancelled()) return false;
+            std::this_thread::sleep_until(std::min(until, std::chrono::steady_clock::now() + 20ms));
+        }
+        return unchanged();
+    }
+    // Send only validated coordinates and key names. Never include a field
+    // value, view text, window title, password or user query in the overlay.
     bool tap(const Item& item) const {
-        if (!unchanged()) return false;
+        if (!item.enabled || item.blocked() || item.x < 0 || item.y < 0 || !unchanged()) return false;
+        agent_action::Event touch(display, {"remote_control","SYSTEM","Нажать кнопку"});
+        touch.target(item.x,item.y,width,height);
+        if (!ready_after_cue(touch.start())) {
+            touch.finish(false);
+            return false;
+        }
         const auto r = run_argv_with_timeout({"/system/bin/input","tap",
                         std::to_string(item.x),std::to_string(item.y)},2,512);
-        return r.exit_code == 0 && !r.timed_out;
+        const bool sent = r.exit_code == 0 && !r.timed_out;
+        touch.finish(sent);
+        return sent;
     }
-    bool press(const std::string& key) const {
-        return valid_key(key) && (key == "back" ? foreground() : unchanged()) && remote.send_android_action(key);
+    bool press(const std::string& key, const Item* item = nullptr) const {
+        if (!valid_key(key) || !(key == "back" ? foreground() : unchanged())) return false;
+        agent_action::Event press(display, {"remote_control","SYSTEM","Кнопка пульта"});
+        if (item && key == "center" && item->enabled && !item->blocked())
+            press.target(item->x,item->y,width,height);
+        auto params = Value::make_obj();
+        params["action"] = Value::make_str(key);
+        const bool cue = press.start(params);
+        if (key == "back" ? !foreground() : !ready_after_cue(cue)) {
+            press.finish(false);
+            return false;
+        }
+        const bool sent = remote.send_android_action(key);
+        press.finish(sent);
+        return sent;
     }
     bool enter_query(const Item& editor, const std::string& query) const {
         if (!editor.accepts_query() || !editor.empty_query() || !is_udp_port_bound(8085) || !unchanged()) return false;
+        agent_action::Event typing(display, {"type_text","SEARCH","Ввести запрос"});
+        typing.target(editor.x,editor.y,width,height);
+        if (!ready_after_cue(typing.start())) {
+            typing.finish(false);
+            return false;
+        }
         dispatch_remote_text(query);
+        typing.finish(true);
         return true;
     }
 };
@@ -103,7 +165,8 @@ void describe(Value& result, const Screen& screen) {
 }
 } // namespace
 
-Value execute(const Value& args, const Value& apps, UinputKeys& remote, const std::atomic<bool>* abort) {
+Value execute(const Value& args, const Value& apps, UinputKeys& remote, const std::atomic<bool>* abort,
+              const agent_action::Sink& display) {
     // Don't interleave a second app call with a pending UI read or selection.
     static std::mutex mu;
     std::unique_lock<std::mutex> lock(mu,std::try_to_lock);
@@ -139,7 +202,7 @@ Value execute(const Value& args, const Value& apps, UinputKeys& remote, const st
         out["candidates"] = std::move(candidates);
         return fail("ambiguous app, ask user to choose");
     }
-    Step step{remote,abort,matches.front()};
+    Step step{remote,abort,matches.front(),display};
     const auto& pkg = step.pkg;
     out["package"] = Value::make_str(pkg);
     if (step.cancelled()) return fail("cancelled");
@@ -178,8 +241,9 @@ Value execute(const Value& args, const Value& apps, UinputKeys& remote, const st
         if (action == "key") {
             const auto key = field(args,"key");
             if (!valid_key(key)) return fail("invalid navigation key");
+            Screen view;
             if (key != "back") {
-                const auto view = step.inspect();
+                view = step.inspect();
                 if (view.secret) return private_screen();
                 if (!view.readable) return fail("cannot verify current app screen");
                 const auto* i = view.focused();
@@ -192,7 +256,7 @@ Value execute(const Value& args, const Value& apps, UinputKeys& remote, const st
                     return fail("unsafe or unidentified selection");
                 check_playback = key == "center" && i && !i->editor && i->playback_target(title);
             }
-            if (!step.press(key)) return fail("key not sent");
+            if (!step.press(key, view.focused())) return fail("key not sent");
             stage = "key_sent";
         } else if (action == "type" || action == "select") {
             const auto view = step.inspect();
@@ -205,7 +269,7 @@ Value execute(const Value& args, const Value& apps, UinputKeys& remote, const st
                     return fail("label missing or ambiguous, inspect or ask for clarification");
                 }
                 if (i->focused && view.focused() != i) return fail("ambiguous app focus");
-                const bool sent = i->focused && !i->editor ? step.press("center") : step.tap(*i);
+                const bool sent = i->focused && !i->editor ? step.press("center",i) : step.tap(*i);
                 if (!sent) return fail("selection not sent");
                 stage = "selection_sent";
                 check_playback = !i->editor && i->playback_target(title);

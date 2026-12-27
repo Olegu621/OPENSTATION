@@ -3,9 +3,7 @@ package com.openstation.launcher
 import android.animation.ObjectAnimator
 import android.app.Activity
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -50,21 +48,22 @@ class OtaProgressActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setPadding(dp(100), dp(28), dp(100), dp(28))
-            background = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(0xff080f22.toInt(), 0xff172449.toInt(), 0xff111327.toInt()))
+            setBackgroundColor(UiTokens.BACKGROUND)
         }
-        root.addView(text("OPENSTATION  •  ОБНОВЛЕНИЕ", 14f, 0xff9ebcec.toInt(), true))
-        title = text("Готовим обновление", 34f, Color.WHITE, true)
+        root.addView(text("OpenStation", 14f, UiTokens.ACCENT, true))
+        title = text("Готовим обновление", 34f, UiTokens.TEXT_PRIMARY, true)
         root.addView(title, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
-        details = text("Пожалуйста, не отключайте питание", 17f, 0xffb6c9e9.toInt())
+        details = text("Пожалуйста, не отключайте питание", 17f, UiTokens.TEXT_SECONDARY)
         root.addView(details, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        percent = text("0%", 28f, Color.WHITE, true)
+        percent = text("0%", 28f, UiTokens.TEXT_PRIMARY, true)
         root.addView(percent, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(30); bottomMargin = dp(12) })
         progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 1000; progressTintList = android.content.res.ColorStateList.valueOf(0xffa6c9ff.toInt())
-            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(0xff344866.toInt())
+            max = 1000
+            progressTintList = android.content.res.ColorStateList.valueOf(UiTokens.BRAND)
+            progressBackgroundTintList = android.content.res.ColorStateList.valueOf(UiTokens.BORDER)
         }
         root.addView(progress, LinearLayout.LayoutParams(-1, dp(12)))
-        root.addView(text("После установки станция перезагрузится", 14f, 0xff91a8ca.toInt()), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(26) })
+        root.addView(text("После установки станция перезагрузится", 14f, UiTokens.TEXT_MUTED), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(26) })
         setContentView(root)
         root.alpha = 0f; root.animate().alpha(1f).setDuration(420).setInterpolator(DecelerateInterpolator()).start()
         startPolling()

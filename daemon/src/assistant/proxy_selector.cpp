@@ -1,4 +1,7 @@
 #include "assistant/proxy_selector.hpp"
+#include "assistant/gemini_free_tier.hpp"
+#include "assistant/gemini_location.hpp"
+#include "assistant/gemini_refusal.hpp"
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/smart_dns.hpp"
 #include "assistant/tls_ws_client.hpp"
@@ -47,6 +50,21 @@ std::string cache_host, cache_address;
 std::chrono::steady_clock::time_point cache_until;
 std::map<std::string, std::chrono::steady_clock::time_point> failed_ips;
 std::map<std::string, int> failed_ip_strikes;
+// Keep application-level denials independent of transport retries.
+std::map<std::string, std::chrono::steady_clock::time_point> rejected_routes;
+std::string setup_ip;
+std::chrono::steady_clock::time_point setup_until{};
+
+bool numeric_address(const std::string& ip) {
+    unsigned char addr[sizeof(in6_addr)];
+    return ip.find('\0') == std::string::npos &&
+           (inet_pton(AF_INET, ip.c_str(), addr) == 1 || inet_pton(AF_INET6, ip.c_str(), addr) == 1);
+}
+
+bool rejected_locked(const std::string& ip) {
+    auto it = rejected_routes.find(ip);
+    return it != rejected_routes.end() && it->second > std::chrono::steady_clock::now();
+}
 std::atomic<bool> g_proxy_preferred{false};
 
 struct CachedDnsProbe {
@@ -162,6 +180,7 @@ void clear_ip_failed(const std::string& ip) {
 
 bool is_ip_recently_failed(const std::string& ip) {
     std::lock_guard<std::mutex> lock(cache_mu);
+    if (rejected_locked(ip)) return true;
     auto it = failed_ips.find(ip);
     if (it == failed_ips.end()) return false;
     if (std::chrono::steady_clock::now() >= it->second) {
@@ -553,13 +572,14 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
 
     std::vector<std::string> candidates;
     std::vector<std::string> resolved_resolvers;
+    // Android resolves the provider by hostname. Smart DNS operators rotate
+    // endpoints. Prefer their current A records over baked-in bootstrap IPs.
+    if (allow_system_resolve || spec.is_smart_dns || !spec.resolver_ips[0]) {
+        for (const auto& ip : resolve_host_ips(spec.host, 2))
+            append_unique_ip(resolved_resolvers, ip);
+    }
     for (const char* ip : spec.resolver_ips) {
         if (ip && *ip) append_unique_ip(resolved_resolvers, ip);
-    }
-    if (allow_system_resolve) {
-        for (const auto& ip : resolve_host_ips(spec.host, 2)) {
-            append_unique_ip(resolved_resolvers, ip);
-        }
     }
 
     std::vector<std::string> dns_answers;
@@ -570,16 +590,16 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
             dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
         }
         *out_dot_ok = !dot_answers.empty();
-        for (const auto& ip : dot_answers) append_unique_ip(dns_answers, ip);
+        // Private DNS cannot use a DoH or unencrypted fallback. Stop here
+        // instead of waiting several more seconds and leaking a UDP query.
+        return dot_answers;
     }
     if (spec.doh_url && *spec.doh_url && dns_answers.empty() && !(abort_req && abort_req->load())) {
         dns_answers = query_dns_doh(spec.doh_url, question, 2000, abort_req);
     }
-    if (!out_dot_ok) {
-        for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
-            if (abort_req && abort_req->load()) break;
-            dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
-        }
+    for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
+        if (abort_req && abort_req->load()) break;
+        dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
     }
     if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
         dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, 900, abort_req);
@@ -587,9 +607,8 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
     if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
         dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, 1100, abort_req);
     }
-    // Actual Smart DNS A-record answers MUST come FIRST! Putting raw resolver IPs first caused
-    // probe_ranked_tls_candidates() resize(12) and probe_all_dns_for_gemini() try_count=3 to skip
-    // the real Gemini proxy IPs (e.g. 172.217.112..119.4).
+    // A DNS server's own IP is not proof that its answers lead to Gemini.
+    // Keep legacy proxy hints only for the explicit smart-auto connection path.
     for (const auto& ip : dns_answers) append_unique_ip(candidates, ip);
     if (spec.is_smart_dns) {
         for (const char* ip : spec.resolver_ips) {
@@ -665,6 +684,10 @@ bool probe_gemini_endpoint(const std::string& ip_override,
 
     if (api_key.empty()) {
         bool ok = ws.connect(kGeminiHost, 443, "", ca_path, err, 2400, ip_override, true);
+        if (ok && gemini_location_ip_rejected(ws.connected_ip())) {
+            out_err = "Gemini rejected this route's location";
+            return false;
+        }
         if (ok) {
             out_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - t0).count());
@@ -705,7 +728,7 @@ bool probe_gemini_endpoint(const std::string& ip_override,
                 out_err = (msgp && msgp->is_str()) ? msgp->as_str() : "Gemini API error";
                 return false;
             }
-            if (!j.get("setupComplete")) {
+            if (j.get("error") || j.get("goAway") || !j.get("setupComplete") || !j.get("setupComplete")->is_obj()) {
                 out_err = "Unexpected pre-setup frame";
                 return false;
             }
@@ -751,7 +774,8 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
 
     std::vector<std::string> all_non_excluded;
     for (const auto& ip : addresses) {
-        if (!ip.empty() && ip != exclude) append_unique_ip(all_non_excluded, ip);
+        if (!ip.empty() && ip != exclude && !gemini_location_ip_rejected(ip))
+            append_unique_ip(all_non_excluded, ip);
     }
     addresses.erase(std::remove_if(addresses.begin(), addresses.end(), [&](const std::string& ip) {
         return ip.empty() || ip == exclude || is_ip_recently_failed(ip);
@@ -784,6 +808,7 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
 
     std::vector<std::pair<std::string, int>> ranked;
     for (size_t i = 0; i < addresses.size(); ++i) {
+        if (gemini_location_ip_rejected(addresses[i])) continue;
         if (latency[i] >= 0) {
             clear_ip_failed(addresses[i]);
             ranked.emplace_back(addresses[i], static_cast<int>(latency[i]));
@@ -798,11 +823,155 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
 
 } // namespace
 
+void reject_gemini_location_ip(const std::string& ip) {
+    if (ip.empty()) return;
+    {
+        std::lock_guard<std::mutex> lock(cache_mu);
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = rejected_routes.begin(); it != rejected_routes.end(); ) {
+            if (it->second <= now) it = rejected_routes.erase(it);
+            else ++it;
+        }
+        rejected_routes[ip] = now + std::chrono::minutes(15);
+        if (setup_ip == ip) setup_ip.clear();
+        if (cache_address == ip) {
+            cache_host.clear();
+            cache_address.clear();
+        }
+    }
+    std::lock_guard<std::mutex> lk(dns_probe_cache_mu);
+    g_dns_probe_cache.valid = false;
+}
+
+bool gemini_location_ip_rejected(const std::string& ip) {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    return rejected_locked(ip);
+}
+
+void remember_gemini_setup(const std::string& ip) {
+    if (!numeric_address(ip)) return;
+    std::lock_guard<std::mutex> lock(cache_mu);
+    if (rejected_locked(ip)) return;
+    failed_ips.erase(ip);
+    failed_ip_strikes.erase(ip);
+    setup_ip = ip;
+    setup_until = std::chrono::steady_clock::now() + std::chrono::minutes(60);
+}
+
+std::string recent_gemini_setup_ip() {
+    std::lock_guard<std::mutex> lock(cache_mu);
+    if (std::chrono::steady_clock::now() >= setup_until || rejected_locked(setup_ip)) return {};
+    return setup_ip;
+}
+
+std::string cached_gemini_alternative_ip() {
+    std::vector<DnsProbeResult> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(dns_probe_cache_mu);
+        // A location denial invalidates the batch for display, but its other
+        // endpoints are still useful for one bounded retry without a rescan.
+        const auto age = std::chrono::steady_clock::now() - g_dns_probe_cache.at;
+        if (age < std::chrono::steady_clock::duration::zero() || age > std::chrono::minutes(20)) return {};
+        snapshot = g_dns_probe_cache.results;
+    }
+    const auto recent = recent_gemini_setup_ip();
+    const DnsProbeResult* best = nullptr;
+    for (const auto& r : snapshot) {
+        if (!r.is_smart_dns || !r.dot_ok || !r.gemini_ok || r.tls_ms < 0 ||
+            !numeric_address(r.working_ip) || is_ip_recently_failed(r.working_ip)) continue;
+        if (r.working_ip == recent) return recent;
+        if (!best || effective_dns_latency_ms(r) < effective_dns_latency_ms(*best)) best = &r;
+    }
+    return best ? best->working_ip : std::string{};
+}
+
+GeminiSetupCheck check_gemini_setup(const std::string& ip, const std::string& key,
+                                    const std::string& model, const std::string& ca_path,
+                                    const std::atomic<bool>* abort_req) {
+    using Check = GeminiSetupCheck;
+    using Clock = std::chrono::steady_clock;
+    static std::mutex setup_mu;
+    std::unique_lock<std::mutex> gate(setup_mu, std::try_to_lock);
+    auto cancelled = [&] { return abort_req && abort_req->load(); };
+    if (!gate.owns_lock() || cancelled()) return Check::Aborted;
+    if (key.empty() || gemini_free::access.status(key) != gemini_free::Denial::none)
+        return Check::Refused;
+    if (!numeric_address(ip)) return Check::Transport;
+    if (gemini_location_ip_rejected(ip)) return Check::Location;
+
+    TlsWsClient ws;
+    // Bound the *whole* attempt, including the upgrade and send which have
+    // independent timeouts. request_abort() interrupts socket I/O safely.
+    const auto deadline = Clock::now() + std::chrono::milliseconds(4200);
+    std::atomic<bool> done{false};
+    std::thread watchdog([&] {
+        while (!done.load()) {
+            if (cancelled() || Clock::now() >= deadline) {
+                ws.request_abort();
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    });
+    auto classify = [&](const std::string& reason, Check fallback) {
+        if (cancelled()) return Check::Aborted;
+        if (gemini_free::access.reject(key, reason) != gemini_free::Denial::none)
+            return Check::Refused;
+        if (gemini_location_rejected(reason)) return Check::Location;
+        if (gemini_refusal(0, reason) != GeminiRefusal::None) return Check::Refused;
+        return fallback;
+    };
+    auto attempt = [&]() -> Check {
+        WsUpgradeInfo response;
+        std::string err;
+        const auto path = std::string(kGeminiWsPathPrefix) + url_encode(key);
+        if (cancelled()) return Check::Aborted;
+        // Override only the TCP destination. TlsWsClient verifies the CA
+        // chain and official hostname before sending the upgrade request.
+        if (!ws.connect(kGeminiHost, 443, path, ca_path, err, 2200, ip, false, {}, &response, true)) {
+            const bool refused = response.status >= 400 && response.status < 500 && response.status != 408;
+            return classify(response.body_prefix, refused ? Check::Refused : Check::Transport);
+        }
+        const std::string setup = "{\"setup\":{\"model\":\"models/" + gemini_free::live(model) +
+            "\",\"generationConfig\":{\"responseModalities\":[\"AUDIO\"]}}}";
+        if (cancelled()) return Check::Aborted;
+        if (!ws.send_text(setup)) return Check::Transport;
+        WsFrame frame;
+        const auto status = ws.recv_frame(frame, 2400, err);
+        if (cancelled()) return Check::Aborted;
+        if (status == WsRecvStatus::Closed) {
+            const auto reason = !frame.close_reason.empty() ? frame.close_reason :
+                (frame.payload.size() > 2 ? frame.payload.substr(2) : std::string{});
+            const bool transient = !frame.close_code || frame.close_code == 1001 ||
+                frame.close_code == 1006 || frame.close_code == 1011 || frame.close_code == 1012;
+            return classify(reason, transient ? Check::Transport : Check::Refused);
+        }
+        if (status != WsRecvStatus::Frame) return Check::Transport;
+        json::Value msg;
+        if (!json::Parser::parse(frame.payload, msg) || !msg.is_obj()) return Check::Transport;
+        if (const auto* error = msg.get("error")) {
+            const auto* code = error->get("code");
+            const bool transient = code && code->as_int(0) >= 500;
+            return classify(error->dump(-1), transient ? Check::Transport : Check::Refused);
+        }
+        const auto* complete = msg.get("setupComplete");
+        return complete && complete->is_obj() && !msg.get("goAway") ? Check::Ready : Check::Transport;
+    };
+    const auto result = attempt();
+    done.store(true);
+    watchdog.join();
+    if (cancelled()) return Check::Aborted;
+    if (result == Check::Location) reject_gemini_location_ip(ip);
+    if (result == Check::Ready) remember_gemini_setup(ip);
+    return result;
+}
+
 std::string cached_proxy_address(const std::string& host) {
     unsigned char numeric[sizeof(in6_addr)];
     if (inet_pton(AF_INET, host.c_str(), numeric) == 1 ||
         inet_pton(AF_INET6, host.c_str(), numeric) == 1) return host;
     std::lock_guard<std::mutex> lock(cache_mu);
+    if (std::chrono::steady_clock::now() >= cache_until || rejected_locked(cache_address)) return {};
     if (cache_host == host || (host == "smart-auto" && cache_host == "ai-pool.comss.one"))
         return cache_address;
     return {};
@@ -824,10 +993,14 @@ void invalidate_proxy_selection(const std::string& host) {
 void set_smart_auto_preferred_ip(const std::string& ip) {
     if (ip.empty()) return;
     std::lock_guard<std::mutex> lock(cache_mu);
+    if (rejected_locked(ip)) return;
     failed_ips.erase(ip);
     cache_host = "smart-auto";
     cache_address = ip;
-    cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(10);
+    // Bridge a delayed periodic check while a user is talking. Never
+    // extend setup_until on a transport-only refresh.
+    cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+    if (ip == setup_ip) cache_until = std::max(cache_until, setup_until);
 }
 
 bool is_proxy_route_preferred() {
@@ -844,7 +1017,7 @@ std::string select_fast_proxy(const std::string& host, const std::string& ca_pat
     unsigned char numeric[sizeof(in6_addr)];
     if (inet_pton(AF_INET, host.c_str(), numeric) == 1 ||
         inet_pton(AF_INET6, host.c_str(), numeric) == 1) {
-        return host == exclude ? "" : host;
+        return host == exclude || gemini_location_ip_rejected(host) ? "" : host;
     }
     {
         std::lock_guard<std::mutex> lock(cache_mu);
@@ -859,6 +1032,7 @@ std::string select_fast_proxy(const std::string& host, const std::string& ca_pat
          ranked[0].first.c_str(), host.c_str(), ranked[0].second);
     {
         std::lock_guard<std::mutex> lock(cache_mu);
+        if (rejected_locked(ranked[0].first)) return {};
         cache_host = host;
         cache_address = ranked[0].first;
         cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(5);
@@ -869,7 +1043,31 @@ std::string select_fast_proxy(const std::string& host, const std::string& ca_pat
 bool connect_best_proxy(TlsWsClient& client, const std::string& host,
                         const std::string& path, const std::string& ca_path,
                         std::string& error, int timeout_ms,
-                        const std::string& model) {
+                        const std::string& /*model*/, GeminiRefusal* refusal) {
+    if (refusal) *refusal = GeminiRefusal::None;
+    bool provider_error = false;
+    auto try_route = [&](const std::string& ip) {
+        WsUpgradeInfo response;
+        if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms,
+                           ip, false, {}, &response, true)) return true;
+        // Only propagate a classification, never an arbitrary HTML response
+        // or a request URL containing credentials.
+        const auto denial = gemini_free::classify(response.body_prefix);
+        if (denial != gemini_free::Denial::none) {
+            error = denial == gemini_free::Denial::verification
+                ? "FREE_TIER_VERIFICATION_REQUIRED" : "FREE_TIER_UNAVAILABLE";
+            provider_error = true;
+        } else if (gemini_location_rejected(response.body_prefix)) {
+            error = "User location is not supported for the API use.";
+            provider_error = true;
+        } else if (const auto why = gemini_refusal(response.status, response.body_prefix);
+                   why != GeminiRefusal::None) {
+            if (refusal) *refusal = why;
+            error = gemini_refusal_message(why);
+            provider_error = true;
+        }
+        return false;
+    };
     std::string cached;
     {
         std::lock_guard<std::mutex> lock(cache_mu);
@@ -879,9 +1077,8 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
         }
     }
     if (!cached.empty() && !is_ip_recently_failed(cached)) {
-        if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms, cached)) {
-            return true;
-        }
+        if (try_route(cached)) return true;
+        if (provider_error) return false;
         if (!is_local_offline_error(error)) mark_ip_failed(cached, 90);
         if (error == "aborted") return false;
     }
@@ -889,7 +1086,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
     auto ranked = probe_ranked_tls_candidates(host, ca_path, cached);
     if (ranked.empty()) {
         if (host == "smart-auto") {
-            error = "Smart DNS (Pereval / Malw / Xbox / GeoHide / Comss) unreachable";
+            error = "No reachable Smart DNS route to Gemini";
         } else if (error.empty()) {
             error = "No reachable proxy IP for " + host;
         }
@@ -897,63 +1094,21 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
     }
 
     const size_t limit = std::min<size_t>(ranked.size(), 4);
-    // For smart-auto when no verified cache exists yet and an API key is present,
-    // verify WebSocket setupComplete in parallel before returning a geo-blocked IP
-    // (e.g. a Smart DNS returning a direct edge IP that accepts TLS then closes 1007).
-    if (host == "smart-auto" && limit >= 1) {
-        std::string api_key;
-        const size_t kpos = path.find("key=");
-        if (kpos != std::string::npos) {
-            api_key = path.substr(kpos + 4);
-            const size_t amp = api_key.find('&');
-            if (amp != std::string::npos) api_key.resize(amp);
-        }
-        if (!api_key.empty()) {
-            std::vector<int> verified_ms(limit, -1);
-            std::vector<std::thread> vthreads;
-            for (size_t i = 0; i < limit; ++i) {
-                vthreads.emplace_back([&, i]() {
-                    int ms = -1;
-                    std::string verr;
-                    if (probe_gemini_endpoint(ranked[i].first, api_key, model, ca_path, ms, verr)) {
-                        verified_ms[i] = ms;
-                        clear_ip_failed(ranked[i].first);
-                    } else if (!is_non_transport_gemini_error(verr)) {
-                        mark_ip_failed(ranked[i].first, 180);
-                    }
-                });
-            }
-            for (auto& vt : vthreads) vt.join();
-            size_t best_v = limit;
-            for (size_t i = 0; i < limit; ++i) {
-                if (verified_ms[i] >= 0 && (best_v == limit || verified_ms[i] < verified_ms[best_v])) {
-                    best_v = i;
-                }
-            }
-            if (best_v < limit) {
-                const std::string& ip = ranked[best_v].first;
-                if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms, ip)) {
-                    std::lock_guard<std::mutex> lock(cache_mu);
-                    cache_host = host;
-                    cache_address = ip;
-                    cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(10);
-                    return true;
-                }
-                mark_ip_failed(ip, 180);
-            }
-        }
-    }
+    // Rank endpoints by transport only. Do not send the key in parallel Live
+    // sessions to test DNS. The caller performs one normal setup handshake.
 
     for (size_t i = 0; i < limit; ++i) {
         const std::string& ip = ranked[i].first;
         if (is_ip_recently_failed(ip)) continue;
-        if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms, ip)) {
+        if (try_route(ip)) {
             std::lock_guard<std::mutex> lock(cache_mu);
+            if (rejected_locked(ip)) { client.close(); continue; }
             cache_host = host;
             cache_address = ip;
             cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(5);
             return true;
         }
+        if (provider_error) return false;
         if (!is_local_offline_error(error)) mark_ip_failed(ip, 90);
         if (error == "aborted") return false;
     }
@@ -1069,6 +1224,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
         });
     }
 
+    const auto recent = api_key.empty() ? recent_gemini_setup_ip() : std::string{};
     // Deduplicate identical IP checks across DNS servers (e.g. multiple public DNS returning same RU Google IP).
     std::mutex shared_ip_mu;
     std::map<std::string, std::pair<bool, std::pair<int, std::string>>> shared_ip_cache;
@@ -1093,7 +1249,10 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                     res.ping_ms = measure_ping_ms(spec.ping_target);
                 }
             });
+            const auto started = std::chrono::steady_clock::now();
             candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok, abort_req);
+            res.dns_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - started).count());
             ping_t.join();
 
             if (candidates.empty()) {
@@ -1106,10 +1265,17 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
             // If ALL candidates are in backoff, still allow probing at most 1 so recovery can happen.
             std::vector<std::string> active_candidates;
             for (const auto& ip : candidates) {
-                if (!is_ip_recently_failed(ip)) active_candidates.push_back(ip);
+                if (ip == recent && !gemini_location_ip_rejected(ip))
+                    active_candidates.insert(active_candidates.begin(), ip);
+                else if (!is_ip_recently_failed(ip)) active_candidates.push_back(ip);
             }
             if (active_candidates.empty()) {
-                active_candidates.push_back(candidates.front());
+                for (const auto& ip : candidates) {
+                    if (gemini_location_ip_rejected(ip)) continue;
+                    active_candidates.push_back(ip);
+                    break;
+                }
+                if (active_candidates.empty()) res.error = "Gemini rejected this route's location";
             }
 
             const size_t try_count = std::min<size_t>(active_candidates.size(), 5);
@@ -1132,6 +1298,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                 }
                 if (!cached_hit) {
                     ok = probe_gemini_endpoint(ip, api_key, model, ca_path, tls_ms, err, abort_req);
+                    if (abort_req && abort_req->load()) break;
                     if (ok) {
                         clear_ip_failed(ip);
                     } else if (err != "aborted" && !is_non_transport_gemini_error(err)) {
@@ -1140,7 +1307,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                     std::lock_guard<std::mutex> lk(shared_ip_mu);
                     shared_ip_cache[ip] = {ok, {tls_ms, err}};
                 }
-                if (ok) {
+                if (ok && !gemini_location_ip_rejected(ip)) {
                     if (!res.gemini_ok || (tls_ms >= 0 && (res.tls_ms < 0 || tls_ms < res.tls_ms))) {
                         res.gemini_ok = true;
                         res.tls_ms = tls_ms;
@@ -1148,7 +1315,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& api_key,
                         res.error.clear();
                     }
                     // Stop as soon as a fast working IP is confirmed (<= 450 ms) or for non-Smart DNS.
-                    if (!spec.is_smart_dns || (tls_ms >= 0 && tls_ms <= 450)) break;
+                    if (ip == recent || !spec.is_smart_dns || (tls_ms >= 0 && tls_ms <= 450)) break;
                 } else if (res.error.empty() && !err.empty()) {
                     res.error = err;
                 }

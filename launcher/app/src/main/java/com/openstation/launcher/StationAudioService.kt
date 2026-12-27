@@ -1,6 +1,8 @@
 package com.openstation.launcher
 
 import android.annotation.TargetApi
+import android.app.Activity
+import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,6 +25,7 @@ import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
 import android.media.audiofx.Visualizer
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -110,12 +113,11 @@ class StationAudioService : Service() {
 
         fun setWizardVisible(visible: Boolean) {
             wizardVisible = visible
-            instance?.overlayManager?.setLauncherForeground(isLauncherForeground || wizardVisible)
         }
 
         fun setLauncherForegroundState(fg: Boolean) {
             isLauncherForeground = fg
-            instance?.overlayManager?.setLauncherForeground(fg || wizardVisible)
+            instance?.overlayManager?.setLauncherForeground(fg)
         }
 
         fun ensureStarted(context: Context) {
@@ -193,16 +195,41 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun updateVoiceDuck(state: String) {
+    private fun updateVoiceDuck(state: String, event: JSONObject) {
+        val duckHint = event.opt("musicDuck") as? Boolean
         val received = SystemClock.elapsedRealtime()
         handler.post {
             if (!running || SystemClock.elapsedRealtime() - received >= AssistantMusicDuck.TIMEOUT_MS) return@post
-            assistantMusicDuck.voice(state, received)
+            assistantMusicDuck.voice(state, received, duckHint)
             if (!duckCheckPending) checkVoiceDuck.run()
         }
     }
     private var wakeLock: PowerManager.WakeLock? = null
     private var overlayManager: AliceOverlayManager? = null
+
+    // A home playback event and the daemon confirmation can arrive in either order.
+    private var voiceProvider = ""
+    private var voiceLaunchMs = 0L
+    private var voiceGeneration = 0L
+    private var visiblePlayer: MusicTvActivity? = null
+    private val playerLifecycle = object : Application.ActivityLifecycleCallbacks {
+        override fun onActivityResumed(activity: Activity) {
+            if (activity is MusicTvActivity) visiblePlayer = activity
+        }
+        override fun onActivityPaused(activity: Activity) {
+            if (visiblePlayer === activity) visiblePlayer = null
+        }
+        override fun onActivityDestroyed(activity: Activity) {
+            if (visiblePlayer === activity) visiblePlayer = null
+        }
+        override fun onActivityCreated(activity: Activity, state: Bundle?) {}
+        override fun onActivityStarted(activity: Activity) {}
+        override fun onActivityStopped(activity: Activity) {}
+        override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) {}
+    }
+
+    internal fun launchedByVoice(provider: String): Boolean =
+        voiceProvider == provider && SystemClock.elapsedRealtime() - voiceLaunchMs in 0L..1500L
     private var volumeOverlayManager: VolumeOverlayManager? = null
     var bleRemoteManager: BleRemoteManager? = null
         private set
@@ -462,6 +489,7 @@ class StationAudioService : Service() {
             if (!awake) {
                 pauseMediaForSleep()
             }
+            overlayManager?.evaluateVisibility()
             reportScreenStateToDaemon(awake)
         }
     }
@@ -581,9 +609,10 @@ class StationAudioService : Service() {
             radioPlayer.stopSilently()
             soundCloudPlayer.stopSilently()
         }
+        application.registerActivityLifecycleCallbacks(playerLifecycle)
         AliceOrbFrames.preloadAsync(this)
         overlayManager = AliceOverlayManager(this).apply {
-            setLauncherForeground(isLauncherForeground || wizardVisible)
+            setLauncherForeground(isLauncherForeground)
             start()
         }
         volumeOverlayManager = VolumeOverlayManager(this).apply { start() }
@@ -690,6 +719,8 @@ class StationAudioService : Service() {
 
     override fun onDestroy() {
         running = false
+        application.unregisterActivityLifecycleCallbacks(playerLifecycle)
+        visiblePlayer = null
         pendingA2dpApplyEnable = null
         handler.removeCallbacksAndMessages(null)
         volumeSyncThread?.interrupt()
@@ -967,6 +998,9 @@ class StationAudioService : Service() {
             when (obj.optString("cmd")) {
                 "panel" -> panel.request(obj,socket,packet.address,packet.port)
                 "ym_rpc" -> handleYmRpc(obj, socket, packet.address, packet.port)
+                "music_state_sync" -> if (packet.address.isLoopbackAddress) {
+                    handler.post { if (running) publishMusicState() }
+                }
                 "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
                 "local_say" -> handler.post {
                     if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
@@ -1173,8 +1207,19 @@ class StationAudioService : Service() {
                     val videoId = obj.optString("videoId", "").trim().take(16)
                     handler.post { openYouTube(query, play, videoId) }
                 }
+                "launch_settings" -> handler.post {
+                    if (running && !wizardVisible && overlayManager?.televisionActive() == true) {
+                        runCatching {
+                            startActivity(Intent(this, MainActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                                putExtra("open_station_settings", true)
+                            })
+                        }.onFailure { Log.w(TAG, "Cannot open station settings", it) }
+                    }
+                }
                 "launch_music" -> {
-                    openYandexMusicActivity(
+                    if (obj.optBoolean("voice")) requestVoicePlayer(obj.optString("provider"))
+                    else openYandexMusicActivity(
                         tab = obj.optString("tab", ""),
                         openLogin = obj.optBoolean("openLogin", false),
                         provider = obj.optString("provider", "")
@@ -1215,7 +1260,7 @@ class StationAudioService : Service() {
                     if (act.isNotEmpty()) directStreamPlayer.handleAction(prov, act, obj)
                 }
                 "launch_radio" -> {
-                    openRadioActivity()
+                    if (obj.optBoolean("voice")) requestVoicePlayer("radio") else openRadioActivity()
                 }
                 "radio_play" -> {
                     val st = RadioPlayer.Station(
@@ -1395,9 +1440,14 @@ class StationAudioService : Service() {
                         handleMusicAction(act, svc)
                     }
                 }
+                "agent_action" -> {
+                    if (packet.address.isLoopbackAddress) handler.post {
+                        if (running) StationActions.receive(obj)
+                    }
+                }
                 "assistant_event" -> {
                     val st = obj.optString("state", "idle")
-                    if (obj.optString("kind") == "state") updateVoiceDuck(st)
+                    if (obj.optString("kind") == "state") updateVoiceDuck(st, obj)
                     val lu = obj.optString("liveUser", "")
                     val lm = obj.optString("liveModel", "")
                     val lastM = obj.optString("lastModel", "")
@@ -1406,7 +1456,7 @@ class StationAudioService : Service() {
                 }
                 "voice_level" -> {
                     val st = obj.optString("state", "")
-                    updateVoiceDuck(st)
+                    updateVoiceDuck(st, obj)
                     val tts = obj.optDouble("ttsRms", 0.0).toFloat()
                     val mic = obj.optDouble("micRms", 0.0).toFloat()
                     LiveOrbState.updateVoiceLevel(st, tts, mic)
@@ -1468,6 +1518,7 @@ class StationAudioService : Service() {
                                 startIndex = startIndex,
                                 startTrackId = startTrackId,
                                 trackIds = tids,
+                                trackWave = req.optBoolean("trackWave", false),
                                 newestFirst = newestFirst,
                                 label = label,
                                 mood = mood,
@@ -1745,6 +1796,43 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun requestVoicePlayer(request: String) {
+        val provider = TvMusicServices.supported(request.ifBlank { preferredMusicProvider }) ?: return
+        handler.post {
+            if (!running || wizardVisible || overlayManager?.televisionActive() != true) return@post
+            val generation = ++voiceGeneration
+            // Give the launcher's existing confirmed local playback route first refusal.
+            val delay = if (isLauncherForeground && provider == "yandex") 320L else 0L
+            handler.postDelayed(voiceOpen@{
+                if (!running || generation != voiceGeneration || wizardVisible ||
+                    overlayManager?.televisionActive() != true || launchedByVoice(provider)) return@voiceOpen
+                val prefs = getSharedPreferences("music_tv", MODE_PRIVATE)
+                if (!prefs.getBoolean("auto", true) || prefs.getBoolean("classic", false)) return@voiceOpen
+                val player = visiblePlayer
+                if (player != null && !player.isFinishing && !player.isDestroyed &&
+                    player.serviceId == provider && !player.intent.getBooleanExtra("saver", false)) return@voiceOpen
+                val slide = isLauncherForeground && prefs.getInt("motion", 0) == 0
+                val intent = Intent(this, MusicTvActivity::class.java).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    putExtra(EXTRA_PROVIDER, provider)
+                    if (slide || player?.intent?.getBooleanExtra("home_slide", false) == true)
+                        putExtra("home_slide", true)
+                }
+                try {
+                    if (slide) {
+                        val options = android.app.ActivityOptions.makeCustomAnimation(this, R.anim.music_in, R.anim.home_out)
+                        startActivity(intent, options.toBundle())
+                    } else startActivity(intent)
+                    voiceProvider = provider
+                    voiceLaunchMs = SystemClock.elapsedRealtime()
+                } catch (failure: RuntimeException) {
+                    Log.w(TAG, "Cannot open the voice-requested player", failure)
+                }
+            }, delay)
+        }
+    }
+
     private fun openYandexMusicActivity(
         tab: String = "",
         openLogin: Boolean = false,
@@ -1755,7 +1843,10 @@ class StationAudioService : Service() {
             val accountScreen = (openLogin || tab=="auth") && !openScLogin &&
                 (provider.isBlank() || provider=="yandex") &&
                 !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic",false)
-            val target = if(accountScreen) MusicTvActivity::class.java else YandexMusicActivity::class.java
+            val modernPlayer = !openScLogin && !openLogin && tab.isBlank() &&
+                !getSharedPreferences("music_tv", MODE_PRIVATE).getBoolean("classic", false) &&
+                (provider.isBlank() || TvMusicServices.supported(provider) != null)
+            val target = if(accountScreen || modernPlayer) MusicTvActivity::class.java else YandexMusicActivity::class.java
             val i = Intent(this, target).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 if(accountScreen) putExtra("tv_account",true)
@@ -1980,6 +2071,32 @@ class StationAudioService : Service() {
 
     private fun handleMusicAction(rawAction: String, service: String = "", externalPackage: String = "") {
         val act = rawAction.trim().uppercase()
+        if (act == "PAUSE_OTHERS") {
+            val others = MusicActionRouting.otherLocalProviders(service)
+            if (others.isEmpty()) return
+            val before = activeMusicSnapshot()
+            for (provider in others) {
+                when (provider) {
+                    "yandex" -> musicPlayer.yieldToOtherPlayer()
+                    "radio" -> radioPlayer.stopSilently()
+                    "soundcloud" -> soundCloudPlayer.stopSilently()
+                    else -> directStreamPlayer.stopSilently(expectedProvider = provider)
+                }
+            }
+            // Silent stops normally hand off to a new player that publishes its own state.
+            // Changing the default need not start playback, so clear the old owner's status.
+            if (before.playing || before.paused || before.buffering) {
+                thread(name = "MusicSelectionState", isDaemon = true) {
+                    if (!running) return@thread
+                    val now = activeMusicSnapshot()
+                    if (!now.playing && !now.paused && !now.buffering) {
+                        val idle = YmPlayerSnapshot(account = now.account, sourceLabel = "")
+                        postJsonToDaemon("/api/music/state", idle.toJson())
+                    }
+                }
+            }
+            return
+        }
         if (act == "PAUSE_ALL") {
             // Yield all local players and deactivate Launcher MediaSessions so Spotify / AirPlay /
             // external Android players take ownership cleanly without self-pausing remote players.
@@ -2199,7 +2316,17 @@ class StationAudioService : Service() {
     }
 
     fun setLauncherForeground(fg: Boolean) {
-        overlayManager?.setLauncherForeground(fg || wizardVisible)
+        overlayManager?.setLauncherForeground(fg)
+    }
+
+    /** A daemon restart loses both playback and the Yandex account, even while the launcher stays up. */
+    private fun publishMusicState() {
+        musicPlayer.publishAccountOrSnapshot()
+        when {
+            radioPlayer.isActiveOwner() -> radioPlayer.emitSnapshot(forceDaemon = true)
+            soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.emitSnapshot(forceDaemon = true)
+            directStreamPlayer.isActiveOwner() -> directStreamPlayer.emitSnapshot(forceDaemon = true)
+        }
     }
 
     private fun startVolumeSyncLoop() {
@@ -2209,12 +2336,7 @@ class StationAudioService : Service() {
                 if (ok) syncBluetoothAdapterState()
                 if (ok && !initialMusicPushed) {
                     initialMusicPushed = true
-                    when {
-                        radioPlayer.isActiveOwner() -> radioPlayer.emitSnapshot(forceDaemon = true)
-                        soundCloudPlayer.isActiveOwner() -> soundCloudPlayer.emitSnapshot(forceDaemon = true)
-                        directStreamPlayer.isActiveOwner() -> directStreamPlayer.emitSnapshot(forceDaemon = true)
-                        else -> musicPlayer.emitSnapshot(forceDaemon = true)
-                    }
+                    publishMusicState()
                     syncInitialAssistantState()
                     thread(name = "CustomBgBootSync", isDaemon = true) {
                         if (LiquidGlassKit.syncCustomBackgroundFromDaemon(this)) {
@@ -2335,7 +2457,15 @@ class StationAudioService : Service() {
             }
             val a2dpDiscoverable = a2dpModeEnabled && discoverable
             val a2dpOn = adapterOn && (a2dpModeEnabled || a2dpConn)
-            postJsonToDaemon("/api/bluetooth/adapter_state", JSONObject()
+            // Reuse the regular adapter report. No scan, device name or address.
+            val remote = if (adapterOn) bleRemoteManager?.getRemoteStatus() else null
+            postJsonToDaemon("/api/bluetooth/adapter_state", JSONObject().apply {
+                remote?.let {
+                    put("remoteConnected", it.connected)
+                    put("remoteBonded", it.bonded)
+                    if (it.connected && it.batteryPct in 0..100) put("remoteBattery", it.batteryPct)
+                }
+            }
                 .put("enabled", a2dpOn)
                 .put("adapterEnabled", adapterOn)
                 .put("discoverable", a2dpDiscoverable)

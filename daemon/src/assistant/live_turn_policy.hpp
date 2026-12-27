@@ -13,6 +13,23 @@
 
 namespace openstation {
 
+// Only the session's original input selects the microphone policy. A typed
+// turn injected into a voice conversation must not disable voice follow-ups.
+inline bool live_text_only(bool text_trigger, bool normal_style, bool announcement) {
+    return text_trigger && normal_style && !announcement;
+}
+
+enum class AfterLiveReply { Listen, NextText, Close };
+
+// Evaluate after playback (including the speaker tail) has finished. The
+// caller tests the queue and closes admission under the same queue lock.
+inline AfterLiveReply after_live_reply(bool text_only, bool queued_text,
+                                       bool must_finish, int follow_up_sec) {
+    if (text_only && queued_text && !must_finish) return AfterLiveReply::NextText;
+    if (text_only || must_finish || follow_up_sec <= 0) return AfterLiveReply::Close;
+    return AfterLiveReply::Listen;
+}
+
 // Adaptive voice-activity check for closing a Gemini Live audio stream.
 // Uses the tracked noise floor so quiet speech / whispers still trigger
 // audioStreamEnd while steady room noise does not hold turns open forever.
@@ -323,11 +340,10 @@ inline bool should_allow_ai_mic_mute(bool requested_mute,
     return !microphone_change_conflicts(turn_user_text, requested_mute);
 }
 
-// Wake-word interruption during Speaking/Thinking runs on the VQE-cleaned
-// stream (with Sherpa playback-echo suppression) and must not be gated by
-// !playback_active on raw energy, while staying disabled without hardware VQE.
-inline bool should_allow_wake_interrupt(bool active_reply_state, bool vqe_input) {
-    return active_reply_state && vqe_input;
+// Sherpa checks local names and stop commands against playback PCM.
+// Callers without that check (stock FIFO) still require VQE.
+inline bool should_allow_wake_interrupt(bool active_reply_state, bool echo_checked) {
+    return active_reply_state && echo_checked;
 }
 
 } // namespace openstation

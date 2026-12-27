@@ -4,12 +4,15 @@
 #include "hw/webrtc_apm_filter.hpp"
 #include "hw/clarity_vx_f64.hpp"
 #include "hw/pro_dynamics_f64.hpp"
+#include "hw/wyoming_tts_resampler.hpp"
 #include "hw/room_calibration_f64.hpp"
 #include "hw/room_measurement.hpp"
 #include "hw/render_reference.hpp"
 #include "hw/render_alignment.hpp"
+#include "hw/loopback_channels.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "hw/audio_recovery_policy.hpp"
+#include "hw/pcm1_fallback.hpp"
 #include "hw/playback_gap_policy.hpp"
 #include "utils/json_min.hpp"
 
@@ -190,6 +193,8 @@ public:
     void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked = false) {
         play_pcm(samples, frame_count, sample_rate, channels, false, 0, clocked);
     }
+    void start_wyoming_tts();
+    void play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
     void play_wake_chime();
@@ -239,6 +244,9 @@ private:
     // Records frames of a held chunk as written; remembers where each hold id started
     // in the global written-frames counter so per-id playback can be derived.
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
+    void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+                       bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
+                       WyomingTtsResampler* wyoming);
 
     void capture_loop();
     void start_room_tone();
@@ -246,7 +254,8 @@ private:
                                   int* out_errno = nullptr,
                                   const std::string& aaudio_err = "",
                                   const std::string& capture_mode = "aaudio",
-                                  bool* out_live_audio = nullptr);
+                                  bool* out_live_audio = nullptr,
+                                  AlsaFailureStage* failure_stage = nullptr);
     bool input_retry_allowed() const;
     void playback_loop();
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,
@@ -264,6 +273,7 @@ private:
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;
+    bool retry_selected_input_ = false; // protected by cfg_mu_
 
     Pcm16kCallback pcm_cb_;
     SpectrumCallback spec_cb_;
@@ -341,6 +351,7 @@ private:
     std::mutex dsp_play_mu_;
     dsp_f64::PolyphaseSincResamplerF64 play_resampler_;
     dsp_f64::PolyphaseSincResamplerF64 play_resampler_oneshot_;
+    WyomingTtsResampler wyoming_resampler_;
     dsp_f64::Eq16F64Bank eq16_;
     dsp_f64::ProC2CompressorF64 pro_c2_;
     dsp_f64::ProL2LimiterF64 pro_l2_;
@@ -354,6 +365,8 @@ private:
 
     RenderReference render_reference_;
     RenderAlignment render_alignment_;
+    MaxLoopback max_loopback_;
+    std::vector<float> alternate_ref16_;
     uint64_t render_epoch_ = 0;
     SpeechDecimator mic_decimator_, loopback_decimator_;
     HalfbandDecimator mic_hb96_, loopback_hb96_;

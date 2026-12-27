@@ -1,3 +1,4 @@
+#include "assistant/gemini_free_tier.hpp"
 #include "assistant/room_light.hpp"
 #include <sstream>
 #include <set>
@@ -6,6 +7,8 @@
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
+#include "assistant/agent_action.hpp"
+#include "assistant/voice_intent.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "assistant/giga_am_asr.hpp"
 #include "assistant/assistant_voices.hpp"
@@ -16,6 +19,7 @@
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
+#include "assistant/dns_auto.hpp"
 #include "assistant/agent_runner.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/sntp_packet.hpp"
@@ -26,6 +30,7 @@
 #include "hw/audio_engine.hpp"
 #include "hw/pcm_duck_proxy.hpp"
 #include "hw/hdmi_route_worker.hpp"
+#include "hw/hdmi_modes.hpp"
 #include "assistant/native_wake_dispatcher.hpp"
 #include "hw/tv_power_policy.hpp"
 #include "hw/framebuffer_hw.hpp"
@@ -136,11 +141,7 @@
 
 namespace {
 
-#if defined(OPENSTATION_PLATFORM_MIDI)
 constexpr const char* kFirmwareVersion = "2.0.41";
-#else
-constexpr const char* kFirmwareVersion = "2.0.40";
-#endif
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -1170,11 +1171,19 @@ int main(int argc, char** argv) {
     std::string dns_auto_working_ip;
     int dns_auto_ping_ms = -1;
     bool dns_auto_gemini_ok = false;
-    bool dns_late_probed = false;
     std::mutex dns_auto_op_mu;
-    std::atomic<bool> dns_auto_busy{false};
+    DnsRecovery dns_recovery; // protected by dns_mu
+    DnsLiveHistory dns_live_history; // protected by dns_auto_op_mu
+    bool dns_live_verified = false;
+    std::string dns_live_issue;
+    size_t dns_live_key_tag = 0;
+    std::string dns_live_model;
+    std::atomic<bool> dns_auto_abort{false};
+    std::atomic<unsigned> dns_assistant_checks{0};
     std::atomic<bool> dns_auto_needed{false};
     std::atomic<int64_t> dns_auto_last_ms{0};
+    std::string dns_last_reason;
+    std::atomic<bool> dns_scanning{false};
     auto refresh_private_dns_cache = [&]() {
         if (is_midi) return;
         std::string m = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_mode 2>/dev/null"));
@@ -1224,7 +1233,6 @@ int main(int argc, char** argv) {
         if (!sr.output.empty()) out["output"] = json::Value::make_str(sr.output);
         return out;
     };
-    std::thread dns_init_thread;
     std::thread dns_auto_thread;
     std::thread power_sync_thread;
 
@@ -1335,6 +1343,9 @@ int main(int argc, char** argv) {
     std::atomic<int64_t> bt_discoverable_until_ms{0};
     std::mutex bt_meta_mu;
     std::string bt_a2dp_device;
+    int64_t remote_report_ms = 0;
+    bool remote_connected = false, remote_bonded = false;
+    int remote_battery = -1;
 
     auto apply_bluetooth_mode = [&](bool enable, bool discoverable, int duration_sec = 300, bool full_adapter_off = false) {
         if (is_midi) {
@@ -4572,6 +4583,7 @@ int main(int argc, char** argv) {
         }
         json::Value u = evt;
         u["cmd"] = json::Value::make_str("assistant_event");
+        u["musicDuck"] = json::Value::make_bool(music_duck_active.load());
         if (!is_midi) send_udp_json(8086, u.dump(-1));
 
         // Host API v3: forward transcripts/state to subscribed plugins (persona memory, alerts).
@@ -4681,7 +4693,7 @@ int main(int argc, char** argv) {
                         std::lock_guard<std::mutex> lk(music_mu);
                         cur = music_state;
                     }
-                    if (cur.seq > seen_seq) {
+                    if (cur.seq > seen_seq && (voice_intent::yandex_source(cur.source) || !cur.error.empty())) {
                         seen_seq = cur.seq;
                         if (cur.buffering) {
                             saw_buffering = true;
@@ -4707,8 +4719,9 @@ int main(int argc, char** argv) {
                     while (!err_clean.empty() && err_clean.front() == ' ') err_clean.erase(err_clean.begin());
                 }
                 // An old track / missing status update is not proof that this request succeeded.
-                const bool confirmed = cur.seq > prev_seq && cur.source == "yandex" &&
-                    cur.playing && !cur.paused && !cur.buffering;
+                const bool confirmed = cur.seq > prev_seq && voice_intent::yandex_source(cur.source) &&
+                    cur.playing && !cur.paused && !cur.buffering &&
+                    (saw_buffering || (!cur.track_id.empty() && cur.track_id != prev_track_id));
                 res["confirmed"] = Value::make_bool(confirmed);
                 if (err_clean.empty() && !confirmed) err_clean = "Не удалось подтвердить запуск музыки";
                 bool has_err = !err_clean.empty();
@@ -5696,7 +5709,25 @@ int main(int argc, char** argv) {
             (void)music_router.execute(pa, &g_stop);
         };
     }
+    // A one-way display feed. Keep all tool decisions, errors and private data in
+    // the daemon. A TV animation is never an acknowledgement of app playback.
+    agent_action::Sink display_action;
+    if (!is_midi) display_action = [](const json::Value& event) {
+        return send_udp_json(8086, event.dump(-1));
+    };
+    auto request_voice_player = [&](const std::string& player) {
+        if (is_midi || player.empty() || g_stop.load()) return;
+        auto ui = json::Value::make_obj();
+        ui["cmd"] = json::Value::make_str(player == "radio" ? "launch_radio" : "launch_music");
+        ui["provider"] = json::Value::make_str(player);
+        ui["voice"] = json::Value::make_bool(true);
+        send_udp_json(8086, ui.dump(-1));
+    };
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
+        agent_action::Event step(display_action, {"remote_control","MEDIA","Кнопка плеера"});
+        auto command = json::Value::make_obj();
+        command["action"] = json::Value::make_str(action);
+        step.start(command);
         auto result=music_router.short_command(action,dialogue_context,abort);
         const bool router_ok = music::field(result, "handled").as_bool() &&
                                music::success(result) &&
@@ -5728,6 +5759,7 @@ int main(int argc, char** argv) {
         } else if (router_ok && music::str(result, "service") == "spotify") {
             sync_spotify_led_and_launcher(true);
         }
+        step.finish(music::success(result));
         LOGI("MusicRouter","Short command action=%s handled=%d service=%s ok=%d",
              action.c_str(),music::field(result,"handled").as_bool(),music::str(result,"service").c_str(),music::success(result));
         return result;
@@ -5771,10 +5803,16 @@ int main(int argc, char** argv) {
             return;
         }
         if (command == QuickCommand::RadioPlay) {
+            agent_action::Event step(display_action, agent_action::describe("radio_control", {}));
+            step.start();
             RadioStation st;
             std::string err;
             const bool sent = resolve_radio_target("", "", "", "", action.query, true, st, err) &&
                 trigger_radio_station_play(st, false, true, false, nullptr);
+            step.finish(sent);
+            // Use the voice UI policy (auto-open, HDMI, existing player) rather
+            // than asking radio_play to launch the legacy station browser.
+            if (sent) request_voice_player("radio");
             feedback(sent);
             return;
         }
@@ -6209,7 +6247,10 @@ int main(int argc, char** argv) {
                 denied["error"] = json::Value::make_str("Нет прямой просьбы пользователя менять голос или имя. Ответь без переключения.");
                 return denied;
             }
-            return execute_tool_fn(tname, targs, tabort);
+            auto routed_args = targs;
+            auto routed_tool = tname;
+            voice_intent::route(user_text, routed_tool, routed_args);
+            return execute_tool_fn(routed_tool, routed_args, tabort);
         };
         return chatgpt_oauth.run_voice_turn(
             acfg.openai_oauth_model,
@@ -6273,7 +6314,7 @@ int main(int argc, char** argv) {
     auto gemini_key_pool = std::make_shared<openstation::GeminiKeyPool>();
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
-        gemini_key_pool->configure(cfg.assistant.gemini_api_key, cfg.assistant.gemini_fallback_keys);
+        gemini_key_pool->configure(cfg.assistant.gemini_api_key, {});
     }
     assistant.set_gemini_key_pool(gemini_key_pool);
     std::unique_ptr<openstation::AgentOrchestrator> agent_orchestrator;
@@ -6343,7 +6384,7 @@ int main(int argc, char** argv) {
         ac.plugin_tools = plugins.get_assistant_tool_decls();
         return ac;
     };
-    execute_tool_fn = [&](const std::string& name, const json::Value& args,
+    auto perform_tool = [&](const std::string& name, const json::Value& args,
                           const std::atomic<bool>* abort_req) -> json::Value {
         // Session-level cancellation (OpenAI tool budget) falls back to the daemon stop flag.
         const std::atomic<bool>* abort = abort_req ? abort_req : &g_stop;
@@ -6457,7 +6498,7 @@ int main(int argc, char** argv) {
                     std::lock_guard<std::mutex> lk(music_mu);
                     cur = music_state;
                 }
-                if (cur.seq > seen_seq) {
+                if (cur.seq > seen_seq && (voice_intent::yandex_source(cur.source) || !cur.error.empty())) {
                     seen_seq = cur.seq;
                     if (cur.buffering) {
                         saw_buffering = true;
@@ -6481,8 +6522,9 @@ int main(int argc, char** argv) {
                 err_clean = err_clean.substr(strlen("AUTH_REQUIRED:"));
                 while (!err_clean.empty() && err_clean.front() == ' ') err_clean.erase(err_clean.begin());
             }
-            const bool confirmed = cur.seq > prev_seq && cur.source != "radio" && cur.source != "soundcloud" &&
-                                   cur.playing && !cur.paused && !cur.buffering;
+            const bool confirmed = cur.seq > prev_seq && voice_intent::yandex_source(cur.source) &&
+                cur.playing && !cur.paused && !cur.buffering &&
+                (saw_buffering || (!cur.track_id.empty() && cur.track_id != prev_track_id));
             if (err_clean.empty() && !confirmed) err_clean = "Не удалось подтвердить запуск воспроизведения";
             res["ok"] = Value::make_bool(err_clean.empty());
             res["confirmed"] = Value::make_bool(confirmed);
@@ -6545,41 +6587,15 @@ int main(int argc, char** argv) {
             SearchOptions options;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                options.openai_key = cfg.assistant.openai_api_key;
-                options.gemini_key = cfg.assistant.gemini_api_key;
+                // A stored key for a different provider is never permission to bill it.
+                if (cfg.assistant.mode == "openai" && cfg.assistant.routing == "live")
+                    options.openai_key = cfg.assistant.openai_api_key;
             }
-            // Prefer OpenAI web_search whenever an OpenAI API key is configured; fall back to Gemini or RSS.
-            options.provider = !options.openai_key.empty() ? "openai" : "google";
-            auto fill_google_host = [&](SearchOptions& opt) -> bool {
-                const auto status = assistant.get_status_json();
-                if (status.get("proxyActive") && status.get("proxyActive")->as_bool()) {
-                    const auto host = status.get("proxyHost") ? status.get("proxyHost")->as_str() : "";
-                    opt.google_connect_host = cached_proxy_address(host);
-                    if (opt.google_connect_host.empty()) {
-                        if (!host.empty() && host != "smart-auto") opt.google_connect_host = host;
-                        else return false;
-                    }
-                }
-                return true;
-            };
-            if (options.provider == "google" && !fill_google_host(options)) {
-                res["ok"] = Value::make_bool(false);
-                res["error"] = Value::make_str("Маршрут поиска Gemini сейчас недоступен.");
-                return res;
-            }
-            // Keep grounded search snappy (12 s cap) so voice replies never hang for 20+ s.
+            options.provider = "openai";
             options.timeout_ms = 12000;
             const std::string original = args.get("original_question") ? args.get("original_question")->as_str() : "";
-            auto result = grounded_web_search(options, query, original, count, abort);
-            if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load()) &&
-                options.provider == "openai" && !options.gemini_key.empty()) {
-                SearchOptions fb = options;
-                fb.provider = "google";
-                if (fill_google_host(fb)) {
-                    auto g_res = grounded_web_search(fb, query, original, count, abort);
-                    if (g_res.get("ok") && g_res.get("ok")->as_bool()) result = std::move(g_res);
-                }
-            }
+            auto result = options.openai_key.empty()
+                ? Value::make_obj() : grounded_web_search(options, query, original, count, abort);
             if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load())) {
                 auto rss_res = tool_web_search(query, count, abort);
                 if (rss_res.get("ok") && rss_res.get("ok")->as_bool()) {
@@ -7248,6 +7264,12 @@ int main(int argc, char** argv) {
         }
         if (name == "draw_led_icon") {
             std::string icon = args.get("icon") ? args.get("icon")->as_str("star") : "star";
+            if (icon == "drone") {
+                leds.trigger_task_icon("custom", 0, 220, 255, 7500, agent_action::drone_pixels());
+                res["ok"] = Value::make_bool(true);
+                res["icon"] = Value::make_str("drone");
+                return res;
+            }
             if (icon == "music") {
                 res["ok"] = Value::make_bool(true);
                 res["icon"] = Value::make_str(icon);
@@ -8593,7 +8615,8 @@ int main(int argc, char** argv) {
             res["ok"] = Value::make_bool(!has_err);
             res["action"] = Value::make_str("play");
             res["station"] = target.to_json();
-            res["playing"] = Value::make_bool(snap.playing);
+            res["playing"] = Value::make_bool(snap.playing && !snap.paused &&
+                snap.source == "radio" && snap.track_id == "radio:" + target.id);
             res["buffering"] = Value::make_bool(snap.buffering);
             res["sourceLabel"] = Value::make_str(target.name);
             if (!snap.title.empty()) res["title"] = Value::make_str(snap.title);
@@ -8704,7 +8727,7 @@ int main(int argc, char** argv) {
                 tv_args["action"] = Value::make_str(play_direct ? "play" : "search");
                 tv_args["app"] = Value::make_str(app_arg);
                 tv_args["query"] = Value::make_str(q);
-                return openstation::tvapp::execute(tv_args, list_apps_json_arr(), uinput, abort);
+                return openstation::tvapp::execute(tv_args, list_apps_json_arr(), uinput, abort, display_action);
             }
             return execute_youtube_video_launch(q, play_direct);
         }
@@ -8723,15 +8746,10 @@ int main(int argc, char** argv) {
                 res["apps"] = list_apps_json_arr();
                 return res;
             }
-            if ((act == "play" || act == "search") &&
-                args.get("app") && args.get("app")->is_str() &&
-                !args.get("app")->as_str().empty() &&
-                is_youtube_app_target(args.get("app")->as_str())) {
-                std::string q = args.get("query") ? args.get("query")->as_str() : "";
-                return execute_youtube_video_launch(q, act == "play");
-            }
+            // Explicit step-by-step requests stay inside the selected app, including
+            // YouTube. Ordinary one-shot video requests keep the play_video shortcut.
             if (openstation::tvapp::is_step(act)) {
-                return openstation::tvapp::execute(args, list_apps_json_arr(), uinput, abort);
+                return openstation::tvapp::execute(args, list_apps_json_arr(), uinput, abort, display_action);
             }
             if (act == "open_url") {
                 std::string url = args.get("url") ? args.get("url")->as_str() : "";
@@ -9281,6 +9299,56 @@ int main(int argc, char** argv) {
         res["error"] = Value::make_str("unknown tool");
         return res;
     };
+    execute_tool_fn = [&](const std::string& name, const json::Value& args,
+                          const std::atomic<bool>* abort) -> json::Value {
+        using json::Value;
+        if (g_stop.load() || (abort && abort->load())) return music::error("cancelled", "Команда отменена");
+        agent_action::Event step(display_action, agent_action::describe(name, args));
+        if (name == "draw_tv") {
+            if (is_midi || !is_udp_port_bound(8086))
+                return music::error("display_unavailable", "Лаунчер недоступен");
+            if (!step.start(args))
+                return music::error("drawing_failed", "Не удалось передать рисунок на ТВ");
+            auto sent = Value::make_obj();
+            sent["ok"] = Value::make_bool(true);
+            sent["sent"] = Value::make_bool(true);
+            step.finish(true);
+            return sent;
+        }
+        step.start(args);
+        const auto action = music::str(args, "action");
+        if (!is_midi && (name == "launch_app" ||
+                (name == "manage_apps" && (action == "open" || action == "launch")))) {
+            const auto app = voices_detail::lower_ascii_ru(music::str(args, "app"));
+            if (app == "настройки" || app == "настройки станции" || app == "настройки openstation") {
+                const bool sent = ensure_launcher_service_udp(8086) && !(abort && abort->load()) &&
+                    send_udp_json(8086, R"({"cmd":"launch_settings"})");
+                step.finish(sent);
+                if (!sent) return music::error("display_unavailable", "Не удалось открыть настройки станции");
+                auto out = Value::make_obj();
+                out["ok"] = Value::make_bool(true);
+                out["stage"] = Value::make_str("launch_requested");
+                out["label"] = Value::make_str("Настройки станции");
+                return out;
+            }
+        }
+        auto result = perform_tool(name, args, abort);
+        const bool ok = music::success(result) && !music::field(result,"userActionRequired").as_bool();
+        step.finish(ok);
+        if (!is_midi && ok && !(abort && abort->load())) {
+            auto player = voice_intent::player_to_open(name, args, result);
+            // Direct tools use their manifest action. Match it against the service that
+            // the dispatcher actually started, including when a plugin was reloaded.
+            if (player.empty() && music::str(result, "service").rfind("plugin:", 0) == 0 &&
+                    plugins.has_tool(name)) {
+                const auto route = plugins.music_route_for_tool(name);
+                if (route.is_obj() && music::str(route, "service") == music::str(result, "service"))
+                    player = voice_intent::player_to_open("music_control", route, result);
+            }
+            request_voice_player(player);
+        }
+        return result;
+    };
     acb.execute_tool = execute_tool_fn;
     agent_orchestrator = std::make_unique<openstation::AgentOrchestrator>(
         g_stop,
@@ -9747,9 +9815,11 @@ int main(int argc, char** argv) {
         reapply_current_volume_and_route(/*force_vol=*/true, /*apply_route_now=*/false);
     }
 
-    acb.on_geo_blocked = [&]() {
+    auto request_location_check = [&]() {
         dns_auto_needed.store(true);
+        dns_auto_abort.store(true);
     };
+    acb.on_geo_blocked = request_location_check;
 
     DaemonConfig start_cfg;
     {
@@ -9767,8 +9837,24 @@ int main(int argc, char** argv) {
         assistant.start(start_cfg.assistant, std::move(acb));
     }
 
+    auto dns_voice_busy = [&]() {
+        return assistant.is_active() || wyoming.is_turn_active() || dictation.capturing() ||
+               dns_assistant_checks.load() != 0 || audio.is_playback_or_tail_active(250);
+    };
+    auto dns_deferred = []() {
+        auto result = json::Value::make_obj();
+        result["ok"] = json::Value::make_bool(false);
+        result["aborted"] = json::Value::make_bool(true);
+        result["code"] = json::Value::make_str("assistant_busy");
+        result["error"] = json::Value::make_str("Сначала завершите разговор");
+        return result;
+    };
+    // All probes use the same lock, including the observational latency API.
+    // Never hold the assistant or config lock across network I/O.
     auto run_dns_auto_selection = [&](const std::string& reason, bool force_switch) -> json::Value {
         std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
+        dns_auto_abort.store(false);
+        if (g_stop.load() || dns_voice_busy()) return dns_deferred();
         DaemonConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -9788,76 +9874,32 @@ int main(int argc, char** argv) {
             out["skipped"] = json::Value::make_bool(true);
             return out;
         }
-        // On periodic background health checks, verify the currently active Private DNS with
-        // a single lightweight probe first instead of hammering all DNS servers every 15 minutes.
-        if (reason == "periodic" && !force_switch) {
-            std::string cur_m, cur_h;
-            {
-                std::lock_guard<std::mutex> lk(dns_mu);
-                cur_m = private_dns_mode_cache;
-                cur_h = private_dns_host_cache;
-            }
-            if (cur_m == "hostname" && !cur_h.empty()) {
-                DnsProbeResult qres;
-                if (openstation::quick_check_dns_for_gemini(
-                        cur_h, c.assistant.gemini_api_key, c.assistant.gemini_model,
-                        "/data/local/openstation/cacert.pem", qres, &g_stop) &&
-                    verify_system_dns_resolves()) {
-                    if (!qres.working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
-                        openstation::set_smart_auto_preferred_ip(qres.working_ip);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(dns_mu);
-                        dns_auto_best_host = cur_h;
-                        dns_auto_working_ip = qres.working_ip;
-                        dns_auto_gemini_ok = qres.gemini_ok;
-                    }
-                    dns_auto_last_ms.store(steady_ms_now());
-                    out["ok"] = json::Value::make_bool(true);
-                    out["kept"] = json::Value::make_bool(true);
-                    out["selectedHost"] = json::Value::make_str(cur_h);
-                    out["tlsMs"] = json::Value::make_int(qres.tls_ms);
-                    out["workingIp"] = json::Value::make_str(qres.working_ip);
-                    out["geminiOk"] = json::Value::make_bool(qres.gemini_ok);
-                    out["mode"] = json::Value::make_str(cur_m);
-                    out["host"] = json::Value::make_str(cur_h);
-                    return out;
-                }
-            }
-        }
+        auto cancelled = [&]() {
+            if (g_stop.load() || dns_auto_abort.load() || dns_voice_busy()) return true;
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            return (!force_switch && !cfg.network.auto_dns) ||
+                c.assistant.gemini_proxy_host != cfg.assistant.gemini_proxy_host ||
+                c.assistant.gemini_api_key != cfg.assistant.gemini_api_key ||
+                c.assistant.gemini_model != cfg.assistant.gemini_model ||
+                c.assistant.enabled != cfg.assistant.enabled ||
+                c.assistant.mode != cfg.assistant.mode || c.assistant.routing != cfg.assistant.routing;
+        };
         bool direct_ok = false;
+        dns_scanning.store(true);
+        struct ScanGuard {
+            std::atomic<bool>& flag;
+            ~ScanGuard() { flag.store(false); }
+        } scan_guard{dns_scanning};
         auto results = openstation::probe_all_dns_for_gemini(
-            c.assistant.gemini_api_key,
-            c.assistant.gemini_model,
-            "/data/local/openstation/cacert.pem",
-            true,
-            &direct_ok,
-            &g_stop);
-        if (g_stop.load()) {
-            out["ok"] = json::Value::make_bool(false);
-            out["aborted"] = json::Value::make_bool(true);
-            return out;
+            {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
+            true, &direct_ok, &dns_auto_abort);
+        if (cancelled()) return dns_deferred();
+        for (auto& result : results) {
+            if (openstation::gemini_location_ip_rejected(result.working_ip))
+                result.gemini_ok = false;
         }
-        const bool require_gemini = !c.assistant.gemini_api_key.empty();
-        size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
-        if (best_idx == results.size() && require_gemini) {
-            // Fall back to TLS-reachable lowest-ping Smart DNS if all failed (e.g. invalid API key).
-            best_idx = openstation::pick_best_dns_index(results, false);
-        }
-        const bool has_best = best_idx < results.size();
-        const bool any_proxy_worked = has_best && !results[best_idx].working_ip.empty();
-        openstation::set_proxy_route_preferred(!direct_ok && any_proxy_worked);
-
-        // Android 9 Private DNS ("hostname" mode) uses DoT TCP/853 exclusively.
-        // Pick a host with verified dot_ok=true (preferring gemini_ok, then smart DNS, then public DoT)
-        // so we NEVER brick system DNS (OTA, GitHub, apps) on a DoH-only / port-853-dead server.
-        size_t priv_idx = openstation::pick_best_private_dns_index(results, require_gemini, false);
-        if (priv_idx == results.size()) {
-            priv_idx = openstation::pick_best_private_dns_index(results, false, true);
-        }
-        if (priv_idx == results.size()) {
-            priv_idx = openstation::pick_best_private_dns_index(results, false, false);
-        }
+        const bool location = reason == "location";
+        const bool smart_auto = c.assistant.gemini_proxy_host == "smart-auto";
 
         json::Value arr = json::Value::make_arr();
         for (const auto& r : results) {
@@ -9868,6 +9910,7 @@ int main(int argc, char** argv) {
             item["pingMs"] = json::Value::make_int(r.ping_ms);
             item["tlsMs"] = json::Value::make_int(r.tls_ms);
             item["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+            item["dnsMs"] = json::Value::make_int(r.dns_ms);
             item["dotOk"] = json::Value::make_bool(r.dot_ok);
             item["workingIp"] = json::Value::make_str(r.working_ip);
             if (!r.error.empty()) item["error"] = json::Value::make_str(r.error);
@@ -9880,56 +9923,112 @@ int main(int argc, char** argv) {
             cur_mode = private_dns_mode_cache;
             cur_host = private_dns_host_cache;
         }
-        bool switched = false;
-        std::string applied_priv_host;
-        if (force_switch || c.network.auto_dns) {
-            if (priv_idx < results.size()) {
-                const auto& priv = results[priv_idx];
-                applied_priv_host = priv.host;
-                const bool need_apply = (cur_mode != "hostname" || cur_host != priv.host);
-                if (need_apply) {
-                    json::Value applied = apply_private_dns_setting("hostname", priv.host);
-                    switched = applied.get("ok") && applied.get("ok")->as_bool(false);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(350));
-                }
-                if (!verify_system_dns_resolves()) {
-                    LOGW("DNS", "System DNS failed validation with Private DNS '%s'; falling back to opportunistic",
-                         priv.host.c_str());
-                    json::Value rb = apply_private_dns_setting("opportunistic", "");
-                    switched = (rb.get("ok") && rb.get("ok")->as_bool(false)) || switched;
-                    applied_priv_host.clear();
-                }
-            } else if (cur_mode == "hostname" && !verify_system_dns_resolves()) {
-                LOGW("DNS", "No DoT/853 DNS server reachable and current '%s' fails resolution; restoring opportunistic",
-                     cur_host.c_str());
-                json::Value rb = apply_private_dns_setting("opportunistic", "");
-                switched = rb.get("ok") && rb.get("ok")->as_bool(false);
-            }
+        const bool verify_live = smart_auto && c.assistant.enabled && c.assistant.mode == "gemini" &&
+            c.assistant.routing == "live" && !c.assistant.gemini_api_key.empty();
+        const auto key_tag = std::hash<std::string>{}(c.assistant.gemini_api_key);
+        const auto live_model = assistant.effective_gemini_live_model(c.assistant.gemini_model);
+        const auto recent = verify_live ? recent_gemini_setup_ip() : std::string{};
+        bool same_incumbent = false;
+        std::string previous_peer;
+        {
+            std::lock_guard<std::mutex> lk(dns_mu);
+            previous_peer = dns_auto_working_ip;
+            same_incumbent = dns_live_verified && dns_live_key_tag == key_tag &&
+                dns_live_model == live_model && dns_auto_best_host == cur_host &&
+                !recent.empty() && recent == dns_auto_working_ip;
         }
-
-        if (has_best) {
-            const auto& best = results[best_idx];
-            if (!best.working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
-                openstation::set_smart_auto_preferred_ip(best.working_ip);
+        DnsLiveScan scan;
+        scan.location = location;
+        if (location && verify_live && cur_mode == "hostname")
+            dns_live_history.reject(cur_host, steady_ms_now());
+        auto confirm = [&](const std::string& ip) {
+            if (cancelled()) return GeminiSetupCheck::Aborted;
+            return check_gemini_setup(ip, c.assistant.gemini_api_key, live_model,
+                                      "/data/local/openstation/cacert.pem", &dns_auto_abort);
+        };
+        size_t best_idx = results.size();
+        bool switched = false;
+        // Don't keep choosing the same resolver if Android can't use it.
+        // Bound retries even on a network that is completely offline.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (cancelled()) return dns_deferred();
+            if (verify_live) {
+                best_idx = scan.select(results, dns_live_history, steady_ms_now(),
+                    cur_mode == "hostname" ? cur_host : "", recent, reason == "boot",
+                    reason == "periodic" && same_incumbent, confirm);
+                if (scan.aborted || cancelled()) return dns_deferred();
+            } else if (!location) {
+                // A manual proxy, another assistant or an empty key must not
+                // trigger a Gemini setup on a third-party route.
+                best_idx = choose_private_dns(results, cur_mode == "hostname" ? cur_host : "",
+                    false, smart_auto, reason == "boot" || reason == "periodic", reason == "boot");
             }
-            const std::string& report_host = applied_priv_host.empty() ? best.host : applied_priv_host;
+            if (best_idx == results.size()) break;
+            auto& candidate = results[best_idx];
+            const bool change = cur_mode != "hostname" || cur_host != candidate.host;
+            // Last cancellation point before committing the paired Android
+            // settings. Complete a started transaction, including rollback.
+            if (cancelled()) return dns_deferred();
+            if (change) {
+                auto applied = apply_private_dns_setting("hostname", candidate.host);
+                switched = applied.get("ok") && applied.get("ok")->as_bool(false);
+                if (switched) std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            }
+            if ((!change || switched) && verify_system_dns_resolves()) break;
+            if (change) {
+                const bool strict = cur_mode == "hostname" && is_valid_dns_host(cur_host);
+                auto restored = apply_private_dns_setting(strict ? "hostname" :
+                    (cur_mode == "off" ? "off" : "opportunistic"), strict ? cur_host : "");
+                if (!restored.get("ok") || !restored.get("ok")->as_bool(false))
+                    apply_private_dns_setting("opportunistic", "");
+                switched = false;
+            }
+            candidate.dot_ok = false;
+            best_idx = results.size();
+        }
+        // A voice session may have started during the Android transaction.
+        // Leave the check due until the selected peer can actually be pinned.
+        if (cancelled()) return dns_deferred();
+        if (best_idx < results.size()) {
+            const auto& best = results[best_idx];
+            // Pin the exact accepted peer, even if Android still has a
+            // different A record cached for the same provider.
+            const bool use_smart = smart_auto && (verify_live || best.is_smart_dns);
+            if (verify_live) {
+                if (dns_auto_needed.load()) return dns_deferred();
+                const bool changed = reason == "network" || previous_peer != best.working_ip ||
+                    (!recent.empty() && recent != best.working_ip);
+                assistant.on_gemini_route_ready(c.assistant.gemini_api_key, best.working_ip,
+                                                changed, !scan.reused);
+            } else {
+                if (use_smart) set_smart_auto_preferred_ip(best.working_ip);
+                set_proxy_route_preferred(use_smart && !direct_ok);
+            }
+            const auto& report_host = best.host;
             {
                 std::lock_guard<std::mutex> lk(dns_mu);
                 dns_auto_best_host = report_host;
                 dns_auto_working_ip = best.working_ip;
                 dns_auto_ping_ms = best.ping_ms;
                 dns_auto_gemini_ok = best.gemini_ok;
+                dns_live_verified = verify_live;
+                dns_live_key_tag = key_tag;
+                dns_live_model = live_model;
+                dns_live_issue.clear();
             }
             LOGI("DNS", "Auto-selected proxy='%s' privateDns='%s' (reason=%s, switched=%d, ping=%d ms, tls=%d ms, proxyIp=%s, gemini=%d, dot=%d, direct=%d)",
-                 best.host.c_str(), applied_priv_host.empty() ? "opportunistic" : applied_priv_host.c_str(),
+                 best.host.c_str(), best.host.c_str(),
                  reason.c_str(), switched ? 1 : 0, best.ping_ms, best.tls_ms,
                  best.working_ip.c_str(), best.gemini_ok ? 1 : 0, best.dot_ok ? 1 : 0, direct_ok ? 1 : 0);
 
-            out["ok"] = json::Value::make_bool(best.gemini_ok || !require_gemini);
+            if (verify_live) LOGI("DNS", "Gemini Live setup confirmed via %s (reason=%s)", best.host.c_str(), reason.c_str());
+            out["liveVerified"] = json::Value::make_bool(verify_live);
+            out["ok"] = json::Value::make_bool(true);
             out["selectedHost"] = json::Value::make_str(report_host);
             out["pingMs"] = json::Value::make_int(best.ping_ms);
             out["tlsMs"] = json::Value::make_int(best.tls_ms);
             out["workingIp"] = json::Value::make_str(best.working_ip);
+            out["dnsMs"] = json::Value::make_int(best.dns_ms);
             out["geminiOk"] = json::Value::make_bool(best.gemini_ok);
             out["switched"] = json::Value::make_bool(switched);
         } else {
@@ -9939,10 +10038,26 @@ int main(int argc, char** argv) {
             out["selectedHost"] = json::Value::make_str("");
             out["pingMs"] = json::Value::make_int(-1);
             out["geminiOk"] = json::Value::make_bool(false);
-            out["error"] = json::Value::make_str("Нет ни одного рабочего DNS для Gemini");
+            out["liveVerified"] = json::Value::make_bool(false);
+            out["error"] = json::Value::make_str(scan.refused
+                ? "Gemini отклонила подключение. Проверьте ключ, модель и квоту. DNS сохранён."
+                : scan.location ? "Gemini не подтвердила доступ через другие серверы. DNS сохранён."
+                : "Не удалось подтвердить соединение с Gemini. DNS сохранён.");
+            std::lock_guard<std::mutex> lk(dns_mu);
+            dns_auto_best_host.clear();
+            dns_auto_working_ip.clear();
+            dns_auto_ping_ms = -1;
+            dns_auto_gemini_ok = false;
+            dns_live_verified = false;
+            dns_live_key_tag = key_tag;
+            dns_live_model = live_model;
+            dns_live_issue = verify_live || location ? scan.issue() : "";
         }
         {
             std::lock_guard<std::mutex> lk(dns_mu);
+            dns_last_reason = reason;
+            dns_recovery.completed(steady_ms_now(), best_idx == results.size() &&
+                                   !scan.refused && !scan.rejected && (!location || verify_live));
             out["mode"] = json::Value::make_str(private_dns_mode_cache);
             out["host"] = json::Value::make_str(private_dns_host_cache);
         }
@@ -10015,9 +10130,10 @@ int main(int argc, char** argv) {
     wyoming.start(
         start_cfg.wyoming,
         [&](const int16_t* samples, size_t frames, int rate, int ch) {
-            audio.play_pcm(samples, frames, rate, ch);
+            audio.play_wyoming_pcm(samples, frames, rate, ch);
         },
         [&](const std::string& st) {
+            if (st == "tts") audio.start_wyoming_tts();
             if (!assistant.is_active()) {
                 const bool passive_stream = (st == "streaming" && wyoming.always_stream_enabled());
                 if (passive_stream) {
@@ -10421,6 +10537,22 @@ fi
             root["privateDnsWorkingIp"] = Value::make_str(dns_auto_working_ip);
             root["privateDnsPingMs"] = Value::make_int(dns_auto_ping_ms);
             root["privateDnsGeminiOk"] = Value::make_bool(dns_auto_gemini_ok);
+            const auto& ac = c.assistant;
+            const bool same_profile = ac.enabled && ac.mode == "gemini" && ac.routing == "live" &&
+                ac.gemini_proxy_host == "smart-auto" && !ac.gemini_api_key.empty() &&
+                dns_live_key_tag == std::hash<std::string>{}(ac.gemini_api_key) &&
+                dns_live_model == assistant.effective_gemini_live_model(ac.gemini_model);
+            root["privateDnsLiveVerified"] = Value::make_bool(same_profile && dns_live_verified &&
+                !dns_auto_needed.load() && private_dns_host_cache == dns_auto_best_host &&
+                !dns_auto_working_ip.empty() && dns_auto_working_ip == recent_gemini_setup_ip());
+            root["privateDnsLiveIssue"] = Value::make_str(same_profile ? dns_live_issue : "");
+            root["privateDnsCheckReason"] = Value::make_str(dns_last_reason);
+            root["privateDnsChecking"] = Value::make_bool(dns_scanning.load());
+            root["privateDnsLocationPending"] = Value::make_bool(dns_auto_needed.load());
+            const int64_t last = dns_auto_last_ms.load();
+            root["privateDnsRetryInSec"] = Value::make_int(c.network.auto_dns && dns_recovery.retry_at > 0
+                ? std::max<int64_t>(0, (dns_recovery.retry_at - steady_ms_now() + 999) / 1000) : -1);
+            root["privateDnsCheckAgeSec"] = Value::make_int(last > 0 ? (steady_ms_now()-last)/1000 : -1);
         }
         root["hardware"] = leds.get_status_json();
 
@@ -10565,6 +10697,13 @@ fi
         {
             std::lock_guard<std::mutex> lk(bt_meta_mu);
             if (!bt_a2dp_device.empty()) bt["a2dpDevice"] = Value::make_str(bt_a2dp_device);
+            // Treat a missing launcher or a stale adapter report as unknown.
+            if (remote_report_ms && steady_ms_now() - remote_report_ms < 45000) {
+                bt["remoteConnected"] = Value::make_bool(remote_connected);
+                bt["remoteBonded"] = Value::make_bool(remote_bonded);
+                if (remote_connected && remote_battery >= 0 && remote_battery <= 100)
+                    bt["remoteBattery"] = Value::make_int(remote_battery);
+            }
         }
         bt["discoverableRemainingSec"] = Value::make_int(
             std::max<int64_t>(0, (bt_discoverable_until_ms.load() - steady_ms_now()) / 1000)
@@ -10593,6 +10732,7 @@ fi
         public_config["assistant"]["geminiApiKeySet"] = Value::make_bool(!c.assistant.gemini_api_key.empty());
         public_config["assistant"].obj_val.erase("geminiFallbackKeys");
         public_config["assistant"]["geminiFallbackKeyCount"] = Value::make_int(static_cast<int>(c.assistant.gemini_fallback_keys.size()));
+        public_config["assistant"]["geminiFreeTierOnly"] = Value::make_bool(true);
         public_config["assistant"]["geminiKeyPool"] = gemini_key_pool ? gemini_key_pool->status_json() : Value::make_obj();
         public_config["assistant"]["openaiApiKey"] = Value::make_str("");
         public_config["assistant"]["openaiApiKeySet"] = Value::make_bool(!c.assistant.openai_api_key.empty());
@@ -10605,6 +10745,7 @@ fi
         }
         if (Value* yiot = &public_config["yandexIot"]; yiot->is_obj()) {
             yiot->obj_val.erase("token");
+            yiot->obj_val.erase("disabledDeviceIds");
             (*yiot)["tokenSet"] = Value::make_bool(!c.yandex_iot.token.empty());
         }
         if (Value* ty = &public_config["tuya"]; ty->is_obj()) {
@@ -11090,6 +11231,7 @@ fi
                             else if (const auto* n = item.get("name"); n && n->is_str()) id = n->as_str();
                         }
                         if (id.rfind("models/", 0) == 0 && id.size() > 7) id.erase(0, 7);
+                        if (provider == "gemini_openai" && !gemini_free::text_allowed(id)) continue;
                         if (!id.empty() && id.size() <= 128) ids.push_back(std::move(id));
                     }
                 };
@@ -11409,10 +11551,17 @@ fi
                             if (new_prov != prev_prov) {
                                 if (new_prov != "spotify") {
                                     spotify_music.pause_if_playing_async();
-                                    sync_spotify_led_and_launcher(true);
+                                    // A pre-pause Spotify snapshot would take back Android audio focus.
+                                    if (!spotify_music.is_live_playing()) sync_spotify_led_and_launcher(true);
                                 }
                                 if (is_udp_port_bound(8086)) {
-                                    send_udp_json(8086, "{\"cmd\":\"music_action\",\"action\":\"PAUSE_ALL\"}");
+                                    // A one-off voice request may already be playing the new default.
+                                    // Older launchers ignore this action, so never fall back to PAUSE_ALL.
+                                    auto command = json::Value::make_obj();
+                                    command["cmd"] = json::Value::make_str("music_action");
+                                    command["action"] = json::Value::make_str("PAUSE_OTHERS");
+                                    command["service"] = json::Value::make_str(new_prov);
+                                    send_udp_json(8086, command.dump(-1));
                                 }
                             }
                         }
@@ -11963,6 +12112,14 @@ fi
                 {
                     std::lock_guard<std::mutex> lk(bt_meta_mu);
                     bt_a2dp_device = std::move(a2dp_dev);
+                    if (const auto* rc = v.get("remoteConnected"); adapter_on && rc && rc->is_bool()) {
+                        remote_report_ms = steady_ms_now();
+                        remote_connected = rc->as_bool();
+                        remote_bonded = v.get("remoteBonded") && v.get("remoteBonded")->as_bool(false);
+                        remote_battery = v.get("remoteBattery") ? v.get("remoteBattery")->as_int(-1) : -1;
+                    } else {
+                        remote_report_ms = 0;
+                    }
                 }
                 if (!discoverable) bt_discoverable_until_ms.store(0);
                 return HttpResponse::json("{\"ok\":true}");
@@ -12040,74 +12197,92 @@ fi
                     }
                 }
                 if (is_midi) return HttpResponse::json(openstation::midi_wifi::scan_json(refresh));
-                std::string raw_json = run_wifi_helper_json({"--wifi-scan", refresh ? "1" : "0"}, 14);
-                json::Value parsed;
-                const bool has_nets = json::Parser::parse(raw_json, parsed) && parsed.is_obj() &&
-                    parsed.get("ok") && parsed.get("ok")->as_bool(false) &&
-                    parsed.get("networks") && parsed.get("networks")->is_arr() &&
-                    !parsed.get("networks")->arr_val.empty();
-                if (has_nets) {
-                    return HttpResponse::json(raw_json);
-                }
-                // Root multi-backend fallback (wpa_cli, iw active scan, dumpsys wifi) for Station Max 00053 /
-                // fresh-flash boots where Android 9 WifiManager.getScanResults() masks results when Location is off.
-                LOGW("WiFi", "FocusHelper --wifi-scan returned 0 networks; running root fallback scan (refresh=%d)", refresh ? 1 : 0);
-                run_argv_with_timeout({"/system/bin/svc", "wifi", "enable"}, 3, 256);
+                // Android 9 can return a cached list containing only the connected AP, even
+                // after startScan(). For a refresh ask the driver first. A cached read must
+                // not trigger a second active scan. Leave time for the Bluetooth response.
+                using ScanClock = std::chrono::steady_clock;
+                const auto deadline = ScanClock::now() + std::chrono::seconds(13);
+                auto remaining = [&]() {
+                    return static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(
+                        deadline - ScanClock::now()).count());
+                };
+                auto fallback_cmd = [&](const std::vector<std::string>& args, int seconds, size_t limit) {
+                    const int budget = std::min(seconds, remaining());
+                    return budget > 0 ? run_argv_with_timeout(args, budget, limit) : ShellResult{};
+                };
                 std::map<std::string, openstation::WifiScanNetwork> by_ssid;
-                const char* wpa_bins[] = {"/vendor/bin/wpa_cli", "/system/bin/wpa_cli", "/system/xbin/wpa_cli"};
-                const char* wpa_socks[] = {"", "/data/vendor/wifi/wpa/sockets", "/data/misc/wifi/sockets"};
-                std::string found_wpa;
-                std::string found_sock;
-                for (const char* wb : wpa_bins) {
-                    if (access(wb, X_OK) != 0) continue;
-                    for (const char* ws : wpa_socks) {
-                        std::vector<std::string> probe = {wb, "-i", "wlan0"};
-                        if (ws[0] != '\0') { probe.push_back("-p"); probe.push_back(ws); }
-                        probe.push_back("status");
-                        const auto pr = run_argv_with_timeout(probe, 2, 2048);
-                        if (!pr.timed_out && pr.exit_code == 0 && pr.output.find("FAIL") == std::string::npos) {
-                            found_wpa = wb;
-                            found_sock = ws;
-                            break;
-                        }
-                    }
-                    if (!found_wpa.empty()) break;
-                }
-                if (!found_wpa.empty()) {
-                    if (refresh) {
-                        std::vector<std::string> sc = {found_wpa, "-i", "wlan0"};
-                        if (!found_sock.empty()) { sc.push_back("-p"); sc.push_back(found_sock); }
-                        sc.push_back("scan");
-                        run_argv_with_timeout(sc, 3, 256);
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1800));
-                    }
-                    std::vector<std::string> sr_cmd = {found_wpa, "-i", "wlan0"};
-                    if (!found_sock.empty()) { sr_cmd.push_back("-p"); sr_cmd.push_back(found_sock); }
-                    sr_cmd.push_back("scan_results");
-                    const auto sr = run_argv_with_timeout(sr_cmd, 3, 65536);
-                    if (!sr.output.empty()) openstation::parse_wpa_cli_scan_results(sr.output, by_ssid);
-                }
-                if (by_ssid.empty()) {
-                    const char* iw_bins[] = {"/system/bin/iw", "/vendor/bin/iw", "/system/xbin/iw"};
+                const char* iw_bins[] = {"/system/bin/iw", "/vendor/bin/iw", "/system/xbin/iw"};
+                if (refresh) {
                     for (const char* ib : iw_bins) {
                         if (access(ib, X_OK) != 0) continue;
-                        if (refresh) {
-                            const auto active_iw = run_argv_with_timeout({ib, "dev", "wlan0", "scan"}, 6, 131072);
-                            if (!active_iw.output.empty()) openstation::parse_iw_scan_output(active_iw.output, by_ssid);
+                        const auto scan = fallback_cmd({ib, "dev", "wlan0", "scan"}, 7, 512 * 1024);
+                        if (!scan.timed_out && scan.exit_code == 0) {
+                            openstation::parse_iw_scan_output(scan.output, by_ssid);
                         }
-                        if (by_ssid.empty()) {
-                            const auto dump_iw = run_argv_with_timeout({ib, "dev", "wlan0", "scan", "dump"}, 4, 131072);
-                            if (!dump_iw.output.empty()) openstation::parse_iw_scan_output(dump_iw.output, by_ssid);
-                        }
-                        if (!by_ssid.empty()) break;
+                        break;
                     }
                 }
                 if (by_ssid.empty()) {
-                    const auto ds = run_argv_with_timeout({"/system/bin/dumpsys", "wifi"}, 4, 131072);
-                    if (!ds.output.empty()) openstation::parse_dumpsys_wifi_scan_results(ds.output, by_ssid);
+                    // Android also handles enabling Wi-Fi on a freshly provisioned device.
+                    const auto raw_json = run_wifi_helper_json({"--wifi-scan", refresh ? "1" : "0"},
+                        std::clamp(remaining(), 1, 7));
+                    json::Value parsed;
+                    if (json::Parser::parse(raw_json, parsed) && parsed.is_obj() &&
+                        parsed.get("ok") && parsed.get("ok")->as_bool(false) &&
+                        parsed.get("networks") && parsed.get("networks")->is_arr() &&
+                        !parsed.get("networks")->arr_val.empty()) {
+                        return HttpResponse::json(raw_json);
+                    }
+                    LOGW("WiFi", "Android scan unavailable; trying cached and supplicant results");
+                    if (refresh) fallback_cmd({"/system/bin/svc", "wifi", "enable"}, 3, 256);
+                    const char* wpa_bins[] = {"/vendor/bin/wpa_cli", "/system/bin/wpa_cli", "/system/xbin/wpa_cli"};
+                    const char* wpa_socks[] = {"", "/data/vendor/wifi/wpa/sockets", "/data/misc/wifi/sockets"};
+                    std::string found_wpa;
+                    std::string found_sock;
+                    for (const char* wb : wpa_bins) {
+                        if (access(wb, X_OK) != 0) continue;
+                        for (const char* ws : wpa_socks) {
+                            std::vector<std::string> probe = {wb, "-i", "wlan0"};
+                            if (ws[0] != '\0') { probe.push_back("-p"); probe.push_back(ws); }
+                            probe.push_back("status");
+                            const auto pr = fallback_cmd(probe, 2, 2048);
+                            if (!pr.timed_out && pr.exit_code == 0 && pr.output.find("FAIL") == std::string::npos) {
+                                found_wpa = wb;
+                                found_sock = ws;
+                                break;
+                            }
+                        }
+                        if (!found_wpa.empty()) break;
+                    }
+                    if (!found_wpa.empty()) {
+                        if (refresh && remaining() >= 4) {
+                            std::vector<std::string> sc = {found_wpa, "-i", "wlan0"};
+                            if (!found_sock.empty()) { sc.push_back("-p"); sc.push_back(found_sock); }
+                            sc.push_back("scan");
+                            fallback_cmd(sc, 3, 256);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1800));
+                        }
+                        std::vector<std::string> sr_cmd = {found_wpa, "-i", "wlan0"};
+                        if (!found_sock.empty()) { sr_cmd.push_back("-p"); sr_cmd.push_back(found_sock); }
+                        sr_cmd.push_back("scan_results");
+                        const auto sr = fallback_cmd(sr_cmd, 3, 65536);
+                        if (!sr.output.empty()) openstation::parse_wpa_cli_scan_results(sr.output, by_ssid);
+                    }
+                    if (by_ssid.empty() && remaining() > 0) {
+                        for (const char* ib : iw_bins) {
+                            if (access(ib, X_OK) != 0) continue;
+                            const auto dump_iw = fallback_cmd({ib, "dev", "wlan0", "scan", "dump"}, 4, 131072);
+                            if (!dump_iw.output.empty()) openstation::parse_iw_scan_output(dump_iw.output, by_ssid);
+                            if (!by_ssid.empty()) break;
+                        }
+                    }
+                    if (by_ssid.empty() && remaining() > 0) {
+                        const auto ds = fallback_cmd({"/system/bin/dumpsys", "wifi"}, 4, 131072);
+                        if (!ds.output.empty()) openstation::parse_dumpsys_wifi_scan_results(ds.output, by_ssid);
+                    }
                 }
                 json::Value st_json;
-                const std::string st_raw = run_wifi_helper_json({"--wifi-status"}, 5);
+                const std::string st_raw = run_wifi_helper_json({"--wifi-status"}, 3);
                 const bool st_ok = json::Parser::parse(st_raw, st_json) && st_json.is_obj();
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
@@ -12118,7 +12293,7 @@ fi
                         ? st_json.get("ssid")->as_str() : "");
                 out["ip"] = json::Value::make_str(st_ok && st_json.get("ip") ? st_json.get("ip")->as_str() : "");
                 out["networks"] = openstation::build_wifi_scan_networks_json(by_ssid, st_ok ? &st_json : nullptr);
-                LOGI("WiFi", "Root fallback scan found %zu networks", out["networks"].arr_val.size());
+                LOGI("WiFi", "Wi-Fi scan found %zu networks", out["networks"].arr_val.size());
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/wifi/connect") {
@@ -12805,9 +12980,14 @@ fi
                 if (has_ctl_chars(key) || has_ctl_chars(model) || has_ctl_chars(proxy)) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid control characters in parameters\"}", 400);
                 }
+                ++dns_assistant_checks;
+                dns_auto_abort.store(true);
                 json::Value pr = probe_gemini_live_json(key, model, proxy);
+                if (pr.get("locationRejected") && pr.get("locationRejected")->as_bool(false))
+                    request_location_check();
+                --dns_assistant_checks;
                 pr["provider"] = json::Value::make_str("gemini");
-                pr["kind"] = json::Value::make_str("");
+                if (!pr.get("kind")) pr["kind"] = json::Value::make_str("");
                 return HttpResponse::json(pr.dump(-1), 200);
             }
             if (req.method == "POST" && req.path == "/api/assistant/new_year") {
@@ -12987,21 +13167,21 @@ fi
                 const bool force_refresh = (get_query_param(req.query, "refresh") == "1");
                 std::vector<DnsProbeResult> results;
                 if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
-                    // Single-flight coalescing so concurrent callers share one probe instead of launching N*14 TLS handshakes.
-                    static std::mutex dns_probe_mu;
-                    std::lock_guard<std::mutex> probe_lk(dns_probe_mu);
+                    if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
+                    std::lock_guard<std::mutex> probe_lk(dns_auto_op_mu);
                     if (force_refresh || !openstation::get_cached_dns_probe_results(results, nullptr, 120)) {
+                        dns_auto_abort.store(false);
+                        if (dns_voice_busy() || g_stop.load())
+                            return HttpResponse::json(dns_deferred().dump(-1), 409);
                         results = openstation::probe_all_dns_for_gemini(
-                            c.assistant.gemini_api_key,
-                            c.assistant.gemini_model,
-                            "/data/local/openstation/cacert.pem",
-                            false,
-                            nullptr,
-                            &g_stop);
+                            {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
+                            false, nullptr, &dns_auto_abort);
+                        if (dns_auto_abort.load() || dns_voice_busy())
+                            return HttpResponse::json(dns_deferred().dump(-1), 409);
                     }
                 }
-                const bool require_gemini = !c.assistant.gemini_api_key.empty();
-                size_t best_idx = openstation::pick_best_dns_index(results, require_gemini);
+                size_t best_idx = openstation::choose_private_dns(results, "", false,
+                    c.assistant.gemini_proxy_host == "smart-auto", false);
                 json::Value out = json::Value::make_obj();
                 json::Value details = json::Value::make_obj();
                 for (const auto& r : results) {
@@ -13012,6 +13192,8 @@ fi
                     d["pingMs"] = json::Value::make_int(r.ping_ms);
                     d["tlsMs"] = json::Value::make_int(r.tls_ms);
                     d["geminiOk"] = json::Value::make_bool(r.gemini_ok);
+                    d["dotOk"] = json::Value::make_bool(r.dot_ok);
+                    d["dnsMs"] = json::Value::make_int(r.dns_ms);
                     d["workingIp"] = json::Value::make_str(r.working_ip);
                     if (!r.error.empty()) d["error"] = json::Value::make_str(r.error);
                     details[r.host] = std::move(d);
@@ -13020,9 +13202,6 @@ fi
                 if (best_idx < results.size()) {
                     out["bestHost"] = json::Value::make_str(results[best_idx].host);
                     out["bestPingMs"] = json::Value::make_int(results[best_idx].ping_ms);
-                    if (!results[best_idx].working_ip.empty() && c.assistant.gemini_proxy_host == "smart-auto") {
-                        openstation::set_smart_auto_preferred_ip(results[best_idx].working_ip);
-                    }
                 } else {
                     out["bestHost"] = json::Value::make_str("");
                     out["bestPingMs"] = json::Value::make_int(-1);
@@ -13042,11 +13221,16 @@ fi
                                 c = cfg;
                             }
                             save_cfg();
+                            if (!ad->as_bool(true)) {
+                                dns_auto_abort.store(true);
+                                return HttpResponse::json("{\"ok\":true,\"autoDns\":false}");
+                            }
                         }
                     }
                 }
+                if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
                 json::Value res = run_dns_auto_selection("manual", true);
-                return HttpResponse::json(res.dump(-1));
+                return HttpResponse::json(res.dump(-1), res.get("aborted") ? 409 : 200);
             }
             if (req.method == "POST" && req.path == "/api/system/dns") {
                 json::Value v;
@@ -13063,26 +13247,34 @@ fi
                 if (mode == "hostname" && !is_valid_dns_host(host)) {
                     return HttpResponse::json("{\"error\":\"invalid dns host\"}", 400);
                 }
-                if (const auto* ad = v.get("autoDns"); ad && ad->is_bool()) {
-                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                    DaemonConfig c;
-                    {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        cfg.network.auto_dns = ad->as_bool(cfg.network.auto_dns);
-                        c = cfg;
-                    }
-                    save_cfg();
-                } else if (mode == "off") {
-                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                    DaemonConfig c;
-                    {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        cfg.network.auto_dns = false;
-                        c = cfg;
-                    }
-                    save_cfg();
-                }
+                if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
+                dns_auto_abort.store(true);
+                std::lock_guard<std::mutex> op_lk(dns_auto_op_mu);
+                if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
                 json::Value out = apply_private_dns_setting(mode, host);
+                if (out.get("ok") && out.get("ok")->as_bool(false)) {
+                    const auto* ad = v.get("autoDns");
+                    const bool enabled = mode != "off" && ad && ad->is_bool() && ad->as_bool(false);
+                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        cfg.network.auto_dns = enabled;
+                    }
+                    save_cfg();
+                    if (!enabled) {
+                        dns_auto_needed.store(false);
+                        openstation::set_proxy_route_preferred(false);
+                        std::lock_guard<std::mutex> lk(dns_mu);
+                        dns_auto_best_host.clear();
+                        dns_auto_working_ip.clear();
+                        dns_auto_ping_ms = -1;
+                        dns_auto_gemini_ok = false;
+                        dns_last_reason.clear();
+                        dns_live_verified = false;
+                        dns_live_issue.clear();
+                        dns_live_history.denied_until.clear();
+                    }
+                }
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "GET" && req.path == "/api/system/wifi_adb") {
@@ -13629,6 +13821,15 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
+                if (const auto* p = v.get("accountOnly"); p && p->as_bool(false)) {
+                    // A change of account must not pause Spotify, change the track or flash the LED banner.
+                    std::lock_guard<std::mutex> lk(music_mu);
+                    if (!music_state.update_yandex_account(v, "yandex")) {
+                        return HttpResponse::json("{\"error\":\"invalid account state\"}", 400);
+                    }
+                    ++music_state.seq;
+                    return HttpResponse::json("{\"ok\":true}");
+                }
                 int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                      std::chrono::steady_clock::now().time_since_epoch())
                                      .count();
@@ -13755,6 +13956,9 @@ fi
                 if (const auto* x = v.get("label"); x && x->is_str()) rpc["label"] = json::Value::make_str(x->as_str());
                 if (const auto* x = v.get("newestFirst"); x && x->is_bool()) rpc["newestFirst"] = json::Value::make_bool(x->as_bool(false));
                 if (const auto* x = v.get("startIndex"); x && x->is_num()) rpc["startIndex"] = json::Value::make_int(std::max(0, x->as_int(0)));
+                if (const auto* wave = v.get("trackWave"); wave && wave->is_bool() && wave->as_bool() &&
+                    rpc["kind"].as_str() == "track" && !v.get("trackIds") && !v.get("startIndex"))
+                    rpc["trackWave"] = json::Value::make_bool(true);
                 const auto res = call_ym_rpc(std::move(rpc), 8000, nullptr);
                 return HttpResponse::json(res.dump(-1), res.get("ok") && res.get("ok")->as_bool(false) ? 200 : 502);
             }
@@ -13801,29 +14005,16 @@ fi
             }
             if (req.method == "GET" && req.path == "/api/display/modes") {
                 if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
-                auto read_trimmed = [](const char* path) -> std::string {
-                    FILE* f = std::fopen(path, "rb");
-                    if (!f) return {};
-                    std::string out;
-                    char buf[2048];
-                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
-                    std::fclose(f);
-                    out.assign(buf, n);
-                    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) out.pop_back();
-                    return out;
-                };
-                const std::string cur_mode = read_trimmed("/sys/class/display/mode");
-                const std::string cap_raw = read_trimmed("/sys/class/amhdmitx/amhdmitx0/disp_cap");
+                const auto caps = openstation::hdmi::read_modes();
                 json::Value modes = json::Value::make_arr();
-                std::istringstream iss(cap_raw);
-                std::string line;
-                while (std::getline(iss, line)) {
-                    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '*')) line.pop_back();
-                    if (!line.empty()) modes.push(json::Value::make_str(line));
-                }
+                for (const auto& mode : caps.available) modes.push(json::Value::make_str(mode));
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
-                out["current"] = json::Value::make_str(cur_mode);
+                out["current"] = json::Value::make_str(caps.current);
+                if (caps.connected >= 0) out["connected"] = json::Value::make_bool(caps.connected != 0);
+                if (!caps.preferred.empty()) out["preferred"] = json::Value::make_str(caps.preferred);
+                if (caps.edid_4k) out["edid4k"] = json::Value::make_bool(true);
+                if (caps.edid_error) out["edidError"] = json::Value::make_bool(true);
                 out["modes"] = std::move(modes);
                 return HttpResponse::json(out.dump(-1));
             }
@@ -13834,30 +14025,9 @@ fi
                     return HttpResponse::json("{\"ok\":false,\"error\":\"missing mode\"}", 400);
                 }
                 const std::string req_mode = trim_ws_copy(v.get("mode")->as_str());
-                bool valid_fmt = req_mode.size() >= 3 && req_mode.size() <= 24;
-                for (unsigned char c : req_mode) {
-                    if (!(std::isalnum(c) || c == '_' || c == '-')) { valid_fmt = false; break; }
-                }
-                if (!valid_fmt) return HttpResponse::json("{\"ok\":false,\"error\":\"invalid mode format\"}", 400);
-                FILE* cf = std::fopen("/sys/class/amhdmitx/amhdmitx0/disp_cap", "rb");
-                std::string cap_raw;
-                if (cf) {
-                    char buf[2048];
-                    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, cf);
-                    std::fclose(cf);
-                    cap_raw.assign(buf, n);
-                }
-                bool allowed = false;
-                if (!cap_raw.empty()) {
-                    std::istringstream iss(cap_raw);
-                    std::string line;
-                    while (std::getline(iss, line)) {
-                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '*')) line.pop_back();
-                        if (line == req_mode) { allowed = true; break; }
-                    }
-                }
-                if (!allowed) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"mode not in disp_cap\"}", 400);
+                // The user may have reconnected a different TV since opening the panel.
+                if (!openstation::hdmi::read_modes().allows(req_mode)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"mode not available on connected display\"}", 400);
                 }
                 FILE* mf = std::fopen("/sys/class/display/mode", "wb");
                 if (!mf) return HttpResponse::json("{\"ok\":false,\"error\":\"cannot open /sys/class/display/mode\"}", 500);
@@ -13884,6 +14054,13 @@ fi
                 out["rebootHint"] = json::Value::make_bool(true);
                 return HttpResponse::json(out.dump(-1));
             }
+            auto login_error = [](const char* reason, const char* message, int status) {
+                json::Value out = json::Value::make_obj();
+                out["ok"] = json::Value::make_bool(false);
+                out["reason"] = json::Value::make_str(reason);
+                out["error"] = json::Value::make_str(message);
+                return HttpResponse::json(out.dump(-1), status);
+            };
             if (req.method == "POST" && req.path == "/api/music/yandex/oauth/start") {
                 if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
                 openstation::HttpClientRequest hreq;
@@ -13895,8 +14072,16 @@ fi
                 hreq.max_body_bytes = 32 * 1024;
                 const auto resp = openstation::http_perform(hreq);
                 json::Value parsed;
-                if (!resp.ok || resp.status_code != 200 || !json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось запросить код входа у Яндекса\"}", 502);
+                if (!resp.ok) return login_error("network", "Станция не смогла связаться с Яндексом. Проверьте подключение станции к интернету.", 502);
+                if (resp.status_code == 429) return login_error("rate_limit", "Слишком много запросов. Попробуйте через минуту.", 429);
+                if (resp.status_code != 200 || !json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
+                    return login_error("provider", "Яндекс не выдал код. Попробуйте позже или откройте QR-код на ТВ.", 502);
+                }
+                for (const char* name : {"user_code", "device_code"}) {
+                    const auto* value = parsed.get(name);
+                    if (!value || !value->is_str() || value->as_str().empty() || value->as_str().size() > 1024) {
+                        return login_error("provider", "Яндекс прислал неполный код. Запросите новый.", 502);
+                    }
                 }
                 parsed["ok"] = json::Value::make_bool(true);
                 return HttpResponse::json(parsed.dump(-1));
@@ -13907,14 +14092,12 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj() || !v.get("device_code") || !v.get("device_code")->is_str()) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"missing device_code\"}", 400);
                 }
-                const std::string code = trim_ws_copy(v.get("device_code")->as_str());
-                std::string enc;
-                for (unsigned char c : code) {
-                    if (std::isalnum(c) || c == '-' || c == '_' || c == '.') enc.push_back(static_cast<char>(c));
+                // The device code is opaque. Preserve e.g. "+", "/" and "=" in form data.
+                const std::string code = v.get("device_code")->as_str();
+                if (code.empty() || code.size() > 1024) {
+                    return login_error("invalid_code", "Запросите новый код входа.", 400);
                 }
-                if (enc.empty() || enc.size() > 256) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"invalid device_code\"}", 400);
-                }
+                const std::string enc = openstation::url_encode(code);
                 openstation::HttpClientRequest hreq;
                 hreq.url = "https://oauth.yandex.ru/token";
                 hreq.method = "POST";
@@ -13925,23 +14108,30 @@ fi
                 hreq.max_body_bytes = 32 * 1024;
                 const auto resp = openstation::http_perform(hreq);
                 json::Value parsed;
-                if (!resp.ok || !json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
-                    return HttpResponse::json("{\"ok\":false,\"error\":\"network\"}", 502);
+                if (!resp.ok) return login_error("network", "Нет связи с Яндексом. Проверьте подключение станции к интернету.", 502);
+                if (resp.status_code == 429) return HttpResponse::json(R"({"ok":true,"status":"pending","error":"slow_down"})");
+                if (!json::Parser::parse(resp.body, parsed) || !parsed.is_obj() || resp.status_code >= 500) {
+                    return login_error("provider", "Яндекс временно недоступен. Попробуйте ещё раз.", 502);
                 }
-                if (const auto* tok = parsed.get("access_token"); tok && tok->is_str() && !tok->as_str().empty()) {
+                if (const auto* tok = parsed.get("access_token"); resp.status_code == 200 && tok && tok->is_str() && !tok->as_str().empty()) {
                     const std::string access_tok = tok->as_str();
-                    ensure_launcher_service_udp(8086);
                     json::Value cmd = json::Value::make_obj();
                     cmd["cmd"] = json::Value::make_str("music_oauth");
                     cmd["token"] = json::Value::make_str(access_tok);
-                    send_udp_json(8086, cmd.dump(-1));
+                    if (!ensure_launcher_service_udp(8086) || !send_udp_json(8086, cmd.dump(-1))) {
+                        return login_error("launcher", "Плеер ещё запускается. Откройте музыку на ТВ и начните вход заново.", 503);
+                    }
                     return HttpResponse::json("{\"ok\":true,\"status\":\"authorized\"}");
                 }
-                const std::string err = parsed.get("error") ? parsed.get("error")->as_str() : "authorization_pending";
+                const std::string err = parsed.get("error") ? parsed.get("error")->as_str() : "";
                 if (err == "authorization_pending" || err == "slow_down") {
                     return HttpResponse::json("{\"ok\":true,\"status\":\"pending\",\"error\":\"" + err + "\"}");
                 }
-                return HttpResponse::json("{\"ok\":false,\"status\":\"error\",\"error\":\"" + err + "\"}", 400);
+                if (err == "access_denied") return login_error("denied", "Вход отменён в Яндексе.", 400);
+                if (err == "expired_token" || err == "invalid_grant" || err == "code_expired") {
+                    return login_error("expired", "Код больше не действует. Запросите новый.", 400);
+                }
+                return login_error("rejected", "Яндекс не подтвердил вход. Запросите новый код.", 400);
             }
             if (req.method == "POST" && req.path == "/api/music/command") {
                 json::Value v;
@@ -14656,7 +14846,8 @@ fi
                     out["scenarios"] = json::Value::make_arr();
                     return HttpResponse::json(out.dump(-1));
                 }
-                auto r = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
+                const bool manage = get_query_param(req.query, "manage") == "1";
+                auto r = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop, manage);
                 if (const auto* devs = r.body.get("devices"); devs && devs->is_arr()) {
                     std::lock_guard<std::mutex> lk(yiot_types_mu);
                     for (const auto& d : devs->arr_val) {
@@ -14668,6 +14859,33 @@ fi
                 r.body["enabled"] = json::Value::make_bool(yiot.enabled);
                 r.body["tokenSet"] = json::Value::make_bool(!yiot.token.empty());
                 return HttpResponse::json(r.body.dump(-1), r.http_status);
+            }
+            if (req.method == "POST" && req.path == "/api/yandex-iot/device") {
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj())
+                    return HttpResponse::json(R"({"ok":false,"error":"Некорректный запрос"})", 400);
+                const auto* id = v.get("deviceId");
+                const auto* allowed = v.get("enabledForStation");
+                if (!id || !id->is_str() || !YandexIotConfig::valid_id(id->as_str()) ||
+                    !allowed || !allowed->is_bool()) {
+                    return HttpResponse::json(R"({"ok":false,"error":"Проверьте устройство и настройку доступа"})", 400);
+                }
+                json::Value out = json::Value::make_obj();
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    if (!cfg.yandex_iot.enabled || cfg.yandex_iot.token.empty())
+                        return HttpResponse::json(R"({"ok":false,"error":"Сначала подключите Яндекс Умный дом"})", 409);
+                    if (cfg.yandex_iot.allows_device(id->as_str()) != allowed->as_bool()) {
+                        DaemonConfig next = cfg;
+                        next.yandex_iot.set_device_enabled(id->as_str(), allowed->as_bool());
+                        if (!cfg.commit(next))
+                            return HttpResponse::json(R"({"ok":false,"error":"Не удалось сохранить доступ к устройству"})", 500);
+                    }
+                    out["enabledForStation"] = json::Value::make_bool(cfg.yandex_iot.allows_device(id->as_str()));
+                }
+                out["ok"] = json::Value::make_bool(true);
+                out["deviceId"] = *id;
+                return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/yandex-iot/config") {
                 json::Value v;
@@ -14681,6 +14899,7 @@ fi
                     if (const auto* en = v.get("enabled"); en && en->is_bool()) next.yandex_iot.enabled = en->as_bool();
                     if (const auto* clr = v.get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
                         next.yandex_iot.token.clear();
+                        next.yandex_iot.disabled_device_ids.clear();
                         next.yandex_iot.enabled = false;
                     } else if (const auto* tok = v.get("token"); tok && tok->is_str() && !tok->as_str().empty()) {
                         next.yandex_iot.token = tok->as_str();
@@ -15497,15 +15716,58 @@ fi
         // From here on a crash no longer leaves the station without OpenStation until a reboot.
         if (!is_midi && !is_one) openstation::ensure_daemon_watchdog();
         if (!is_midi) {
-            dns_init_thread = std::thread([&]() {
+            dns_auto_thread = std::thread([&]() {
                 refresh_private_dns_cache();
-                for (int w = 0; w < 40 && !g_stop.load(); ++w) {
-                    std::string ip = MdnsResponder::detect_local_ipv4();
-                    if (!ip.empty() && ip != "127.0.0.1") break;
-                    std::this_thread::sleep_for(std::chrono::milliseconds(500));
-                }
-                if (!g_stop.load()) {
-                    run_dns_auto_selection("boot", false);
+                bool first = true;
+                int64_t poll_network_at = 0;
+                while (!g_stop.load()) {
+                    bool enabled;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        enabled = cfg.network.auto_dns;
+                    }
+                    if (!enabled) {
+                        if (dns_auto_last_ms.exchange(0) > 0) openstation::set_proxy_route_preferred(false);
+                        dns_auto_needed.store(false);
+                        if (poll_network_at) {
+                            std::lock_guard<std::mutex> lk(dns_mu);
+                            dns_recovery = {};
+                            poll_network_at = 0;
+                        }
+                    }
+                    const auto now = steady_ms_now();
+                    const bool busy = dns_voice_busy() || ota.is_busy() || dns_scanning.load();
+                    auto due = openstation::DnsCheck::None;
+                    if (enabled && !busy) {
+                        if (now >= poll_network_at) {
+                            const auto ip = MdnsResponder::detect_local_ipv4();
+                            std::lock_guard<std::mutex> lk(dns_mu);
+                            dns_recovery.observe(ip);
+                            poll_network_at = now + (dns_recovery.offline ? 2000 : 5000);
+                        }
+                        std::lock_guard<std::mutex> lk(dns_mu);
+                        due = dns_recovery.due(enabled, busy, dns_auto_needed.load(), dns_auto_last_ms.load(), now);
+                    }
+                    if (due != openstation::DnsCheck::None) {
+                        // Do not repeatedly probe the network while Wi-Fi is down.
+                        const auto ip = MdnsResponder::detect_local_ipv4();
+                        if (!ip.empty() && ip != "127.0.0.1") {
+                            const bool geo = dns_auto_needed.exchange(false);
+                            const auto reason = geo ? "location" :
+                                due == openstation::DnsCheck::Network ? "network" :
+                                due == openstation::DnsCheck::Retry ? "retry" :
+                                due == openstation::DnsCheck::Periodic ? "periodic" : first ? "boot" : "enabled";
+                            const auto result = run_dns_auto_selection(reason, false);
+                            // A new rejection during the scan remains queued independently.
+                            if (geo && result.get("aborted")) dns_auto_needed.store(true);
+                            if (result.get("ok") && !result.get("aborted")) first = false;
+                        } else {
+                            std::lock_guard<std::mutex> lk(dns_mu);
+                            dns_recovery.observe(ip);
+                            poll_network_at = now + 2000;
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
                 }
             });
         }
@@ -15789,6 +16051,8 @@ fi
         }
     });
     bool initial_udp_synced = false;
+    int music_sync_attempts = 0;
+    auto next_music_sync = std::chrono::steady_clock::now();
     bool initial_startup_show_played = false;
     auto last_voice_udp_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     auto last_ws_tp = std::chrono::steady_clock::now();
@@ -15799,6 +16063,7 @@ fi
     int ws_idle_ticks = 0;
 
     while (!g_stop.load()) {
+        if (!is_midi && dns_voice_busy()) dns_auto_abort.store(true);
         if (!initial_udp_synced && is_udp_port_bound(8086)) {
             DaemonConfig c_init;
             {
@@ -15830,6 +16095,22 @@ fi
             initial_startup_show_played = true;
             if (!is_startup_shown_flag()) {
                 trigger_startup_presentation(true, true);
+            }
+        }
+
+        // The launcher can outlive the daemon. An idle player may not emit another snapshot for hours.
+        if (initial_udp_synced && !is_midi && music_sync_attempts < 3 &&
+            std::chrono::steady_clock::now() >= next_music_sync) {
+            bool known;
+            {
+                std::lock_guard<std::mutex> lk(music_mu);
+                known = music_state.yandex_account_known;
+            }
+            if (known) {
+                music_sync_attempts = 3;
+            } else {
+                send_udp_json(8086, R"({"cmd":"music_state_sync"})");
+                next_music_sync = std::chrono::steady_clock::now() + std::chrono::seconds(2 * ++music_sync_attempts);
             }
         }
 
@@ -15921,6 +16202,7 @@ fi
             json::Value vmsg = json::Value::make_obj();
             vmsg["cmd"] = json::Value::make_str("voice_level");
             vmsg["state"] = json::Value::make_str(AssistantManager::state_str(assistant.state()));
+            vmsg["musicDuck"] = json::Value::make_bool(music_duck_active.load());
             vmsg["ttsRms"] = json::Value::make_num(v_act ? tts : 0.0f);
             vmsg["micRms"] = json::Value::make_num(v_act ? mic : 0.0f);
             send_udp_json(8086, vmsg.dump(-1));
@@ -15991,36 +16273,6 @@ fi
             media_receivers.sync_dns_and_runtime();
             ensure_focus_helper();
             reconcile_volume_if_drifted();
-            if (!dns_late_probed &&
-                std::chrono::duration_cast<std::chrono::seconds>(now - start_tp).count() >= 12) {
-                bool empty_dns = false;
-                {
-                    std::lock_guard<std::mutex> lk(dns_mu);
-                    empty_dns = private_dns_mode_cache.empty() || private_dns_host_cache.empty();
-                }
-                if (empty_dns) refresh_private_dns_cache();
-                dns_late_probed = true;
-            }
-            if (monitor && dns_late_probed && !g_stop.load()) {
-                bool auto_dns_on = true;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    auto_dns_on = cfg.network.auto_dns;
-                }
-                const int64_t now_ms_val = steady_ms_now();
-                const int64_t last_dns_ms = dns_auto_last_ms.load();
-                const bool need_err_recheck = dns_auto_needed.load() && (now_ms_val - last_dns_ms) >= 60000;
-                const bool periodic_due = last_dns_ms > 0 && (now_ms_val - last_dns_ms) >= 900000;
-                if (auto_dns_on && (need_err_recheck || periodic_due) && !dns_auto_busy.exchange(true)) {
-                    dns_auto_needed.store(false);
-                    if (dns_auto_thread.joinable()) dns_auto_thread.join();
-                    const std::string why = need_err_recheck ? "assistant_error" : "periodic";
-                    dns_auto_thread = std::thread([&, why]() {
-                        run_dns_auto_selection(why, false);
-                        dns_auto_busy.store(false);
-                    });
-                }
-            }
             if (mqtt.is_connected()) {
                 DaemonConfig c;
                 {
@@ -16071,6 +16323,7 @@ fi
 
     LOGI("Main", "Shutting down...");
     g_stop.store(true);
+    dns_auto_abort.store(true);
     vm_stop.store(true);
     vm_cv.notify_all();
     if (vm_worker.joinable()) vm_worker.join();
@@ -16124,7 +16377,6 @@ fi
     tv_power_worker.join();
     home_worker.join();
     home_poll.join();
-    if (dns_init_thread.joinable()) dns_init_thread.join();
     if (dns_auto_thread.joinable()) dns_auto_thread.join();
     if (wireless_startup_thread.joinable()) wireless_startup_thread.join();
     if (ensure_launcher_ble_perms.joinable()) ensure_launcher_ble_perms.join();

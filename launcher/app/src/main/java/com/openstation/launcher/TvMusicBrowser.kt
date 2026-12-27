@@ -12,6 +12,7 @@ import android.view.inputmethod.*
 import android.widget.*
 import android.widget.LinearLayout.VERTICAL
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
@@ -20,15 +21,30 @@ internal class TvMusicBrowser(
     private val p: YandexMusicPlayer,
     private val exit: (Int) -> Unit
 ) : FrameLayout(host) {
-    companion object { const val ACCOUNT=20 }
+    companion object {
+        const val ACCOUNT = 20
+        private const val ACTIONS = 21
+    }
     private val prefs = host.getSharedPreferences("music_tv", Context.MODE_PRIVATE)
     private val api = p.api
+    private val service get() = host.serviceId
+    private val isYandex get() = service == "yandex"
+    private val radio get() = service == "radio"
+    private val isPlugin get() = service.startsWith("plugin:")
+    private var pluginStatus: TvMusicServices.Plugin? = null
+    private val plugin get() = pluginStatus?.takeIf { it.id == service }
+    private val source get() = plugin?.name ?: TvMusicServices.title(service)
+    private var nextPluginCheck = 0L
+    private var pluginRequest = 0
+    private var renderPlugin: ((String) -> Unit)? = null
+    val isPlayerPage get() = isShown && homeHero != null && !rail.hasFocus()
+    private val otherQueries = mutableMapOf<String, String>()
     private val bg = Executors.newFixedThreadPool(2)
     private val ui = Handler(Looper.getMainLooper())
     private var task: Future<*>? = null
     private var version = 0
-    private val gold = 0xffffda25.toInt()
-    private val unit = resources.displayMetrics.widthPixels / 1440f
+    private val controlAccent = TvStage.GOLD
+    private val unit = resources.displayMetrics.run { minOf(widthPixels / 1440f, heightPixels / 810f) }
     private fun px(v:Int) = (v * unit).toInt()
     private val fill = -1
     private val wrap = -2
@@ -57,16 +73,8 @@ internal class TvMusicBrowser(
     private fun button(value:String, selected:Boolean=false, action:()->Unit) = text(value,23).apply {
         isFocusable=true
         gravity=Gravity.CENTER
-        fun style(f:Boolean) {
-            background=shape(if(f)gold else if(selected)0x55ffffff else 0x18ffffff)
-            setTextColor(if(f) Color.BLACK else Color.WHITE)
-        }
-        style(false)
-        onFocusChangeListener=OnFocusChangeListener { v,f ->
-            style(f)
-            val s=if(f)1.015f else 1f
-            v.animate().scaleX(s).scaleY(s).setDuration(duration/2).start()
-        }
+        TvStage.focus(this, if (selected) 0x31ffffff else 0x19ffffff, 16f)
+        setTextColor(TvStage.colors(if (selected) controlAccent else TvStage.WHITE))
         setOnClickListener { action() }
     }
     private fun LinearLayout.cell(v:View,weight:Float=1f) {
@@ -94,43 +102,85 @@ internal class TvMusicBrowser(
             if(currentTab?.requestFocus()==true)return
         }
         when {
-            avatar.hasFocus() || rail.hasFocus()->returnToContent()
+            rail.hasFocus()->returnToContent()
             qrVisible->accountPage()
-            current==ACCOUNT && !api.hasToken()->host.finish()
+            current==ACCOUNT && isYandex && !api.hasToken()->host.finish()
             pages.isNotEmpty()->pages.removeAt(pages.lastIndex).invoke()
             current==1 -> host.finish()
             current==6 || current==2 -> exit(2)
             else -> open(1)
         }
     }
+    private fun TextView.highlightTitle(active:Boolean) {
+        ellipsize=if(active) TextUtils.TruncateAt.MARQUEE else TextUtils.TruncateAt.END
+        isSelected=active
+    }
     private val art=TvArtwork(api)
     private val body=LinearLayout(host).apply {orientation=VERTICAL;clipChildren=true;clipToPadding=true}
-    private val rail=LinearLayout(host).apply {orientation=VERTICAL;clipChildren=false}
-    private val destinations=TvNavigation.drawerTargets
-    private val labelsNav=listOf("Главная","Поиск","Моя волна","Коллекция","Недавние","Очередь","Сервисы","Настройки")
-    private val iconsNav=listOf(R.drawable.ic_home,R.drawable.ic_search,R.drawable.ic_wave,R.drawable.ic_heart_outline,
-        R.drawable.ic_sp_timer,R.drawable.ic_chart,R.drawable.ic_hw_apps,R.drawable.ic_settings)
+    private val rail = LinearLayout(host).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
+    private val destinations = listOf(1, 8, 9, 16, ACCOUNT, ACTIONS)
+    private val labelsNav = listOf("Плеер", "Поиск", "Коллекция", "Плееры", "Подключить", "Действия")
+    private val playerTitle = text("Музыка", 36).apply {
+        setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+        setPadding(0, 0, 0, 0)
+    }
+    private var homeHero: MusicStageHero? = null
+
+    fun renderPlayback(state: YmPlayerSnapshot, cover: Bitmap?) {
+        if (!isPlugin) homeHero?.render(state, cover)
+        else if (homeHero != null && host.hasWindowFocus() && SystemClock.elapsedRealtime() >= nextPluginCheck)
+            refreshPlugin()
+    }
+
+    // Plugin players can be in another room. Their status tool is authoritative,
+    // not the Android media session or the most recent local track.
+    fun refreshPlugin() {
+        if (!isPlugin || homeHero == null || !isShown || bg.isShutdown) return
+        val id = service
+        val token = version
+        val request = ++pluginRequest
+        nextPluginCheck = Long.MAX_VALUE
+        task?.cancel(true)
+        task = bg.submit {
+            val response = runCatching { TvMusicServices.plugin(TvMusicGateway.request("services"), id) }
+            ui.post {
+                if (token != version || request != pluginRequest || service != id || !isShown) return@post
+                pluginStatus = response.getOrNull()
+                nextPluginCheck = SystemClock.elapsedRealtime() + 12_000L
+                updateRail()
+                renderPlugin?.invoke(if (response.isFailure) "Нет связи со станцией" else "Плагин отключён или удалён")
+            }
+        }
+    }
+
+    fun pluginCommand(action: String, query: String = "", seconds: Int = 0) {
+        val id = service
+        val resolved = plugin?.resolve(action)
+        if (resolved == null) {
+            notice("Команда недоступна в этом плеере")
+            return
+        }
+        val data = TvMusicServices.command(id, resolved, query)
+        if (resolved == "seek") data.put("mode", "relative").put("seconds", seconds)
+        host.runServiceCommand(id, "control", data)
+    }
     private var current=1
     private var lastContent:View?=null
     var fromPlayer=false
         private set
     private var railTouched=false
     private var returnCard=""
-    private fun icon(id:Int,size:Int=30)=ImageView(host).apply {
-        setImageResource(id)
-        setColorFilter(Color.WHITE)
-        setPadding(px((60-size)/2),px((60-size)/2),px((60-size)/2),px((60-size)/2))
-    }
     private fun coverView(circle:Boolean=false)=ImageView(host).apply{
         scaleType=ImageView.ScaleType.CENTER_CROP
-        background=shape(0xff302d40.toInt()).apply{cornerRadius=px(if(circle)300 else 13).toFloat()}
+        background=shape(UiTokens.SURFACE).apply{cornerRadius=px(if(circle)300 else 13).toFloat()}
         clipToOutline=true
     }
     private fun View.action(block:()->Unit) {
         isFocusable=true
         setOnClickListener{block()}
         setOnFocusChangeListener{v,f->
-            v.background=if(f)shape(0x33ffffff).apply{setStroke(px(3),Color.WHITE)} else null
+            if (v is Cell) v.isSelected = f
+            else v.background=if(f)shape(0x33ffffff).apply{setStroke(px(3),Color.WHITE)} else null
         }
     }
     private fun FrameLayout.at(view:View,x:Int,y:Int,w:Int,h:Int){
@@ -140,81 +190,66 @@ internal class TvMusicBrowser(
         addView(v,LinearLayout.LayoutParams(px(w),px(h)))
     }
     private fun stamp(ms:Long)="${ms/60000}:"+((ms/1000)%60).toString().padStart(2,'0')
-    private val shade=View(host).apply{setBackgroundColor(0x99060610.toInt());visibility=GONE}
-    private fun updateRail() {
-        val expanded=rail.hasFocus() && railTouched
-        shade.visibility=if(expanded)VISIBLE else GONE
-        rail.layoutParams=rail.layoutParams.apply{width=px(if(expanded)314 else 116)}
-        rail.setBackgroundColor(if(expanded)0xff13131f.toInt() else Color.TRANSPARENT)
-        for(i in destinations.indices){
-            val item=rail.getChildAt(i) as LinearLayout
-            val selected=current==destinations[i]
-            val active=expanded && item.hasFocus()
-            val color=if(active)Color.BLACK else if(selected)gold else 0xffb7b4c6.toInt()
-            item.background=shape(if(active)gold else if(selected)0x22ffda24 else Color.TRANSPARENT)
-            (item.getChildAt(0) as ImageView).setColorFilter(color)
-            (item.getChildAt(1) as TextView).apply{
-                visibility=if(expanded)VISIBLE else GONE
-                setTextColor(color)
-            }
-        }
+    private fun selectedTab() = when (current) {
+        0, 1 -> 0
+        2, 8 -> 1
+        6, 9, 17 -> 2
+        16 -> 3
+        ACCOUNT -> 4
+        else -> 5
     }
-    private var authDialog:android.app.AlertDialog?=null
-    private var qrVisible=false
-    private val avatar by lazy {
-        text("Я",21).apply{
-            contentDescription="Аккаунт Яндекса"
-            setPadding(0,0,0,0)
-            gravity=Gravity.CENTER
-            isFocusable=true
-            fun style(f:Boolean){
-                background=shape(0xff8953b9.toInt()).apply{
-                    cornerRadius=px(24).toFloat()
-                    if(f)setStroke(px(3),gold)
-                }
+
+    private fun updateRail() {
+        val active = selectedTab()
+        playerTitle.text = if (isYandex) "Музыка" else source
+        playerTitle.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(if (source.length > 10 && !isYandex) 28 else 36).toFloat())
+        for (i in destinations.indices) {
+            val item = rail.getChildAt(i) as TextView
+            item.visibility = when {
+                isPlugin && destinations[i] == 8 && plugin?.resolve("play_query") == null -> GONE
+                isPlugin && destinations[i] == 9 && plugin?.resolve("play_liked") == null -> GONE
+                else -> VISIBLE
             }
-            style(false)
-            setOnFocusChangeListener{v,focused->
-                style(focused)
-                val scale=if(focused)1.22f else 1f
-                v.animate().scaleX(scale).scaleY(scale).setDuration(140).start()
+            item.text = when {
+                destinations[i] == ACCOUNT && radio -> "Добавить"
+                destinations[i] == ACCOUNT && isYandex -> if (api.hasToken()) "Аккаунт" else "Подключить"
+                destinations[i] == ACCOUNT && service !in TvMusicServices.catalog -> "Настройка"
+                destinations[i] == ACCOUNT -> "Аккаунт"
+                destinations[i] == 9 && !isYandex -> "Избранное"
+                else -> labelsNav[i]
             }
-            setOnClickListener{open(ACCOUNT)}
+            TvStage.tab(item, active == i)
         }
     }
 
+    private var authDialog: android.app.AlertDialog? = null
+    private var qrVisible = false
+
     init {
-        clipChildren=false
-        background=GradientDrawable(GradientDrawable.Orientation.TR_BL,intArrayOf(0xff21172f.toInt(),0xff0e0e16.toInt(),0xff0c0c13.toInt()))
-        at(body,127,92,1260,697)
-        val sun=object:View(host){
-            val paint=Paint(Paint.ANTI_ALIAS_FLAG).apply{color=gold;strokeWidth=px(3).toFloat();strokeCap=Paint.Cap.ROUND}
-            override fun onDraw(c:Canvas){
-                val mid=width/2f
-                repeat(22){c.drawLine(mid,mid,mid,if(it%2==0)3f else mid*.26f,paint);c.rotate(360f/22,mid,mid)}
+        clipChildren = false
+        TvStage.backdrop(this, TvStage.Style.MUSIC)
+        at(body, 80, 108, 1280, 684)
+        at(playerTitle, 78, 35, 260, 72)
+        at(rail, 343, 35, 1024, 72)
+        destinations.forEachIndexed { index, id ->
+            val item = text(labelsNav[index], 24).apply {
+                setPadding(px(17), 0, px(17), 0)
+                gravity = Gravity.CENTER
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                isFocusable = true
+                setOnClickListener { host.openBrowser(id) }
+                setOnFocusChangeListener { _, has -> railTouched = has }
             }
-        }
-        at(sun,36,23,48,48)
-        at(text("Яндекс Музыка",28).apply{setTypeface(null,Typeface.BOLD)},81,12,510,70)
-        at(TextClock(host).apply{format24Hour="HH:mm";format12Hour="HH:mm";gravity=Gravity.CENTER;setTextColor(Color.WHITE);setTextSize(TypedValue.COMPLEX_UNIT_PX,px(23).toFloat())},1224,12,100,70)
-        updateAvatar()
-        at(avatar,1340,25,43,43)
-        at(shade,0,85,1440,725)
-        rail.setPadding(px(29),px(24),px(27),0)
-        at(rail,0,85,116,725)
-        destinations.forEachIndexed{i,id->
-            val item=LinearLayout(host).apply{
-                gravity=Gravity.CENTER_VERTICAL
-                isFocusable=true
-                fixed(icon(iconsNav[i]),60,60)
-                fixed(text(labelsNav[i],23),198,58)
-                setOnClickListener {host.openBrowser(id)}
-                setOnFocusChangeListener{_,_->rail.post{updateRail()}}
-            }
-            rail.addView(item,LinearLayout.LayoutParams(fill,px(62)).apply{bottomMargin=px(25)})
+            rail.addView(item, LinearLayout.LayoutParams(wrap, px(62)))
         }
         updateRail()
     }
+
+    private fun focusTabs(view: View) {
+        lastContent = view
+        rail.getChildAt(selectedTab()).requestFocus()
+    }
+
     private fun returnToContent(){
         railTouched=false
         if(fromPlayer){exit(2);return}
@@ -246,52 +281,54 @@ internal class TvMusicBrowser(
             }
         }
         val v=findFocus()?:return false
-        if(v===avatar && event.keyCode==20 && event.action==KeyEvent.ACTION_DOWN){returnToContent();return true}
-        if(rail.hasFocus()){
-            if(event.keyCode in 19..23 || event.keyCode==66 || event.keyCode==160){
-                if(event.action==KeyEvent.ACTION_DOWN){
-                    railTouched=true
-                    val i=rail.indexOfChild(rail.focusedChild)
-                    if(i==0 && event.keyCode==KeyEvent.KEYCODE_DPAD_UP && avatar.isShown){
-                        railTouched=false
-                        avatar.requestFocus()
-                        updateRail()
-                        return true
+        if (rail.hasFocus()) {
+            if (event.keyCode !in 19..22) return false
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                val i = rail.indexOfChild(rail.focusedChild)
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        val step = if (event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) -1 else 1
+                        var target = i + step
+                        while (target in destinations.indices && rail.getChildAt(target).visibility != VISIBLE)
+                            target += step
+                        if (target in destinations.indices) rail.getChildAt(target).requestFocus()
+                        else if (event.repeatCount == 0) host.finish()
                     }
-                    when(event.keyCode){
-                        19,20 -> rail.getChildAt((i+if(event.keyCode==19)-1 else 1).coerceIn(destinations.indices)).requestFocus()
-                        22 -> returnToContent()
-                        21 -> Unit
-                        else -> if(event.repeatCount==0)v.performClick()
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (i in destinations.indices && i != selectedTab()) host.openBrowser(destinations[i])
+                        else returnToContent()
                     }
-                    updateRail()
                 }
-                return true
             }
-            return false
+            return true
         }
-        if(v is EditText && v.selectionStart>0)return false
-        if(event.action==KeyEvent.ACTION_DOWN && event.keyCode==21){
-            if(v is GridView && v.selectedItemPosition % v.numColumns>0)return false
-            val left=v.focusSearch(FOCUS_LEFT)
-            if(v===result || left==null || left.parent===rail || left===v){
-                railTouched=true
-                lastContent=v
-                rail.getChildAt(destinations.indexOf(current).coerceAtLeast(0)).requestFocus()
+        // The player handles its transport and shelf edges explicitly.
+        if (homeHero != null || v is EditText && v.selectionStart > 0) return false
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_UP &&
+            v === result && result?.selectedItemPosition == 0 && currentTab == null) {
+            focusTabs(v)
+            return true
+        }
+        if (event.action == KeyEvent.ACTION_DOWN && event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+            if (v is GridView && v.selectedItemPosition % v.numColumns.coerceAtLeast(1) > 0) return false
+            val left = v.focusSearch(FOCUS_LEFT)
+            if (v === result || left == null || left.parent === rail || left === v) {
+                focusTabs(v)
                 return true
             }
         }
         return false
     }
-    private var homeVisible=false
-    val canStartListening get() = homeVisible && !fromPlayer && !rail.hasFocus() && !avatar.hasFocus()
+    val canStartListening get() = homeHero?.hasFocus() == true && !fromPlayer
 
     private fun page(title:String){
-        homeVisible=false
+        homeHero=null
+        renderPlugin=null
+        nextPluginCheck=0L
         cancel()
         hideIme()
-        railTouched=false
         body.removeAllViews()
+        railTouched=false
         overview=null
         currentTab=null
         result=null
@@ -322,8 +359,7 @@ internal class TvMusicBrowser(
         for(i in 0 until l.childCount){
             val child=l.getChildAt(i)
             val selected=l.hasFocus() && l.firstVisiblePosition+i==l.selectedItemPosition
-            child.background=if(selected)shape(0x24ffffff) else null
-            child.isSelected=selected
+            child.isSelected = selected
         }
         wave?.invalidate()
     }
@@ -331,40 +367,48 @@ internal class TvMusicBrowser(
         val pic=coverView()
         val name=text("",24)
         val info=text("",19)
-        val mark=View(host)
         val end=text("",20)
+        private var playing = false
         init{
             gravity=Gravity.CENTER_VERTICAL
-            fixed(mark,4,43)
             addView(pic,LinearLayout.LayoutParams(px(57),px(57)).apply{leftMargin=px(18)})
             val col=LinearLayout(host).apply{
                 orientation=VERTICAL
                 gravity=Gravity.CENTER_VERTICAL
-                name.ellipsize=TextUtils.TruncateAt.MARQUEE
                 name.marqueeRepeatLimit=-1
-                info.setTextColor(0xffbbb6ce.toInt())
+                info.setTextColor(UiTokens.TEXT_MUTED)
                 addView(name,fill,px(33))
                 addView(info,fill,px(28))
             }
             addView(col,LinearLayout.LayoutParams(0,fill,1f))
-            end.setTextColor(0xffc7c4d5.toInt())
+            end.setTextColor(UiTokens.TEXT_MUTED)
             addView(end,wrap,fill)
             layoutParams=AbsListView.LayoutParams(fill,px(74))
         }
         override fun setSelected(selected:Boolean){
             super.setSelected(selected)
-            mark.setBackgroundColor(if(selected)gold else Color.TRANSPARENT)
-            name.isSelected=selected
+            background = if (selected) shape(TvStage.WHITE) else null
+            val sub = if (selected) 0xff404858.toInt() else TvStage.MUTED
+            val title = when {
+                selected -> TvStage.INK
+                playing -> controlAccent
+                else -> TvStage.WHITE
+            }
+            name.setTextColor(title)
+            info.setTextColor(sub)
+            end.setTextColor(sub)
+            name.highlightTitle(selected)
         }
-        fun bind(entry:Entry){
+        fun bind(entry:Entry, withCovers:Boolean=true){
             name.text=entry.title
-            name.setTextColor(if(entry.now)gold else Color.WHITE)
+            playing = entry.now
+            name.setTextColor(if (playing) controlAccent else TvStage.WHITE)
             info.text=entry.info
             info.visibility=if(entry.info.isBlank())GONE else VISIBLE
             end.text=entry.end
-            pic.visibility=if(entry.image.isBlank())GONE else VISIBLE
+            pic.visibility=if(withCovers)VISIBLE else GONE
             if(pic.visibility==VISIBLE){
-                pic.background=shape(0xff33313d.toInt()).apply{cornerRadius=px(if(entry.circle)40 else 9).toFloat()}
+                pic.background=shape(UiTokens.SURFACE).apply{cornerRadius=px(if(entry.circle)40 else 9).toFloat()}
                 art.bind(pic,entry.image)
             }
         }
@@ -380,16 +424,16 @@ internal class TvMusicBrowser(
         }
         l.visibility=VISIBLE
         val rows=entries.ifEmpty{listOf(Entry(empty){})}
+        val withCovers=entries.any{it.image.isNotBlank()}
         l.adapter=object:BaseAdapter(){
             override fun getCount()=rows.size
             override fun getItem(i:Int)=rows[i]
             override fun getItemId(i:Int)=i.toLong()
             override fun getView(i:Int,old:View?,parent:ViewGroup):View{
                 val v=old as? Cell ?: Cell()
-                v.bind(rows[i])
+                v.bind(rows[i],withCovers)
                 val on=l.hasFocus() && l.selectedItemPosition==i
                 v.isSelected=on
-                v.background=if(on)shape(0x24ffffff) else null
                 return v
             }
         }
@@ -422,7 +466,7 @@ internal class TvMusicBrowser(
         val col=LinearLayout(host).apply{
             orientation=VERTICAL
             addView(text(name,39).apply{setTypeface(null,Typeface.BOLD)},fill,px(60))
-            addView(text(info,22).apply{setTextColor(0xffc5bfd5.toInt())},fill,px(50))
+            addView(text(info,22).apply{setTextColor(UiTokens.TEXT_MUTED)},fill,px(50))
             val bar=LinearLayout(host)
             bar.fixed(button("▶   Слушать",true,play),231,58)
             bar.fixed(View(host),18,1)
@@ -490,12 +534,11 @@ internal class TvMusicBrowser(
             at(cover,12,9,184,184)
             at(title,0,194,208,46)
             layoutParams=AbsListView.LayoutParams(px(208),px(248))
-            title.ellipsize=TextUtils.TruncateAt.MARQUEE
             title.marqueeRepeatLimit=-1
         }
         override fun setSelected(selected:Boolean){
             super.setSelected(selected)
-            title.isSelected=selected
+            title.highlightTitle(selected)
             background=if(selected)shape(0x24ffffff).apply{setStroke(px(3),Color.WHITE)} else null
         }
     }
@@ -738,7 +781,7 @@ internal class TvMusicBrowser(
         val dialog=android.app.Dialog(host)
         val column=LinearLayout(host).apply{
             orientation=VERTICAL
-            background=shape(0xff201e2c.toInt())
+            background=shape(UiTokens.SURFACE)
             setPadding(px(24),px(20),px(24),px(20))
             fixed(text("Выберите исполнителя",28).apply{setTypeface(null,Typeface.BOLD)},540,62)
         }
@@ -759,10 +802,10 @@ internal class TvMusicBrowser(
         val dialog=android.app.Dialog(host)
         val col=LinearLayout(host).apply{
             orientation=VERTICAL
-            background=shape(0xff201e2c.toInt())
+            background=shape(UiTokens.SURFACE)
             setPadding(px(24),px(25),px(24),px(25))
             fixed(text(t.displayTitle,29).apply{setTypeface(null,Typeface.BOLD)},540,48)
-            fixed(text(t.artists,21).apply{setTextColor(0xffbbb7ca.toInt())},540,43)
+            fixed(text(t.artists,21).apply{setTextColor(UiTokens.TEXT_MUTED)},540,43)
         }
         fun item(label:String,doIt:()->Unit){
             val v=text(label,23)
@@ -800,16 +843,20 @@ internal class TvMusicBrowser(
         page("Очередь")
         list()
         val s=p.getSnapshot()
-        show(p.tvQueue().mapIndexed{i,t->
+        val queue=p.tvQueue()
+        if(queue.isEmpty()){
+            show(listOf(Entry("Найти музыку","Очередь пока пуста. Добавьте треки из поиска."){open(8)}))
+            return
+        }
+        show(queue.mapIndexed{i,t->
             Entry(t.displayTitle,t.artists,t.coverUri,end=stamp(t.durationMs),now=i==s.currentIndex,hold={actions(t)}){
                 p.playQueueIndex(i,t.stableId);exit(2)
             }
-        },s.currentIndex,empty="Очередь пуста")
+        },s.currentIndex)
     }
 
     private fun home(){
         page("")
-        homeVisible=true
         val stack=object:LinearLayout(host){
             override fun onMeasure(widthMeasureSpec:Int,heightMeasureSpec:Int){
                 // Measure all shelves, including those outside the clipped viewport.
@@ -831,58 +878,104 @@ internal class TvMusicBrowser(
                 .setInterpolator(android.view.animation.DecelerateInterpolator()).start()
         }
         body.addView(scroller,fill,fill)
-        val hero=FrameLayout(host).apply{
-            background=GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xff29164e.toInt(),0xff4a2090.toInt(),0xffae2167.toInt())).apply{cornerRadius=px(29).toFloat()}
-            clipToOutline=true
+        val hero = MusicStageHero(
+            host, unit, p, service = service,
+            command = { if (isPlugin) pluginCommand(it) else host.sendToService(it) }, artwork = art,
+            openMoods = {
+                when {
+                    isYandex -> open(10)
+                    radio -> radioCatalog("all")
+                    isPlugin -> if (plugin?.resolve("play_my_wave") != null) pluginCommand("play_my_wave") else open(ACTIONS)
+                    else -> host.sendToService("play_my_wave")
+                }
+            },
+            openLikes = { open(9) },
+            openRadio = { if (isYandex) radioCatalog("all") else open(16) },
+            openActions = { if (isYandex) actions(it) else open(ACTIONS) }
+        )
+        homeHero = hero
+        stack.addView(hero, fill, px(684))
+        val rows = mutableListOf(hero.transportRow, hero.shortcuts)
+        // The player fills the first screen. Don't queue dozens of cover requests
+        // before the listener has even opened the shelves.
+        val shelfImages = mutableListOf<(Int) -> Unit>()
+        var activeShelf = -1
+        fun prepareShelves(index: Int, column: Int) {
+            activeShelf = index
+            val top = minOf(index, (shelfImages.size - 2).coerceAtLeast(0))
+            for (i in top..top + 1) shelfImages.getOrNull(i)?.invoke(if (i == index) column else 0)
         }
-        val ribbon=WaveRibbon(host,duration>150)
-        wave=ribbon
-        hero.addView(ribbon,fill,fill)
-        hero.at(text("Моя волна",62).apply{setTypeface(null,Typeface.BOLD)},30,29,610,90)
-        val play=text("▶   Слушать",24).apply{
-            setTypeface(null,Typeface.BOLD)
-            gravity=Gravity.CENTER
-            setTextColor(Color.BLACK)
-            isFocusable=true
-            fun style(f:Boolean){
-                background=shape(gold).apply{cornerRadius=px(33).toFloat();if(f)setStroke(px(4),Color.WHITE)}
-            }
-            style(false)
-            setOnFocusChangeListener{_,f->style(f)}
-            setOnClickListener{
-                val state=p.getSnapshot()
-                // play() resumes the saved position or starts My Wave on an empty queue.
-                if(!state.playing && !state.buffering)p.play()
-                exit(2)
+        fun navigate(view: View, row: Int, column: Int) {
+            view.setOnKeyListener { _, code, event ->
+                if (event.action != KeyEvent.ACTION_DOWN) return@setOnKeyListener false
+                val line = rows[row]
+                when (code) {
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (column < line.lastIndex) line[column + 1].requestFocus()
+                        else if (TvNavigation.leaveShelf(column, line.lastIndex, event.repeatCount)) host.finish()
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (column > 0) line[column - 1].requestFocus()
+                        else if (event.repeatCount == 0) focusTabs(view)
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        val next = row + if (code == KeyEvent.KEYCODE_DPAD_UP) -1 else 1
+                        val choices = rows.getOrNull(next)
+                        if (next < 0) focusTabs(view)
+                        else if (!choices.isNullOrEmpty()) {
+                            if (next < 2) {
+                                activeShelf = -1
+                                reveal(0)
+                            }
+                            choices[column.coerceAtMost(choices.lastIndex)].requestFocus()
+                        }
+                    }
+                    else -> return@setOnKeyListener false
+                }
+                true
             }
         }
-        hero.at(play,48,145,194,61)
-        val tune=icon(R.drawable.ic_settings)
-        tune.action{open(10)}
-        tune.contentDescription="Настроение волны"
-        hero.at(tune,265,146,60,60)
-        stack.addView(hero,fill,px(251))
-        val rows=mutableListOf<List<View>>(listOf(play,tune))
-        fun navigate(view:View,row:Int,column:Int){
-            view.setOnKeyListener{_,code,event->
-                if(event.action!=KeyEvent.ACTION_DOWN || (code!=19 && code!=20))false
-                else {
-                    val next=row+if(code==19)-1 else 1
-                    val choices=rows.getOrNull(next)
-                    if(next<0){
-                        lastContent=view
-                        avatar.requestFocus()
-                    }else if(choices!=null){
-                        if(next==0)reveal(0)
-                        choices[column.coerceAtMost(choices.lastIndex)].requestFocus()
-                    }else true
+        fun bindNavigation() {
+            rows.forEachIndexed { r, row -> row.forEachIndexed { c, view -> navigate(view, r, c) } }
+        }
+        if (isPlugin) {
+            val transport = listOf("prev", "play_pause", "next")
+            var loading = plugin == null
+            renderPlugin = { message ->
+                val info = plugin
+                val hadFocus = hero.hasFocus()
+                val initial = loading && info != null
+                if (info != null) loading = false
+                val controls = hero.transportRow
+                for (i in controls.indices) {
+                    controls[i].visibility = if (info?.resolve(transport[i]) == null) GONE else VISIBLE
+                }
+                hero.shortcuts[0].visibility = if (info?.resolve("play_my_wave") == null) GONE else VISIBLE
+                hero.shortcuts[1].visibility = if (info?.resolve("play_liked") == null) GONE else VISIBLE
+                val snapshot = info?.state ?: YmPlayerSnapshot(sourceType = service, lastError = message)
+                val hint = when {
+                    snapshot.lastError.isNotEmpty() || info == null || info.active -> snapshot.lastError
+                    info.resolve("play_query") != null -> "Найдите музыку в поиске"
+                    info.resolve("play_pause") != null -> "Нажмите ▶, чтобы включить музыку"
+                    else -> "Откройте «Действия» или выберите другой плеер"
+                }
+                hero.render(snapshot.copy(lastError = hint), null)
+                rows.clear()
+                for (line in listOf(controls, hero.shortcuts)) {
+                    val available = line.filter { it.visibility == VISIBLE }
+                    if (available.isNotEmpty()) rows.add(available)
+                }
+                bindNavigation()
+                if (!rail.hasFocus() && (!hero.hasFocus() || initial && hadFocus)) {
+                    (hero.play.takeIf { it.visibility == VISIBLE } ?: rows.first().first()).requestFocus()
                 }
             }
+            renderPlugin?.invoke("Проверяем плеер…")
+            return
         }
-        navigate(play,0,0)
-        navigate(tune,0,1)
-        play.requestFocus()
+        bindNavigation()
+        hero.play.requestFocus()
+        if (!isYandex) return
         val token=version
         val ids=previous("recent")
         val uid=account
@@ -893,9 +986,17 @@ internal class TvMusicBrowser(
             ui.post{
                 if(token!=version || !isAttachedToWindow)return@post
                 stack.removeView(wait)
-                stack.fixed(text(title,31).apply{
+                hero.addShelf(title, data) {
+                    if (history) p.playRecent(data.first())
+                    else p.playTrackList(data, 0, "playlist", title)
+                }
+                val heading=text(title,31).apply{
                     setPadding(0,px(10),0,0);setTypeface(null,Typeface.BOLD)
-                },1100,76)
+                }
+                // Two shelves fit below the header. Reserve that space even if only
+                // one request succeeds so the player is not left half visible.
+                stack.setPadding(0, 0, 0, if (rows.size == 2) px(342) else 0)
+                stack.fixed(heading, 1100, 67)
                 val belt=LinearLayout(host).apply{clipChildren=false;setPadding(px(5),px(6),0,px(8))}
                 val strip=HorizontalScrollView(host).apply{
                     isHorizontalScrollBarEnabled=false
@@ -904,6 +1005,7 @@ internal class TvMusicBrowser(
                 }
                 stack.addView(strip,fill,px(275))
                 val tiles=mutableListOf<View>()
+                val pictures = mutableListOf<ImageView>()
                 val row=rows.size
                 rows.add(tiles)
                 data.take(14).forEachIndexed{i,t->
@@ -912,17 +1014,24 @@ internal class TvMusicBrowser(
                         isFocusable=true
                         val pic=coverView()
                         fixed(pic,186,186)
-                        art.bind(pic,t.coverUri,true)
+                        pictures.add(pic)
                         val primary=text(t.displayTitle,22).apply{
                             setPadding(0,px(7),0,0);setTypeface(null,Typeface.BOLD)
-                            ellipsize=TextUtils.TruncateAt.MARQUEE
+                            marqueeRepeatLimit=-1
                         }
                         fixed(primary,186,38)
-                        fixed(text(t.artists,19).apply{setPadding(0,0,0,0);setTextColor(0xffb7b3c5.toInt())},186,28)
+                        fixed(text(t.artists,19).apply{setPadding(0,0,0,0);setTextColor(UiTokens.TEXT_MUTED)},186,28)
                         setOnFocusChangeListener{_,f->
-                            primary.isSelected=f
-                            pic.foreground=if(f)shape(Color.TRANSPARENT).apply{setStroke(px(5),Color.WHITE)}else null
-                            if(f)reveal(strip.top-px(77))
+                            primary.highlightTitle(f)
+                            primary.setTextColor(if(f)controlAccent else Color.WHITE)
+                            pic.foreground=if(f)android.graphics.drawable.LayerDrawable(arrayOf(
+                                shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(8),UiTokens.BACKGROUND)},
+                                shape(Color.TRANSPARENT).apply{cornerRadius=px(13).toFloat();setStroke(px(5),UiTokens.TEXT_PRIMARY)}
+                            ))else null
+                            if (f) {
+                                prepareShelves(row - 2, i)
+                                reveal(heading.top)
+                            }
                         }
                         tag=Entry(t.title,hold={actions(t)}){}
                         setOnClickListener{
@@ -937,6 +1046,13 @@ internal class TvMusicBrowser(
                     belt.fixed(tile,210,257)
                     if(returnCard==title+t.id){returnCard="";tile.post{if(tile.isShown && !railTouched)tile.requestFocus()}}
                 }
+                shelfImages.add { position ->
+                    val center = if (position == 0) tiles.indexOfFirst { it.hasFocus() }.coerceAtLeast(0) else position
+                    for (i in maxOf(0, center - 6)..minOf(pictures.lastIndex, center + 6)) {
+                        art.bind(pictures[i], data[i].coverUri, true)
+                    }
+                }
+                if (activeShelf >= 0) prepareShelves(activeShelf, 0)
             }
         }
         task=bg.submit{
@@ -972,8 +1088,12 @@ internal class TvMusicBrowser(
             val answer=runCatching {fetch()}
             ui.post {
                 if(token==version && isAttachedToWindow) {
-                    val retry=Entry("Не удалось загрузить. Повторить"){load(index,true,fetch)}
-                    show(answer.getOrElse{listOf(retry)},index,focus)
+                    val error = (answer.exceptionOrNull() as? TvMusicGateway.Failure)?.detail
+                    val retry = Entry("Не удалось загрузить. Повторить", error.orEmpty()) { load(index,true,fetch) }
+                    show(answer.getOrElse {
+                        if (isYandex) listOf(retry)
+                        else listOf(retry, Entry("Проверить подключение", source) { open(ACCOUNT) })
+                    }, index, focus)
                 }
             }
         }
@@ -1006,7 +1126,7 @@ internal class TvMusicBrowser(
         lead.fixed(heading("Лучший результат"),435,48)
         val card=FrameLayout(host)
         lead.fixed(card,430,266)
-        card.at(View(host).apply{background=shape(0x28b29aff)},4,4,422,258)
+        card.at(View(host).apply{background=shape(0x282E302F)},4,4,422,258)
         val pic=coverView(best.circle)
         card.at(pic,22,17,150,150)
         art.bind(pic,best.image)
@@ -1061,8 +1181,11 @@ internal class TvMusicBrowser(
                     kind=k,hold=if(k==1)({actOnId(id)}) else null){
                     remember("queries",q,10)
                     if(k==1){
-                        p.playExact(kind="track",id=id,label=title,
-                            trackIds=List(array.length()){j->array.getJSONObject(j).optString("id")}.drop(i+1))
+                        val spoken = SearchTrackWave.isSpoken(obj) || SearchTrackWave.spokenTitle(title,obj.optString("album"))
+                        val episodes = if (spoken) (i+1 until array.length()).map { j ->
+                            array.getJSONObject(j).optString("id")
+                        } else emptyList()
+                        p.playExact(kind="track",id=id,label=title,trackIds=episodes,trackWave=!spoken)
                         exit(2)
                     }else openGroup(types[k],id,uid,title,uri,artist){ search(it) }
                 }
@@ -1077,7 +1200,7 @@ internal class TvMusicBrowser(
             setSelection(query.length)
             hint="Название песни, альбома или исполнитель"
             setTextColor(Color.WHITE)
-            setHintTextColor(0xffc7c1d3.toInt())
+            setHintTextColor(UiTokens.TEXT_MUTED)
             setTextSize(TypedValue.COMPLEX_UNIT_PX,px(28).toFloat())
             setSingleLine()
             imeOptions=EditorInfo.IME_ACTION_SEARCH
@@ -1163,18 +1286,40 @@ internal class TvMusicBrowser(
     }
     private fun moods(){
         page("Моя волна")
-        val orb=object:View(host){
-            private val brush=Paint(Paint.ANTI_ALIAS_FLAG)
-            override fun onDraw(canvas:Canvas){
-                val time=if(duration==0L)0.0 else SystemClock.uptimeMillis()/650.0
-                val colors=intArrayOf(0xffffb731.toInt(),0xffff7633.toInt(),0xffef59b9.toInt(),0xff45b8ed.toInt(),0xff9782fa.toInt())
-                brush.color=colors[rowFocus.coerceIn(0,4)]
-                for(i in -27..27){
-                    val h=(14+45*kotlin.math.abs(kotlin.math.sin(time+i*.29))*kotlin.math.cos(i*.052)).toFloat()*unit
-                    val x=width/2f+i*px(13)
-                    canvas.drawRoundRect(x,height/2f-h,x+px(7),height/2f+h,8f,8f,brush)
+        val orb = object : View(host) {
+            private val colors = intArrayOf(0xffffb16e.toInt(), UiTokens.BRAND, UiTokens.ACCENT, UiTokens.TEXT_MUTED, UiTokens.ACTIVE)
+            private val lines = FloatArray(55 * 4)
+            private val step = px(13)
+            private val brush = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                strokeWidth = px(7).toFloat()
+                strokeCap = Paint.Cap.ROUND
+            }
+            private val sinPart = DoubleArray(55) { kotlin.math.sin((it - 27) * .29) * kotlin.math.cos((it - 27) * .052) }
+            private val cosPart = DoubleArray(55) { kotlin.math.cos((it - 27) * .29) * kotlin.math.cos((it - 27) * .052) }
+            private val fullMotion = duration > 150
+
+            override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                super.onWindowFocusChanged(hasWindowFocus)
+                if (hasWindowFocus && fullMotion) invalidate()
+            }
+
+            override fun onDraw(canvas: Canvas) {
+                val animate = fullMotion && isShown && hasWindowFocus() &&
+                    (Build.VERSION.SDK_INT < 26 || android.animation.ValueAnimator.areAnimatorsEnabled())
+                val time = if (animate) SystemClock.uptimeMillis() / 650.0 else 0.0
+                val s = kotlin.math.sin(time)
+                val c = kotlin.math.cos(time)
+                brush.color = colors[rowFocus.coerceIn(colors.indices)]
+                for (i in sinPart.indices) {
+                    val h = (14 + 45 * kotlin.math.abs(c * sinPart[i] + s * cosPart[i])).toFloat() * unit - brush.strokeWidth / 2
+                    val x = width / 2f + (i - 27) * step + brush.strokeWidth / 2
+                    lines[4 * i] = x
+                    lines[4 * i + 1] = height / 2f - h
+                    lines[4 * i + 2] = x
+                    lines[4 * i + 3] = height / 2f + h
                 }
-                if(duration>150 && isShown && hasWindowFocus())postInvalidateDelayed(40)
+                canvas.drawLines(lines, brush)
+                if (animate) postInvalidateOnAnimation()
             }
         }
         wave=orb
@@ -1182,29 +1327,23 @@ internal class TvMusicBrowser(
         list()
         show(YmWaveMood.values().map{m->Entry(m.label){p.playMyWave(m.key);exit(2)}})
     }
-    private fun updateAvatar(){
-        avatar.text=api.getCachedAccount().login.take(1).uppercase().ifEmpty{"Я"}
-    }
-
     private fun accountPage(){
         page("")
-        updateAvatar()
+        updateRail()
         val user=api.getCachedAccount()
         val signed=user.loggedIn
         val panel=FrameLayout(host).apply{
-            background=GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(0xff39265a.toInt(),0xff1a1729.toInt(),0xff191821.toInt())).apply{
-                cornerRadius=px(34).toFloat()
-            }
+            background = shape(0x21192033)
         }
         body.addView(panel,fill,px(634))
-        val badge=text(if(signed)avatar.text.toString() else "Я",76).apply{
+        val badge=text(user.login.take(1).uppercase().ifBlank { "Я" },76).apply{
             gravity=Gravity.CENTER
             setTypeface(null,Typeface.BOLD)
-            background=shape(0xff8953b9.toInt()).apply{cornerRadius=px(96).toFloat()}
+            setTextColor(controlAccent)
+            background=shape(0x21ffffff).apply{cornerRadius=px(96).toFloat()}
         }
         panel.at(badge,68,67,184,184)
-        panel.at(text(if(signed)"ВАШ АККАУНТ" else "ЯНДЕКС ID",20).apply{setTextColor(gold)},285,76,860,48)
+        panel.at(text(if(signed)"ВАШ АККАУНТ" else "ЯНДЕКС ID",20).apply{setTextColor(controlAccent)},285,76,860,48)
         val title=if(signed)user.fullName.ifBlank{user.login} else "Вход в Яндекс Музыку"
         panel.at(text(title,43).apply{setTypeface(null,Typeface.BOLD)},285,123,878,74)
         val subtitle=when{
@@ -1212,13 +1351,13 @@ internal class TvMusicBrowser(
             user.hasPlus->"Яндекс Плюс  ·  Стандартное качество MP3/AAC"
             else->"Базовый аккаунт  ·  Стандартное качество MP3/AAC"
         }
-        panel.at(text(subtitle,23).apply{setTextColor(0xffd3cde4.toInt())},285,197,882,50)
+        panel.at(text(subtitle,23).apply{setTextColor(UiTokens.TEXT_SECONDARY)},285,197,882,50)
         val actions=LinearLayout(host)
         panel.at(actions,56,320,1148,84)
         if(signed){
             actions.cell(button("Настройки",true){open(11);pages.add{open(ACCOUNT)}})
             actions.cell(button("К музыке"){open(1)})
-            actions.cell(button("Сервисы"){open(16)})
+            actions.cell(button("Плееры"){open(16)})
             actions.cell(button("Выйти из аккаунта"){
                 authDialog=android.app.AlertDialog.Builder(host)
                     .setTitle("Выйти из Яндекс Музыки?")
@@ -1229,7 +1368,7 @@ internal class TvMusicBrowser(
                         page("Выходим из аккаунта…")
                         val token=version
                         p.logout{ui.post{
-                            updateAvatar()
+                            updateRail()
                             if(version==token && isShown)open(ACCOUNT)
                         }}
                     }.show()
@@ -1243,7 +1382,7 @@ internal class TvMusicBrowser(
         }
         if(!signed)panel.at(button("Другие сервисы"){open(16)},64,446,341,64)
         else panel.at(text("Для смены аккаунта сначала выйдите из текущего.",22).apply{
-            setTextColor(0xffbbb6ce.toInt())
+            setTextColor(UiTokens.TEXT_MUTED)
         },49,448,1110,60)
         actions.getChildAt(0).requestFocus()
     }
@@ -1272,7 +1411,7 @@ internal class TvMusicBrowser(
         p.setOAuthToken(value,onResult={ok->
             ui.post{
                 if(token==version && isShown){
-                    updateAvatar()
+                    updateRail()
                     if(ok)open(1)
                     else{
                         notice("Войти не удалось. Проверьте подключение и повторите вход")
@@ -1295,7 +1434,7 @@ internal class TvMusicBrowser(
         page("")
         qrVisible=true
         val token=version
-        val pane=FrameLayout(host).apply{background=shape(0xff1c1929.toInt())}
+        val pane=FrameLayout(host).apply{background=shape(0x40101522)}
         body.addView(pane,fill,px(640))
         val qr=ImageView(host).apply{
             setBackgroundColor(Color.WHITE)
@@ -1307,9 +1446,9 @@ internal class TvMusicBrowser(
         pane.at(text("Наведите камеру телефона на код или откройте ya.ru/device и введите код подтверждения.",25).apply{
             isSingleLine=false
             maxLines=4
-            setTextColor(0xffccc7dd.toInt())
+            setTextColor(UiTokens.TEXT_SECONDARY)
         },536,170,643,147)
-        val code=text("Получаем код…",34).apply{setTextColor(gold)}
+        val code=text("Получаем код…",34).apply{setTextColor(controlAccent)}
         pane.at(code,536,324,668,89)
         val retry=button("Новый код"){qrPage()}
         pane.at(retry,554,459,240,64)
@@ -1352,27 +1491,242 @@ internal class TvMusicBrowser(
         host.startActivity(Intent(host,YandexMusicActivity::class.java).putExtra("provider",provider)
             .putExtra("tab",tab).putExtra("from_tv",true))
     }
-    private fun providers(){
-        page("Музыкальный сервис")
+    private fun providers() {
+        page("Основной плеер")
+        body.addView(text("Выберите плеер кнопкой ОК. Он откроется и станет основным для голосовых команд.", 22)
+            .apply { setTextColor(TvStage.MUTED) }, fill, px(48))
         list()
-        show(TvNavigation.services.map{provider->
-            Entry(MusicHomeDisplayPolicy.sourceLabel(provider)){
-                if(provider=="yandex" || provider=="radio"){
-                    val token=version
-                    if(task?.isDone==false)return@Entry
-                    task=bg.submit{
-                        val ok=runCatching{providerRequest(provider)}.isSuccess
-                        ui.post{
-                            if(token!=version || !isShown)return@post
-                            if(!ok)notice("Не удалось сохранить выбор сервиса")
-                            if(provider=="yandex")open(1)
-                            else host.startActivity(Intent(host,RadioActivity::class.java))
-                        }
-                    }
-                }else legacy(provider=provider)
+        val token = version
+        val initial = TvMusicServices.stock
+        val currentService = service
+        fun entries(ids: List<String>, names: Map<String, String>, selected: String, locked: Boolean) =
+            ids.map { id ->
+                val preferred = selected == id
+                val info = TvMusicServices.description(id)
+                val right = when {
+                    preferred && locked -> "Закреплён"
+                    preferred -> "По умолчанию"
+                    id == currentService -> "Открыт"
+                    else -> ""
+                }
+                Entry(names[id] ?: TvMusicServices.title(id), info, end = right, now = preferred) {
+                    host.pinProvider(id)
+                }
             }
-        })
+        // Keep the list usable while the daemon reads the registered plugins.
+        show(entries(initial, emptyMap(), StationAudioService.preferredMusicProvider, false),
+            initial.indexOf(currentService).coerceAtLeast(0))
+        task = bg.submit {
+            val reply = runCatching { providerRequest() }.getOrNull()
+            ui.post {
+                if (version != token || !isShown || reply == null) return@post
+                val names = linkedMapOf<String, String>()
+                val services = reply.optJSONArray("services") ?: return@post
+                for (i in 0 until services.length()) {
+                    val item = services.optJSONObject(i) ?: continue
+                    val key = TvMusicServices.supported(item.optString("id")) ?: continue
+                    names[key] = item.optString("name").ifBlank { TvMusicServices.title(key) }
+                }
+                if (names.isEmpty()) return@post
+                val ids = initial.filter { it in names } + names.keys.filter { it !in initial }
+                val highlighted = initial.getOrNull(result?.selectedItemPosition ?: 0)
+                val here = highlighted?.takeIf { it in ids } ?: currentService
+                show(entries(ids, names, reply.optString("provider"), reply.optBoolean("locked")),
+                    ids.indexOf(here).coerceAtLeast(0), result?.hasFocus() == true)
+            }
+        }
     }
+
+    private fun radioCatalog(tab: String) {
+        host.startActivity(Intent(host, RadioActivity::class.java).putExtra("radio_tab", tab))
+    }
+
+    private fun serviceActions() {
+        page(source)
+        list()
+        val actions = mutableListOf<Entry>()
+        if (radio) {
+            actions += Entry("Все станции") { radioCatalog("all") }
+            actions += Entry("Управление эфиром") { radioCatalog("player") }
+        } else if (isPlugin) {
+            fun addCommand(action: String, title: String, seconds: Int = 0) {
+                if (plugin?.resolve(action) != null) actions += Entry(title) {
+                    pluginCommand(action, seconds = seconds)
+                    open(1)
+                }
+            }
+            addCommand("play_my_wave", "Слушать подборку")
+            addCommand("play_liked", "Слушать избранное")
+            addCommand("like", "Нравится")
+            addCommand("dislike", "Не нравится")
+            addCommand("shuffle", "Переключить перемешивание")
+            addCommand("seek", "Назад на 10 секунд", -10)
+            addCommand("seek", "Вперёд на 10 секунд", 10)
+            addCommand("stop", "Остановить")
+            addCommand("open", "Открыть плеер плагина")
+            actions += Entry("Обновить состояние") { open(1) }
+        } else {
+            actions += Entry("Слушать подборку") { host.sendToService("play_my_wave"); open(1) }
+            actions += Entry("Слушать избранное") { host.sendToService("play_liked"); open(1) }
+            if (service in listOf("soundcloud", "qobuz", "tidal")) {
+                actions += Entry(if (service == "soundcloud") "Тренды" else "Рекомендации") {
+                    page("Рекомендации")
+                    list()
+                    pages.add { open(ACTIONS) }
+                    browse("discover")
+                }
+            }
+            if (service in TvMusicServices.catalog)
+                actions += Entry("Открыть каталог $source", "Вход и дополнительные настройки") { legacy(provider = service) }
+        }
+        actions += Entry("Выбрать основной плеер") { open(16) }
+        val auto = prefs.getBoolean("auto", true)
+        actions += Entry("Открывать при запуске музыки", if (auto) "Вкл" else "Выкл") {
+            prefs.edit().putBoolean("auto", !auto).apply()
+            serviceActions()
+            result?.setSelection(result!!.count - 1)
+        }
+        show(actions)
+    }
+
+    private fun serviceAccount() {
+        val id = service
+        val catalog = id in TvMusicServices.catalog
+        page("")
+        val token = version
+        val pane = FrameLayout(host)
+        body.addView(pane, fill, px(642))
+        val image = ImageView(host).apply {
+            background = shape(Color.WHITE)
+            setPadding(px(14), px(14), px(14), px(14))
+            visibility = INVISIBLE
+        }
+        pane.at(image, 34, 90, 430, 430)
+        pane.at(text(if (catalog) "АККАУНТ" else "ПЛАГИН", 23).apply { setTextColor(controlAccent) },
+            532, 84, 735, 52)
+        pane.at(text(source, 49).apply { setTypeface(null, Typeface.BOLD) }, 532, 146, 735, 75)
+        val info = text(if (catalog) "Откройте пульт на телефоне" else "Включите и настройте плагин в веб-пульте", 25)
+        pane.at(info, 532, 241, 735, 56)
+        val address = text("", 23).apply { setTextColor(TvStage.MUTED) }
+        pane.at(address, 532, 300, 735, 60)
+        val buttons = LinearLayout(host)
+        if (catalog) buttons.cell(button("Открыть на ТВ") { legacy(provider = id) })
+        buttons.cell(button("Обновить") { open(ACCOUNT) })
+        buttons.cell(button("К плееру") { open(1) })
+        pane.at(buttons, 535, 407, 728, 82)
+        buttons.getChildAt(0).requestFocus()
+        task = bg.submit {
+            val base = runCatching { SetupAddress.webUrl(LocalNetworkAddress.find(host)) }.getOrNull()
+            val link = base?.let { if (catalog) "$it/$id.html" else it }
+            val bitmap = link?.let { runCatching { QrGenerator.generateBitmap(it, px(402)) }.getOrNull() }
+            ui.post {
+                if (version != token || !isShown) return@post
+                address.text = link ?: "Подключите станцию к сети"
+                if (bitmap != null) {
+                    image.setImageBitmap(bitmap)
+                    image.visibility = VISIBLE
+                }
+            }
+            if (catalog && !Thread.currentThread().isInterrupted) {
+                val status = runCatching { TvMusicGateway.request("$id/status") }.getOrNull()
+                ui.post {
+                    if (version != token || !isShown) return@post
+                    info.text = when {
+                        status == null -> "Не удалось проверить вход"
+                        status.optBoolean("loggedIn") || status.optBoolean("linked") -> "Аккаунт подключён"
+                        id == "soundcloud" -> "Войдите для доступа к избранному"
+                        else -> "Войдите с телефона или на ТВ"
+                    }
+                }
+            }
+        }
+    }
+
+    private fun serviceSearch() {
+        val id = service
+        page("Поиск")
+        val field = EditText(host).apply {
+            setText(otherQueries[id].orEmpty())
+            setSelection(length())
+            hint = "Название песни или исполнитель"
+            setTextColor(Color.WHITE)
+            setHintTextColor(TvStage.MUTED)
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, px(27).toFloat())
+            setSingleLine()
+            imeOptions = EditorInfo.IME_ACTION_SEARCH
+            setPadding(px(22), 0, px(22), 0)
+            background = shape(0x28ffffff)
+        }
+        val row = line()
+        row.cell(field, 4f)
+        fun submit() {
+            val term = field.text.toString().trim().take(200)
+            if (term.isEmpty()) { field.requestFocus(); return }
+            hideIme()
+            otherQueries[id] = term
+            if (id in TvMusicServices.catalog) browse("search", term)
+            else if (isPlugin) { pluginCommand("play_query", term); open(1) }
+            else { host.sendToService("play_query", term); open(1) }
+        }
+        val action = button(if (id in TvMusicServices.catalog) "Найти" else "Включить") { submit() }
+        row.cell(action)
+        currentTab = action
+        list()
+        field.setOnEditorActionListener { _, _, _ -> submit(); true }
+        field.setOnKeyListener { _, code, event ->
+            if (event.action == KeyEvent.ACTION_DOWN && code == KeyEvent.KEYCODE_DPAD_DOWN) {
+                hideIme()
+                if ((result?.count ?: 0) > 0) result?.requestFocus() == true else action.requestFocus()
+            } else false
+        }
+        field.onFocusChangeListener = OnFocusChangeListener { _, has ->
+            field.background = shape(if (has) 0x55ffffff else 0x28ffffff)
+            if (!has) hideIme()
+        }
+        field.requestFocus()
+    }
+
+    private fun serviceCollection() {
+        page("Избранное")
+        list()
+        when (service) {
+            "spotify" -> browse("saved")
+            in TvMusicServices.catalog -> browse("likes")
+            else -> show(listOf(Entry("Слушать избранное", source) {
+                if (isPlugin) pluginCommand("play_liked") else host.sendToService("play_liked")
+                open(1)
+            }))
+        }
+    }
+
+    private fun browse(section: String, term: String = "") {
+        val id = service
+        if (id !in TvMusicServices.catalog) return
+        val args = JSONObject().put("section", section).put("query", term).put("kind", "track")
+        load {
+            val result = TvMusicGateway.request("$id/browse", args)
+            val hits = result.optJSONArray("items") ?: JSONArray()
+            val songs = (0 until hits.length()).mapNotNull { hits.optJSONObject(it) }.filter {
+                it.optString("kind", "track") in setOf("track", "episode") && it.optString("id").isNotBlank()
+            }
+            songs.mapIndexed { i, song ->
+                val title = song.optString("title").ifBlank { "Без названия" }
+                val artist = song.optString("artist").ifBlank { song.optString("subtitle") }
+                val art = song.optString("coverUrl").ifBlank { song.optString("artworkUrl") }.ifBlank { song.optString("cover") }
+                val playable = song.optBoolean("playable", true)
+                val duration = song.optLong("durationMs")
+                val right = if (!playable) "Недоступно" else if (duration > 0) stamp(duration) else ""
+                Entry(title, artist, art, end = right) {
+                    if (!playable) notice("Запись недоступна для воспроизведения")
+                    else {
+                        host.runServiceCommand(id, "$id/command", TvMusicServices.playItem(id, songs, i))
+                        open(1)
+                    }
+                }
+            }
+        }
+    }
+
     private fun options(index:Int=0){
         page("Настройки музыки")
         list()
@@ -1420,30 +1774,53 @@ internal class TvMusicBrowser(
             }
         ),index)
     }
+    private fun musicActions() {
+        page("Действия")
+        list()
+        val entries = mutableListOf<Entry>()
+        p.getSnapshot().currentTrack?.let { track ->
+            entries.add(Entry("Открыть плеер", "Перемотка, очередь и управление треком") { exit(2) })
+            entries.add(Entry("Действия с треком", track.displayTitle) { actions(track) })
+        }
+        entries.add(Entry("Очередь") { open(7) })
+        entries.add(Entry("Недавно слушали") { open(17) })
+        entries.add(Entry("Настроить мою волну") { open(10) })
+        entries.add(Entry("Настройки музыки") { open(11) })
+        show(entries)
+    }
+
     fun open(id:Int,artist:YmArtist?=null){
-        if(TvNavigation.requiresLogin(id,api.hasToken())){open(ACCOUNT);return}
+        if (isPlugin && ((id == 8 && plugin?.resolve("play_query") == null) ||
+                    (id == 9 && plugin?.resolve("play_liked") == null))) {
+            open(ACTIONS)
+            return
+        }
+        if (isYandex && TvNavigation.requiresLogin(id,api.hasToken())) { open(ACCOUNT);return }
+        if (radio && id in setOf(8,9,ACCOUNT)) {
+            radioCatalog(when (id) { 8 -> "online"; 9 -> "fav"; else -> "add" })
+            return
+        }
         pages.clear()
         fromPlayer=id==0
         current=id
-        background.alpha=if(fromPlayer)0 else 255
-        for(i in 0 until childCount){
-            val child=getChildAt(i)
-            if(child!==rail && child!==shade)child.visibility=if(fromPlayer)INVISIBLE else VISIBLE
-        }
-        shade.layoutParams=FrameLayout.LayoutParams(fill,if(fromPlayer)fill else px(725)).apply{
-            topMargin=if(fromPlayer)0 else px(85)
-        }
         railTouched=false
         if(rail.hasFocus())findFocus()?.clearFocus()
         updateRail()
-        when(id){
-            0->{
-                cancel()
-                hideIme()
-                railTouched=true
-                rail.getChildAt(0).requestFocus()
-                updateRail()
+        if (!isYandex && id !in setOf(1,16)) {
+            when (id) {
+                8 -> serviceSearch()
+                9 -> serviceCollection()
+                ACCOUNT -> serviceAccount()
+                else -> serviceActions()
             }
+            return
+        }
+        when(id){
+            0 -> {
+                home()
+                focusTabs(homeHero?.play ?: body)
+            }
+            ACTIONS -> musicActions()
             ACCOUNT->accountPage()
             1->home()
             2->artist?.let{directArtist(it)}

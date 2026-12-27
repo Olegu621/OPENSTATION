@@ -27,6 +27,14 @@ internal object TvNavigation {
                 hdmi: Boolean, newSession: Boolean, reconnect: Boolean): Boolean =
         enabled && home && !overlay && displayOn && hdmi && (newSession || reconnect)
 
+    // A held arrow should scroll to the edge without closing Music.
+    fun leaveShelf(column:Int, lastColumn:Int, repeatCount:Int) =
+        column >= 0 && column == lastColumn && repeatCount == 0
+
+    fun leavePlayer(focus:Int, previewCount:Int, repeatCount:Int) =
+        repeatCount == 0 && (focus == 4 || focus == 22 ||
+            (previewCount > 0 && focus == 12 + previewCount))
+
     fun move(id: Int, x: Int, y: Int, count: Int): Int = when(id) {
         in 8..12 -> if(x>0) 2 else (id+y).coerceIn(8,12)
         5 -> if(y>0) 2 else if(y<0) 8 else 5

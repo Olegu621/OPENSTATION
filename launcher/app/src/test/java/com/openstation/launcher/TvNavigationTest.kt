@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TvNavigationTest {
+    @Test fun onlyANewPressAtTheRightEdgeExitsMusic() {
+        assertFalse(TvNavigation.leaveShelf(0,1,0))
+        assertTrue(TvNavigation.leaveShelf(1,1,0))
+        assertTrue(TvNavigation.leaveShelf(0,0,0))
+        assertFalse(TvNavigation.leaveShelf(13,13,1))
+        assertFalse(TvNavigation.leaveShelf(-1,-1,0))
+        for(count in 0..3) {
+            for(id in 0..22) {
+                val edge = id == 4 || id == 22 || (count > 0 && id == count + 12)
+                assertEquals(edge,TvNavigation.leavePlayer(id,count,0))
+                assertFalse(TvNavigation.leavePlayer(id,count,1))
+            }
+        }
+        // Seeking, opening the menu and moving within rows keep their existing keys.
+        assertEquals(5,TvNavigation.move(5,1,0,0))
+        assertEquals(8,TvNavigation.move(0,-1,0,3))
+        assertEquals(14,TvNavigation.move(13,1,0,3))
+    }
+
     @Test fun loginGateLeavesServiceChooserAndSettingsAvailable() {
         for(id in TvNavigation.drawerTargets){
             assertEquals(id!=11 && id!=16,TvNavigation.requiresLogin(id,false))

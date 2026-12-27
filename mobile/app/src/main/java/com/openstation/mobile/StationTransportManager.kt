@@ -111,6 +111,11 @@ class StationTransportManager private constructor(context: Context) {
         .callTimeout(18, TimeUnit.SECONDS)
         .build()
 
+    // The station may take 13 s to scan both bands and 3 s to read saved networks.
+    private val scanHttp = http.newBuilder()
+        .readTimeout(17, TimeUnit.SECONDS)
+        .build()
+
     private val longHttp = http.newBuilder()
         .connectTimeout(3500, TimeUnit.MILLISECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -123,6 +128,10 @@ class StationTransportManager private constructor(context: Context) {
         .callTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
         .build()
+
+    private val remoteInput = RemoteInputQueue(android.os.SystemClock::elapsedRealtime) { path, payload, done ->
+        executeApiAsync("POST", path, "application/json", payload) { done() }
+    }
 
     private val connectingBt = AtomicBoolean(false)
     private val autoConnectActive = AtomicBoolean(false)
@@ -195,6 +204,7 @@ class StationTransportManager private constructor(context: Context) {
             override fun onBtDisconnected(reason: String) {
                 if (btClient.isConnected()) return
                 btConnected = false
+                remoteInput.clear()
                 if (!lanVerified) {
                     statusHint = "Связь Bluetooth потеряна · переподключаемся…"
                 }
@@ -364,6 +374,7 @@ class StationTransportManager private constructor(context: Context) {
     fun connectToExplicitStation(baseUrl: String?, btAddress: String?, name: String?, remember: Boolean = true) {
         if (baseUrl.isNullOrBlank() && btAddress.isNullOrBlank()) return
         val target = StationTarget.selected(baseUrl, btAddress, remember, store.all())
+        remoteInput.clear()
         selected = target
         autoConnectActive.set(true)
         mdns?.stop()
@@ -574,6 +585,8 @@ class StationTransportManager private constructor(context: Context) {
         val base = lanBaseUrl
         val btAddress = btClient.connectedAddress
         val routes = requestRoutes(method, cleanPath, lanVerified && base.isNotBlank(), btConnected)
+        val scanning = cleanPath.substringBefore('?') == "/api/wifi/scan"
+        val started = android.os.SystemClock.elapsedRealtime()
         for (route in routes) {
             if (target !== selected) break
             if (route == ApiRoute.LAN) {
@@ -586,7 +599,10 @@ class StationTransportManager private constructor(context: Context) {
             }
             val timeoutMs = when {
                 cleanPath.startsWith("/api/wifi/connect") -> 28_000L
-                cleanPath.startsWith("/api/wifi/scan") -> 20_000L
+                // Allow a quick LAN failure to fall back to Bluetooth. Do not start a
+                // second full scan after a slow timeout: the dialog expires at 26 s.
+                scanning -> if (android.os.SystemClock.elapsedRealtime() - started < 3_000) 23_000L else break
+                cleanPath.startsWith("/api/music/yandex/oauth/") -> 18_000L
                 cleanPath.startsWith("/api/assistant/") -> 25_000L
                 else -> 14_000L
             }
@@ -614,7 +630,12 @@ class StationTransportManager private constructor(context: Context) {
     ) {
         val target = selected
         workerPool.execute {
-            val res = executeForStation(target, method, pathWithQuery, contentType, body, isBase64)
+            val res = try {
+                executeForStation(target, method, pathWithQuery, contentType, body, isBase64)
+            } catch (_: Exception) {
+                // Both the WebView bridge and native dialogs wait on the callback.
+                ApiResult(503, "application/json", """{"ok":false,"error":"Связь со станцией прервалась. Повторите попытку."}""", false)
+            }
             onDone(res)
         }
     }
@@ -653,10 +674,13 @@ class StationTransportManager private constructor(context: Context) {
     ): ApiResult? {
         if (base.isEmpty()) return null
         val upper = method.uppercase()
-        val client = if (pathWithQuery.startsWith("/api/wifi/") ||
-            pathWithQuery.startsWith("/api/apps/upload") ||
-            pathWithQuery.startsWith("/api/assistant/")
-        ) longHttp else http
+        val client = when {
+            pathWithQuery.substringBefore('?') == "/api/wifi/scan" -> scanHttp
+            pathWithQuery.startsWith("/api/wifi/") ||
+                pathWithQuery.startsWith("/api/apps/upload") ||
+                pathWithQuery.startsWith("/api/assistant/") -> longHttp
+            else -> http
+        }
 
         return try {
             val builder = Request.Builder().url("$base$pathWithQuery")
@@ -835,7 +859,7 @@ class StationTransportManager private constructor(context: Context) {
             when (obj.optString("cmd")) {
                 "mute_toggle" -> {
                     executeApiAsync("POST", "/api/audio/mic/toggle", "application/json", "{}") { res ->
-                        if (res.status != 200) {
+                        if (res.status == 404 || res.status == 405) {
                             // Compatibility fallback for older daemon builds without /api/audio/mic/toggle.
                             executeApiAsync("GET", "/api/status") { st ->
                                 val mutedNow = try {
@@ -848,13 +872,7 @@ class StationTransportManager private constructor(context: Context) {
                     }
                     true
                 }
-                "key" -> {
-                    val action = obj.optString("action")
-                    if (action.isNotEmpty()) {
-                        sendRemoteKey(action)
-                        true
-                    } else false
-                }
+                "key", "mouse_move", "mouse_scroll", "mouse_click" -> remoteInput.offer(obj)
                 else -> false
             }
         } catch (_: Throwable) {
@@ -868,8 +886,7 @@ class StationTransportManager private constructor(context: Context) {
             lanWebSocket?.send(JSONObject().put("cmd", "key").put("action", action).toString()) == true
         }
         if (!sentWs) {
-            val payload = JSONObject().put("key", action).toString()
-            executeApiAsync("POST", "/api/remote/key", "application/json", payload) {}
+            remoteInput.offer(JSONObject().put("cmd", "key").put("action", action))
         }
     }
 

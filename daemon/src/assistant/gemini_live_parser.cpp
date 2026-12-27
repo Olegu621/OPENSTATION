@@ -39,12 +39,16 @@ static std::vector<live::LiveEvent> parse_frame(const std::string& raw,
         live::LiveEvent ev;
         ev.kind = Kind::Error;
         ev.text = em;
-        ev.error_kind = classify_error_text(em);
+        if (const auto* code = e->get("code")) ev.provider_code = code->as_int(0);
+        if (const auto* status = e->get("status"); !ev.provider_code && status &&
+            status->is_str() && status->as_str() == "RESOURCE_EXHAUSTED") ev.provider_code = 429;
+        ev.error_kind = ev.provider_code == 429 ? live::ErrorKind::Quota : classify_error_text(em);
         ev.fatal = false; // the host decides (pre-setup retry vs. fatal)
         out.push_back(std::move(ev));
     }
 
-    if (msg.get("setupComplete")) {
+    if (const auto* setup = msg.get("setupComplete"); setup && setup->is_obj() &&
+        !msg.get("error") && !msg.get("goAway")) {
         live::LiveEvent ev;
         ev.kind = Kind::Ready;
         out.push_back(std::move(ev));

@@ -30,6 +30,11 @@ object OtaUiGuard {
         return post.isNotEmpty() && fw.isNotEmpty() && post == fw
     }
 
+    fun sameVersion(installed: String?, available: String?): Boolean {
+        val current = normalizeVersion(installed)
+        return current.isNotEmpty() && current == normalizeVersion(available)
+    }
+
     fun isVersionMismatch(launcherVersion: String?, daemonVersion: String?): Boolean {
         val ln = normalizeVersion(launcherVersion)
         val dm = normalizeVersion(daemonVersion)

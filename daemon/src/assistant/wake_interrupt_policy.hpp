@@ -11,6 +11,33 @@
 
 namespace openstation {
 
+// AEC can lose its lock in the silence after playback, before the 700 ms
+// speaker guard expires. Only carry a measured lock over that *drained*
+// tail. An unaligned new burst must earn its own lock. Never use this as
+// evidence of VQE for the provider's free-form barge-in or stock FIFO.
+struct WakeCapturePolicy {
+    int64_t last_reference_ms;
+    bool local_echo_checked;
+    bool guard_playback;
+};
+
+inline WakeCapturePolicy wake_capture_policy(int64_t now_ms, int64_t last_reference_ms,
+                                             bool playback_or_tail, bool drained,
+                                             bool vqe_input, bool echo_aligned,
+                                             bool wake_command) {
+    constexpr int64_t kMaxTailMs = 700;
+    const bool verified = vqe_input || echo_aligned;
+    const bool recent_tail = playback_or_tail && drained && last_reference_ms > 0 &&
+        now_ms >= last_reference_ms && now_ms - last_reference_ms < kMaxTailMs;
+    const int64_t next = !playback_or_tail ? 0 :
+        (verified ? now_ms : (recent_tail ? last_reference_ms : 0));
+    // Keep a command after the wake chime continuous. With a software
+    // reference, only release the provider guard after the FIFO has drained.
+    const bool pass_command = wake_command &&
+        (vqe_input || (drained && (echo_aligned || recent_tail)));
+    return {next, verified || recent_tail, playback_or_tail && !pass_command};
+}
+
 inline bool pause_wake_for_session_start(bool from_name, bool commands_enabled) {
     return !from_name || !commands_enabled;
 }

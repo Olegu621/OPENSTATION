@@ -7,6 +7,25 @@
 int main() {
     using namespace openstation;
 
+    // A standalone text request never opens an acoustic listening window,
+    // including the 4 s setting that used to grow by the speech grace period.
+    const bool web = live_text_only(true, true, false);
+    assert(web);
+    for (int follow_up : {0, 4, 30}) {
+        assert(after_live_reply(web, false, false, follow_up) == AfterLiveReply::Close);
+        assert(after_live_reply(web, true, false, follow_up) == AfterLiveReply::NextText);
+    }
+    // Voice sessions keep their input mode after a typed turn. A persona
+    // greeting starts with text but deliberately invites a spoken reply.
+    assert(!live_text_only(false, true, false));
+    assert(!live_text_only(true, false, false));
+    assert(!live_text_only(true, true, true));
+    assert(after_live_reply(false, false, false, 4) == AfterLiveReply::Listen);
+    assert(after_live_reply(false, false, false, 8) == AfterLiveReply::Listen);
+    assert(after_live_reply(false, false, false, 0) == AfterLiveReply::Close);
+    assert(after_live_reply(false, false, true, 4) == AfterLiveReply::Close);
+    assert(after_live_reply(web, true, true, 4) == AfterLiveReply::Close);
+
     // Quiet speech / whisper must still advance last voice activity in a quiet room
     // (fixed from the overly high 650 RMS threshold).
     assert(should_update_live_voice_ms(120.0f, 45.0f, false) == true);

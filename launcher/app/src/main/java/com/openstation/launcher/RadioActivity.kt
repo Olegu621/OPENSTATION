@@ -1,7 +1,5 @@
 package com.openstation.launcher
 
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -18,16 +16,11 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
-import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.inputmethod.EditorInfo
-import android.widget.BaseAdapter
 import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
@@ -36,6 +29,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.util.Locale
+import kotlin.math.roundToInt
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 
@@ -57,54 +51,36 @@ class RadioActivity : Activity() {
         val country: String = ""
     )
 
-    private data class FilterDef(val key: String, val label: String)
-
-    private val filters = listOf(
-        FilterDef("all", "Все"),
-        FilterDef("fav", "Избранное"),
-        FilterDef("Поп", "Поп"),
-        FilterDef("Рок", "Рок"),
-        FilterDef("Электроника", "Электроника"),
-        FilterDef("Джаз", "Джаз"),
-        FilterDef("Чилл", "Чилл"),
-        FilterDef("Ретро", "Ретро"),
-        FilterDef("Шансон", "Шансон"),
-        FilterDef("Новости", "Новости"),
-        FilterDef("Свои", "Свои"),
-        FilterDef("online", "Поиск в мире")
-    )
-
     private val handler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
-
-    private lateinit var ivRadioPulse: ImageView
-    private var pulseAnim: ObjectAnimator? = null
-    private lateinit var tvHeroBadge: TextView
-    private lateinit var tvCodecBadge: TextView
-    private lateinit var tvStatusBadge: TextView
-    private lateinit var tvHeroStation: TextView
-    private lateinit var tvHeroTrack: TextView
-    private lateinit var tvHeroArtist: TextView
-    private lateinit var tvWebHint: TextView
-
-    private lateinit var btnPrev: ImageView
-    private lateinit var btnPlayPause: ImageView
-    private lateinit var btnNext: ImageView
-    private lateinit var btnStop: ImageView
-    private lateinit var btnFav: ImageView
-
-    private val filterPills = LinkedHashMap<String, TextView>()
-    private lateinit var searchBarRow: LinearLayout
+    private val tabs = linkedMapOf<String, TextView>()
+    private val rows = ArrayList<StationRow>()
+    private lateinit var genre: TextView
+    private lateinit var stationName: TextView
+    private lateinit var streamInfo: TextView
+    private lateinit var subtitle: TextView
+    private lateinit var dial: RadioDial
+    private lateinit var footer: TextView
+    private lateinit var pages: TextView
+    private lateinit var browser: LinearLayout
+    private lateinit var controls: LinearLayout
+    private lateinit var addForm: LinearLayout
+    private lateinit var searchBar: LinearLayout
     private lateinit var etOnlineSearch: EditText
-    private lateinit var listView: StationListView
     private lateinit var tvListStatus: TextView
+    private lateinit var playButton: StationRow
+    private lateinit var favoriteButton: StationRow
 
     private var activeFilter = "all"
+    private var activeTab = "all"
+    private var cursor = 0
+    private var initialFocus = true
+    private var queryId = 0
+    private val pageSize get() = if (activeFilter == "online") 5 else 6
     private var allStations: List<StationItem> = emptyList()
     private var onlineStations: List<StationItem> = emptyList()
     private var visibleStations: List<StationItem> = emptyList()
     private var lastSnapshot = YmPlayerSnapshot()
-    private var adapter: StationAdapter? = null
 
     private val stateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -120,15 +96,22 @@ class RadioActivity : Activity() {
         super.onCreate(savedInstanceState)
         StationAudioService.ensureStarted(this)
         buildUi()
+        routeTab(intent)
         try {
             registerReceiverCompat(stateReceiver, IntentFilter(YandexMusicPlayer.ACTION_MUSIC_STATE), exported = false)
         } catch (_: Throwable) {}
+    }
 
-        val svc = StationAudioService.instance
-        if (svc != null && svc.radioPlayer.isActiveOwner()) {
-            renderSnapshot(svc.radioPlayer.getSnapshot())
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        routeTab(intent)
+    }
+
+    private fun routeTab(intent: Intent?) {
+        when (val tab = intent?.getStringExtra("radio_tab")) {
+            "all", "fav", "online" -> selectFilter(tab)
+            "add", "player" -> { showTab(tab); focusContent() }
         }
-        loadRadioState()
     }
 
     override fun onResume() {
@@ -141,14 +124,11 @@ class RadioActivity : Activity() {
     }
 
     override fun onDestroy() {
-        try { pulseAnim?.cancel() } catch (_: Throwable) {}
+        handler.removeCallbacksAndMessages(null)
         try { unregisterReceiver(stateReceiver) } catch (_: Throwable) {}
         worker.shutdownNow()
         super.onDestroy()
     }
-
-    private fun dp(v: Int): Int =
-        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v.toFloat(), resources.displayMetrics).toInt()
 
     private fun submitIo(block: () -> Unit) {
         if (isFinishing || isDestroyed) return
@@ -157,424 +137,458 @@ class RadioActivity : Activity() {
         } catch (_: RejectedExecutionException) {}
     }
 
-    private fun buildUi() {
-        val rootFrame = FrameLayout(this)
-        LiquidGlassKit.ensureInitialized(this)
-        rootFrame.addView(ImageView(this).apply {
-            val wall = LiquidGlassKit.sharpWallpaper
-            if (wall != null && !wall.isRecycled) setImageBitmap(wall) else setImageResource(R.drawable.wall_alpine_twilight)
-            scaleType = ImageView.ScaleType.CENTER_CROP
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-        })
-        rootFrame.addView(View(this).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.parseColor("#66050811"),
-                    Color.parseColor("#2A050811"),
-                    Color.parseColor("#77050811")
-                )
-            )
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-        })
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(14), dp(24), dp(16))
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-        }
-        rootFrame.addView(root)
+    // The reference canvas is 960 x 540 dp. Scale the typography and the controls
+    // together when the HDMI density is overridden in station settings.
+    private val unit by lazy {
+        with(resources.displayMetrics) { minOf(widthPixels / 960f, heightPixels / 540f) }
+    }
+    private fun px(value: Int) = (value * unit).roundToInt()
 
-        // ===== TOP BAR =====
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+    private fun label(size: Int, color: Int = TvStage.WHITE, weight: Boolean = false) =
+        TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_PX, size * unit)
+            setTextColor(color)
+            if (weight) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            includeFontPadding = false
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(12))
-        }
-        val brandRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        }
-        brandRow.addView(makeNavPill("${MusicHomeDisplayPolicy.sourceLabel("radio")} ▾", selected = true) {
-            showMusicProviderPicker("radio") { provider ->
-                if (provider == "radio") loadRadioState() else openMusicProvider(provider)
-            }
-        })
-
-        val btnHome = makeNavPill("Домой", selected = false) { finish() }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
-        }
-        topBar.addView(brandRow)
-        topBar.addView(btnHome)
-        root.addView(topBar)
-
-        // ===== BODY TWO-COLUMN =====
-        val bodyRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        }
-
-        // --- LEFT HERO PLAYER ---
-        val heroCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(20), dp(18), dp(20), dp(16))
-            layoutParams = LinearLayout.LayoutParams(0, -1, 0.40f).apply { marginEnd = dp(14) }
-        }
-        LiquidGlassKit.applyGlass(
-            heroCard,
-            radiusDp = 22f,
-            baseTint = Color.parseColor("#C80B1324"),
-            focusTint = Color.parseColor("#D4121D36"),
-            normalStroke = Color.parseColor("#2AFFFFFF"),
-            focusStroke = Color.parseColor("#6638BDF8"),
-            refractStrength = 1.0f
-        )
-
-        val badgeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-        }
-        tvHeroBadge = makeBadge("РАДИО ЭФИР", "#38BDF8", "#1A38BDF8")
-        tvCodecBadge = makeBadge("LIVE", "#CBD5E1", "#1EFFFFFF").apply {
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) }
-        }
-        tvStatusBadge = TextView(this).apply {
-            text = "Готово"
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.END
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
-        }
-        badgeRow.addView(tvHeroBadge)
-        badgeRow.addView(tvCodecBadge)
-        badgeRow.addView(tvStatusBadge)
-        heroCard.addView(badgeRow)
-
-        ivRadioPulse = ImageView(this).apply {
-            setImageResource(R.drawable.ic_radio_app)
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(dp(118), dp(118)).apply {
-                topMargin = dp(6)
-                bottomMargin = dp(14)
-            }
-        }
-        heroCard.addView(ivRadioPulse)
-
-        tvHeroStation = TextView(this).apply {
-            text = "Интернет-радио"
-            textSize = 21f
-            setTextColor(Color.WHITE)
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            gravity = Gravity.CENTER
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
-        }
-        heroCard.addView(tvHeroStation)
-
-        tvHeroTrack = TextView(this).apply {
-            text = "Выберите станцию справа"
-            textSize = 15f
-            setTextColor(Color.parseColor("#BAE6FD"))
-            gravity = Gravity.CENTER
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) }
-        }
-        heroCard.addView(tvHeroTrack)
-
-        tvHeroArtist = TextView(this).apply {
-            text = "Русское и мировое онлайн-радио"
-            textSize = 13f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.CENTER
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(16) }
         }
-        heroCard.addView(tvHeroArtist)
 
-        val controlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) }
-        }
-        btnPrev = makeControlBtn(R.drawable.ic_prev, 44) { sendRadioCommand("prev") }
-        btnPlayPause = makeControlBtn(R.drawable.ic_play, 56, accent = true) { sendRadioCommand("toggle") }
-        btnNext = makeControlBtn(R.drawable.ic_next, 44) { sendRadioCommand("next") }
-        btnStop = makeControlBtn(R.drawable.ic_sp_cross, 40) { sendRadioCommand("stop") }
-        btnFav = makeControlBtn(R.drawable.ic_heart_outline, 40) { toggleActiveFavorite() }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
-        }
-        btnPrev.contentDescription = "Предыдущая станция"
-        btnPlayPause.contentDescription = "Пауза или продолжить"
-        btnNext.contentDescription = "Следующая станция"
-        btnStop.contentDescription = "Остановить радио"
-        btnFav.contentDescription = "Изменить избранное"
-        listOf(btnPrev, btnPlayPause, btnNext, btnStop, btnFav).forEach { controlsRow.addView(it) }
-        heroCard.addView(controlsRow)
+    private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+    private fun line() = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+    private fun space() = LinearLayout.LayoutParams(0, -1, 1f)
 
-        val spacer = View(this).apply { layoutParams = LinearLayout.LayoutParams(-1, 0, 1f) }
-        heroCard.addView(spacer)
-
-        val fallbackHost = "${StationCapabilities.defaultHostname}.local"
-        tvWebHint = TextView(this).apply {
-            text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$fallbackHost:8080"
-            textSize = 11.5f
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.CENTER
+    private fun buildUi() {
+        val root = column().apply { setPadding(px(54), 0, px(54), 0) }
+        TvStage.backdrop(root, TvStage.Style.RADIO)
+        val header = line().apply { setPadding(0, px(6), 0, 0) }
+        val radio = label(24, weight = true).apply {
+            text = "Радио ▾"
+            contentDescription = "Радио. Выбрать основной плеер"
+            isFocusable = true
+            setPadding(px(7), 0, px(7), 0)
+            TvStage.tab(this, false)
+            setTextColor(TvStage.colors(TvStage.WHITE))
+            setOnClickListener {
+                showMusicProviderPicker("radio")
+            }
         }
-        submitIo {
-            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { fallbackHost }
-            handler.post {
-                if (!isFinishing && !isDestroyed) {
-                    tvWebHint.text = "Голосом: «Алиса, включи радио Маяк» · Добавить URL: http://$ip:8080"
+        header.addView(radio, LinearLayout.LayoutParams(-2, px(42)).apply { marginStart = -px(7) })
+        header.addView(View(this), space())
+        fun tab(key: String, title: String, action: () -> Unit) {
+            val button = actionButton(title, action)
+            button.setOnKeyListener { _, code, event ->
+                if (code != KeyEvent.KEYCODE_DPAD_DOWN) false
+                else {
+                    if (event.action == KeyEvent.ACTION_DOWN) focusContent()
+                    true
                 }
             }
+            tabs[key] = button
+            header.addView(button, LinearLayout.LayoutParams(-2, px(42)).apply { marginStart = px(3) })
         }
-        heroCard.addView(tvWebHint)
-        bodyRow.addView(heroCard)
+        tab("all", "Все") { selectFilter("all") }
+        tab("fav", "Избранное") { selectFilter("fav") }
+        tab("genres", "Жанры") { chooseGenre() }
+        tab("online", "Поиск") { selectFilter("online") }
+        tab("player", "Плеер") { showTab("player"); focusContent() }
+        tab("add", "Добавить") { showTab("add"); focusContent() }
+        root.addView(header, -1, px(90))
 
-        // --- RIGHT BROWSER COLUMN ---
-        val rightCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            layoutParams = LinearLayout.LayoutParams(0, -1, 0.60f)
-        }
-        LiquidGlassKit.applyGlass(
-            rightCard,
-            radiusDp = 22f,
-            baseTint = Color.parseColor("#B8080E1C"),
-            focusTint = Color.parseColor("#C80F182D"),
-            normalStroke = Color.parseColor("#22FFFFFF"),
-            focusStroke = Color.parseColor("#5538BDF8"),
-            refractStrength = 1.0f
-        )
-
-        val filterScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(24))
-            clipToPadding = false
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
-        }
-        val filterRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, dp(16), 0)
-        }
-        for (f in filters) {
-            val pill = makeFilterPill(f.label, selected = (f.key == activeFilter)) {
-                selectFilter(f.key)
+        val body = line()
+        val left = column().apply { setPadding(px(4), px(34), px(43), 0) }
+        genre = label(16, TvStage.GOLD, true)
+        stationName = label(40, weight = true).apply {
+            text = "Радио"
+            maxLines = 2
+            gravity = Gravity.BOTTOM
+            letterSpacing = -.025f
+            if (android.os.Build.VERSION.SDK_INT >= 26) {
+                setAutoSizeTextTypeUniformWithConfiguration(px(22), px(40), 2, TypedValue.COMPLEX_UNIT_PX)
             }
-            filterPills[f.key] = pill
-            filterRow.addView(pill)
         }
-        filterScroll.addView(filterRow)
-        rightCard.addView(filterScroll)
+        streamInfo = label(17, TvStage.MUTED)
+        dial = RadioDial(this)
+        subtitle = label(15).apply { maxLines = 2 }
+        left.addView(genre, -1, px(34))
+        left.addView(stationName, -1, px(102))
+        left.addView(streamInfo, -1, px(44))
+        left.addView(subtitle, -1, px(39))
+        left.addView(dial, -1, px(106))
+        body.addView(left, space())
 
-        searchBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) }
-        }
-        etOnlineSearch = EditText(this).apply {
-            hint = "Название станции или жанр (напр. jazz, рекорд, маяк)..."
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.WHITE)
-            textSize = 14f
-            isSingleLine = true
+        val right = FrameLayout(this)
+        browser = column()
+        searchBar = line()
+        etOnlineSearch = field("Станция или жанр").apply {
             imeOptions = EditorInfo.IME_ACTION_SEARCH
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(10).toFloat()
-                setColor(Color.parseColor("#24FFFFFF"))
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-            }
-            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
-            setOnEditorActionListener { _, actionId, ev ->
-                if (actionId == EditorInfo.IME_ACTION_SEARCH ||
-                    (ev != null && ev.keyCode == KeyEvent.KEYCODE_ENTER && ev.action == KeyEvent.ACTION_UP)
+            setOnEditorActionListener { _, action, event ->
+                if (action == EditorInfo.IME_ACTION_SEARCH ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_UP)
                 ) {
                     runOnlineSearch()
                     true
                 } else false
             }
         }
-        val btnSearchGo = makeFilterPill("Найти", selected = true) { runOnlineSearch() }.apply {
-            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        searchBar.addView(etOnlineSearch, LinearLayout.LayoutParams(0, px(48), 1f))
+        searchBar.addView(actionButton("Найти") { runOnlineSearch() }, -2, px(44))
+        browser.addView(searchBar, -1, px(63))
+        tvListStatus = label(18, TvStage.MUTED).apply {
+            text = "Загружаем станции…"
+            maxLines = 3
         }
-        searchBarRow.addView(etOnlineSearch)
-        searchBarRow.addView(btnSearchGo)
-        rightCard.addView(searchBarRow)
-
-        tvListStatus = TextView(this).apply {
-            text = "Загрузка списка станций..."
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            layoutParams = LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(6) }
-        }
-        rightCard.addView(tvListStatus)
-
-        listView = StationListView(this).apply {
-            dividerHeight = dp(6)
-            divider = null
-            itemsCanFocus = true
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        }
-        adapter = StationAdapter()
-        listView.adapter = adapter
-        listView.setOnItemClickListener { _, _, position, _ ->
-            val st = visibleStations.getOrNull(position) ?: return@setOnItemClickListener
-            playStationItem(st)
-        }
-        rightCard.addView(listView)
-
-        bodyRow.addView(rightCard)
-        root.addView(bodyRow)
-        setContentView(rootFrame)
-    }
-
-    private fun makeNavPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = title
-            contentDescription = title
-            textSize = 12.5f
-            setTextColor(Color.parseColor("#F1F5F9"))
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            isFocusable = true
-            isClickable = true
-            isSelected = selected
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            setBackgroundResource(R.drawable.bg_pill)
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.05f else 1f).scaleY(if (hasFocus) 1.05f else 1f).setDuration(90).start()
-            }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
-            setOnClickListener { onClick() }
-        }
-
-    private fun makeFilterPill(title: String, selected: Boolean, onClick: () -> Unit): TextView =
-        TextView(this).apply {
-            text = title
-            contentDescription = title
-            textSize = 12f
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            isFocusable = true
-            isClickable = true
-            isSelected = selected
-            applyFilterStyle(this, selected, hasFocus = false)
-            setOnFocusChangeListener { v, hasFocus ->
-                applyFilterStyle(v as TextView, v.isSelected, hasFocus)
-            }
-            layoutParams = LinearLayout.LayoutParams(-2, -2).apply { marginEnd = dp(6) }
-            setOnClickListener { onClick() }
-        }
-
-    private fun applyFilterStyle(tv: TextView, selected: Boolean, hasFocus: Boolean) {
-        tv.setTextColor(if (selected) Color.parseColor("#08101E") else Color.parseColor("#E2E8F0"))
-        tv.background = GradientDrawable().apply {
-            cornerRadius = dp(16).toFloat()
-            setColor(Color.parseColor(if (selected) "#38BDF8" else "#19FFFFFF"))
-            setStroke(
-                dp(if (hasFocus) 2 else 1),
-                Color.parseColor(if (hasFocus) "#FFFFFF" else if (selected) "#7DD3FC" else "#22FFFFFF")
-            )
-        }
-    }
-
-    private fun makeBadge(label: String, textHex: String, bgHex: String): TextView =
-        TextView(this).apply {
-            text = label
-            textSize = 11f
-            setTextColor(Color.parseColor(textHex))
-            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(8).toFloat()
-                setColor(Color.parseColor(bgHex))
-            }
-        }
-
-    private fun makeControlBtn(resId: Int, sizeDp: Int, accent: Boolean = false, onClick: () -> Unit): ImageView =
-        ImageView(this).apply {
-            setImageResource(resId)
-            setColorFilter(Color.WHITE)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            isFocusable = true
-            isClickable = true
-            val pad = dp(if (accent) 14 else 10)
-            setPadding(pad, pad, pad, pad)
-            fun updateBg(focused: Boolean) {
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.OVAL
-                    setColor(Color.parseColor(if (accent) "#2D8DF6" else "#22FFFFFF"))
-                    setStroke(dp(if (focused) 2 else 1), Color.parseColor(if (focused) "#FFFFFF" else "#33FFFFFF"))
+        tvListStatus.visibility = View.GONE
+        browser.addView(tvListStatus, LinearLayout.LayoutParams(-1, 0, 1f))
+        repeat(6) { slot ->
+            val row = StationRow()
+            rows.add(row)
+            row.setOnClickListener {
+                row.item?.let { station ->
+                    if (isCurrent(station)) sendRadioCommand("toggle") else playStationItem(station)
                 }
             }
-            updateBg(false)
-            setOnFocusChangeListener { _, hasFocus -> updateBg(hasFocus) }
-            layoutParams = LinearLayout.LayoutParams(dp(sizeDp), dp(sizeDp)).apply { marginEnd = dp(10) }
-            setOnClickListener { onClick() }
-        }
-
-    private fun openMusicProvider(provider: String) {
-        if(provider=="yandex" && !getSharedPreferences("music_tv",MODE_PRIVATE).getBoolean("classic",false)){
-            submitIo {
-                val ok=runCatching{providerRequest(provider)}.isSuccess
-                runOnUiThread {
-                    if(!isFinishing && !isDestroyed){
-                        if(!ok)Toast.makeText(this,"Не удалось сохранить выбор сервиса",Toast.LENGTH_SHORT).show()
-                        startActivity(Intent(this,MusicTvActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP))
-                        finish()
-                    }
+            row.setOnLongClickListener {
+                row.item?.let { st -> changeFavorite(st) }
+                true
+            }
+            row.setOnFocusChangeListener { _, focused ->
+                row.highlight(focused)
+                if (focused && row.item != null) {
+                    cursor = row.position
+                    showPreview()
                 }
             }
-            return
+            row.setOnKeyListener { _, code, event -> navigateRows(slot, code, event) }
+            browser.addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
         }
-        try {
-            startActivity(Intent(this, YandexMusicActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                putExtra("provider", provider)
-            })
-            finish()
-        } catch (t: Throwable) {
-            Toast.makeText(this, "Не удалось открыть: ${t.message}", Toast.LENGTH_SHORT).show()
+        controls = playerControls()
+        addForm = stationForm()
+        listOf(browser, controls, addForm).forEach { right.addView(it, -1, -1) }
+        body.addView(right, px(404), -1)
+        root.addView(body, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = px(12) })
+
+        val bottom = line()
+        footer = label(14, TvStage.MUTED)
+        pages = label(15, TvStage.MUTED)
+        bottom.addView(footer, space())
+        bottom.addView(pages, -2, -1)
+        root.addView(bottom, -1, px(60))
+        setContentView(root)
+        showTab("all")
+        tabs["all"]?.requestFocus()
+    }
+
+    private fun actionButton(title: String, action: () -> Unit) = label(16, weight = true).apply {
+        text = title
+        gravity = Gravity.CENTER
+        setPadding(px(13), 0, px(13), 0)
+        isFocusable = true
+        TvStage.tab(this, false)
+        setOnClickListener {
+            initialFocus = false
+            action()
         }
     }
+
+    private fun field(hintText: String) = EditText(this).apply {
+        hint = hintText
+        contentDescription = hintText
+        isSingleLine = true
+        setTextSize(TypedValue.COMPLEX_UNIT_PX, 16 * unit)
+        setPadding(px(14), 0, px(12), 0)
+        setHintTextColor(TvStage.MUTED)
+        setTextColor(TvStage.WHITE)
+        background = GradientDrawable().apply {
+            cornerRadius = px(11).toFloat()
+            setColor(0x20ffffff)
+        }
+        setOnFocusChangeListener { _, focused ->
+            (background as GradientDrawable).setStroke(px(2), if (focused) TvStage.WHITE else Color.TRANSPARENT)
+        }
+    }
+
+    private fun focusContent() {
+        when (activeTab) {
+            "player" -> playButton.requestFocus()
+            "add" -> addForm.getChildAt(1).requestFocus()
+            "online" -> etOnlineSearch.requestFocus()
+            else -> rows.getOrNull(cursor % pageSize)?.requestFocus()
+        }
+    }
+
+    private fun chooseGenre() {
+        val choices = (allStations.map { it.genre }.filter { it.isNotBlank() } + "Свои").distinct()
+        tvOptionPicker("Жанры", "Выберите любимое направление или свои станции",
+            choices, choices.indexOf(activeFilter)) { selectFilter(choices[it]) }.show()
+    }
+
+    private fun showTab(key: String) {
+        activeTab = key
+        for ((k, tab) in tabs) TvStage.tab(tab, k == key)
+        controls.visibility = if (key == "player") View.VISIBLE else View.GONE
+        addForm.visibility = if (key == "add") View.VISIBLE else View.GONE
+        browser.visibility = if (key == "player" || key == "add") View.GONE else View.VISIBLE
+        searchBar.visibility = if (key == "online") View.VISIBLE else View.GONE
+        pages.visibility = browser.visibility
+        footer.text = when (key) {
+            "player" -> "Назад, чтобы вернуться к станциям"
+            "add" -> "Добавленную станцию можно найти в избранном"
+            else -> "Удерживайте ОК, чтобы изменить избранное"
+        }
+        bindPage()
+    }
+
+    override fun onBackPressed() {
+        if (activeTab == "player" || activeTab == "add") {
+            showTab(filterTab())
+            focusContent()
+        } else super.onBackPressed()
+    }
+
+    private fun filterTab() = if (activeFilter in listOf("all", "fav", "online")) activeFilter else "genres"
 
     private fun selectFilter(key: String) {
         activeFilter = key
-        for ((k, tv) in filterPills) {
-            tv.isSelected = (k == key)
-            applyFilterStyle(tv, k == key, tv.hasFocus())
-        }
-        searchBarRow.visibility = if (key == "online") View.VISIBLE else View.GONE
-        if (key == "online" && onlineStations.isEmpty()) {
-            runOnlineSearch()
-        } else {
-            refreshVisibleStations()
-        }
+        cursor = 0
+        showTab(filterTab())
+        refreshVisibleStations(reset = true)
+        if (key == "online" && onlineStations.isEmpty()) runOnlineSearch()
+        focusContent()
     }
 
-    private fun refreshVisibleStations() {
+    private fun navigateRows(slot: Int, code: Int, event: KeyEvent): Boolean {
+        val delta = when (code) {
+            KeyEvent.KEYCODE_DPAD_DOWN -> 1
+            KeyEvent.KEYCODE_DPAD_UP -> -1
+            KeyEvent.KEYCODE_PAGE_DOWN -> pageSize
+            KeyEvent.KEYCODE_PAGE_UP -> -pageSize
+            else -> return false
+        }
+        if (event.action != KeyEvent.ACTION_DOWN) return true
+        val next = rows[slot].position + delta
+        if (next < 0) {
+            if (activeTab == "online") etOnlineSearch.requestFocus()
+            else tabs[activeTab]?.requestFocus()
+        } else if (next < visibleStations.size) {
+            val changePage = next / pageSize != cursor / pageSize
+            cursor = next
+            if (changePage) bindPage()
+            rows[next % pageSize].requestFocus()
+        }
+        return true
+    }
+
+    private fun refreshVisibleStations(reset: Boolean = false) {
+        val anchor = if (reset) null else visibleStations.getOrNull(cursor)
+        val hadFocus = rows.any { it.hasFocus() }
         visibleStations = when (activeFilter) {
             "all" -> allStations
             "fav" -> allStations.filter { it.favorite }
             "Свои" -> allStations.filter { it.custom || it.genre.equals("Свои", ignoreCase = true) }
-            "online" -> onlineStations
+            "online" -> onlineStations.map { item -> allStations.firstOrNull { it.url == item.url } ?: item }
             else -> allStations.filter { it.genre.equals(activeFilter, ignoreCase = true) }
         }
-        tvListStatus.text = when {
-            activeFilter == "online" -> if (visibleStations.isEmpty()) "Введите запрос для поиска в Radio-Browser" else "Найдено в мире: ${visibleStations.size}"
-            visibleStations.isEmpty() -> "В этой категории пока нет станций"
-            else -> "Станций: ${visibleStations.size}"
+        val index = visibleStations.indexOfFirst { it.url == anchor?.url }
+        cursor = if (index >= 0) index else cursor.coerceIn(0, visibleStations.lastIndex.coerceAtLeast(0))
+        tvListStatus.text = when (activeFilter) {
+            "online" -> "Станций не найдено. Попробуйте другое название."
+            "fav" -> "Выберите станцию в разделе «Все» и удерживайте ОК, чтобы добавить её в избранное."
+            "Свои" -> "Откройте «Добавить», чтобы сохранить свою станцию."
+            else -> "В этой категории пока нет станций"
         }
-        listView.clearPendingFocus()
-        adapter?.notifyDataSetChanged()
+        bindPage()
+        if (browser.visibility == View.VISIBLE && (hadFocus || initialFocus && tabs["all"]?.hasFocus() == true)) {
+            if (visibleStations.isEmpty()) tabs[activeTab]?.requestFocus()
+            else rows[cursor % pageSize].requestFocus()
+        }
+        initialFocus = false
+    }
+
+    private fun bindPage() {
+        val start = cursor / pageSize * pageSize
+        val size = visibleStations.size
+        val total = (size + pageSize - 1) / pageSize
+        pages.text = if (size == 0) "" else "${start / pageSize + 1}  /  $total"
+        tvListStatus.visibility = if (size == 0) View.VISIBLE else View.GONE
+        rows.forEachIndexed { index, row ->
+            val item = visibleStations.getOrNull(start + index)
+            row.position = start + index
+            row.item = item
+            row.visibility = when {
+                index >= pageSize || size == 0 -> View.GONE
+                item == null -> View.INVISIBLE
+                else -> View.VISIBLE
+            }
+            if (item != null) {
+                val current = isCurrent(item)
+                val playing = current && lastSnapshot.playing
+                row.bind(item.name, R.drawable.ic_sp_antenna, item.favorite, playing)
+                row.contentDescription = item.name + (if (item.favorite) ". В избранном" else "") +
+                    (if (playing) ". В эфире" else "")
+            }
+        }
+        showPreview()
+    }
+
+    private fun isCurrent(item: StationItem) =
+        lastSnapshot.currentTrack?.id == "radio:${item.id}"
+
+    private fun showPreview() {
+        val player = activeTab == "player"
+        val adding = activeTab == "add"
+        val snap = lastSnapshot
+        val track = snap.currentTrack
+        val station = when {
+            adding -> null
+            player && track != null -> (allStations + onlineStations).firstOrNull { isCurrent(it) }
+            else -> visibleStations.getOrNull(cursor)
+        }
+        val current = !adding && (player && track != null || station != null && isCurrent(station))
+        val status = when {
+            !current -> ""
+            snap.lastError.isNotBlank() -> "Ошибка"
+            snap.buffering -> "Подключаемся…"
+            snap.playing -> "В эфире"
+            snap.paused -> "Пауза"
+            else -> ""
+        }
+        val category = if (adding) "Свои станции" else station?.genre.orEmpty().ifBlank {
+            if (current) snap.waveMood else ""
+        }
+        genre.text = listOf(category, status).filter { it.isNotBlank() }.joinToString("  ·  ").uppercase(Locale.ROOT)
+        stationName.text = when {
+            adding -> "Новая станция"
+            station != null -> station.name
+            current -> snap.sourceLabel
+            else -> tabs[activeTab]?.text ?: "Радио"
+        }
+        streamInfo.text = when {
+            adding -> "Укажите прямую ссылку на аудиопоток"
+            station != null -> listOf(station.codec.uppercase(Locale.ROOT),
+                if (station.bitrate > 0) "${station.bitrate} кбит/с" else "",
+                station.country).filter { it.isNotBlank() }.joinToString("  ·  ")
+            current -> snap.codecLabel
+            else -> ""
+        }
+        subtitle.text = when {
+            !current -> ""
+            snap.lastError.isNotBlank() -> snap.lastError
+            track != null && !track.title.startsWith("Прямой эфир") ->
+                listOf(track.artists.takeUnless { it == snap.sourceLabel }.orEmpty(), track.title)
+                    .filter { it.isNotBlank() }.joinToString(" — ")
+            else -> ""
+        }
+        val dialIndex = if (player && station != null) allStations.indexOf(station).coerceAtLeast(0) else cursor
+        dial.tune(dialIndex, if (player) allStations.size else visibleStations.size, current && snap.playing)
+    }
+
+    private inner class StationRow : LinearLayout(this@RadioActivity) {
+        var item: StationItem? = null
+        var position = -1
+        private val icon = ImageView(context)
+        private val title = label(19, weight = true)
+        private val heart = ImageView(context)
+        private val indicator = ImageView(context)
+        private var live = false
+        private val face = GradientDrawable().apply { cornerRadius = px(13).toFloat() }
+
+        init {
+            gravity = Gravity.CENTER_VERTICAL
+            isFocusable = true
+            isClickable = true
+            background = android.graphics.drawable.InsetDrawable(face, 0, px(3), 0, px(3))
+            setPadding(px(17), 0, px(13), 0)
+            SpatialUiKit.disableSystemHighlight(this)
+            addView(icon, px(24), px(24))
+            addView(title, space().apply { marginStart = px(14); marginEnd = px(7) })
+            heart.setImageResource(R.drawable.ic_heart_filled)
+            addView(heart, px(18), px(18))
+            addView(indicator, LinearLayout.LayoutParams(px(18), px(18)).apply { marginStart = px(6) })
+            setOnFocusChangeListener { _, focused -> highlight(focused) }
+        }
+
+        fun bind(name: String, image: Int, liked: Boolean = false, playing: Boolean = false) {
+            title.text = name
+            icon.setImageResource(image)
+            live = playing
+            heart.visibility = if (liked) View.VISIBLE else View.GONE
+            indicator.setImageResource(if (playing) R.drawable.ic_pause else R.drawable.ic_play)
+            highlight(hasFocus())
+        }
+
+        fun highlight(focused: Boolean) {
+            face.setColor(if (focused) TvStage.WHITE else Color.TRANSPARENT)
+            title.setTextColor(if (focused) TvStage.INK else if (live) TvStage.GOLD else TvStage.WHITE)
+            icon.setColorFilter(if (focused) TvStage.DEEP_BLUE else TvStage.BLUE)
+            heart.setColorFilter(if (focused) 0xffa26319.toInt() else TvStage.GOLD)
+            indicator.setColorFilter(if (focused) TvStage.INK else TvStage.GOLD)
+            indicator.visibility = if (item != null && (live || focused)) View.VISIBLE else View.INVISIBLE
+            (parent as? View)?.postInvalidateOnAnimation()
+        }
+    }
+
+    private fun playerControls() = column().apply {
+        fun action(title: String, image: Int, click: () -> Unit): StationRow {
+            val row = StationRow()
+            row.bind(title, image)
+            row.setOnClickListener { click() }
+            addView(row, LinearLayout.LayoutParams(-1, 0, 1f))
+            return row
+        }
+        playButton = action("Слушать", R.drawable.ic_play) {
+            if (lastSnapshot.currentTrack != null) sendRadioCommand("toggle")
+            else visibleStations.getOrNull(cursor)?.let { playStationItem(it) } ?: selectFilter("all")
+        }
+        action("Предыдущая станция", R.drawable.ic_prev) { sendRadioCommand("prev") }
+        action("Следующая станция", R.drawable.ic_next) { sendRadioCommand("next") }
+        favoriteButton = action("В избранное", R.drawable.ic_heart_outline) {
+            if (lastSnapshot.currentTrack == null) visibleStations.getOrNull(cursor)?.let { changeFavorite(it) }
+            else toggleActiveFavorite()
+        }
+        action("Остановить", R.drawable.ic_sp_cross) { sendRadioCommand("stop") }
+        action("На главный экран", R.drawable.ic_home) { finish() }
+    }
+
+    private fun stationForm() = column().apply {
+        gravity = Gravity.CENTER_VERTICAL
+        val title = field("Название станции")
+        val address = field("https://").apply {
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            contentDescription = "Ссылка на аудиопоток"
+        }
+        addView(label(15, TvStage.MUTED).apply { text = "Название" }, -1, px(36))
+        addView(title, -1, px(52))
+        addView(label(15, TvStage.MUTED).apply { text = "Ссылка на поток" }, -1, px(42))
+        addView(address, -1, px(52))
+        val save = actionButton("Добавить в избранное") {
+            val name = title.text.toString().trim()
+            val url = address.text.toString().trim()
+            if (name.isBlank()) {
+                title.requestFocus()
+                title.error = "Введите название"
+            } else if (runCatching { URL(url).let { it.protocol in setOf("http", "https") && it.host.isNotBlank() } }.getOrDefault(false)) {
+                val item = StationItem("", name, "Свои", url, "", 0, custom = true, favorite = false)
+                toggleFavoriteStation(item, addIfOnline = true) {
+                    title.setText("")
+                    address.setText("")
+                    if (activeTab == "add") selectFilter("Свои")
+                }
+            } else {
+                address.requestFocus()
+                address.error = "Введите ссылку HTTP или HTTPS"
+            }
+        }
+        addView(save, LinearLayout.LayoutParams(-2, px(48)).apply { topMargin = px(22) })
+        val hint = label(14, TvStage.MUTED).apply { maxLines = 2 }
+        addView(hint, -1, px(62))
+        submitIo {
+            val ip = LocalNetworkAddress.find(this@RadioActivity).ifBlank { "${StationCapabilities.defaultHostname}.local" }
+            this@RadioActivity.handler.post {
+                if (!isFinishing && !isDestroyed) hint.text = "С телефона откройте раздел «Радио»\nhttp://$ip:8080"
+            }
+        }
     }
 
     private fun parseStationsArray(arr: JSONArray?): List<StationItem> {
@@ -614,7 +628,7 @@ class RadioActivity : Activity() {
                     if (musicObj != null && musicObj.optString("sourceType") == "radio") {
                         renderSnapshot(YmPlayerSnapshot.fromJson(musicObj))
                     }
-                    if (activeFilter != "online") refreshVisibleStations()
+                    refreshVisibleStations()
                 }
             } catch (t: Throwable) {
                 handler.post {
@@ -628,7 +642,10 @@ class RadioActivity : Activity() {
 
     private fun runOnlineSearch() {
         val q = etOnlineSearch.text.toString().trim()
-        tvListStatus.text = "Поиск в Radio-Browser..."
+        cursor = 0
+        val request = ++queryId
+        tvListStatus.text = "Ищем станции…"
+        if (visibleStations.isEmpty()) tvListStatus.visibility = View.VISIBLE
         submitIo {
             try {
                 val enc = URLEncoder.encode(q, "UTF-8")
@@ -636,13 +653,19 @@ class RadioActivity : Activity() {
                 val list = parseStationsArray(resp.optJSONArray("stations"))
                 handler.post {
                     if (isFinishing || isDestroyed) return@post
+                    if (request != queryId) return@post
                     onlineStations = list
-                    if (activeFilter == "online") refreshVisibleStations()
+                    if (activeFilter == "online") {
+                        refreshVisibleStations(reset = true)
+                        if (browser.hasFocus() && list.isNotEmpty()) rows.first().requestFocus()
+                    }
                 }
             } catch (t: Throwable) {
                 handler.post {
                     if (!isFinishing && !isDestroyed) {
-                        tvListStatus.text = "Ошибка поиска: ${t.message}"
+                        if (request != queryId || activeFilter != "online") return@post
+                        if (visibleStations.isEmpty()) tvListStatus.text = "Не удалось выполнить поиск. Попробуйте ещё раз."
+                        else Toast.makeText(this, "Не удалось выполнить поиск", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
@@ -676,7 +699,7 @@ class RadioActivity : Activity() {
         }
     }
 
-    private fun toggleFavoriteStation(st: StationItem, addIfOnline: Boolean) {
+    private fun toggleFavoriteStation(st: StationItem, addIfOnline: Boolean, onSaved: (() -> Unit)? = null) {
         submitIo {
             try {
                 val body = if (addIfOnline) {
@@ -701,7 +724,8 @@ class RadioActivity : Activity() {
                 handler.post {
                     if (isFinishing || isDestroyed) return@post
                     allStations = updated
-                    if (activeFilter != "online") refreshVisibleStations()
+                    refreshVisibleStations()
+                    onSaved?.invoke()
                     Toast.makeText(
                         this,
                         if (nextFav) "Добавлено в избранное: ${st.name}" else "Убрано из избранного",
@@ -758,64 +782,29 @@ class RadioActivity : Activity() {
         }
     }
 
-    private fun renderSnapshot(snap: YmPlayerSnapshot) {
-        if (snap.sourceType != "radio") return
-        lastSnapshot = snap
-        val tr = snap.currentTrack
-        tvHeroStation.text = snap.sourceLabel.ifBlank { "Интернет-радио" }
-        tvHeroTrack.text = when {
-            snap.lastError.isNotBlank() -> snap.lastError
-            snap.buffering -> "Подключение к потоку..."
-            tr != null && tr.title.isNotBlank() -> tr.title
-            else -> "Прямой эфир"
-        }
-        tvHeroArtist.text = if (tr != null && tr.artists.isNotBlank()) tr.artists else snap.waveMood.ifBlank { "Онлайн-вещание" }
-        tvCodecBadge.text = snap.codecLabel.ifBlank { "LIVE" }.uppercase(Locale.US)
-        tvStatusBadge.text = when {
-            snap.lastError.isNotBlank() -> "Ошибка"
-            snap.buffering -> "Буферизация..."
-            snap.playing -> "В эфире"
-            snap.paused -> "Пауза"
-            else -> "Готово"
-        }
-        tvStatusBadge.setTextColor(
-            Color.parseColor(
-                when {
-                    snap.lastError.isNotBlank() -> "#FCA5A5"
-                    snap.playing -> "#86EFAC"
-                    snap.buffering -> "#FCD34D"
-                    else -> "#94A3B8"
-                }
-            )
-        )
-        btnPlayPause.setImageResource(
-            when {
-                snap.buffering -> R.drawable.ic_refresh
-                snap.playing -> R.drawable.ic_pause
-                else -> R.drawable.ic_play
-            }
-        )
-        val liked = tr?.liked ?: false
-        btnFav.setImageResource(if (liked) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline)
-        btnFav.setColorFilter(if (liked) Color.parseColor("#FB7185") else Color.WHITE)
-        updatePulseAnimation(snap.playing)
-        adapter?.notifyDataSetChanged()
+    private fun changeFavorite(st: StationItem) {
+        val known = allStations.firstOrNull { it.id == st.id || it.url == st.url }
+        toggleFavoriteStation(known ?: st, addIfOnline = known == null)
     }
 
-    private fun updatePulseAnimation(playing: Boolean) {
-        if (playing) {
-            if (pulseAnim == null) {
-                pulseAnim = ObjectAnimator.ofFloat(ivRadioPulse, "alpha", 1f, 0.72f).apply {
-                    duration = 1100L
-                    repeatMode = ValueAnimator.REVERSE
-                    repeatCount = ValueAnimator.INFINITE
-                    interpolator = AccelerateDecelerateInterpolator()
-                }
-            }
-            if (pulseAnim?.isStarted != true) pulseAnim?.start()
-        } else {
-            pulseAnim?.cancel()
-            ivRadioPulse.alpha = 1f
+    private fun renderSnapshot(snap: YmPlayerSnapshot) {
+        if (snap.sourceType != "radio") return
+        val old = lastSnapshot
+        lastSnapshot = snap
+        val changed = old.currentTrack?.id != snap.currentTrack?.id || old.playing != snap.playing ||
+            old.buffering != snap.buffering || old.currentTrack?.liked != snap.currentTrack?.liked
+        if (changed) {
+            playButton.bind(
+                if (snap.playing || snap.buffering) "Пауза" else "Слушать",
+                if (snap.playing || snap.buffering) R.drawable.ic_pause else R.drawable.ic_play
+            )
+            favoriteButton.bind(
+                if (snap.currentTrack?.liked == true) "Убрать из избранного" else "В избранное",
+                if (snap.currentTrack?.liked == true) R.drawable.ic_heart_filled else R.drawable.ic_heart_outline
+            )
+            bindPage()
+        } else if (old.lastError != snap.lastError || old.paused != snap.paused || old.currentTrack != snap.currentTrack) {
+            showPreview()
         }
     }
 
@@ -835,261 +824,12 @@ class RadioActivity : Activity() {
             }
             val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
             val txt = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
-            return JSONObject(txt)
+            val response = JSONObject(txt)
+            if (conn.responseCode !in 200..299 || !response.optBoolean("ok", true))
+                throw java.io.IOException(response.optString("error", "Сервис радио не ответил"))
+            return response
         } finally {
             conn.disconnect()
-        }
-    }
-
-    private class RowHolder(
-        val titleCol: LinearLayout,
-        val tvTitle: TextView,
-        val tvSub: TextView,
-        val btnStar: TextView
-    ) {
-        var station: StationItem? = null
-        var isOnline: Boolean = false
-    }
-
-    private inner class StationListView(context: Context) : ListView(context) {
-        private var pendingFocusPos: Int = -1
-        private var pendingFocusStar: Boolean = false
-        private var holdingFocusForRelayout: Boolean = false
-
-        fun clearPendingFocus() {
-            pendingFocusPos = -1
-            if (holdingFocusForRelayout) {
-                holdingFocusForRelayout = false
-                isFocusable = false
-                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            }
-        }
-
-        private fun holderOf(row: View?): RowHolder? = row?.tag as? RowHolder
-
-        private fun isStarView(focused: View?): Boolean {
-            if (focused == null) return false
-            val pos = try {
-                getPositionForView(focused)
-            } catch (_: Throwable) {
-                INVALID_POSITION
-            }
-            if (pos == INVALID_POSITION) return false
-            val row = getChildAt(pos - firstVisiblePosition) ?: return false
-            return holderOf(row)?.btnStar === focused
-        }
-
-        private fun resolveCurrentPos(): Int {
-            if (pendingFocusPos in 0 until count) return pendingFocusPos
-            val focused = findFocus() ?: return INVALID_POSITION
-            return try {
-                getPositionForView(focused)
-            } catch (_: Throwable) {
-                INVALID_POSITION
-            }
-        }
-
-        private fun focusRowChild(pos: Int, wantStar: Boolean): Boolean {
-            val childIdx = pos - firstVisiblePosition
-            val row = getChildAt(childIdx) ?: return false
-            val holder = holderOf(row) ?: return false
-            val target = if (wantStar) holder.btnStar else holder.titleCol
-            return target.requestFocus()
-        }
-
-        override fun layoutChildren() {
-            super.layoutChildren()
-            val pos = pendingFocusPos
-            val wantStar = pendingFocusStar
-            if (holdingFocusForRelayout) {
-                holdingFocusForRelayout = false
-                isFocusable = false
-                descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
-            }
-            if (pos in 0 until count) {
-                pendingFocusPos = -1
-                focusRowChild(pos, wantStar)
-            }
-        }
-
-        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                val countNow = count
-                if (countNow > 0 && hasFocus()) {
-                    val curFocused = findFocus()
-                    val wantStar = if (pendingFocusPos in 0 until countNow) pendingFocusStar else isStarView(curFocused)
-                    val curPos = resolveCurrentPos()
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> {
-                            if (curPos in 0 until countNow) {
-                                if (curPos >= countNow - 1) return true
-                                moveVerticalTo(curPos + 1, goingDown = true, wantStar = wantStar)
-                                return true
-                            }
-                        }
-                        KeyEvent.KEYCODE_DPAD_UP -> {
-                            if (curPos in 1 until countNow) {
-                                moveVerticalTo(curPos - 1, goingDown = false, wantStar = wantStar)
-                                return true
-                            }
-                        }
-                    }
-                }
-            }
-            return super.dispatchKeyEvent(event)
-        }
-
-        private fun moveVerticalTo(targetPos: Int, goingDown: Boolean, wantStar: Boolean) {
-            val childIdx = targetPos - firstVisiblePosition
-            val existing = if (childIdx in 0 until childCount) getChildAt(childIdx) else null
-            val viewTop = paddingTop
-            val viewBottom = height - paddingBottom
-            if (existing != null && existing.top >= viewTop && existing.bottom <= viewBottom) {
-                pendingFocusPos = -1
-                if (focusRowChild(targetPos, wantStar)) return
-            }
-
-            // Target row is not attached yet or is partially clipped at top/bottom.
-            // Pre-position it cleanly inside the viewport and focus its child once laid out,
-            // so each D-pad press advances strictly 1 station without double-press edge stalls.
-            pendingFocusPos = targetPos
-            pendingFocusStar = wantStar
-            val rowHeight = (existing?.height ?: getChildAt(0)?.height ?: dp(68)).coerceAtLeast(1)
-            val desiredTop = if (goingDown) {
-                (viewBottom - rowHeight).coerceAtLeast(viewTop)
-            } else {
-                viewTop
-            }
-            setSelectionFromTop(targetPos, desiredTop)
-            holdingFocusForRelayout = true
-            descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-            isFocusable = true
-            if (!isFocused) requestFocus()
-        }
-    }
-
-    private fun applyRowChildFocusStyle(view: View, hasFocus: Boolean, normalColor: String, focusedColor: String) {
-        val bg = view.background as? GradientDrawable ?: return
-        bg.setStroke(dp(if (hasFocus) 2 else 0), Color.parseColor(if (hasFocus) "#FFFFFF" else "#00000000"))
-        bg.setColor(Color.parseColor(if (hasFocus) focusedColor else normalColor))
-    }
-
-    private inner class StationAdapter : BaseAdapter() {
-        override fun getCount(): Int = visibleStations.size
-        override fun getItem(position: Int): Any = visibleStations[position]
-        override fun getItemId(position: Int): Long = position.toLong()
-
-        override fun getView(position: Int, convertView: View?, parent: ViewGroup?): View {
-            val st = visibleStations[position]
-            val activeTid = "radio:${st.id}"
-            val isCurrent = (lastSnapshot.sourceType == "radio" && lastSnapshot.currentTrack?.id == activeTid)
-            val isOnlineSearch = (activeFilter == "online")
-
-            val row: LinearLayout
-            val holder: RowHolder
-            if (convertView is LinearLayout && convertView.tag is RowHolder) {
-                row = convertView
-                holder = convertView.tag as RowHolder
-            } else {
-                row = LinearLayout(this@RadioActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    layoutParams = ViewGroup.LayoutParams(-1, -2)
-                }
-                val tvTitle = TextView(this@RadioActivity).apply {
-                    textSize = 15f
-                    setTextColor(Color.WHITE)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val tvSub = TextView(this@RadioActivity).apply {
-                    textSize = 12f
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                }
-                val titleCol = LinearLayout(this@RadioActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    isFocusable = true
-                    isClickable = true
-                    setPadding(dp(4), dp(2), dp(8), dp(2))
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(10).toFloat()
-                        setColor(Color.TRANSPARENT)
-                    }
-                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(8) }
-                    addView(tvTitle)
-                    addView(tvSub)
-                }
-                val btnStar = TextView(this@RadioActivity).apply {
-                    setPadding(dp(10), dp(6), dp(10), dp(6))
-                    isFocusable = true
-                    isClickable = true
-                    background = GradientDrawable().apply {
-                        cornerRadius = dp(10).toFloat()
-                        setColor(Color.parseColor("#18FFFFFF"))
-                    }
-                }
-                row.addView(titleCol)
-                row.addView(btnStar)
-
-                holder = RowHolder(titleCol, tvTitle, tvSub, btnStar)
-                row.tag = holder
-
-                titleCol.setOnFocusChangeListener { v, hasFocus ->
-                    applyRowChildFocusStyle(v, hasFocus, "#00000000", "#1AFFFFFF")
-                }
-                titleCol.setOnClickListener {
-                    holder.station?.let { playStationItem(it) }
-                }
-                btnStar.setOnFocusChangeListener { v, hasFocus ->
-                    applyRowChildFocusStyle(v, hasFocus, "#18FFFFFF", "#2EFFFFFF")
-                }
-                btnStar.setOnClickListener {
-                    val item = holder.station ?: return@setOnClickListener
-                    toggleFavoriteStation(item, addIfOnline = holder.isOnline)
-                }
-            }
-
-            holder.station = st
-            holder.isOnline = isOnlineSearch
-
-            (row.background as? GradientDrawable ?: GradientDrawable().also {
-                it.cornerRadius = dp(14).toFloat()
-                row.background = it
-            }).apply {
-                setColor(Color.parseColor(if (isCurrent) "#2B38BDF8" else "#16FFFFFF"))
-                setStroke(dp(1), Color.parseColor(if (isCurrent) "#7DD3FC" else "#1EFFFFFF"))
-            }
-
-            val star = if (st.favorite) "★ " else ""
-            holder.tvTitle.text = star + st.name
-            holder.titleCol.contentDescription = st.name.ifBlank { "Радиостанция" } +
-                (if (st.favorite) ". В избранном" else "") + (if (isCurrent && lastSnapshot.playing) ". В эфире" else "")
-            holder.btnStar.contentDescription = when {
-                isOnlineSearch -> "Добавить в мои станции"
-                st.favorite -> "Убрать из избранного"
-                else -> "Добавить в избранное"
-            }
-            holder.tvTitle.typeface = Typeface.create("sans-serif-medium", if (isCurrent) Typeface.BOLD else Typeface.NORMAL)
-
-            val subParts = ArrayList<String>()
-            if (st.genre.isNotBlank()) subParts.add(st.genre)
-            if (st.codec.isNotBlank()) {
-                subParts.add(if (st.bitrate > 0) "${st.codec} ${st.bitrate} kbps" else st.codec)
-            }
-            if (st.country.isNotBlank()) subParts.add(st.country)
-            if (isCurrent && lastSnapshot.playing) subParts.add("● В ЭФИРЕ")
-            holder.tvSub.text = subParts.joinToString(" · ")
-            holder.tvSub.setTextColor(Color.parseColor(if (isCurrent) "#7DD3FC" else "#94A3B8"))
-
-            holder.btnStar.text = if (isOnlineSearch) "+ В мои" else if (st.favorite) "★" else "☆"
-            holder.btnStar.textSize = if (isOnlineSearch) 12f else 18f
-            holder.btnStar.setTextColor(Color.parseColor(if (st.favorite || isOnlineSearch) "#FBBF24" else "#94A3B8"))
-
-            applyRowChildFocusStyle(holder.titleCol, holder.titleCol.hasFocus(), "#00000000", "#1AFFFFFF")
-            applyRowChildFocusStyle(holder.btnStar, holder.btnStar.hasFocus(), "#18FFFFFF", "#2EFFFFFF")
-            return row
         }
     }
 }

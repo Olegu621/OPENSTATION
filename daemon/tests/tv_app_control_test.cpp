@@ -3,19 +3,24 @@
 #include "hw/uinput_keys.hpp"
 #include <cassert>
 #include <algorithm>
+#include <chrono>
 #include <iostream>
 
 namespace openstation {
 using json::Value;
 std::atomic<bool> g_stop{false};
 namespace {
-const std::string pkg = "ru.kinopoisk.tv";
+std::string pkg = "ru.kinopoisk.tv";
 std::string focus = pkg + "/.Main", media, xml, typed;
 std::vector<std::vector<std::string>> calls;
 bool lose_focus = false, reject_play = false, change_activity = false;
 bool reject_search = false, timeout_launch = false, change_during_media = false;
 int sends = 0, screenshots = 0;
-std::string after_tap, after_text;
+std::string after_tap, after_text, after_key;
+bool launch_to_foreground = false;
+int missing_after_input = 0;
+std::chrono::steady_clock::time_point last_input;
+void note_input() { last_input = std::chrono::steady_clock::now(); }
 std::string node(const std::string& text, const std::string& extra = "", const std::string& bounds="[10,40][50,100]") {
     return "<node package=\"" + pkg + "\" enabled=\"true\" text=\"" + text +
            "\" bounds=\"" + bounds + "\" " + extra + "/>";
@@ -35,10 +40,16 @@ Value app(const char* package) {
 }
 }
 UinputKeys::~UinputKeys() = default;
-bool UinputKeys::send_android_action(const std::string& key) { calls.push_back({"key",key}); return true; }
+bool UinputKeys::send_android_action(const std::string& key) {
+    note_input();
+    calls.push_back({"key",key});
+    if (!after_key.empty()) xml = after_key;
+    return true;
+}
 bool is_valid_package_name(const std::string& p) { return !p.empty() && p.find('.') != std::string::npos; }
 bool is_udp_port_bound(int port) { return port == 8085; }
 void dispatch_remote_text(const std::string& s) {
+    note_input();
     ++sends;
     typed = s;
     if (!after_text.empty()) xml = after_text;
@@ -54,16 +65,24 @@ ShellResult run_argv_with_timeout(const std::vector<std::string>& argv, int, siz
     if (argv.front() == "/system/bin/uiautomator") {
         if (lose_focus) focus = "another.app/.Main";
         if (change_activity) focus = pkg + "/.Login";
+        if (missing_after_input && sends > 0) {
+            --missing_after_input;
+            return {0,false,"ERROR: null root node"};
+        }
         return {0,false,xml};
     }
     if (argv.front() == "/system/bin/am") {
         assert(argv[4] == "-p" && argv[5] == pkg);
         if (timeout_launch) return {-1,true,""};
+        if (launch_to_foreground) focus = pkg + "/.Main";
         if (reject_search && argv[3].find("SEARCH") != std::string::npos) return {1,false,"Error"};
         if (reject_play && argv[3] == "android.media.action.MEDIA_PLAY_FROM_SEARCH")
             return {0,false,"Error: Activity not started, unable to resolve Intent"};
     }
-    if (argv.front() == "/system/bin/input" && !after_tap.empty()) xml = after_tap;
+    if (argv.front() == "/system/bin/input") {
+        note_input();
+        if (!after_tap.empty()) xml = after_tap;
+    }
     return {0,false,""};
 }
 } // namespace openstation
@@ -270,5 +289,103 @@ int main() {
     apps.push(app("ru.kinopoisk.other"));
     r = step("play","Дюна");
     assert(!r.get("ok")->as_bool() && r.get("candidates")->arr_val.size() == 2 && calls.empty());
+    // Fully local, staged TV app. The command gate and UI parser are real.
+    // The stubs above are the only Activity, keyboard and media-session transports.
+    pkg = "com.google.android.youtube.tv";
+    const std::string video = "OpenStation Max прошивка";
+    const std::string query = "openstation max прошивка";
+    auto tv = [&](const std::string& children) {
+        return screen("<node enabled=\"true\" package=\"" + pkg +
+                      "\" bounds=\"[0,0][1920,1080]\">" + children + "</node>");
+    };
+    auto editor = [&](const std::string& text) {
+        return node(text,"class=\"android.widget.EditText\" focused=\"true\" "
+                         "resource-id=\"com.google.android.youtube.tv:id/search\"","[800,100][900,165]");
+    };
+    apps = Value::make_arr();
+    auto yt = app(pkg.c_str());
+    yt["label"] = Value::make_str("YouTube");
+    apps.push(yt);
+    args = Value::make_obj();
+    args["app"] = Value::make_str("YouTube");
+    args["title"] = Value::make_str(video);
+    args["key"] = Value::make_str("center");
+    focus = "org.example.other/.Home";
+    media.clear();
+    typed.clear();
+    sends = 0;
+    lose_focus = false;
+    launch_to_foreground = true;
+    xml = tv(node("Поиск"));
+    std::vector<Value> events;
+    std::chrono::steady_clock::time_point announced;
+    bool navigate_away = false;
+    auto cue = [&](const Value& packet) {
+        const auto phase = agent_action::get(packet,"phase");
+        assert(packet.dump().find("прошивка") == std::string::npos);
+        if (phase == "start") {
+            announced = std::chrono::steady_clock::now();
+            if (navigate_away) focus = pkg + "/.Login";
+        } else if (phase == "done") {
+            assert(last_input - announced >= std::chrono::milliseconds(300));
+        }
+        events.push_back(packet);
+        return true;
+    };
+    auto run = [&](const std::string& action, const std::string& value) {
+        calls.clear();
+        args["action"] = Value::make_str(action);
+        args["query"] = Value::make_str(value);
+        return execute(args,apps,remote,&abort,cue);
+    };
+    r = run("open","");
+    assert(r.get("ok")->as_bool() && calls.front()[0] == "/system/bin/am");
+    assert(r.get("visibleLabels")->arr_val[0].as_str() == "Поиск");
+    after_tap = tv(editor(""));
+    r = run("select","Поиск");
+    assert(r.get("ok")->as_bool() && r.get("editable")->as_bool());
+    assert(calls[1] == (std::vector<std::string>{"/system/bin/input","tap","30","70"}));
+    after_text = tv(editor(query));
+    missing_after_input = 2;
+    r = run("type",query);
+    assert(!missing_after_input && calls.size() == 4);
+    assert(r.get("ok")->as_bool() && r.get("textVerified")->as_bool());
+    assert(typed == query && sends == 1);
+    after_key = tv(node(video,"","[700,280][1610,560]"));
+    r = run("key",query);
+    assert(r.get("ok")->as_bool() && !r.get("playbackVerified")->as_bool());
+    assert(calls[1] == (std::vector<std::string>{"key","center"}));
+    assert(r.get("visibleLabels")->arr_val[0].as_str() == video);
+    after_tap = tv(node("Пауза"));
+    media = pkg + " [2]: " + video;
+    r = run("select",video);
+    assert(r.get("ok")->as_bool() && !r.get("playbackVerified")->as_bool());
+    assert(calls[1] == (std::vector<std::string>{"/system/bin/input","tap","1155","420"}));
+    media = pkg + " [3]: " + video;
+    r = run("inspect","");
+    assert(r.get("playbackVerified")->as_bool());
+    assert(events.size() == 8);
+    for (size_t n = 0; n < events.size(); n += 2) {
+        assert(agent_action::get(events[n],"phase") == "start");
+        assert(agent_action::get(events[n+1],"phase") == "done");
+        assert(events[n].get("id")->as_i64() == events[n+1].get("id")->as_i64());
+        assert(events[n].get("x") && events[n].get("y"));
+    }
+    assert(agent_action::get(events[2],"tool") == "type_text");
+    assert(agent_action::get(events[4],"key") == "OK");
+    assert(events[6].get("x")->as_double() == 1155.0/1920.0);
+    assert(events[6].get("y")->as_double() == 420.0/1080.0);
+    // App stays installed but the activity changes *after* animation start.
+    // No dispatch is allowed to land on that new window.
+    navigate_away = true;
+    for (const std::string action : {"type", "key", "select"}) {
+        focus = pkg + "/.Main";
+        xml = action == "select" ? tv(node(video)) : tv(editor(action == "key" ? query : ""));
+        const auto count = events.size();
+        r = run(action, action == "select" ? video : query);
+        assert(!r.get("ok")->as_bool() && sends == 1 && calls.size() == 1);
+        assert(events.size() == count+2 && agent_action::get(events.back(),"phase") == "error");
+    }
+    std::cout << "YouTube staged actions, media verification and foreground changes OK\n";
     std::cout << "TV app control OK\n";
 }

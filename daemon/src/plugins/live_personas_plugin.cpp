@@ -81,7 +81,7 @@ json::Value LivePersonasPlugin::manifest_json() const {
     schema.push(opt("affectiveDialog", "Эмоциональный диалог", "bool", Value::make_bool(true)));
     schema.push(opt("sessionMemory", "Память беседы", "bool", Value::make_bool(true)));
     schema.push(opt("keepWakeWordOnSwitch", "Не менять слово активации", "bool", Value::make_bool(true)));
-    schema.push(opt("followUpSec", "Пауза диалога, сек", "number", Value::make_int(8)));
+    schema.push(opt("followUpSec", "Пауза после ответа, сек", "number", Value::make_int(8)));
     m["settingsSchema"] = std::move(schema);
 
     auto action = [](const char* id, const char* label) {

@@ -1,0 +1,699 @@
+"""Offline panel smoke tests. Run with Python 3 and playwright + Chromium.
+PLAYWRIGHT_CHROMIUM_EXECUTABLE can point to an existing browser. No station needed.
+"""
+import json
+import os
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+
+UI = Path(__file__).resolve().parents[1] / "web_ui"
+HOST = "station.invalid"
+BASE = "http://" + HOST
+
+
+class Panel:
+    def __init__(self, browser, width, height, model="max", other_build=False):
+        self.calls = []
+        self.errors = []
+        self.offline = False
+        self.fail_config = False
+        self.ignore_config = False
+        self.yiot = None
+        self.reject_device = False
+        self.hdmi = {"ok": True, "current": "1080p50hz", "modes": ["480i60hz", "1080p50hz", "1080p60hz"]}
+        self.status = {
+            "platform": model, "version": "2.0.40", "firmwareVersion": "2.0.40",
+            "ip": "192.0.2.1", "hostname": "station-test", "hasAndroid": model != "midi",
+            "config": {
+                "setupCompleted": True, "audio": {"outputRoute": "hdmi", "eqPreset": "custom"},
+                "assistant": {"enabled": False, "agentMode": False, "name": "Пятница",
+                              "wakeWordEnabled": False, "mode": "local", "routing": "local"},
+                "ledRing": {"mode": "off", "color": "#239888", "autoBrightness": False},
+                "input": {"actionShort": "play_pause"}, "mqtt": {}, "led": {}, "bluetooth": {}
+            },
+            "music": {"hasAuth": False}, "audio": {"volumePercent": 35},
+            "hardware": {}, "bluetooth": {}, "assistant": {}, "mqtt": {}, "ota": {},
+            "timers": [], "alarms": [], "apps": [], "plugins": [], "devices": []
+        }
+        if other_build:
+            self.status["ota"].update(installedVersion="2.0.40", latestVersion="2.0.40",
+                                      updateAvailable=True, state="available", changedComponents=["launcher"])
+        ctx = browser.new_context(viewport={"width": width, "height": height},
+                                  has_touch=True, is_mobile=width < 700, locale="ru",
+                                  service_workers="block")
+        ctx.route("**/*", self.route)
+        # Simulate the HTTP fallback without attempting to open a real socket.
+        ctx.add_init_script("""window.WebSocket = class {
+            static OPEN=1; readyState=0; send(){} close(){}
+        };""")
+        self.page = ctx.new_page()
+        self.page.set_default_timeout(5000)
+        self.page.on("pageerror", lambda error: self.errors.append(str(error)))
+        self.page.goto(BASE + "/")
+        self.page.wait_for_function("() => document.body.classList.contains('no-track')")
+        self.page.wait_for_timeout(200)
+        assert not self.errors, self.errors
+
+    def route(self, route):
+        req = route.request
+        url = urlsplit(req.url)
+        path = url.path
+        if url.hostname != HOST:
+            return route.abort()
+        if path.startswith("/api/"):
+            post = req.method == "POST"
+            body = req.post_data_json if post else {}
+            if post:
+                self.calls.append((path, body))
+            if path == "/api/display/modes":
+                return route.fulfill(json=self.hdmi)
+            if path == "/api/display/mode" and post and body.get("mode") in self.hdmi["modes"]:
+                self.hdmi["current"] = body["mode"]
+                return route.fulfill(json={"ok": True, "appliedNow": True, "activeMode": body["mode"]})
+            if path.startswith("/api/yandex-iot/") and self.yiot is not None:
+                if path.endswith("/status"):
+                    assert url.query == "manage=1"
+                    return route.fulfill(json=self.yiot)
+                if path.endswith("/config"):
+                    self.yiot["enabled"] = body["enabled"]
+                    return route.fulfill(json=self.yiot)
+                if path.endswith("/device"):
+                    if self.reject_device:
+                        return route.fulfill(status=503, json={"ok": False, "error":"Ошибка записи"})
+                    item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
+                    item["enabledForStation"] = body["enabledForStation"]
+                    return route.fulfill(json={"ok": True, **body})
+            if path == "/api/music/provider":
+                names = ["yandex", "radio", "spotify", "soundcloud", "tidal"]
+                return route.fulfill(json={"provider": body.get("provider", "yandex"),
+                                           "services": [{"name": i.title(), "id": i} for i in names]})
+            if path == "/api/setup/complete":
+                self.status["config"]["setupCompleted"] = True
+            if path == "/api/config" and post:
+                if self.fail_config:
+                    return route.fulfill(status=503, json={"ok": False})
+                if self.ignore_config:
+                    return route.fulfill(json=self.status)
+                for group, values in body.items():
+                    if isinstance(values, dict):
+                        self.status["config"].setdefault(group, {}).update(values)
+                    else:
+                        self.status["config"][group] = values
+            if path.endswith("/oauth/start"):
+                if self.offline:
+                    return route.fulfill(status=502, json={"reason": "network"})
+                return route.fulfill(json={"device_code": "fixture", "user_code": "TEST 1234",
+                                           "interval": 5, "expires_in": 120})
+            if path.endswith("/oauth/poll"):
+                return route.fulfill(json={"status": "pending"})
+            if path.startswith("/api/remote/"):
+                return route.fulfill(json={"ok": True})
+            if post and path not in ["/api/config", "/api/setup/complete"]:
+                return route.fulfill(status=403, json={"ok": False})
+            return route.fulfill(json=self.status)
+
+        asset = (UI / (path.strip("/") or "index.html")).resolve()
+        if UI not in asset.parents or not asset.is_file():
+            return route.fulfill(status=404, body="")
+        mime = {".js": "application/javascript", ".css": "text/css",
+                ".html": "text/html", ".svg": "image/svg+xml"}.get(asset.suffix)
+        return route.fulfill(path=asset, content_type=mime)
+
+    def close(self):
+        self.page.context.close()
+        assert not self.errors, self.errors
+
+    def writes(self, suffix):
+        return [body for path, body in self.calls if path == "/api/" + suffix]
+
+    def wizard(self, step):
+        p = self.page
+        if not p.locator("#wizardModal").is_visible():
+            p.locator("#quickMenu summary").click()
+            p.locator("#btnOpenWizard").click()
+        if p.locator("#wizJump").is_visible():
+            p.select_option("#wizJump", str(step))
+        else:
+            p.locator(f'#wizStepsNav [data-step="{step}"]').click()
+        p.locator(f"#wizStep{step}").wait_for()
+        assert p.locator(".setup-pane:visible").count() == 1
+        assert p.locator("#wizBody").evaluate("(e) => e.scrollWidth <= e.clientWidth+1")
+        for selector in ("#btnWizClose", "#btnWizPrev" if step > 1 else "#btnWizSkip",
+                         "#btnWizNext" if step < 7 else "#btnWizFinish"):
+            assert p.locator(selector).evaluate("""e => {
+                const b=e.getBoundingClientRect();
+                return b.top>=0 && b.bottom<=innerHeight+1 && b.left>=0 && b.right<=innerWidth+1 &&
+                  e.contains(document.elementFromPoint(b.x+b.width/2,b.y+b.height/2));
+            }"""), (selector, step)
+        assert not self.errors, self.errors
+
+    def finish(self):
+        self.page.locator("#btnWizFinish").click()
+        self.page.locator("#wizardModal").wait_for(state="hidden")
+
+    def navigate(self, tab):
+        button = self.page.locator(f'.tab[data-tab="{tab}"]:visible').first
+        if button.count():
+            button.click()
+        else:
+            title = self.page.locator(f'#tabNav [data-tab="{tab}"]').get_attribute("data-title")
+            self.page.locator("#dashMore").click()
+            self.page.locator("#moreButtons button").filter(has_text=title).click()
+        self.page.locator("#tab-" + tab).wait_for()
+
+
+def desktop_navigation(browser):
+    ui = Panel(browser, 1280, 720)
+    p = ui.page
+    ui.navigate("overview")
+    p.locator('#dashGrid [data-target="tmKind"]').click()
+    p.locator("#tab-timers.active #tmMin").wait_for()
+    assert "Пятница, поставь таймер" in p.locator("#tmVoiceHint").inner_text()
+    p.locator("#tmKind [data-kind=alarm]").click()
+    assert "Пятница, разбуди меня" in p.locator("#tmVoiceHint").inner_text()
+    p.locator("#alLabel").fill("На работу")
+    # The same form follows the layout. Resizing should not duplicate it,
+    # drop a draft, start a timer or navigate back to the dashboard.
+    for width, height, tab in [(390, 844, "music"), (1440, 900, "timers")]:
+        p.set_viewport_size(dict(width=width, height=height))
+        field = p.locator(f"#tab-{tab}.active #alLabel")
+        field.wait_for()
+        assert field.input_value() == "На работу"
+        assert p.locator("#timersCard").count() == 1
+        assert p.locator("#showTimers").is_visible() == (tab == "music")
+        field.focus()
+    p.reload()
+    p.locator("#tab-timers.active").wait_for()
+    ui.navigate("overview")
+    p.keyboard.press("Control+K")
+    p.locator("#settingsQuery").fill("будильник")
+    p.locator("#settingsResults").get_by_role("button", name="Будильник Таймеры и будильники", exact=True).click()
+    p.locator("#tab-timers.active #alLabel").wait_for()
+    p.locator("#alLabel").press("Control+K")
+    assert not p.locator("#settingsFinder").is_visible()
+    for width, height in [(1920, 1080), (1280, 720), (768, 720)]:
+        p.set_viewport_size(dict(width=width, height=height))
+        for tab, controls in [
+            ("system", ("sysDnsChoice", "settingsBackup")),
+            ("alice", ("captureMode", "newMemoryNote")),
+            ("home", ("haLocalCard", "tuyaCard")),
+            ("sound", ("eqPreset",))
+        ]:
+            ui.navigate(tab)
+            assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1"), (tab, width)
+            for control in controls:
+                p.locator(f'.panel.active .section-links button[aria-controls="{control}"]').click()
+                # Include the target's visible label, even when navigation wraps.
+                p.wait_for_function("""id => {
+                    const target = document.getElementById(id);
+                    const row = target.closest('.form-row') || target;
+                    const nav = target.closest('.panel').querySelector('.section-links');
+                    const box = row.getBoundingClientRect();
+                    return target.getClientRects().length && box.top >= nav.getBoundingClientRect().bottom
+                        && box.top < innerHeight;
+                }""", arg=control)
+    assert not ui.writes("config") and not ui.writes("config/reset") and not ui.writes("ota/install"), ui.calls
+    p.emulate_media(reduced_motion="reduce")
+    ui.navigate("overview")
+    assert p.locator("#tab-overview").evaluate("e => getComputedStyle(e).animationName === 'none'")
+    ui.close()
+
+    ui = Panel(browser, 1280, 720, "midi")
+    for tab, target in [("system", "sysDnsChoice"), ("alice", "captureMode"), ("home", "haLocalCard")]:
+        ui.navigate(tab)
+        assert not ui.page.locator(f'.panel.active button[aria-controls="{target}"]').is_visible()
+    ui.close()
+    print("OK desktop sections, keyboard navigation and timer drafts")
+
+
+def phone_entry(browser):
+    for model in ("one", "max"):
+        ui = Panel(browser, 390, 844, model)
+        p = ui.page
+        # Older status payloads need not describe the LED ring. Other cards
+        # still have to reflect the saved settings, including a non-default pause.
+        del ui.status["config"]["ledRing"]
+        ui.status["config"]["assistant"]["followUpSec"] = 20
+        p.goto(BASE + "/?from=tv#wizard/2")
+        p.locator("#wizStep2").wait_for()
+        assert p.locator("#wizJump").input_value() == "2"
+        ui.wizard(7)
+        p.locator("#wizReview1").click()
+        p.locator("#wizStep1").wait_for()
+        p.locator("#btnWizUsePhone").click()
+        p.locator("#tab-remote").wait_for()
+        assert p.locator("#wizardModal").is_hidden() and "#" not in p.url
+        ui.navigate("alice")
+        assert p.locator("#astFollowUp").input_value() == "20"
+        assert p.locator('#followUpChoices [aria-pressed=true]').get_attribute("data-seconds") == "20"
+        assert not ui.writes("config") and not ui.writes("setup/complete")
+        ui.close()
+        print("OK phone entry, partial configuration", model)
+
+
+def connected_remote(browser):
+    ui = Panel(browser, 390, 844)
+    p = ui.page
+    ui.status["bluetooth"] = {"remoteConnected":True, "remoteBonded":True, "remoteBattery":64}
+    p.reload()
+    ui.wizard(1)
+    assert "64%" in p.locator("#wizHeading1").inner_text()
+    assert p.locator("#btnWizPairBle").is_hidden()
+    p.locator("#btnWizReview").click()
+    p.locator("#wizStep7").wait_for()
+    assert p.locator("#wizReview1").inner_text() == "Подключён"
+    p.locator("#btnWizPrev").click()
+    p.locator("#wizStep1").wait_for()
+    p.locator("#wizStep1 summary").click()
+    p.locator("#btnWizReplaceRemote").click()
+    assert p.locator("#btnWizPairBle").is_visible()
+    assert not ui.calls, ui.calls
+    ui.close()
+    print("OK remote connected, review, back and manual pairing")
+
+
+def wizard_flow(browser):
+    for w, h, model in [(320, 568, "one"), (390, 844, "max"), (740, 330, "max"), (1280, 800, "max")]:
+        ui = Panel(browser, w, h, model)
+        p = ui.page
+        for step in range(1, 8):
+            ui.wizard(step)
+            if step == 1:
+                assert p.locator("#btnWizPairBle").is_visible() == (model == "max")
+            if step == 5:
+                assert p.locator('#wizAudioRoute [value=headphones]').count() == (model == "max")
+                assert p.locator("#wizAudioRoute").input_value() == "hdmi"
+        p.locator("#wizReview4").click()
+        p.locator("#wizStep4").wait_for()
+        assert not p.locator("#wizAgentStep2").is_checked()
+        ui.wizard(7)
+        ui.finish()
+        assert not ui.writes("config"), ui.calls
+        assert not ui.writes("remote/pair")
+        assert ui.writes("setup/complete") == [{}]
+        ui.close()
+        print("OK wizard", w, h, model)
+
+
+def changes_and_login(browser):
+    ui = Panel(browser, 390, 844)
+    p = ui.page
+    ui.wizard(5)
+    ui.fail_config = True
+    p.select_option("#wizEqPreset", "rock")
+    p.locator("#wizSaveStatus[data-phase=failed]").wait_for()
+    ui.wizard(7)
+    p.locator("#btnWizFinish").click()
+    p.locator("#wizSaveStatus[data-phase=failed]").wait_for()
+    assert p.locator("#wizardModal").is_visible() and not ui.writes("setup/complete")
+    ui.fail_config = False
+    ui.finish()
+    assert ui.writes("config") == [{"audio": {"eqPreset": "rock"}}] * 3
+    assert ui.writes("setup/complete") == [{}]
+    ui.wizard(6)
+    p.locator('#wizColorSwatches [data-color="#8b5cf6"]').click()
+    p.locator("#wizSaveStatus[data-phase=saved]").wait_for()
+    assert ui.writes("config")[-1] == {"ledRing": {"color": "#8b5cf6"}}
+    p.keyboard.press("Escape")
+    p.locator("#wizardModal").wait_for(state="hidden")
+    ui.wizard(5)
+    ui.offline = True
+    p.locator("#btnWizYmCode").click()
+    p.locator('#wizMusicCodeBox[data-state=error]').wait_for()
+    ui.offline = False
+    p.locator("#btnWizYmCode").click()
+    p.locator("#wizMusicCodeBox .login-code").wait_for()
+    assert p.locator("#wizMusicCodeBox .login-code").text_content() == "TEST 1234"
+    p.locator("#btnWizClose").click()
+    assert p.locator("#wizMusicCodeBox").is_hidden()
+    assert not p.locator(".app").evaluate("(e) => e.inert")
+    ui.navigate("music")
+    p.locator("#btnMusicWebLogin").click()
+    p.locator("#musicWebOAuthBox .login-code").wait_for()
+    p.locator("#musicWebOAuthBox").get_by_text("Отменить").click()
+    assert len(ui.writes("music/yandex/oauth/start")) == 3
+    p.select_option("#musicSource", "radio")
+    p.locator("#musicRadio").wait_for()
+    p.select_option("#musicSource", "yandex")
+    p.locator("#musicLoginCard").wait_for()
+    ui.close()
+    print("OK changes, retry, login and source picker")
+
+
+def remote(browser):
+    for w, h in ((320, 568), (390, 844), (760, 380), (1280, 800)):
+        ui = Panel(browser, w, h)
+        p = ui.page
+        ui.navigate("remote")
+        pad = p.locator(".dpad")
+        pad.scroll_into_view_if_needed()
+        box = pad.bounding_box()
+        points = {"up": (.5, .15), "left": (.15, .5), "center": (.5, .5),
+                  "right": (.85, .5), "down": (.5, .85)}
+        for key, (x, y) in points.items():
+            xx, yy = box["x"] + box["width"] * x, box["y"] + box["height"] * y
+            hit = p.evaluate("([x,y])=>document.elementFromPoint(x,y)?.closest('[data-key]')?.dataset.key",
+                             [xx, yy])
+            assert hit == key, (w, key, hit, box)
+            p.touchscreen.tap(xx, yy)
+        p.wait_for_timeout(160)
+        assert [x["action"] for x in ui.writes("remote/key")] == list(points), ui.calls
+        if w == 390:
+            p.mouse.move(xx, yy)
+            p.mouse.down()
+            p.wait_for_timeout(660)
+            p.mouse.up()
+            p.wait_for_timeout(200)
+            held = ui.writes("remote/key")[5:]
+            assert 2 <= len(held) <= 3 and all(c["action"] == "down" for c in held), held
+            p.mouse.down()
+            pad.locator("[data-key=down]").dispatch_event("pointercancel")
+            p.mouse.move(2, 2)
+            p.mouse.up()
+            p.wait_for_timeout(500)
+            assert ui.writes("remote/key")[5:] == held
+            p.locator("[data-rmode=touchpad]").click()
+            p.locator("#touchpadSurface").tap()
+            p.wait_for_timeout(160)
+            assert ui.writes("remote/mouse")[-1]["click"]
+        ui.close()
+        print("OK remote", w, h)
+
+
+def settings_flow(browser):
+    for w, h, model in [(320, 568, "one"), (390, 844, "max"), (1280, 800, "midi")]:
+        ui = Panel(browser, w, h, model, other_build=True)
+        p = ui.page
+        ui.navigate("alice")
+        p.locator('#tab-alice .section-links button').filter(has_text="Голос").click()
+        pause = p.locator("#astFollowUp")
+        assert pause.is_visible() and p.locator("#followUpControl").evaluate("e=>e.scrollWidth<=e.clientWidth+1")
+        for value in (0, 20, 1, 30):
+            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+                if value in (0, 20):
+                    p.locator(f'#followUpChoices [data-seconds="{value}"]').click()
+                else:
+                    pause.fill(str(value))
+                    pause.press("Tab")
+            p.locator("#followUpStatus").filter(has_text="Пауза сохранена").wait_for()
+            assert ui.writes("config")[-1] == {"assistant": {"followUpSec": value}}, ui.calls
+            assert pause.input_value() == str(value)
+        pause.fill("65")
+        pause.press("Tab")
+        assert pause.input_value() == "30"
+        assert len(ui.writes("config")) == 4
+        ui.navigate("sound")
+        assert p.locator("#tab-sound .section-links button").filter(has_text="Экран").is_visible() == (model == "max")
+        p.locator("#tab-sound .section-links button").filter(has_text="Ночь").click()
+        p.locator("#nightEnabled").wait_for()
+        ui.navigate("system")
+        for title, target in [("Время", "#sysTimezone"), ("Обновления", "#btnOtaCheck"), ("Сервис", "#healthRefresh")]:
+            p.locator('#tab-system .section-links button').filter(has_text=title).click()
+            p.locator(target).wait_for()
+        assert not p.locator("#btnResetFactory").is_visible()
+        assert "другая сборка" in p.locator("#otaStatusBanner").inner_text().lower()
+        assert p.locator("#sysDnsChoice").evaluate("e=>e.closest('details').getBoundingClientRect().height>0") == (model != "midi")
+        def decline(dialog):
+            assert "Заменить сборку" in dialog.message, dialog.message
+            dialog.dismiss()
+        p.on("dialog", decline)
+        p.locator("#btnOtaInstall").click()
+        assert not ui.writes("ota/install")
+        p.locator("#devHost").evaluate("e=>e.closest('details').open=true")
+        p.locator("#devHost").fill("station-test-2")
+        with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+            p.locator("#btnSaveAll").click()
+        assert ui.writes("config")[-1] == {"deviceHostname": "station-test-2"}
+        ui.navigate("home")
+        assert p.locator("#sensorDisplay").evaluate("e=>!e.matches('.one-hide,.midi-hide')") == (model == "max")
+        if model != "midi":
+            ui.wizard(3)
+            p.locator("#btnWizOtaInstall").click()
+            assert not ui.writes("ota/install")
+        assert not ui.writes("config/reset")
+        ui.close()
+        print("OK settings and follow-up", w, h, model)
+
+
+def track_wave_from_search(browser):
+    ui = Panel(browser, 390, 844)
+    p = ui.page
+    ui.status["music"]["hasAuth"] = True
+    p.reload()
+    ui.navigate("music")
+    records = {"tracks":[dict(id="1",title="Song"),dict(id="2",title="Episode",metaType="podcast_episode")],
+               "albums":[dict(id="3",title="Album")], "playlists":[dict(id="4",title="List",uid="u")]}
+    p.route("**/api/music/ym_search", lambda r: r.fulfill(json=records))
+    requests = []
+    def listen(route):
+        requests.append(route.request.post_data_json)
+        route.fulfill(json={"ok":True})
+    p.route("**/api/music/ym_play_exact", listen)
+    for i, title in enumerate(["Song","Episode","Album","List"], start=1):
+        p.evaluate("() => { musicSearchInput.value='test'; btnMusicFindList.click() }")
+        row = p.locator("#ymSearchResults .ym-search-item").filter(has_text=title)
+        row.wait_for(state="attached")
+        with p.expect_response("**/api/music/ym_play_exact"):
+            row.evaluate("el => el.click()")
+        assert requests[-1]["id"] == str(i)
+        assert requests[-1].get("trackWave",False) == (i == 1)
+        assert "trackIds" not in requests[-1]
+    assert len(requests)==4
+    ui.close()
+    print("OK search continuation for songs only")
+
+
+def gemini_free_tier(browser):
+    for w,h in [(320,568),(390,844),(1280,800)]:
+        ui = Panel(browser, w, h)
+        ui.status["config"]["assistant"].update(mode="gemini", routing="live", enabled=True,
+            geminiApiKeySet=True, geminiFallbackKeyCount=4, googleSearch=True,
+            geminiModel="models/gemini-4-live", agentModel="unlisted")
+        p = ui.page
+        p.reload()
+        ui.navigate("alice")
+        calls = []
+        response = dict(ok=False, code=1008, error="The Gemini API free tier is not available for this project.")
+        def probe(route):
+            calls.append(route.request.post_data_json)
+            route.fulfill(json=response)
+        p.route("**/api/assistant/test", probe)
+        assert not p.locator("#astSearch,#astGeminiFallbackKeys").count()
+        assert p.locator("#astFreeAgent").input_value() == "gemini-3.6-flash"
+        assert p.locator("#astFreeLive").input_value() == "gemini-4-live"
+        assert "отключены" in p.locator("#geminiKeyPoolHint").text_content()
+        for kind,expected in [("", "бесплатный доступ"), ("free_tier_verification","Подтвердите проект")]:
+            response["kind"] = kind
+            p.locator("#btnTestAlice").click()
+            p.wait_for_function("(s) => aliceTestResult.innerText.includes(s)", arg=expected)
+            assert "billing" not in p.locator("#aliceTestResult").inner_text()
+            assert p.evaluate("document.documentElement.scrollWidth <= window.innerWidth+1")
+            assert calls[-1]["geminiModel"] == "gemini-4-live" and "geminiApiKey" not in calls[-1]
+        assert len(calls)==2 and not ui.writes("config")
+        response.update(ok=True,kind="",latencyMs=90)
+        p.locator("#btnTestAlice").click()
+        p.wait_for_function("() => aliceTestResult.innerText.includes('Связь работает')")
+        ui.close()
+        print("OK Gemini free-tier refusal, verification, explicit retry",w,h)
+
+
+def assistant_connection(browser):
+    for w, h, start in [(390, 844, "live"), (1280, 800, "chatgpt_oauth")]:
+        ui = Panel(browser, w, h)
+        ui.status["assistant"]["providers"] = [{"id": "gemini"}, {"id": "openai"}]
+        cfg = ui.status["config"]["assistant"]
+        cfg.update(mode="gemini", routing=start, enabled=True, listener="Test", openaiApiKeySet=True, openaiDelivery='natural')
+        p = ui.page
+        p.reload()
+        ui.navigate("alice")
+        choice = p.locator("#astMode")
+        receipt = p.locator("#astSaveStatus")
+        assert choice.input_value() == ("gemini" if start == "live" else start)
+        assert not p.locator("#astRouting").count()
+        if start == "live":
+            assert p.locator("#astDeliveryRow").is_hidden()
+        ui.ignore_config = True
+        choice.select_option("openai")
+        p.locator("#btnRetryAssistant").wait_for()
+        assert "не подтвердила" in receipt.inner_text() and choice.input_value() == "openai"
+        ui.ignore_config, ui.fail_config = False, True
+        with p.expect_response(lambda r: r.url.endswith("/api/config") and r.status == 503):
+            p.locator("#btnRetryAssistant").click()
+        p.wait_for_function("() => astSaveStatus.dataset.phase === 'failed'")
+        assert choice.input_value() == "openai"
+        ui.fail_config = False
+        p.locator("#btnRetryAssistant").click()
+        p.wait_for_function("() => astSaveStatus.dataset.phase === 'saved'")
+        assert "ChatGPT" in receipt.inner_text()
+        assert ui.writes("config") == [{"assistant":{"mode":"openai","routing":"live"}}] * 3
+        assert cfg["listener"] == "Test"
+        p.locator("#astApiKey").fill("demo")
+        p.locator("#btnSaveAssistantKey").click()
+        p.wait_for_function("() => !astApiKey.value && astSaveStatus.dataset.phase === 'saved'")
+        assert ui.writes("config")[-1] == {"assistant":{"mode":"openai","routing":"live","openaiApiKey":"demo"}}
+        assert "Ключ сохранён" in receipt.inner_text()
+        p.reload()
+        ui.navigate("alice")
+        assert choice.input_value() == "openai" and p.locator("#wizProvider").input_value() == "openai"
+        assert p.locator("#astDeliveryRow").is_visible()
+        p.select_option("#astDelivery", "expressive")
+        p.wait_for_function("() => astDeliveryStatus.textContent.startsWith('Сохранено')")
+        assert ui.writes("config")[-1] == {"assistant":{"openaiDelivery":"expressive"}}
+        assert cfg["openaiDelivery"] == "expressive"
+        p.locator("#astApiKey").fill("discard_on_change")
+        choice.select_option("chatgpt_oauth")
+        p.wait_for_function("() => astSaveStatus.dataset.phase === 'saved'")
+        assert p.locator("#astKeyRow").is_hidden() and not p.locator("#astApiKey").input_value()
+        assert ui.writes("config")[-1] == {"assistant":{"mode":"gemini","routing":"chatgpt_oauth"}}
+        ui.wizard(4)
+        provider = p.locator("#wizProvider")
+        provider.evaluate("el => el.closest('details').open = true")
+        assert provider.input_value() == "chatgpt_oauth"
+        assert p.locator("#astDelivery").input_value() == "expressive"
+        ui.fail_config = True
+        provider.select_option("openai")
+        p.wait_for_function("() => wizSaveStatus.dataset.phase === 'failed'")
+        assert provider.input_value() == "openai" and choice.input_value() == "openai"
+        ui.fail_config = False
+        ui.wizard(7)
+        ui.finish()
+        assert ui.writes("config")[-1] == {"assistant":{"mode":"openai","enabled":True,"routing":"live"}}
+        p.reload()
+        ui.navigate("alice")
+        assert choice.input_value() == "openai"
+        ui.close()
+        print("OK assistant retry, key, subscription, wizard and reload", w, h)
+
+
+def yandex_devices(browser):
+    for w, h in [(320, 568), (390, 844), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        ui.yiot = {
+            "ok": True, "enabled": True, "tokenSet": True,
+            "devices": [
+                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "on":True,
+                 "supportsOnOff":True, "supportsBrightness":True, "brightness":49, "enabledForStation":True},
+                {"id":"fan", "name":"Вентилятор", "room":"Спальня", "on":False,
+                 "supportsOnOff":True, "enabledForStation":True},
+                {"id":"temp", "name":"Датчик температуры", "room":"Кухня", "enabledForStation":False}
+            ],
+            "scenarios":[{"id":"evening", "name":"Вечер"}]
+        }
+        p = ui.page
+        p.reload()
+        ui.navigate("home")
+        p.locator('[aria-controls="yandexIotCard"]').first.click()
+        rows = p.locator(".yiot-device")
+        rows.first.wait_for()
+        assert rows.count() == 3 and p.locator("#yiotScenesGroup").is_visible()
+        assert rows.first.locator('input[type="range"]').is_visible()
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 3"
+        lamp = rows.first.locator('input[type="checkbox"]')
+        ui.reject_device = True
+        lamp.click()
+        p.wait_for_function("() => yiotStatusMsg.textContent.includes('Ошибка записи')")
+        assert lamp.is_checked() and rows.first.locator("button").is_visible()
+        ui.reject_device = False
+        lamp.click()
+        rows.first.locator("button").wait_for(state="hidden")
+        assert not lamp.is_checked() and rows.first.locator("input[type=range]").is_hidden()
+        assert rows.nth(1).locator("button").is_visible()
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 3"
+        assert not ui.writes("yandex-iot/action") and not ui.writes("yandex-iot/config")
+        assert ui.writes("yandex-iot/device") == [{"deviceId":"lamp","enabledForStation":False}] * 2
+        p.locator("#yiotEnabled").click()
+        rows.first.wait_for(state="hidden")
+        p.locator("#yiotEnabled").click()
+        rows.first.wait_for()
+        assert not lamp.is_checked()
+        lamp.click()
+        rows.first.locator("button").wait_for()
+        assert ui.writes("yandex-iot/device")[-1] == {"deviceId":"lamp","enabledForStation":True}
+        assert not ui.writes("yandex-iot/action")
+        assert p.locator("#yandexIotCard").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        ui.close()
+        print("OK Yandex device access, retry and restore", w, h)
+
+
+def ring_and_volume(browser):
+    ui = Panel(browser, 390, 844)
+    p = ui.page
+    ui.navigate("sound")
+    ring = p.locator("#ringSleepOff")
+    with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+        ring.check()
+    assert ui.writes("config") == [{"ledRing": {"sleepOff": True}}]
+    p.reload()
+    ui.navigate("sound")
+    assert ring.is_checked()
+    assert ui.status["config"]["ledRing"]["mode"] == "off"
+    ui.navigate("remote")
+    icon = p.locator('.remote-console [data-key="mute"]')
+    assert icon.locator(".sound-waves").is_visible() and icon.locator(".sound-off").is_hidden()
+    ui.status["audio"]["volumePercent"] = 0
+    p.reload()
+    ui.navigate("remote")
+    assert icon.locator(".sound-waves").is_hidden() and icon.locator(".sound-off").is_visible()
+    ui.close()
+    print("OK sleep setting survives refresh, speaker icon matches volume")
+
+
+def hdmi_modes(browser):
+    for width in (320, 390, 1280):
+        ui = Panel(browser, width, 800)
+        p = ui.page
+        ui.navigate("system")
+        p.locator('[aria-controls="hdmiDisplayCard"]').first.click()
+        sel, apply = p.locator("#hdmiDisplayMode"), p.locator("#btnHdmiModeApply")
+        hint = p.locator("#hdmiDisplayHint")
+        p.wait_for_function("() => document.querySelector('#hdmiDisplayMode').value === '1080p50hz'")
+        assert apply.is_disabled() and "нет 4K" in hint.inner_text()
+        ui.navigate("remote")
+        ui.hdmi.update(modes=["1080p50hz", "2160p30hz", "2160p60hz420", "smpte24hz", "3840x2160p50hz"])
+        ui.navigate("system")
+        p.wait_for_function("() => document.querySelector('#hdmiDisplayHint').textContent.includes('до 60 Гц')")
+        assert sel.locator("option").first.inner_text() == "4K UHD · 60 Гц · 4:2:0"
+        assert not ui.writes("display/mode")
+        sel.select_option("2160p60hz420")
+        assert apply.is_enabled()
+        with p.expect_response(lambda r: r.url.endswith("/api/display/modes")):
+            apply.click()
+        p.wait_for_function("() => document.querySelector('#hdmiDisplayBadge').textContent.includes('4K UHD')")
+        assert apply.is_disabled() and ui.writes("display/mode") == [{"mode": "2160p60hz420"}]
+        for update, expected in [({"modes": ["1080p60hz"], "edid4k": True}, "драйвер"),
+                                 ({"connected": False}, "Подключите телевизор")]:
+            ui.hdmi.update(update)
+            p.locator("#btnHdmiModeRefresh").click()
+            p.wait_for_function("s => document.querySelector('#hdmiDisplayHint').textContent.includes(s)", arg=expected)
+            assert apply.is_disabled()
+        assert sel.is_disabled()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        ui.close()
+    print("OK HDMI reconnect, refresh, explicit mode, exact 4:2:0, fallback and unplug")
+
+
+def main():
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"), args=["--mute-audio"])
+        try:
+            desktop_navigation(browser)
+            phone_entry(browser)
+            wizard_flow(browser)
+            connected_remote(browser)
+            changes_and_login(browser)
+            remote(browser)
+            settings_flow(browser)
+            assistant_connection(browser)
+            gemini_free_tier(browser)
+            track_wave_from_search(browser)
+            yandex_devices(browser)
+            ring_and_volume(browser)
+            hdmi_modes(browser)
+        finally:
+            browser.close()
+
+
+if __name__ == "__main__":
+    main()

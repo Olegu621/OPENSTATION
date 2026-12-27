@@ -316,6 +316,7 @@ if(OPENSTATION_BUILD_TESTS)
         app_permission_policy_test
         apps_catalog_policy_test
         assistant_intents_test
+        agent_action_test
         audio_recovery_policy_test
         dictation_policy_test
         framebuffer_pixel_test
@@ -336,7 +337,15 @@ if(OPENSTATION_BUILD_TESTS)
         alerts_logic_test
         local_address_test
         loopback_channels_test
+        max_loopback_test
+        pcm1_fallback_test
         ota_health_test
+        download_progress_test
+        hdmi_modes_test
+        gemini_free_tier_test
+        gemini_location_test
+        wyoming_tts_resampler_test
+        music_account_test
         playback_gap_policy_test
         quick_media_commands_test
         remote_keys_test
@@ -355,6 +364,7 @@ if(OPENSTATION_BUILD_TESTS)
         tiny_jpeg_test
         voice_gain_policy_test
         wake_word_policy_test
+        wake_word_diagnostics_test
         fast_wake_test
         wake_word_tokens_test
         zigbee_mqtt_test
@@ -375,6 +385,7 @@ if(OPENSTATION_BUILD_TESTS)
     openstation_add_test(live_event_gemini_parser_test tests/live_event_gemini_parser_test.cpp
         src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
     openstation_add_test(openai_realtime_test tests/openai_realtime_test.cpp src/assistant/openai_realtime.cpp)
+    openstation_add_test(yandex_iot_access_test tests/yandex_iot_access_test.cpp src/config.cpp)
     openstation_add_test(golden_setup tests/tools/dump_legacy_setup.cpp src/assistant/assistant_catalog.cpp)
     set_tests_properties(golden_setup PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
     find_program(OPENSTATION_NODE_EXECUTABLE NAMES node nodejs)

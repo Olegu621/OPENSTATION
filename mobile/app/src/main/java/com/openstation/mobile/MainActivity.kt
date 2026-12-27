@@ -10,7 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Color
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -62,6 +62,8 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     private val panel = StationPanel()
     private var promptedWifiOnce = false
     private var promptedBtEnableOnce = false
+    private var searchingSince = 0L
+    private val refreshSearch = Runnable { onTransportStateChanged(transport.snapshot()) }
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingDownload: PendingDownload? = null
@@ -75,6 +77,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     )
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        applyStationTheme()
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
@@ -82,8 +85,13 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
         bindViews()
         setupWebView()
+        applySystemBarTheme(usesPaperTheme)
 
-        ensurePermissionsAndStartConnect(savedInstanceState?.getBundle(STATE_SELECTION) ?: intent.extras)
+        // LAN discovery needs no Bluetooth permission. Ask when the user chooses
+        // a Bluetooth action instead of presenting two unrelated dialogs at launch.
+        if (!selectStation(savedInstanceState?.getBundle(STATE_SELECTION) ?: intent.extras)) {
+            transport.startAutoConnect()
+        }
         PlaybackService.start(this)
         window.decorView.postDelayed({
             if (!isFinishing && !isDestroyed) MobileUpdater.checkForUpdate(this, manual = false)
@@ -102,6 +110,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
 
     private fun selectStation(choice: Bundle?): Boolean {
         if (choice == null) return false
+        searchingSince = 0L
         val url = choice.getString(IntentKeys.EXTRA_BASE_URL)
         val bt = choice.getString(IntentKeys.EXTRA_BT_ADDRESS)
         if (url.isNullOrBlank() && bt.isNullOrBlank()) return false
@@ -134,6 +143,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             old.destroy()
             setupWebView()
             errorOverlay.visibility = View.VISIBLE
+            findViewById<View>(R.id.loadingPanel).visibility = View.GONE
             progress.visibility = View.GONE
         }
         transport.connectToExplicitStation(url, bt, name, remember)
@@ -162,25 +172,20 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         changeButton.setOnClickListener { changeStation() }
     }
 
-    private fun ensurePermissionsAndStartConnect(choice: Bundle?) {
-        val needed = ArrayList<String>()
-        for (p in BluetoothStationClient.requiredPermissions()) {
-            if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) {
-                needed.add(p)
+    private fun offerPlaybackControls() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) return
+        val prefs = getPreferences(MODE_PRIVATE)
+        if (prefs.getBoolean("askedPlayback", false)) return
+        prefs.edit().putBoolean("askedPlayback", true).apply()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.start_notify)
+            .setMessage(R.string.start_notify_hint)
+            .setPositiveButton(R.string.start_notify_yes) { _, _ ->
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_PLAYBACK)
             }
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            needed.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (needed.isNotEmpty()) {
-            requestPermissions(needed.toTypedArray(), REQUEST_BT_PERMISSIONS)
-        } else {
-            maybePromptEnableBluetooth()
-        }
-
-        if (!selectStation(choice)) transport.startAutoConnect()
+            .setNegativeButton(R.string.start_notify_no, null)
+            .show()
     }
 
     @SuppressLint("MissingPermission")
@@ -197,12 +202,16 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     private fun onRetryClicked() {
+        searchingSince = 0
         if (!BluetoothStationClient.hasPermissions(this)) {
             requestPermissions(BluetoothStationClient.requiredPermissions(), REQUEST_BT_PERMISSIONS)
             return
         }
-        val adapter = transport.btClient.getAdapter()
-        if (adapter != null && !adapter.isEnabled) {
+        if (transport.btClient.getAdapter() == null) {
+            Toast.makeText(this, R.string.setup_bt_off, Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!transport.btClient.isAdapterEnabled()) {
             promptedBtEnableOnce = false
             maybePromptEnableBluetooth()
             return
@@ -228,54 +237,19 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     override fun onTransportStateChanged(snapshot: StationTransportManager.ConnectionSnapshot) {
         if (isFinishing || isDestroyed) return
 
-        // Update top bar dot, per-station edition title (Max / Midi [БЕТА] / One [БЕТА]), and Wi-Fi quick button
-        val titlePrefix = snapshot.displayTitle
-        when (snapshot.mode) {
-            StationTransportManager.TransportMode.BLUETOOTH_AND_WIFI -> {
-                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
-                val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
-                transportTitle.text = "$titlePrefix · BT + Wi-Fi ($ipShort)"
-            }
-            StationTransportManager.TransportMode.WIFI -> {
-                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
-                val ipShort = snapshot.wifiIp.ifBlank { snapshot.lanBaseUrl.removePrefix("http://") }
-                transportTitle.text = "$titlePrefix · Wi-Fi ($ipShort)"
-            }
-            StationTransportManager.TransportMode.BLUETOOTH -> {
-                transportDot.setBackgroundResource(R.drawable.bg_dot_ok)
-                transportTitle.text = "$titlePrefix · Bluetooth"
-            }
-            StationTransportManager.TransportMode.SEARCHING -> {
-                transportDot.setBackgroundResource(R.drawable.bg_dot_warn)
-                transportTitle.text = getString(R.string.searching_station_short)
-            }
-            StationTransportManager.TransportMode.DISCONNECTED -> {
-                transportDot.setBackgroundResource(R.drawable.bg_dot_idle)
-                transportTitle.text = getString(R.string.no_connection_title)
-            }
-        }
-        transportTitle.setTextColor(
-            getColor(
-                when (snapshot.platform) {
-                    "midi" -> R.color.success
-                    "one" -> R.color.warning
-                    else -> R.color.text
-                }
-            )
-        )
-
-        if (snapshot.isConnected && !snapshot.wifiConnected && snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH) {
-            wifiQuickBtn.text = getString(R.string.wifi_setup_needed_label)
-            wifiQuickBtn.setTextColor(getColor(R.color.warning))
-        } else if (snapshot.wifiSsid.isNotBlank()) {
-            wifiQuickBtn.text = "Wi-Fi: ${snapshot.wifiSsid.take(12)}"
-            wifiQuickBtn.setTextColor(getColor(R.color.accent))
-        } else {
-            wifiQuickBtn.text = getString(R.string.wifi_button_label)
-            wifiQuickBtn.setTextColor(getColor(R.color.accent))
+        // A connected panel has its own toolbar. During reconnection keep the
+        // two actions available without squeezing in a host name or an SSID.
+        val showHeader = panel.current != null && !snapshot.isConnected
+        findViewById<View>(R.id.topStatusBar).visibility = if (showHeader) View.VISIBLE else View.GONE
+        if (showHeader) {
+            val looking = snapshot.mode == StationTransportManager.TransportMode.SEARCHING
+            transportDot.setBackgroundResource(if (looking) R.drawable.bg_dot_warn else R.drawable.bg_dot_idle)
+            transportTitle.setText(if (looking) R.string.searching_station_short else R.string.no_connection_title)
         }
 
         if (snapshot.isConnected) {
+            searchingSince = 0
+            errorOverlay.removeCallbacks(refreshSearch)
             errorOverlay.visibility = View.GONE
             panel.openIfNeeded()?.let { loadVirtualStationUi(it) }
             pushNativeStationProfileToWeb(snapshot)
@@ -298,19 +272,35 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             }
         } else if (panel.current == null) {
             errorOverlay.visibility = View.VISIBLE
-            val searching = snapshot.mode == StationTransportManager.TransportMode.SEARCHING
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (searchingSince == 0L) searchingSince = now
+            val allowed = BluetoothStationClient.hasPermissions(this)
+            val canScan = allowed && transport.btClient.isAdapterEnabled()
+            val remaining = 12000 - (now - searchingSince)
+            val searching = canScan && remaining > 0 &&
+                snapshot.mode == StationTransportManager.TransportMode.SEARCHING
+            errorOverlay.removeCallbacks(refreshSearch)
+            if (searching) errorOverlay.postDelayed(refreshSearch, remaining)
             overlaySpinner.visibility = if (searching) View.VISIBLE else View.GONE
-            errorTitle.text = getString(
-                if (searching) R.string.auto_connect_title else R.string.no_connection_title
-            )
-            errorDetail.text = snapshot.statusHint
-            errorUrl.text = if (!BluetoothStationClient.hasPermissions(this)) {
-                "Требуется разрешение Bluetooth"
-            } else if (!transport.btClient.isAdapterEnabled()) {
-                "Bluetooth на телефоне выключен"
-            } else {
-                "Автопоиск BLE / Classic BT + mDNS"
-            }
+            errorTitle.setText(when {
+                !canScan -> R.string.start_title
+                searching -> R.string.auto_connect_title
+                else -> R.string.start_missing
+            })
+            errorDetail.setText(if (canScan && !searching) R.string.start_missing_hint else R.string.start_hint)
+            errorUrl.setText(when {
+                !allowed -> R.string.start_bt_hint
+                !canScan -> R.string.start_bt_off
+                searching -> R.string.start_network
+                else -> R.string.start_local
+            })
+            retryButton.setText(when {
+                !allowed -> R.string.start_find
+                !canScan -> R.string.start_bt_on
+                else -> R.string.start_again
+            })
+            retryButton.visibility = if (searching) View.GONE else View.VISIBLE
+            changeButton.setText(R.string.start_address)
         }
     }
 
@@ -409,6 +399,9 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
 
         @JavascriptInterface
+        fun offerPlayerControls() = onCurrentPage { offerPlaybackControls() }
+
+        @JavascriptInterface
         fun setTheme(theme: String) {
             val light = theme.equals("light", ignoreCase = true)
             onCurrentPage { applySystemBarTheme(light) }
@@ -418,10 +411,31 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     @Suppress("DEPRECATION")
     private fun applySystemBarTheme(light: Boolean) {
         if (isFinishing || isDestroyed) return
-        val bg = if (light) Color.parseColor("#F4F6FB") else Color.parseColor("#070B14")
+        applyStationTheme(light)
+        val bg = stationColor(R.attr.stationBg)
+        val ink = stationColor(R.attr.stationInk)
+        val soft = stationColor(R.attr.stationSecondary)
+        val accent = stationColor(R.attr.stationAccent)
+        // Keep the WebView session intact and retint native views that can
+        // return on a connection loss or when switching stations.
+        findViewById<View>(R.id.topStatusBar).setBackgroundColor(stationColor(R.attr.stationSurface))
+        findViewById<View>(R.id.loadingPanel).setBackgroundColor(bg)
+        findViewById<TextView>(R.id.loadingText).setTextColor(ink)
+        errorOverlay.setBackgroundColor(bg)
+        transportTitle.setTextColor(ink)
+        errorTitle.setTextColor(ink)
+        errorDetail.setTextColor(soft)
+        errorUrl.setTextColor(soft)
+        overlaySpinner.indeterminateTintList = ColorStateList.valueOf(accent)
+        progress.progressTintList = ColorStateList.valueOf(accent)
+        progress.progressBackgroundTintList = ColorStateList.valueOf(stationColor(R.attr.stationDivider))
+        for (button in listOf(wifiQuickBtn, stationsQuickBtn, changeButton)) {
+            button.background = getDrawable(R.drawable.bg_button_secondary)
+            button.setTextColor(if (button === wifiQuickBtn) accent else ink)
+        }
         try {
             window.statusBarColor = bg
-            window.navigationBarColor = bg
+            window.navigationBarColor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) bg else getColor(R.color.bg)
             if (this::webView.isInitialized) {
                 webView.setBackgroundColor(bg)
             }
@@ -480,7 +494,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             settings.setAlgorithmicDarkeningAllowed(false)
         }
 
-        webView.setBackgroundColor(getColor(R.color.bg))
+        webView.setBackgroundColor(stationColor(R.attr.stationBg))
         webView.overScrollMode = View.OVER_SCROLL_NEVER
         webView.isScrollbarFadingEnabled = true
 
@@ -500,7 +514,13 @@ class MainActivity : Activity(), StationTransportManager.Listener {
                 progress.progress = 0
             }
 
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                if (view === webView) findViewById<View>(R.id.loadingPanel).visibility = View.GONE
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (view !== webView) return
+                findViewById<View>(R.id.loadingPanel).visibility = View.GONE
                 progress.visibility = View.GONE
                 injectEnhancements(view)
             }
@@ -562,6 +582,11 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         webView.addJavascriptInterface(NativeJsBridge(page), "OpenStationNative")
         progress.visibility = View.VISIBLE
         progress.progress = 0
+        val loading = findViewById<View>(R.id.loadingPanel)
+        loading.visibility = View.VISIBLE
+        loading.postDelayed({
+            if (panel.current === page) loading.visibility = View.GONE
+        }, 12_000L)
         webView.loadUrl(VIRTUAL_ORIGIN)
     }
 
@@ -601,10 +626,18 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
         val mime = guessMimeType(normalized)
 
-        // Prefer live LAN static file when LAN is active (picks up future OTA Web UI changes),
-        // with instant fallback to the bundled `assets/web_ui/` copy (works offline over Bluetooth!).
-        val rawBytes: ByteArray = transport.fetchLanStaticAsset("/$normalized")?.second
-            ?: readBundledWebAsset(normalized)
+        // Select the UI once per document. The original 2.0.40 page lacks
+        // the phone controls, so never mix its scripts with the newer bundled HTML.
+        val page = panel.current
+        val stationUi = if (normalized == "index.html") {
+            val html = transport.fetchLanStaticAsset("/$normalized")?.second
+            val compatible = html != null && String(html, Charsets.UTF_8).contains("data-panel-revision=")
+            page?.liveAssets = compatible
+            html.takeIf { compatible }
+        } else if (page?.liveAssets == true) {
+            transport.fetchLanStaticAsset("/$normalized")?.second
+        } else null
+        val rawBytes = stationUi ?: readBundledWebAsset(normalized)
             ?: return WebResourceResponse(
                 "text/plain",
                 "UTF-8",
@@ -641,7 +674,10 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     private fun injectBridgeScriptTag(htmlBytes: ByteArray): ByteArray {
         val html = String(htmlBytes, Charsets.UTF_8)
         if (html.contains("/__osm_bridge.js")) return htmlBytes
-        val tag = """<script src="/__osm_bridge.js"></script>"""
+        // Supply the saved choice before the inline theme check and the first paint.
+        // On some Android builds WebView loses site storage when its process exits.
+        val palette = if (usesPaperTheme) "light" else "dark"
+        val tag = """<script>document.documentElement.dataset.osmTheme="$palette";try{localStorage.setItem("osm_theme","$palette")}catch(e){}</script><script src="/__osm_bridge.js"></script>"""
         val headIdx = html.indexOf("<head>", ignoreCase = true)
         val patched = if (headIdx >= 0) {
             val insertAt = headIdx + "<head>".length
@@ -669,7 +705,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     private fun pushNativeStationProfileToWeb(snapshot: StationTransportManager.ConnectionSnapshot) {
-        if (!this::webView.isInitialized || panel.current == null || snapshot.platform.isBlank()) return
+        if (!this::webView.isInitialized || panel.current == null) return
         val meta = JSONObject()
             .put("platform", snapshot.platform)
             .put("edition", snapshot.edition)
@@ -679,6 +715,8 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             .put("hasLedMatrix", snapshot.hasLedMatrix)
             .put("hasZigbee", snapshot.hasZigbee)
             .put("hasRotaryVolume", snapshot.hasRotaryVolume)
+            .put("wifiConnected", snapshot.wifiConnected)
+            .put("lan", snapshot.hasLan)
             .toString()
         webView.evaluateJavascript("window.__osmApplyStationProfile && window.__osmApplyStationProfile($meta);", null)
     }
@@ -692,7 +730,9 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
         val js = raw.replace("__OPENSTATION_MOBILE_VERSION__", BuildConfig.VERSION_NAME)
         view?.evaluateJavascript(js) {
-            pushNativeStationProfileToWeb(transport.snapshot())
+            if (view !== webView || isFinishing || isDestroyed) return@evaluateJavascript
+            val snapshot = transport.snapshot()
+            pushNativeStationProfileToWeb(snapshot)
         }
     }
 
@@ -817,7 +857,8 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         grantResults: IntArray,
     ) {
         if (requestCode == REQUEST_BT_PERMISSIONS) {
-            maybePromptEnableBluetooth()
+            if (BluetoothStationClient.hasPermissions(this)) maybePromptEnableBluetooth()
+            else if (grantResults.isNotEmpty()) explainBluetoothAccess()
             transport.startAutoConnect()
             return
         }
@@ -849,16 +890,30 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     override fun onBackPressed() {
-        if (this::webView.isInitialized && webView.canGoBack()) {
-            webView.goBack()
+        if (!this::webView.isInitialized || panel.current == null) {
+            finish()
             return
         }
+        val visible = webView
+        visible.evaluateJavascript("!!(window.__osmCloseTopLayer && window.__osmCloseTopLayer())") { closed ->
+            if (closed != "true" && visible === webView && !isFinishing && !isDestroyed) {
+                if (visible.canGoBack()) visible.goBack() else showExitDialog()
+            }
+        }
+    }
+
+    private fun showExitDialog() {
         AlertDialog.Builder(this)
             .setTitle(R.string.back_dialog_title)
-            .setMessage(R.string.back_dialog_message)
-            .setPositiveButton(R.string.wifi_setup_menu) { _, _ -> openWifiConfigurator() }
-            .setNeutralButton(R.string.change_station) { _, _ -> changeStation() }
-            .setNegativeButton(R.string.exit) { _, _ -> finish() }
+            .setItems(arrayOf(getString(R.string.wifi_setup_menu), getString(R.string.change_station),
+                getString(R.string.exit))) { _, choice ->
+                when (choice) {
+                    0 -> openWifiConfigurator()
+                    1 -> changeStation()
+                    2 -> finish()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
             .show()
     }
 
@@ -882,6 +937,11 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        wifiDialog?.resize()
+    }
+
     override fun onPause() {
         if (this::webView.isInitialized) {
             webView.onPause()
@@ -890,6 +950,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     }
 
     override fun onDestroy() {
+        errorOverlay.removeCallbacks(refreshSearch)
         panel.detach()
         MobileUpdater.dismissDialogs(this)
         wifiDialog?.dismiss()
@@ -910,5 +971,6 @@ class MainActivity : Activity(), StationTransportManager.Listener {
         private const val REQUEST_STORAGE = 1003
         private const val REQUEST_BT_PERMISSIONS = 1005
         private const val REQUEST_ENABLE_BT = 1006
+        private const val REQUEST_PLAYBACK = 1007
     }
 }

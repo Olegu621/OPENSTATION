@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.PendingIntent
 import android.app.SearchManager
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -82,33 +83,35 @@ class VoiceSearchActivity : Activity() {
 
     private fun buildUi() {
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#B8030711"))
+            setBackgroundColor(UiTokens.BACKGROUND)
+            background?.alpha = 0xB8
             setOnClickListener { cancelAndClose() }
         }
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundResource(R.drawable.bg_card_bork_hero)
+            UiTokens.surface(this, panel = true)
             setPadding(dp(28), dp(24), dp(28), dp(22))
             isClickable = true
             layoutParams = FrameLayout.LayoutParams(dp(560), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         }
 
         val micBox = FrameLayout(this).apply {
+            clipChildren = false
             layoutParams = LinearLayout.LayoutParams(dp(74), dp(74)).apply { bottomMargin = dp(14) }
         }
         orbRing = View(this).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.parseColor("#2E00D4FF"))
-                setStroke(dp(2), Color.parseColor("#38BDF8"))
+                setColor(UiTokens.SELECTED)
+                setStroke(dp(2), UiTokens.BRAND)
             }
             layoutParams = FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER)
         }
         val ivMic = ImageView(this).apply {
             setImageResource(R.drawable.ic_hw_mic_on)
-            setColorFilter(Color.parseColor("#38BDF8"))
+            setColorFilter(UiTokens.ACCENT)
             scaleType = ImageView.ScaleType.FIT_CENTER
             layoutParams = FrameLayout.LayoutParams(dp(34), dp(34), Gravity.CENTER)
         }
@@ -126,8 +129,8 @@ class VoiceSearchActivity : Activity() {
         card.addView(tvPrompt)
 
         tvStatus = TextView(this).apply {
-            text = "Подключение к микрофону..."
-            setTextColor(Color.parseColor("#38BDF8"))
+            text = "Подключаем микрофон…"
+            setTextColor(UiTokens.ACCENT)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
             setPadding(0, dp(6), 0, dp(14))
@@ -137,7 +140,8 @@ class VoiceSearchActivity : Activity() {
         levelBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             progress = 8
-            progressDrawable = getDrawable(R.drawable.bg_progress_gold)
+            progressTintList = ColorStateList.valueOf(UiTokens.BRAND)
+            progressBackgroundTintList = ColorStateList.valueOf(UiTokens.BORDER)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)).apply {
                 bottomMargin = dp(14)
             }
@@ -147,17 +151,13 @@ class VoiceSearchActivity : Activity() {
         tvTranscript = TextView(this).apply {
             text = ""
             hint = "Распознанный текст появится здесь"
-            setHintTextColor(Color.parseColor("#64748B"))
-            setTextColor(Color.WHITE)
+            setHintTextColor(UiTokens.TEXT_MUTED)
+            setTextColor(UiTokens.TEXT_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
             gravity = Gravity.CENTER
             minHeight = dp(52)
             setPadding(dp(16), dp(12), dp(16), dp(12))
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#3D0B1324"))
-                setStroke(dp(1), Color.parseColor("#2B7DD3FC"))
-                cornerRadius = dp(14).toFloat()
-            }
+            UiTokens.surface(this)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(18)
             }
@@ -168,18 +168,18 @@ class VoiceSearchActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
         }
-        btnCancel = makeButton("Отмена", gold = false) { cancelAndClose() }.apply {
+        btnCancel = makeButton("Отмена", primary = false) { cancelAndClose() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
                 marginEnd = dp(10)
             }
         }
-        btnRetry = makeButton("Повторить", gold = false) { startSession() }.apply {
+        btnRetry = makeButton("Повторить", primary = false) { startSession() }.apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40)).apply {
                 marginEnd = dp(10)
             }
         }
-        btnDone = makeButton("Готово", gold = true) { finishSessionEarly() }.apply {
+        btnDone = makeButton("Готово", primary = true) { finishSessionEarly() }.apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(40))
         }
         btnRow.addView(btnCancel)
@@ -192,21 +192,19 @@ class VoiceSearchActivity : Activity() {
         btnDone.requestFocus()
     }
 
-    private fun makeButton(title: String, gold: Boolean, onClick: () -> Unit): TextView =
+    private fun makeButton(title: String, primary: Boolean, onClick: () -> Unit): TextView =
         TextView(this).apply {
             text = title
-            setTextColor(Color.parseColor(if (gold) "#0B0F17" else "#E2E8F0"))
+            setTextColor(if (primary) UiTokens.ACCENT else UiTokens.TEXT_PRIMARY)
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
             setPadding(dp(20), 0, dp(20), 0)
-            setBackgroundResource(if (gold) R.drawable.bg_pill_gold else R.drawable.bg_pill)
+            setBackgroundResource(R.drawable.bg_choice_tv)
+            SpatialUiKit.disableSystemHighlight(this)
             isFocusable = true
             isClickable = true
             setOnClickListener { onClick() }
-            setOnFocusChangeListener { v, hasFocus ->
-                v.animate().scaleX(if (hasFocus) 1.07f else 1f).scaleY(if (hasFocus) 1.07f else 1f).setDuration(110).start()
-            }
         }
 
     private val pollLock = Any()
@@ -231,8 +229,8 @@ class VoiceSearchActivity : Activity() {
             btnDone.visibility = View.VISIBLE
             btnDone.isEnabled = true
             tvTranscript.text = ""
-            tvStatus.setTextColor(Color.parseColor("#38BDF8"))
-            tvStatus.text = "Запуск распознавания..."
+            tvStatus.setTextColor(UiTokens.ACCENT)
+            tvStatus.text = "Запускаем распознавание…"
             levelBar.progress = 8
             btnDone.requestFocus()
         }
@@ -288,14 +286,14 @@ class VoiceSearchActivity : Activity() {
         when (snap.state) {
             "starting", "loading" -> {
                 tvStatus.text = if (snap.state == "loading" || snap.modelLoading) {
-                    "Загружаю модель речи..."
+                    "Загружаем модель речи…"
                 } else {
-                    "Подготовка микрофона..."
+                    "Подключаем микрофон…"
                 }
             }
             "listening" -> {
-                tvStatus.setTextColor(Color.parseColor("#34D399"))
-                tvStatus.text = "Слушаю — говорите"
+                tvStatus.setTextColor(UiTokens.ACTIVE)
+                tvStatus.text = "Говорите"
                 val normLvl = snap.level.coerceIn(0f, 1f)
                 levelBar.progress = (8 + (normLvl * 92f).toInt()).coerceIn(8, 100)
                 val s = 1f + normLvl * 0.24f
@@ -331,7 +329,7 @@ class VoiceSearchActivity : Activity() {
         val sid = sessionId
         if (sid.isBlank() || finishedResult || !finishingEarly.compareAndSet(false, true)) return
         cancelPoll()
-        tvStatus.text = "Завершаю..."
+        tvStatus.text = "Завершаем поиск…"
         btnDone.isEnabled = false
         try {
             io.execute {

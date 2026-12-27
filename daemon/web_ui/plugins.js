@@ -230,19 +230,70 @@
     if (!dataState) return;
     const plist = Array.isArray(dataState.plugins) ? dataState.plugins : [];
     const enabledCnt = plist.filter((p) => p.enabled).length;
-    if ($("plStatsLine")) {
-      $("plStatsLine").textContent =
-        `Активных дополнений: ${enabledCnt} из ${plist.length}`;
-    }
-    const dsp = plist.find((p) => p.id === "dsp");
-    const badge = $("plDspQuickBadge");
-    if (badge && dsp) {
-      const rt = dsp.runtime || {};
-      badge.className = "badge " + (dsp.enabled ? "ok" : "");
-      badge.textContent = dsp.enabled
-        ? `DSP: ${dsp.settings?.preset || "studio"}${rt.hwActive ? " · HW+SW" : ""}`
-        : "DSP: Байпас";
-    }
+    const line = $("plStatsLine");
+    const text = plist.length ? `Включено ${enabledCnt} из ${plist.length}` : "Установленных плагинов пока нет";
+    if (line.textContent !== text) line.textContent = text;
+    $("plEmptyState").hidden = plist.length !== 0;
+    $("plRetry").hidden = true;
+  }
+
+  // Link to the actual card mounted in another tab, including its enclosing
+  // disclosure. Resolving on click also works after a background refresh.
+  function renderModuleLinks(modules) {
+    const list = $("plModuleLinks");
+    $("plDirectory").hidden = modules.length === 0;
+    const previous = new Map(Array.from(list.children, b => [b.dataset.module, b]));
+    modules.forEach(({plugin, mount}, index) => {
+      const section = mount.closest(".panel").id.slice(4);
+      const tab = document.querySelector(`#tabNav [data-tab="${section}"]`);
+      const name = plugin.name || plugin.id;
+      const button = previous.get(plugin.id) || document.createElement("button");
+      if (!button.dataset.module) {
+        button.type = "button";
+        button.className = "pl-directory-link";
+        button.dataset.module = plugin.id;
+        const icon = tab?.querySelector("svg")?.cloneNode(true);
+        if (icon) {
+          icon.setAttribute("aria-hidden", "true");
+          button.append(icon);
+        }
+        const label = document.createElement("span");
+        label.append(document.createElement("strong"), document.createElement("small"));
+        button.append(label);
+      }
+      previous.delete(plugin.id);
+      const label = button.lastElementChild;
+      label.firstElementChild.textContent = name;
+      label.lastElementChild.textContent = tab?.dataset.title || tab?.textContent.trim() || "";
+      button.classList.toggle("enabled", Boolean(plugin.enabled));
+      const state = document.createElement("span");
+      state.textContent = plugin.enabled ? "Включён" : "Выключен";
+      label.lastElementChild.append(" · ", state);
+      button.onclick = () => {
+        const card = Array.from(mount.children).find(c => c.dataset.pluginId === plugin.id);
+        window.revealSetting(card || mount, "section");
+      };
+      if (button !== list.children[index]) list.insertBefore(button, list.children[index] || null);
+    });
+    previous.forEach(button => button.remove());
+  }
+
+  // Large controls such as the two calendars contain their own forms. Keep
+  // them full width and remember the disclosure when the service updates.
+  function settingsRow(plugin, card, expanded) {
+    const row = document.createElement("details");
+    row.className = "pl-settings-row";
+    row.dataset.module = plugin.id;
+    row.open = expanded || Boolean(plugin.enabled && plugin.runtime?.alarm?.active);
+    const summary = document.createElement("summary");
+    const name = document.createElement("strong");
+    name.textContent = plugin.name || plugin.id;
+    const status = document.createElement("span");
+    status.className = plugin.enabled ? "enabled" : "";
+    status.textContent = plugin.enabled ? "Включён" : "Выключен";
+    summary.append(name, status);
+    row.append(summary, card);
+    return row;
   }
 
   function collectDspSettingsFromDom(root) {
@@ -983,7 +1034,8 @@
 
   function buildGenericPluginCard(item) {
     const card = document.createElement("div");
-    card.className = "pl-card" + (item.enabled ? " enabled" : "");
+    card.className = "pl-card pl-generic" + (item.enabled ? " enabled" : "");
+    card.dataset.pluginId = item.id;
     const cardActions = (Array.isArray(item.actions) ? item.actions : []).filter((a) => a && a.card);
     card.innerHTML = `
       <div class="pl-card-head">
@@ -995,7 +1047,7 @@
           </div>
         </div>
         <label class="pl-switch" title="Включить / выключить модуль">
-          <input type="checkbox" class="js-pl-toggle" ${item.enabled ? "checked" : ""} />
+          <input type="checkbox" class="js-pl-toggle" aria-label="Включить плагин ${esc(item.name || item.id)}" ${item.enabled ? "checked" : ""} />
           <span class="pl-slider"></span>
         </label>
       </div>
@@ -1319,8 +1371,8 @@
         ${toggleRow("sessionMemory", "Память беседы", s.sessionMemory !== false)}
         ${toggleRow("keepWakeWordOnSwitch", "Не менять слово активации", s.keepWakeWordOnSwitch !== false)}
         <div class="persona-pause">
-          <span>Пауза диалога:</span>
-          ${[4, 10, 18].map((n) => `<button type="button" class="seg js-p-followup${Number(rt.followUpSec ?? 8) === n ? " active" : ""}" data-sec="${n}">${n} с</button>`).join("")}
+          <span>Пауза после ответа</span>
+          ${[0, 4, 10, 18].map((n) => `<button type="button" class="seg js-p-followup${Number(rt.followUpSec ?? 8) === n ? " active" : ""}" data-sec="${n}">${n} с</button>`).join("")}
         </div>
       </div>
       <div class="pl-card-foot">
@@ -1481,7 +1533,7 @@
             </select>
           </div>
           ${text("city", "Город", "например, Воронеж")}
-          ${text("region", "Регион", "например, Воронежская область")}
+          ${text("region", "Регион", "Воронежская область")}
           <details class="adv-details" style="margin-top:8px;">
             <summary style="font-size:.86rem; cursor:pointer;">Пороги, RSS и webhook</summary>
             <div class="adv-details-body" style="padding-top:8px; display:grid; gap:8px;">
@@ -2172,10 +2224,10 @@
       </div>
       <div class="status-banner js-oc-status" role="status" style="margin:8px 0;">${esc(labels[rt.state] || rt.state || "Отключено")}${rt.lastError ? " · " + esc(rt.lastError) : ""}</div>
       <div class="stack" style="gap:8px;">
-        <input type="text" class="js-oc-url" placeholder="ws://192.168.1.20:18789" value="${esc(st.gateway_url || "")}" autocomplete="off" />
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-          <input type="text" class="js-oc-name" placeholder="${esc((typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" value="${esc(st.node_name || (typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" />
-          <input type="password" class="js-oc-tok" placeholder="Auth Token (необязательно)" autocomplete="new-password" />
+        <input type="text" class="js-oc-url" aria-label="Адрес шлюза" placeholder="ws://192.168.1.20:18789" value="${esc(st.gateway_url || "")}" autocomplete="off" />
+        <div class="pl-node-fields">
+          <input type="text" class="js-oc-name" aria-label="Имя станции в OpenClaw" placeholder="${esc((typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" value="${esc(st.node_name || (typeof window !== "undefined" && window.__OPENSTATION_EDITION__) || "OpenStation Max")}" />
+          <input type="password" class="js-oc-tok" aria-label="Токен доступа" placeholder="Токен (по желанию)" autocomplete="new-password" />
         </div>
         <div class="hint" style="margin:0;">Device ID: <code>${esc(rt.deviceId || "создастся при подключении")}</code>${rt.nodeId ? " · Node: <code>" + esc(rt.nodeId) + "</code>" : ""}</div>
         <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:.85rem;">
@@ -2862,7 +2914,7 @@
       return buildGenericPluginCard(p);
     };
     if (customSec && customGrid) {
-      const customs = plist.filter((p) => p.id !== "dsp");
+      const customs = plist.filter((p) => p.id !== "dsp" && p.uiMode !== "dsp");
       const spPlugin = customs.find((p) => p.uiMode === "stereo_pair" || p.id === "stereo_pair");
       const spMount = spPlugin ? targetForPlugin(spPlugin) : null;
       const existingSp = spMount ? spMount.querySelector('[data-plugin-id="stereo_pair"]') : null;
@@ -2872,16 +2924,38 @@
         syncStereoPairCard(existingSp, spPlugin);
       } else {
         extraMounts.forEach((m) => m.replaceChildren());
+        const expanded = new Set(Array.from(customGrid.querySelectorAll(".pl-settings-row[open]"), row => row.dataset.module));
+        const activeRow = document.activeElement?.closest(".pl-settings-row > summary")?.parentElement;
         customGrid.replaceChildren();
-        let addonCount = 0;
+        const modules = [];
+        const dsp = plist.find(p => p.id === "dsp" || p.uiMode === "dsp");
+        if (dsp && dspMount && dspMount !== $("plRootMount")) modules.push({ plugin:dsp, mount:dspMount });
+        const forms = [];
         customs.forEach((p) => {
           const dest = targetForPlugin(p);
           if (!dest) return;
-          if (dest === customGrid) addonCount++;
-          dest.appendChild(buildPluginCard(p));
+          const card = buildPluginCard(p);
+          if (dest !== customGrid) {
+            modules.push({plugin:p, mount:dest});
+            dest.append(card);
+          } else if (card.classList.contains("pl-generic")) {
+            const quick = card.querySelector(".pl-quick-actions");
+            if (quick) card.querySelector(".pl-card-foot").prepend(quick);
+            customGrid.append(card);
+          } else {
+            forms.push(settingsRow(p, card, expanded.has(p.id)));
+          }
         });
         extraMounts.forEach((m) => guardTouchScrollControls(m));
-        customSec.style.display = addonCount ? "block" : "none";
+        customGrid.append(...forms);
+        if (activeRow) {
+          const restored = forms.find(row => row.dataset.module === activeRow.dataset.module);
+          restored?.querySelector("summary")?.focus({preventScroll:true});
+        }
+        customSec.hidden = !customGrid.childElementCount;
+        modules.sort((a,b) => a.mount === b.mount ? 0 :
+          (a.mount.compareDocumentPosition(b.mount) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+        renderModuleLinks(modules);
       }
     }
 
@@ -3044,6 +3118,10 @@
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
       updateNewYearTheme(Array.isArray(dataState.plugins) ? dataState.plugins : []);
     } catch (err) {
+      if (!dataState || !background) {
+        $("plStatsLine").textContent = dataState ? "Не удалось обновить список" : "Не удалось загрузить плагины";
+        $("plRetry").hidden = false;
+      }
       if (!background) toast("Ошибка загрузки плагинов: " + err.message, true);
     }
   }
@@ -3060,6 +3138,7 @@
     }
   }
 
+  $("plRetry")?.addEventListener("click", () => refresh());
   $("btnPluginImportOpen")?.addEventListener("click", () => {
     $("pluginImportModal").style.display = "flex";
   });

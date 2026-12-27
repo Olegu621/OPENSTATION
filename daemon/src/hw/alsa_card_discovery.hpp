@@ -196,9 +196,16 @@ inline void push_unique_candidate(std::vector<AlsaPcmOpenCandidate>& dst,
 }
 
 inline std::vector<AlsaPcmOpenCandidate> select_capture_pcm_candidates(
-    const std::vector<AlsaPcmEntry>& entries, int hw_card, int force_device = -1) {
+    const std::vector<AlsaPcmEntry>& entries, int hw_card, int force_device = -1,
+    bool strict_device = false) {
     std::vector<AlsaPcmOpenCandidate> out;
     if (hw_card < 0) return out;
+    // Max's explicit PCM1 mode falls back through Android MIC. If D1c is
+    // busy, neither TDM nor the other card's loopback is a microphone.
+    if (strict_device && force_device >= 0) {
+        const AlsaPcmEntry target{hw_card, force_device, "forced", false, true};
+        return {{target.dev_path(true), target.name}};
+    }
 
     struct Ranked {
         int rank;

@@ -282,7 +282,7 @@ class YandexMusicApi(private val context: Context) {
         }
     }
 
-    fun clearAuth() {
+    fun clearAuth() = synchronized(prefs) {
         prefs.edit()
             .remove(KEY_OAUTH_TOKEN)
             .remove("pending_oauth_token")
@@ -317,8 +317,9 @@ class YandexMusicApi(private val context: Context) {
         )
     }
 
-    private fun saveAccount(acct: YmAccount) {
+    private fun saveAccount(acct: YmAccount, token: String) {
         prefs.edit()
+            .putString(KEY_OAUTH_TOKEN, token)
             .putString(KEY_UID, acct.uid)
             .putString(KEY_LOGIN, acct.login)
             .putString(KEY_NAME, acct.fullName)
@@ -334,8 +335,10 @@ class YandexMusicApi(private val context: Context) {
         jsonBody: String? = null,
         includeAuth: Boolean = true,
         connectTimeoutMs: Int = 10_000,
-        readTimeoutMs: Int = 15_000
+        readTimeoutMs: Int = 15_000,
+        accountCheckToken: String? = null
     ): ApiResult {
+        require(accountCheckToken == null || pathOrUrl == "/account/about")
         val fullUrl = if (pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")) {
             pathOrUrl
         } else {
@@ -353,7 +356,7 @@ class YandexMusicApi(private val context: Context) {
             setRequestProperty("X-Yandex-Music-Frontend", "new")
             setRequestProperty("X-Yandex-Music-Without-Invocation-Info", "1")
             if (includeAuth) {
-                val tok = getToken()
+                val tok = accountCheckToken ?: getToken()
                 if (tok.isNotEmpty()) {
                     setRequestProperty("Authorization", "OAuth $tok")
                 }
@@ -407,38 +410,18 @@ class YandexMusicApi(private val context: Context) {
         return false
     }
 
-    fun refreshAccount(): YmAccount {
-        if (!hasToken()) return YmAccount(loggedIn = false)
-        val r = request("/account/about", "GET")
-        if (r.code == 401 || r.code == 403) {
-            throw AuthException(r.code, "OAuth токен отклонён (HTTP ${r.code})")
+    fun refreshAccount(candidate: String? = null): YmAccount {
+        // Validate new credentials before replacing the working token and its associated profile.
+        val before = getToken()
+        val token = candidate ?: before
+        if (token.isEmpty()) return YmAccount(loggedIn = false)
+        val r = request("/account/about", accountCheckToken = token)
+        val acct = YandexAccountSync.verifiedAccount(r.code, r.body)
+        synchronized(prefs) {
+            // An older request may have finished after a separate login or logout.
+            if (getToken() != before) return getCachedAccount()
+            saveAccount(acct, token)
         }
-        if (r.code !in 200..299) {
-            throw Exception("Ошибка проверки аккаунта: HTTP ${r.code}")
-        }
-        val obj = unwrapObject(r.body) ?: throw Exception("Пустой ответ /account/about")
-        val uid = obj.optString("uid", "").ifBlank {
-            obj.optLong("uid", 0L).let { if (it > 0L) it.toString() else "" }
-        }
-        val login = obj.optString("login", "").ifBlank {
-            obj.optJSONObject("account")?.optString("login", "") ?: ""
-        }
-        val fullName = obj.optString("fullName", "").ifBlank {
-            obj.optString("displayName", "").ifBlank { login }
-        }
-        val hasPlus = obj.optBoolean("hasPlus", false) ||
-            (obj.optJSONObject("plus")?.optBoolean("hasPlus", false) ?: false)
-        if (uid.isBlank() || uid == "0") {
-            throw AuthException(401, "Аккаунт не авторизован (uid=$uid)")
-        }
-        val acct = YmAccount(
-            loggedIn = true,
-            uid = uid,
-            login = login,
-            fullName = fullName,
-            hasPlus = hasPlus
-        )
-        saveAccount(acct)
         return acct
     }
 
@@ -456,6 +439,9 @@ class YandexMusicApi(private val context: Context) {
         val r = request("/rotor/session/new", "POST", body)
         if (r.code == 401 || r.code == 403) {
             throw AuthException(r.code, "Требуется авторизация Яндекс Музыки (HTTP ${r.code})")
+        }
+        if (r.code in setOf(400, 404, 422) && finalSeeds.singleOrNull()?.startsWith("track:") == true) {
+            throw SearchTrackWave.UnavailableSeed(r.code)
         }
         if (r.code !in 200..299) {
             throw Exception("Ошибка /rotor/session/new: HTTP ${r.code}")

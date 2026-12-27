@@ -53,6 +53,164 @@ test("F_ckCensor loads on demand, confirms cache removal and stops polling when 
   assert.equal(timer, null);
 });
 
+function dnsPanel(autoResult) {
+  const html = fragment("index.html", 'id="sysDnsChoice"', "</select>");
+  const calls = [], controls = {};
+  const $ = id => controls[id] ||= {
+    addEventListener(event, callback) { this[event] = callback; }
+  };
+  $("sysDnsChoice").options = [...html.matchAll(/<option value="([^"]+)">([^<]+)<\/option>/g)]
+    .map(([,value,textContent])=>({value,textContent}));
+  const state = { config:{network:{autoDns:false}}, privateDnsMode:"hostname", privateDnsHost:"dot.sb" };
+  const ctx = { $, state, document:{activeElement:null}, showToast(){},
+    async pushPartialConfig(patch) {
+      calls.push(["/api/config",patch]);
+      Object.assign(state.config.network,patch.network);
+      return state;
+    },
+    async refreshStatus() { ctx.syncDnsControls(state); },
+    async api(path,method,payload) {
+      calls.push([path,payload]);
+      if (path === "/api/system/dns/auto") {
+        if (autoResult) return autoResult;
+        throw Object.assign(new Error("Сначала завершите разговор"), {status:409});
+      }
+      if (path === "/api/system/dns") {
+        state.privateDnsHost = payload.host;
+        state.privateDnsMode = payload.mode;
+        state.config.network.autoDns = payload.autoDns;
+        return {ok:true};
+      }
+      return {bestHost:"dot.sb",details:{
+        "dot.sb":{geminiOk:true,dotOk:true,dnsMs:36,tlsMs:119,pingMs:5},
+        "one.one.one.one":{geminiOk:true,tlsMs:215,pingMs:2},
+        "dns.magicdns.ru":{geminiOk:true,dotOk:false,tlsMs:17},
+        "dns.google":{geminiOk:false,dotOk:true,pingMs:3}
+      }};
+    }
+  };
+  vm.runInNewContext(fragment("app.js","async function applyDnsHost(", 'if ($("btnTestAlice")) {') +
+    fragment("app.js","const dnsChoices =", '$("wizAgentStep2")?.addEventListener'),ctx);
+  ctx.syncDnsControls(state);
+  return { $, state, calls, sync:ctx.syncDnsControls };
+}
+
+test("DNS comparison runs on demand, distinguishes TLS from ping and recovers after a busy assistant", async () => {
+  const { $, calls } = dnsPanel();
+  const options = $("sysDnsChoice").options;
+  assert.equal($("sysDnsChoice").value,"dot.sb");
+  assert.ok(options.some(o=>o.value==="unfiltered.adguard-dns.com"));
+  assert.ok(options.some(o=>o.value==="dns.dagami.ru"));
+  assert.equal(calls.length,0);
+  await $("btnTestDns").click();
+  assert.equal(calls[0][0],"/api/system/dns/latency?refresh=1");
+  assert.match($("dnsProbeInfo").textContent,/DNS \+ TLS · 155 мс/);
+  assert.match(options.find(o=>o.value==="one.one.one.one").textContent,/TLS до Gemini · 215 мс/);
+  assert.match(options.find(o=>o.value==="dns.magicdns.ru").textContent,/DNS недоступен/);
+  assert.match(options.find(o=>o.value==="dns.google").textContent,/нет связи/);
+  await $("btnFastestDns").click();
+  assert.equal(calls[1][0],"/api/system/dns/auto");
+  assert.equal(Object.keys(calls[1][1]).length,0);
+  assert.equal($("sysAutoDns").checked,false);
+  assert.equal($("dnsProbeInfo").textContent,"Сначала завершите разговор");
+  assert.equal($("btnApplyDns").disabled,false);
+  assert.equal($("btnFastestDns").disabled,false);
+});
+
+test("DNS telemetry distinguishes a queued location check, an active scan and a failed recovery", () => {
+  const { $, state, calls, sync } = dnsPanel();
+  const status = () => $("dnsCurrent").textContent;
+  assert.equal(status(),"Сейчас используется dot.sb");
+  state.config.network.autoDns = true;
+  state.privateDnsAutoBest = "dot.sb";
+  state.privateDnsGeminiOk = true;
+  state.privateDnsLocationPending = true;
+  sync(state);
+  assert.match(status(),/ограничении региона/);
+  assert.doesNotMatch(status(),/TLS/);
+  state.privateDnsChecking = true;
+  sync(state);
+  assert.match(status(),/сравнивает серверы/);
+  state.privateDnsChecking = state.privateDnsLocationPending = state.privateDnsGeminiOk = false;
+  state.privateDnsCheckReason = "location";
+  sync(state);
+  assert.match(status(),/найти не удалось/);
+  state.privateDnsGeminiOk = true;
+  sync(state);
+  assert.match(status(),/TLS до Gemini проверен/);
+  assert.equal(calls.length,0);
+});
+
+test("DNS status requires a Live acknowledgement on the selected server and prioritizes checks and failures", () => {
+  const { $, state, sync } = dnsPanel();
+  const status = () => { sync(state); return $("dnsCurrent").textContent; };
+  state.config.network.autoDns = true;
+  state.privateDnsAutoBest = "dot.sb";
+  state.privateDnsGeminiOk = true;
+  state.privateDnsLiveVerified = false;
+  assert.match(status(),/TLS до Gemini проверен.*Сеанс не подтверждён/);
+  state.privateDnsLiveVerified = true;
+  assert.match(status(),/Gemini Live подтвердила подключение/);
+  state.privateDnsHost = "dns.dagami.ru";
+  assert.equal(status(),"Сейчас используется dns.dagami.ru");
+  state.privateDnsHost = "dot.sb";
+  for (const [issue, message] of [
+    ["unavailable", /Не удалось открыть сеанс/],
+    ["refused", /ключ, модель и лимиты/],
+    ["location", /региона.*найти.*не удалось/]
+  ]) {
+    state.privateDnsLiveIssue = issue;
+    assert.match(status(),message);
+    assert.doesNotMatch(status(),/подтвердила|TLS/);
+  }
+  state.privateDnsLocationPending = true;
+  assert.match(status(),/ближайшую паузу/);
+  state.privateDnsChecking = true;
+  assert.match(status(),/сравнивает серверы/);
+  state.privateDnsChecking = false;
+  state.config.network.autoDns = false;
+  state.privateDnsAutoBest = "";
+  assert.equal(status(),"Сейчас используется dot.sb");
+});
+
+test("manual DNS selection reports only what the station verified", async () => {
+  const candidate = {host:"dot.sb",geminiOk:true,dotOk:true,dnsMs:36,tlsMs:119};
+  const result = {ok:true,mode:"hostname",host:"dot.sb",selectedHost:"dot.sb",candidates:[candidate]};
+  for (const liveVerified of [true,false,undefined]) {
+    const { $ } = dnsPanel({...result, liveVerified});
+    await $("btnFastestDns").click();
+    assert.match($("dnsProbeInfo").textContent,/DNS \+ TLS · 155 мс/);
+    assert.match($("dnsProbeInfo").textContent, liveVerified
+      ? /Gemini Live подтвердила подключение/ : /Сеанс Gemini Live не подтверждён/);
+  }
+  const { $ } = dnsPanel({ok:false,liveIssue:"refused"});
+  await $("btnFastestDns").click();
+  assert.match($("dnsProbeInfo").textContent,/ключ, модель и лимиты/);
+  assert.equal($("btnFastestDns").disabled,false);
+});
+
+test("DNS auto toggle saves only its setting and a manual override survives telemetry until applied", async () => {
+  const { $, calls, state, sync } = dnsPanel();
+  const choice = $("sysDnsChoice");
+  $("sysAutoDns").checked = true;
+  await $("sysAutoDns").change();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[["/api/config",{network:{autoDns:true}}]]);
+  choice.value = "custom";
+  choice.change();
+  $("sysDnsHost").value = "custom.example";
+  state.privateDnsHost = "dns.magicdns.ru";
+  sync(state);
+  assert.equal(choice.value,"custom");
+  assert.equal($("sysDnsHost").value,"custom.example");
+  await $("btnApplyDns").click();
+  assert.deepEqual(JSON.parse(JSON.stringify(calls[1])),
+    ["/api/system/dns",{mode:"hostname",host:"custom.example",autoDns:false}]);
+  assert.equal($("sysAutoDns").checked,false);
+  $("wizDnsHost").value = " ";
+  await $("btnWizApplyDns").click();
+  assert.equal(calls[2][1].network.autoDns,true);
+});
+
 function wyomingControls() {
   const html = fs.readFileSync(path.join(__dirname, "../web_ui/index.html"), "utf8");
   const nodes = {}, posts = [], errors = [];
@@ -246,6 +404,12 @@ test("system panel keeps the JSON report and offers a separate log attachment", 
   assert.match(html, /id="logDownload"[^>]+href="\/api\/logs\/download"[^>]+download="OpenStation-Max\.log">[^<]*1 МБ/);
 });
 
+test("Panel scripts also parse as complete files", () => {
+  for (const name of ["app.js", "settings.js", "panel.js"]) {
+    new vm.Script(fs.readFileSync(path.join(__dirname, "../web_ui", name), "utf8"), {filename:name});
+  }
+});
+
 test("settings search ranks specific actions first and skips unavailable controls", () => {
   const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
   const search = fragment("settings.js", "function normalize(value)", "function render()");
@@ -258,6 +422,8 @@ test("settings search ranks specific actions first and skips unavailable control
   assert.equal(lookup("добавить будильник")[0].kind, "alarm");
   assert.equal(lookup("таймер")[0].kind, undefined);
   assert.equal(lookup("подсветка")[0].id, "ringModes");
+  assert.equal(lookup("Wi-Fi")[0].id, "osmOpenWifiBtn");
+  hidden.add("osmOpenWifiBtn"); // Browser without the native Android bridge
   assert.equal(lookup("Wi-Fi")[0].id, "devHost");
   assert.equal(lookup("шепот")[0].id, "astQuietWhisper");
   hidden.add("logDownload");
@@ -508,30 +674,74 @@ test("Zigbee lights separate RGB, white and brightness and send only completed c
   assert.equal(calls.length,2);
 });
 
+test("assistant choices round-trip across both ChatGPT logins and tolerate stale legacy routes", () => {
+  const {assistantChoice, assistantSelection, verifyAssistantSave} = vm.runInNewContext(
+    fragment("app.js", "function assistantChoice(", "function showRouting(") +
+    fragment("app.js","function verifyAssistantSave(","async function refreshStatus(") +
+    "\n({assistantChoice,assistantSelection,verifyAssistantSave})");
+  for (const id of ["gemini", "openai", "chatgpt_oauth", "pc", "cloud", "wyoming", "off"]) {
+    const patch = assistantSelection(id);
+    assert.equal(assistantChoice(patch), id);
+    verifyAssistantSave({config:{assistant:patch}}, patch);
+    assert.throws(() => verifyAssistantSave({config:{}}, patch));
+  }
+  assert.equal(assistantChoice({mode:"openai", routing:"chatgpt_oauth"}), "openai");
+  assert.throws(() => verifyAssistantSave({config:{assistant:{mode:"gemini"}}}, assistantSelection("openai")));
+  assert.throws(() => verifyAssistantSave({config:{assistant:{openaiApiKeySet:false}}}, {openaiApiKey:"test"}));
+});
+
 test("Web wizard keeps settings open on a rejected save, failed completion or missing confirmation",async()=>{
   const code=fragment("app.js","async function api(","function saveJson(")+
+    fragment("app.js","function verifyAssistantSave(","async function refreshStatus(")+
     fragment("app.js","async function pushPartialConfig(","async function applyDnsHost(")+
+    fragment("app.js","function createWizardSaves(","const wizardSaves =")+
+    'const wizardSaves = createWizardSaves(pushPartialConfig,()=>{}); let wizProxyEdited=false;'+
+    fragment("app.js","function buildWizAssistantPatch(",'$("wizProxyHost")?.addEventListener')+
     fragment("app.js",'if ($("btnWizFinish")) {',"async function copyTextSafe(");
-  for (const fail of ["save","complete","invalid_save","invalid_complete","none"]) {
+  for (const fail of ["save","complete","invalid_save","invalid_complete","none","untouched"]) {
     const calls=[],toasts=[];
     let closed=0;
     const button={addEventListener(_,fn){this.click=fn;}};
     vm.runInNewContext(code,{
-      $:id=>id==="btnWizFinish"?button:null,configPushInFlight:0,buildWizAssistantPatch:()=>({}),
+      $:id=>id==="btnWizFinish"?button:id==="wizApiKey"?{value:fail==="untouched"?"":"demo"}:null,configPushInFlight:0,
       showToast:(text,error=false)=>toasts.push(error),applyTelemetry(){},closeWizard(){++closed;},
-      fetch:async path=>{
+      fetch:async (path,options)=>{
         calls.push(path);
+        if(path==="/api/config") assert.deepEqual(JSON.parse(options.body),{assistant:{geminiApiKey:"demo"}});
         const step=path==="/api/config"?"save":"complete";
         const ok=fail!==step;
-        return {ok,status:ok?200:500,json:async()=>fail==="invalid_"+step?{}:{config:{setupCompleted:step==="complete"}}};
+        return {ok,status:ok?200:500,json:async()=>fail==="invalid_"+step?{}:{config:{assistant:{geminiApiKeySet:true},setupCompleted:step==="complete"}}};
       }
     });
     await Promise.all([button.click(),button.click()]);
     assert.equal(button.disabled,false);
-    assert.equal(closed,fail==="none"?1:0);
-    assert.deepEqual(toasts,[fail!=="none"]);
-    assert.deepEqual(calls,fail.endsWith("save")?["/api/config"]:["/api/config","/api/setup/complete"]);
+    const ok = fail==="none" || fail==="untouched";
+    assert.equal(closed,ok?1:0);
+    assert.deepEqual(toasts,[!ok]);
+    assert.deepEqual(calls,fail==="untouched"?["/api/setup/complete"]:
+      fail.endsWith("save")?["/api/config"]:["/api/config","/api/setup/complete"]);
   }
+});
+
+test("Wizard serializes changes, retries only unsaved fields and respects a newer choice",async()=>{
+  const make=vm.runInNewContext(fragment("app.js","function createWizardSaves(","const wizardSaves =")+"\ncreateWizardSaves");
+  const calls=[], phases=[];
+  let active=0, reject=true;
+  const saves=make(async patch=>{
+    assert.equal(++active,1);
+    calls.push(JSON.parse(JSON.stringify(patch)));
+    await Promise.resolve();
+    --active;
+    return !reject;
+  },v=>phases.push(v));
+  assert.equal(await saves.save({audio:{eqPreset:"voice"}}),false);
+  assert.equal(saves.pending(),true);
+  assert.equal(phases.at(-1),"failed");
+  reject=false;
+  await Promise.all([saves.save({audio:{eqPreset:"rock"}}),saves.save({ledRing:{autoBrightness:false}}),saves.save({})]);
+  assert.deepEqual(calls,[{audio:{eqPreset:"voice"}},{audio:{eqPreset:"rock"}},{ledRing:{autoBrightness:false}}]);
+  assert.equal(saves.pending(),false);
+  assert.equal(phases.at(-1),"saved");
 });
 
 test("Zigbee rejects missing status and failed commands even over HTTP 200",async()=>{
@@ -643,7 +853,9 @@ test("Zigbee scene editor filters unsupported brightness and RGB, preserves blac
   const el=tag=>({tag,children:[],append(...items){this.children.push(...items);},
     replaceChildren(){this.children=[];},setAttribute(){},
     querySelectorAll(){return this.children.flatMap(n=>[n,...n.querySelectorAll()]).filter(n=>n.name);}});
-  const api=vm.runInNewContext(fragment("house.js","const stepTypes=","for(const [i,d] of")+ "\n({targets,addStep})",{
+  const api=vm.runInNewContext(fragment("house.js","const hasMatrix=","const el=")+
+    fragment("house.js","const stepTypes=","for(const [i,d] of")+ "\n({targets,addStep})",{
+    window:{__OPENSTATION_PLATFORM__:"max"},
     el,button:()=>el("button"),devices,$:()=>root,home:{haDevices:[{id:"ha:light.spot"}]},
     options:(select,rows,id)=>{select.value=id||rows[0][0];}
   });
@@ -653,6 +865,16 @@ test("Zigbee scene editor filters unsupported brightness and RGB, preserves blac
     const scene={op:"color",target:"zb:0011",value};
     api.addStep(scene);
     assert.deepEqual({...root.children.at(-1).step()},scene);
+  }
+});
+
+test("One and Midi keep imported scenes but omit actions for absent hardware", () => {
+  for (const model of ["max","midi","one"]) {
+    const helpers = vm.runInNewContext(fragment("house.js","const hasMatrix=","const el=")+
+      "\n({hasMatrix,hasZigbee,defaultAction})", {window:{__OPENSTATION_PLATFORM__:model}});
+    assert.equal(helpers.hasMatrix(), model==="max");
+    assert.equal(helpers.hasZigbee(), model!=="one");
+    assert.equal(helpers.defaultAction().op, model==="max"?"matrix":"say");
   }
 });
 
@@ -1031,7 +1253,9 @@ test("setup wizard and system tab expose timezone selectors with auto/manual API
   assert.match(html, /id="sysTimezone"/);
   assert.match(html, /id="astCloudOAuthTip"/);
   assert.match(html, /id="btnCloudToChatGptOAuth"/);
-  assert.match(html, /id="btnModeToChatGptOAuth"/);
+  assert.doesNotMatch(html, /id="astRouting"/);
+  assert.match(html, /id="astMode"[^>]*>[^]*?value="chatgpt_oauth"[^]*?<\/select>/);
+  assert.match(html, /id="btnRetryAssistant"/);
   assert.doesNotMatch(html, /miscRepairModal|btnOpenMiscModal|btnOpenMiscRestore/i);
 
   const tzHelpers = fragment("app.js", "  function normalizeUiTimezone(", "  function formatStationHMS(");
@@ -1388,20 +1612,23 @@ test("mobile bottom navigation keeps 5-column unclipped grid for Alice orb and M
   assert.match(kt, /mobile-enhancements\.js/);
   const enh = fs.readFileSync(path.join(__dirname, "../../mobile/app/src/main/assets/mobile-enhancements.js"), "utf8");
   assert.doesNotMatch(enh, /bottom-nav\{[^}]*overflow-y:hidden/);
-  assert.match(enh, /nav\.bottom-nav\{[^}]*overflow:visible!important/);
-  assert.match(enh, /data-osm-theme="light"/);
-  assert.match(enh, /osm-dock-bg/);
+  const shared = fs.readFileSync(path.join(__dirname, "../web_ui/interface.css"), "utf8");
+  assert.match(shared, /\.bottom-nav\s*\{[^}]*height:calc\(68px/);
+  assert.match(shared, /data-osm-theme="light"/);
+  assert.doesNotMatch(enh, /osm-dock-bg|setInterval|createElement\(['"]style['"]\)/);
+  assert.match(enh, /remote-console/);
+  assert.match(enh, /__osmCloseTopLayer/);
 });
 
-test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 15 agents and Gemini key rotation", () => {
+test("Gemini shows free-tier models and preserves removal of unused backup keys", () => {
   const html = fs.readFileSync(path.join(__dirname, "../web_ui", "index.html"), "utf8");
-  assert.match(html, /id="astModel"[^>]*value="gemini-4-live"/);
+  assert.match(html, /<select id="astFreeLive"[^>]*>\s*<option value="gemini-4-live"/);
   assert.match(html, /id="astAgentOrchestrator"/);
   assert.match(html, /yandex_music.*calendar.*accessibility.*planner.*pc.*diagnostics.*coder/);
   assert.match(html, /id="agentProfilesList"/);
-  assert.match(html, /id="astAgentModel"[^>]*value="gemini-3\.6-flash"/);
+  assert.match(html, /<select id="astFreeAgent"[^>]*>\s*<option value="gemini-3\.6-flash"/);
   assert.match(html, /id="btnStopAgent"/);
-  assert.match(html, /id="astGeminiFallbackKeys"/);
+  assert.doesNotMatch(html, /id="(?:astGeminiFallbackKeys|astSearch|astGeminiCodeExec|astGeminiUrlContext)"/);
   assert.match(html, /id="btnClearGeminiFallbackKeys"/);
   assert.match(html, /id="geminiKeyPoolHint"/);
 
@@ -1409,7 +1636,7 @@ test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 15 ag
   assert.match(appJs, /const GEMINI_MODEL = "gemini-4-live"/);
   assert.match(appJs, /msg\.type === "agent_event"/);
   assert.match(appJs, /\/api\/assistant\/agents\/stop/);
-  assert.match(appJs, /geminiFallbackKeys/);
+  assert.doesNotMatch(appJs, /ast\.geminiFallbackKeys\s*=/);
   assert.match(appJs, /clearGeminiFallbackKeys/);
 
   const catalogue = fragment("settings.js", "const entries = [", "// Navigate without");
@@ -1418,5 +1645,5 @@ test("agent orchestrator defaults to gemini-4-live + gemini-3.6-flash with 15 ag
     $: () => ({ closest: () => null })
   });
   assert.equal(lookup("оркестратор 3.6 flash")[0].id, "astAgentOrchestrator");
-  assert.equal(lookup("ротация резервный ключ gemini")[0].id, "astGeminiFallbackKeys");
+  assert.equal(lookup("ротация резервный ключ gemini")[0].id, "astApiKey");
 });
