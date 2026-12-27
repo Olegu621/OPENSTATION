@@ -17,8 +17,9 @@ inline bool flag(const Value& object, const char* field) {
 // particular, children's songs are a playlist, and My Wave is my_wave.
 inline bool yandex_source(const std::string& source) {
     for (const char* kind : {"yandex", "my_wave", "search", "search_single", "likes",
-             "playlist", "track", "track_then_wave", "podcast_episode", "podcast",
-             "audiobook", "album", "artist", "chart", "playlist_of_the_day"})
+             "playlist", "track", "track_then_wave", "recent_then_wave", "local",
+             "podcast_episode", "podcast", "audiobook", "album", "artist", "chart",
+             "playlist_of_the_day"})
         if (source == kind) return true;
     return false;
 }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assistant/assistant_catalog.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "config.hpp"
 #include "net/http_client.hpp"
@@ -65,6 +66,7 @@ struct AgentExecConfig {
     AssistantConfig assistant;
     std::string google_connect_host;
     json::Value plugin_tools;
+    ToolCatalogOptions tool_options;
     int step_timeout_ms = 22000;
     int max_total_ms = 42000;
     std::function<bool(const json::Value&)> display_action;

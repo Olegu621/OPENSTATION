@@ -662,6 +662,7 @@ void DaemonConfig::sanitize_and_validate() {
     zigbee.tx_power_dbm = std::clamp(zigbee.tx_power_dbm, -20, 20);
     audio.assistant_volume = std::clamp(audio.assistant_volume, 0, 100);
     audio.assistant_min_volume = std::clamp(audio.assistant_min_volume, 0, 100);
+    audio.assistant_volume_offset = std::clamp(audio.assistant_volume_offset, -20, 30);
     audio.ui_volume_step = std::clamp(audio.ui_volume_step, 1, 20);
     assistant.voice_volume_step = std::clamp(assistant.voice_volume_step, 1, 30);
     {
@@ -754,6 +755,7 @@ json::Value DaemonConfig::to_json() const {
     au["timerVolume"] = Value::make_int(audio.timer_volume);
     au["assistantVolume"] = Value::make_int(audio.assistant_volume);
     au["assistantMinVolume"] = Value::make_int(audio.assistant_min_volume);
+    au["assistantVolumeOffset"] = Value::make_int(audio.assistant_volume_offset);
     au["uiVolumeStep"] = Value::make_int(audio.ui_volume_step);
     au["micMuted"] = Value::make_bool(audio.mic_muted);
     au["captureMode"] = Value::make_str(audio.capture_mode);
@@ -1119,6 +1121,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = au->get("timerVolume"); x && x->is_num()) audio.timer_volume = x->as_int();
         if (auto* x = au->get("assistantVolume"); x && x->is_num()) audio.assistant_volume = x->as_int();
         if (auto* x = au->get("assistantMinVolume"); x && x->is_num()) audio.assistant_min_volume = x->as_int();
+        if (auto* x = au->get("assistantVolumeOffset"); x && x->is_num()) audio.assistant_volume_offset = x->as_int();
         if (auto* x = au->get("uiVolumeStep"); x && x->is_num()) audio.ui_volume_step = x->as_int(5);
         if (auto* x = au->get("micMuted"); x && x->is_bool()) audio.mic_muted = x->as_bool();
         if (auto* x = au->get("captureMode"); x && x->is_str()) audio.capture_mode = x->as_str();

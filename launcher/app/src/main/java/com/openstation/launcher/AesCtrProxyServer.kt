@@ -183,6 +183,7 @@ class AesCtrProxyServer {
             val alignedStart = reqStart - skipWithinBlock
 
             conn = (URL(target.upstreamUrl).openConnection() as HttpURLConnection).apply {
+                ModernTlsCompat.applyTo(this)
                 requestMethod = method
                 connectTimeout = 5_000
                 readTimeout = 10_000
@@ -201,7 +202,7 @@ class AesCtrProxyServer {
                 return
             }
 
-            val upLen = conn.contentLengthLong
+            val upLen = ModernTlsCompat.contentLengthLong(conn)
             val upRange = conn.getHeaderField("Content-Range")
             var totalSize: Long = -1L
             if (!upRange.isNullOrBlank() && upRange.contains("/")) {

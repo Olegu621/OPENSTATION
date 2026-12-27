@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.StatFs
+import com.openstation.launcher.ModernTlsCompat
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
@@ -535,6 +536,8 @@ object MarketInstaller {
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                ModernTlsCompat.installGlobal()
+                ModernTlsCompat.applyTo(this)
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
@@ -544,7 +547,7 @@ object MarketInstaller {
             if (code !in 200..299) {
                 throw IllegalStateException("Ошибка загрузки HTTP $code")
             }
-            val headerLen = conn.contentLengthLong
+            val headerLen = ModernTlsCompat.contentLengthLong(conn)
             val maxAllowed = if (expectedSize > 0L) minOf(expectedSize, MAX_APK_DOWNLOAD_BYTES) else MAX_APK_DOWNLOAD_BYTES
             if (headerLen > maxAllowed) {
                 throw IllegalStateException("Размер файла (${MarketRepository.formatBytes(headerLen)}) превышает допустимый лимит")

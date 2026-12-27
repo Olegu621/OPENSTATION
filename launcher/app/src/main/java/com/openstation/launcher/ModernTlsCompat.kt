@@ -38,6 +38,17 @@ internal object ModernTlsCompat {
         }
     }
 
+    /** API 23-safe replacement for HttpURLConnection.getContentLengthLong() (which requires API 24+). */
+    fun contentLengthLong(conn: HttpURLConnection): Long {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            return conn.contentLengthLong
+        }
+        conn.getHeaderField("Content-Length")?.trim()?.toLongOrNull()?.let {
+            if (it >= 0L) return it
+        }
+        return conn.contentLength.toLong()
+    }
+
     fun installGlobal(context: Context? = null) {
         if (Build.VERSION.SDK_INT > Build.VERSION_CODES.N_MR1) return
         val hasCtx = context != null

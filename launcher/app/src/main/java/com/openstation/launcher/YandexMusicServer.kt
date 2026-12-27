@@ -415,6 +415,7 @@ object YandexMusicServer {
                     return
                 }
                 val c = (parsed.openConnection() as HttpURLConnection).apply {
+                    ModernTlsCompat.applyTo(this)
                     instanceFollowRedirects = false
                     requestMethod = curMethod
                     connectTimeout = 15000
@@ -497,7 +498,7 @@ object YandexMusicServer {
                     if (code < 400) conn.inputStream else conn.errorStream
                 }
 
-                val declaredLen = conn.contentLengthLong
+                val declaredLen = ModernTlsCompat.contentLengthLong(conn)
                 // Buffer normal responses <= 8 MB so Content-Length matches decompressed bytes;
                 // stream larger media payloads directly with Connection: close.
                 if (inpStream == null) {

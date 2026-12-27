@@ -123,6 +123,7 @@ class MarketActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ModernTlsCompat.installGlobal(this)
         window.setBackgroundDrawable(null)
         StationAudioService.ensureStarted(this)
         buildRootUi()

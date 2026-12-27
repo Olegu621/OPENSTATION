@@ -6,6 +6,7 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.Build
+import com.openstation.launcher.ModernTlsCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -31,6 +32,7 @@ object MarketRepository {
     )
 
     fun loadCatalog(context: Context, customUrl: String, forceRefresh: Boolean): MarketCatalog {
+        ModernTlsCompat.installGlobal(context)
         val trimmedUrl = customUrl.trim()
         if (!forceRefresh) latest?.takeIf { it.first == trimmedUrl }?.let { return it.second }
         val result = resolveCatalog(context.filesDir, loadBundledDemo(context), trimmedUrl, forceRefresh, ::fetchText)
@@ -403,6 +405,7 @@ object MarketRepository {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                ModernTlsCompat.applyTo(this)
                 connectTimeout = 10_000
                 readTimeout = 18_000
                 instanceFollowRedirects = true

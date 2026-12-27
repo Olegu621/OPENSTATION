@@ -212,6 +212,15 @@
     hide("btnPairBleRemote");
     hide("btnForgetBleRemote");
     hide("btnFindBleRemote");
+    const capSel = $("captureMode");
+    if (capSel) {
+      const optVqe = capSel.querySelector('option[value="stock_vqe"]');
+      if (optVqe) optVqe.textContent = "Заводская Yandex VQE — Станция 1 (libyandex_evil.so, 7 мик + 3 реф)";
+      const optAuto = capSel.querySelector('option[value="aaudio"]');
+      if (optAuto) optAuto.textContent = "ALSA 10ch + WebRTC AEC3/NS2 (по умолчанию)";
+      const optPcm1 = capSel.querySelector('option[value="alsa_pcm1"]');
+      if (optPcm1) optPcm1.hidden = true;
+    }
     try {
       window.dispatchEvent(new CustomEvent("openstation:platform", {
         detail: { platform: "one", edition: "OpenStation One", isBeta: true }
@@ -1383,6 +1392,7 @@
         timerVolume: Math.max(0, Math.min(100, parseInt($("timerVolume")?.value ?? "0", 10) || 0)),
         assistantVolume: Math.max(0, Math.min(100, parseInt($("assistantVolume")?.value ?? "0", 10) || 0)),
         assistantMinVolume: Math.max(0, Math.min(100, parseInt($("assistantMinVolume")?.value ?? "0", 10) || 0)),
+        assistantVolumeOffset: Math.max(-20, Math.min(30, parseInt($("assistantVolumeOffset")?.value ?? "0", 10) || 0)),
         uiVolumeStep: Math.max(1, Math.min(20, parseInt($("uiVolumeStep")?.value ?? "5", 10) || 5))
       };
     }
@@ -3107,6 +3117,11 @@
         $("assistantMinVolume").value = String(amv);
         if ($("lblAssistantMinVolume")) $("lblAssistantMinVolume").textContent = amv > 0 ? `${amv}%` : "Выкл";
       }
+      if ($("assistantVolumeOffset")) {
+        const avo = Math.max(-20, Math.min(30, Number(cfg.audio?.assistantVolumeOffset ?? 0) || 0));
+        $("assistantVolumeOffset").value = String(avo);
+        if ($("lblAssistantVolumeOffset")) $("lblAssistantVolumeOffset").textContent = avo > 0 ? `+${avo}%` : `${avo}%`;
+      }
       if ($("uiVolumeStep")) {
         const uvs = Math.max(1, Math.min(20, Number(cfg.audio?.uiVolumeStep ?? 5) || 5));
         $("uiVolumeStep").value = String(uvs);
@@ -3295,7 +3310,7 @@
     if (id.startsWith("ring")) return "ledRing";
     if (id.startsWith("scr") || id === "clockStyle" || id === "visualizerStyle" || id === "autoMusicVisualizer") return "ledScreen";
     if (id.startsWith("night")) return "night";
-    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume" || id === "assistantVolume" || id === "assistantMinVolume" || id === "uiVolumeStep") return "audio";
+    if (id === "eqPreset" || id === "bassBoost" || id === "micSensitivity" || id === "captureMode" || id === "aecEnable" || id === "nsEnable" || id === "pdmGain" || id === "pdmFilter" || id === "startupVolume" || id === "startupMaxVolume" || id === "alarmVolume" || id === "timerVolume" || id === "assistantVolume" || id === "assistantMinVolume" || id === "assistantVolumeOffset" || id === "uiVolumeStep") return "audio";
     if (id === "locCity") return "location";
     if (id.startsWith("act") || id.startsWith("remote") || id.startsWith("rotary")) return "input";
     if (id.startsWith("ast")) return "assistant";
@@ -3831,6 +3846,13 @@
         scheduleConfigPush("audio");
       });
     }
+    if ($("assistantVolumeOffset")) {
+      $("assistantVolumeOffset").addEventListener("input", () => {
+        const val = Math.max(-20, Math.min(30, parseInt($("assistantVolumeOffset").value, 10) || 0));
+        if ($("lblAssistantVolumeOffset")) $("lblAssistantVolumeOffset").textContent = val > 0 ? `+${val}%` : `${val}%`;
+        scheduleConfigPush("audio");
+      });
+    }
     if ($("uiVolumeStep")) {
       $("uiVolumeStep").addEventListener("input", () => {
         const val = Math.max(1, Math.min(20, parseInt($("uiVolumeStep").value, 10) || 5));
@@ -3859,7 +3881,7 @@
     "scrFace", "scrBackground", "scrGlitches", "scrEmotions", "scrEffects",
     "scrMode", "scrText", "scrColor", "scrAutoBri", "scrAutoBriSens", "scrSleepClock", "scrTimerCountdown", "scrDisableReplyMarquee", "clockStyle", "visualizerStyle", "autoMusicVisualizer",
     "nightEnabled", "nightStart", "nightEnd", "nightLight", "nightVolume",
-    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "assistantVolume", "assistantMinVolume", "uiVolumeStep", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
+    "captureMode", "aecEnable", "nsEnable", "pdmGain", "pdmFilter", "startupVolume", "startupMaxVolume", "alarmVolume", "timerVolume", "assistantVolume", "assistantMinVolume", "assistantVolumeOffset", "uiVolumeStep", "actShort", "actLong", "remoteShort", "remoteLong", "remoteDouble",
     "remoteLeftLong", "remoteRightLong", "remoteBackLong", "remotePlayDouble",
     "rotaryInvert", "rotaryStep", "locCity",
     "astEnabled", "astPcAddress", "astPcModel", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel", "astFreeLive", "astFreeAgent", "astGeminiThinking", "astGeminiAffective", "astGeminiProactive",

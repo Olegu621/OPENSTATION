@@ -111,7 +111,8 @@ std::string build_system_prompt_text(const AssistantConfig& c,
                                      bool is_male_voice,
                                      const std::string& runtime_ctx,
                                      const std::string& plugin_instr,
-                                     std::time_t now) {
+                                     std::time_t now,
+                                     ToolCatalogOptions opts) {
 const std::string asst_name = trim_str(c.name).empty() ? "Алиса" : trim_str(c.name);
 
 std::string sp =
@@ -156,7 +157,10 @@ sp += "Системный контекст OpenStation Max:\n"
       "(для актуальной погоды, новостей, курсов валют, любых фактов, веб-страниц, RSS и LAN API).\n"
       "- У тебя ЕСТЬ полный root-доступ ко всей колонке и Android TV: аппаратный звук/эквалайзер (set_volume, set_eq_preset, "
       "set_audio_route, play_sound, set_mic_mute), LED-кольцо и экран-матрица (set_led_ring, set_led_screen, show_screen_banner), "
-      "таймеры/будильники (manage_timer), HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), "
+      "таймеры/будильники (manage_timer), " +
+      std::string(opts.include_tv_hdmi_cec
+          ? "HDMI-CEC и пульт ТВ (tv_hdmi_cec, remote_control, type_text), "
+          : "пульт ТВ (remote_control, type_text), ") +
       "музыкальные сервисы (music_control), видео и YouTube на ТВ (play_video), приложения и ссылки (manage_apps), умный дом MQTT/HTTP (mqtt_publish, http_request), "
       "диагностика и ограниченное управление питанием (system_info, device_power).\n"
       "снимок экрана ТВ (look_at_screen).\n"
@@ -211,8 +215,10 @@ sp += "Системный контекст OpenStation Max:\n"
       "Короткое голосовое подтверждение (1 фраза, например «Таймер на 5 минут запущен» или причина ошибки) произноси только для таймеров/будильников/умного дома (если не попросили молча), лайка/дизлайка/повтора с confirmationText или при ошибке. "
       "Если же пользователь просто разговаривает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай развёрнуто, поддерживай беседу и продолжай живой диалог.\n"
       "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
-      "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n"
-      "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n";
+      "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n" +
+      std::string(opts.include_new_year_mood
+          ? "- Новогоднее настроение (new_year_mood): если пользователь просит включить/выключить новогоднее настроение, снег на экране или праздничную атмосферу — вызывай new_year_mood(enabled=true/false, with_music=true), включай праздничный снег и создавай тёплую новогоднюю атмосферу (поздравление, история или зимний факт + музыка).\n"
+          : "");
 if (c.agent_orchestrator) {
     sp += "- ОРКЕСТРАТОР АГЕНТОВ АКТИВЕН (17 субагентов на " + (c.agent_model.empty() ? std::string("gemini-3.6-flash") : c.agent_model) + "): "
           "простые быстрые 1-шаговые команды (громкость, пауза/дальше/назад/лайк, моя волна, одиночный таймер, погода, HDMI, подсветка, один прибор умного дома, обычный диалог) выполняй САМА напрямую и мгновенно. "
@@ -312,7 +318,10 @@ if (!c.memory_notes.empty()) {
     return sp;
 }
 
-json::Value build_tool_decls(const AssistantConfig& c, const char* provider, const json::Value& plugin_tools) {
+json::Value build_tool_decls(const AssistantConfig& c,
+                             const char* provider,
+                             const json::Value& plugin_tools,
+                             ToolCatalogOptions opts) {
     using json::Value;
     const bool ext_thinking = false; // gemini-4-live / 3.8-live keep fast low-latency Live audio
     const bool nb = ext_thinking;
@@ -394,7 +403,9 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         p["action"] = make_enum_prop("Screen or daemon lifecycle action", {"screen_wake", "screen_sleep", "restart_daemon"});
         decls.push(make_func_decl(
             "device_power",
-            "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — always call tv_hdmi_cec(action='wake'|'standby') for TV power. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.",
+            opts.include_tv_hdmi_cec
+                ? "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — always call tv_hdmi_cec(action='wake'|'standby') for TV power. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec."
+                : "Put the speaker/station itself to sleep or wake it (screen_wake, screen_sleep; pauses music and turns off the LED ring), or safely restart the openstationd daemon (restart_daemon). Never use device_power to turn only the TV on or off — HDMI-CEC is unavailable on this station, so use Smart Home tools (yandex_iot_control, ha_call_service, smart_home_scene) if a TV device exists there. Always call action='restart_daemon' when the user asks to restart/reboot the daemon, voice assistant service, or openstationd; never kill openstationd via shell_exec/adb_exec.",
             std::move(p),
             {"action"},
             nb));
@@ -652,7 +663,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
     }
 
     // --- TV, HDMI-CEC, Remote, Typing, Yandex Music & Apps ---
-    {
+    if (opts.include_tv_hdmi_cec) {
         Value p = Value::make_obj();
         p["action"] = make_enum_prop("HDMI-CEC TV command", {"wake", "standby", "vol_up", "vol_down", "mute"});
         decls.push(make_func_decl(
@@ -912,7 +923,7 @@ json::Value build_tool_decls(const AssistantConfig& c, const char* provider, con
         {},
         nb));
 
-    {
+    if (opts.include_new_year_mood) {
         Value p = Value::make_obj();
         p["enabled"] = make_prop("BOOLEAN", "true to enable New Year snowfall & garland mode, false to turn it off (default true)");
         p["with_music"] = make_prop("BOOLEAN", "Start festive New Year music if not already playing (default true when enabled)");

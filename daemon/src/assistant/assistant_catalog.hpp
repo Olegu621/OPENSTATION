@@ -27,6 +27,12 @@ bool contains_ci(const std::string& hay, const std::string& needle);
 // pieces. For identical inputs the emitted JSON is byte-identical to the legacy
 // builder (verified by daemon/tests/tools/dump_legacy_setup.cpp).
 
+// Runtime tool visibility flags (defaults preserve legacy full catalog for tests).
+struct ToolCatalogOptions {
+    bool include_tv_hdmi_cec = true;
+    bool include_new_year_mood = true;
+};
+
 // Body of the system instruction: persona/gender rules, personalized custom
 // prompt, date line, OpenStation capability notes, optional agent-mode note,
 // runtime context, plugin instructions and memory notes. `now` replaces the
@@ -35,12 +41,16 @@ std::string build_system_prompt_text(const AssistantConfig& c,
                                      bool is_male_voice,
                                      const std::string& runtime_ctx,
                                      const std::string& plugin_instr,
-                                     std::time_t now);
+                                     std::time_t now,
+                                     ToolCatalogOptions opts = {});
 
 // Gemini functionDeclarations for every built-in tool (plus shell_exec/adb_exec
 // under agent_mode) with the provider's voices in set_assistant_voice, followed
 // by `plugin_tools` verbatim when it is an array.
-json::Value build_tool_decls(const AssistantConfig& c, const char* provider, const json::Value& plugin_tools);
+json::Value build_tool_decls(const AssistantConfig& c,
+                             const char* provider,
+                             const json::Value& plugin_tools,
+                             ToolCatalogOptions opts = {});
 
 // Specialist-agent-only tool declarations (e.g. structured Yandex Music search/inspect/exact-play
 // tools) kept out of the Live voice model's setup to keep Gemini Live lean and fast.

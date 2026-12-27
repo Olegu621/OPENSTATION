@@ -108,6 +108,7 @@ struct AudioConfig {
     int timer_volume = 0;              // 0 = follow system volume, 1..100% dedicated timer volume
     int assistant_volume = 0;          // 0 = follow system volume, 1..100% dedicated assistant speech volume
     int assistant_min_volume = 0;      // 0 = off, 1..100% adaptive floor when media volume is quieter
+    int assistant_volume_offset = 0;   // -20..+30% relative offset applied to assistant speech vs current media volume
     int ui_volume_step = 5;            // 1..20% step for Web UI / remote / hardware volume buttons
     bool mic_muted = false;
     std::string capture_mode = "aaudio"; // aaudio, alsa_16ch, alsa_pcm1, stock_vqe

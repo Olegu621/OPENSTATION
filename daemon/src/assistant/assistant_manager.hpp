@@ -1,5 +1,6 @@
 #pragma once
 
+#include "assistant/assistant_catalog.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/wake_word.hpp"
 #include "assistant/conversation_input.hpp"
@@ -69,6 +70,7 @@ struct AssistantCallbacks {
     std::function<std::string()> get_runtime_context;
     std::function<json::Value()> get_plugin_tools;
     std::function<std::string()> get_plugin_instructions;
+    std::function<ToolCatalogOptions()> get_tool_options;
     // Final (non-partial) user transcript, used for plugin voiceCommands.
     std::function<void(const std::string& text)> on_final_user_text;
     // Cloud STT helper used when non-Live text routing (pc / cloud) receives voice audio.

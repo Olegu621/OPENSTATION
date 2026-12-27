@@ -6,6 +6,7 @@
 #include "hw/playback_gap_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "hw/stock_vqe.hpp"
+#include "hw/one_stock_vqe.hpp"
 #include "platform/device_profile.hpp"
 #include "utils/logger.hpp"
 
@@ -13,6 +14,9 @@
 #include <aaudio/AAudio.h>
 #else
 #include "platform/aaudio_compat.hpp"
+#endif
+#if defined(__linux__)
+#include <linux/i2c-dev.h>
 #endif
 #include <algorithm>
 #include <cctype>
@@ -616,12 +620,20 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
 
     // Station Midi hw:0,2 layout (8 ch @ 96 kHz): ch0-3 microphones, ch4 ultrasound
     // (silent), ch5 main speaker reference, ch6/7 attenuated copies. hw:0,1 has 4 mics.
+    // Station 1 (tulip-d1) card 2 layout (10 ch @ 16 kHz): ch0-6 microphones,
+    // ch7 main 30W midbass PBTL speaker reference, ch8-9 tweeters (+0.5 dB stock).
     const bool midi_capture = !platform::current_profile().has_android && tracked_ch >= 4 && tracked_ch <= 8;
+    const bool tulip_capture = platform::current_profile().kind == platform::DeviceKind::One && tracked_ch == 10;
     const int mic_count = midi_capture ? std::min(4, tracked_ch) : (tracked_ch >= 7 ? 7 : tracked_ch);
-    // 0..6 are microphones on Max, 0..3 on Midi. Never let a user-selected mic cancel itself.
+    // 0..6 are microphones on Max/One, 0..3 on Midi. Never let a user-selected mic cancel itself.
     int lb_ch = cfg_copy.loopback_channel;
     if (midi_capture) {
         lb_ch = (lb_ch >= 4 && lb_ch < tracked_ch) ? lb_ch : 5;
+    } else if (tulip_capture) {
+        // Default Max loopback_channel=8 hits near-silent tweeters on tulip-d1; switch to ch[7] (30W midbass).
+        if (lb_ch == 8 && ch_sq[8] + ch_sq[9] < frames * 25.0 && ch_sq[7] > frames * 25.0) {
+            lb_ch = 7;
+        }
     } else if (tracked_ch >= 12 && lb_ch == 8 && ch_sq[8] + ch_sq[9] < frames * 2.0 &&
         ch_sq[10] + ch_sq[11] > frames * 50.0) lb_ch = 10;
     const int tap_channel = lb_ch;
@@ -1614,6 +1626,46 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
 
     std::vector<int16_t> buf(static_cast<size_t>(period) * logical_ch);
     std::vector<int32_t> raw32(pcm_fmt == SNDRV_PCM_FORMAT_S32_LE ? (static_cast<size_t>(period) * ch) : 0);
+#if defined(__linux__)
+    // Station 1 (tulip-d1): stock i2c_ma leaves TLV320ADC3101 ch[7] (i2c-1 0x1b Right, main 30W
+    // midbass reference) at +0.5 dB (0x01), starving AEC3/VQE. Boost PGA to +10.0 dB (0x14)
+    // directly over I2C so both OTA-only and installer users get ~16-17 dB ERLE immediately.
+    if (is_tulip && logical_ch == 10) {
+        static std::atomic<bool> s_tulip_pga_boosted{false};
+        if (!s_tulip_pga_boosted.exchange(true)) {
+            int i2c_fd = ::open("/dev/i2c-1", O_RDWR | O_CLOEXEC);
+            if (i2c_fd >= 0) {
+                bool ok = (ioctl(i2c_fd, I2C_SLAVE_FORCE, 0x1b) >= 0);
+                if (ok) {
+                    const uint8_t p1[2]   = {0x00, 0x01};
+                    const uint8_t gain[2] = {0x3c, 0x14}; // +10.0 dB on Right ADC PGA (ch[7])
+                    const uint8_t p0[2]   = {0x00, 0x00};
+                    ok = (::write(i2c_fd, p1, 2) == 2) &&
+                         (::write(i2c_fd, gain, 2) == 2) &&
+                         (::write(i2c_fd, p0, 2) == 2);
+                }
+                ::close(i2c_fd);
+                if (ok) {
+                    LOGI("AudioEngine", "Station 1 TLV320ADC3101 ch[7] loopback PGA boosted to +10.0 dB (i2c-1 0x1b reg 0x3c=0x14)");
+                } else {
+                    LOGW("AudioEngine", "Station 1 TLV320ADC3101 ch[7] PGA I2C write failed (%s)", strerror(errno));
+                }
+            }
+        }
+    }
+#endif
+    OneStockVqe one_vqe;
+    std::vector<int16_t> one_vqe_out;
+    if (is_tulip && capture_mode == "stock_vqe" && logical_ch == 10 && rate == 16000) {
+        std::string vqe_err;
+        if (one_vqe.init(vqe_err)) {
+            LOGI("AudioEngine", "Station 1 native stock Yandex VQE initialized (libyandex_evil.so, yandexstation, 7mic+3hwref)");
+            std::lock_guard<std::mutex> lk(stat_mu_);
+            capture_backend_ = "stock_yandex_vqe_one_7mic_3ref";
+        } else {
+            LOGW("AudioEngine", "Station 1 stock VQE init failed (%s); falling back to WebRTC AEC3", vqe_err.c_str());
+        }
+    }
     CaptureSignalMonitor alsa_mon;
     CaptureReadGuard reads;
     int read_error = 0;
@@ -1682,6 +1734,30 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                 midi_wake_->ensure_alive();
                 if (midi_wake_->running()) {
                     midi_wake_->feed(buf.data(), got_frames, static_cast<int>(logical_ch), static_cast<int>(rate));
+                }
+            }
+            if (one_vqe.ready()) {
+                float fb_rms = 0.0f;
+                float ch_rms_tmp[10] = {};
+                std::string vqe_err;
+                if (one_vqe.feed(buf.data(), got_frames, one_vqe_out, fb_rms, ch_rms_tmp, vqe_err)) {
+                    stock_feedback_rms_.store(fb_rms);
+                    {
+                        std::lock_guard<std::mutex> lk(stat_mu_);
+                        for (int c = 0; c < 10; ++c) {
+                            ch_rms_[c] = ch_rms_[c] * 0.55f + ch_rms_tmp[c] * 0.45f;
+                        }
+                    }
+                    if (!one_vqe_out.empty()) {
+                        process_frame(one_vqe_out.data(), one_vqe_out.size(), 1, 16000, CaptureFrameSource::StockVqe);
+                    }
+                    continue;
+                }
+                LOGW("AudioEngine", "Station 1 stock VQE runtime error (%s); falling back to WebRTC AEC3", vqe_err.c_str());
+                stock_feedback_rms_.store(0.0f);
+                {
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    capture_backend_ = backend_tag;
                 }
             }
             process_frame(buf.data(), got_frames, static_cast<int>(logical_ch), static_cast<int>(rate), CaptureFrameSource::Alsa);

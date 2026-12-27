@@ -94,14 +94,14 @@ bool ensure_launcher_service_udp(int port) {
     if (!platform::current_profile().has_android) return false;
     if (is_udp_port_bound(port)) return true;
     LOGI("Main", "StationAudioService UDP %d not bound yet; starting foreground service...", port);
-    const char* start_cmd = (platform::current_profile().kind == platform::DeviceKind::One)
-        ? "startservice"
-        : "start-foreground-service";
+    const bool is_one_dev = (platform::current_profile().kind == platform::DeviceKind::One);
+    const char* start_cmd = is_one_dev ? "startservice" : "start-foreground-service";
     spawn_detached({
         "/system/bin/am", start_cmd,
         "-n", "com.openstation.launcher/.StationAudioService"
     });
-    for (int i = 0; i < 30 && !g_stop.load(); ++i) {
+    const int max_iters = is_one_dev ? 45 : 30;
+    for (int i = 0; i < max_iters && !g_stop.load(); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         if (is_udp_port_bound(port)) {
             LOGI("Main", "StationAudioService UDP %d ready after %d ms", port, (i + 1) * 80);
@@ -121,6 +121,15 @@ json::Value MusicPlaybackState::to_json() const {
     o["ducked"] = Value::make_bool(ducked);
     o["sourceType"] = Value::make_str(source);
     o["sourceLabel"] = Value::make_str(source_label);
+    std::string svc;
+    if (source == "radio" || source == "soundcloud" || source == "qobuz" ||
+        source == "tidal" || source == "navidrome" || source == "spotify" || source == "external") {
+        svc = source;
+    } else if ((playing || paused || buffering || !track_id.empty()) &&
+               !source.empty() && source != "idle") {
+        svc = "yandex";
+    }
+    o["service"] = Value::make_str(svc);
     o["waveMood"] = Value::make_str(wave_mood);
     o["quality"] = Value::make_str(quality);
     o["codecLabel"] = Value::make_str(codec_label);

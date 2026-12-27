@@ -130,6 +130,7 @@ class YandexMusicPlayer(private val context: Context) {
     private var currentPlayback = TrackPlayback()
     private val worker = Executors.newSingleThreadExecutor()
     private val netPool = Executors.newCachedThreadPool()
+    private val daemonPushPool = Executors.newSingleThreadExecutor()
 
     private val lock = Any()
     private var mediaPlayer: MediaPlayer? = null
@@ -311,6 +312,7 @@ class YandexMusicPlayer(private val context: Context) {
         proxyServer.stop()
         worker.shutdownNow()
         netPool.shutdownNow()
+        daemonPushPool.shutdownNow()
     }
 
     // Both the TV and Android media session must retain the last position
@@ -1522,12 +1524,12 @@ class YandexMusicPlayer(private val context: Context) {
                         startTrackAtLocked(currentIndex, forceNormalQuality = true, playback = playback)
                     } else {
                         Log.w(TAG, "Stream prepare timed out on fallback for ${track.id}; advancing queue")
-                        isBuffering = false
+                        val advance = ++consecutivePlaybackErrors < minOf(queue.size, 5)
+                        isBuffering = advance
                         isPlaying = false
                         isPaused = false
                         releaseMediaPlayerLocked()
-                        lastError = "Таймаут загрузки (${track.title})"
-                        val advance = ++consecutivePlaybackErrors < minOf(queue.size, 5)
+                        lastError = if (advance) "" else "Таймаут загрузки (${track.title})"
                         if (!advance) abandonFocusLocked()
                         updateMediaSessionLocked()
                         emitSnapshot(forceDaemon = true)
@@ -1616,6 +1618,7 @@ class YandexMusicPlayer(private val context: Context) {
                         isBuffering = false
                         isPlaying = true
                         isPaused = false
+                        lastError = ""
                         currentTrackStartElapsed = SystemClock.elapsedRealtime()
                         val durMs = runCatching { readyMp.duration.toLong() }.getOrNull()?.takeIf { it > 0 }
                             ?: replacement?.durationMs ?: track.durationMs
@@ -1723,14 +1726,15 @@ class YandexMusicPlayer(private val context: Context) {
                             startTrackAtLocked(retryIndex, forceNormalQuality = true, playback = playback)
                         } else {
                             val tryNext = synchronized(lock) {
-                                isBuffering = false
+                                val next = ++consecutivePlaybackErrors < minOf(queue.size, 5)
+                                isBuffering = next
                                 isPlaying = false
                                 isPaused = false
                                 releaseMediaPlayerLocked()
-                                abandonFocusLocked()
-                                lastError = "Ошибка воспроизведения (${track.title})"
+                                if (!next) abandonFocusLocked()
+                                lastError = if (next) "" else "Ошибка воспроизведения (${track.title})"
                                 updateMediaSessionLocked()
-                                ++consecutivePlaybackErrors < minOf(queue.size, 5)
+                                next
                             }
                             emitSnapshot(forceDaemon = true)
                             if (tryNext) advanceQueue(tok, skipped = false)
@@ -1772,12 +1776,13 @@ class YandexMusicPlayer(private val context: Context) {
                 val tryNext = synchronized(lock) {
                     if (playTokenGen.get() != tok || released) return@submitNet
                     releaseMediaPlayerLocked()
-                    abandonFocusLocked()
-                    isBuffering = false
+                    val next = ++consecutivePlaybackErrors < minOf(queue.size, 5) && (currentIndex + 1 < queue.size || sourceType == "my_wave")
+                    if (!next) abandonFocusLocked()
+                    isBuffering = next
                     isPlaying = false
-                    lastError = t.message ?: "Ошибка загрузки трека"
+                    lastError = if (next) "" else (t.message ?: "Ошибка загрузки трека")
                     updateMediaSessionLocked()
-                    ++consecutivePlaybackErrors < minOf(queue.size, 5) && (currentIndex + 1 < queue.size || sourceType == "my_wave")
+                    next
                 }
                 emitSnapshot(forceDaemon = true)
                 if (tryNext) advanceQueue(tok, skipped = false)
@@ -1958,7 +1963,9 @@ class YandexMusicPlayer(private val context: Context) {
                 snap.toJson().put("title", snap.currentTrack.displayTitle).toString()
             else if (snap.codecLabel == "F_ckCensor" && snap.currentTrack != null)
                 snap.toJson().put("title", "★ " + snap.currentTrack.title).toString() else jsonStr
-            submitNet { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", state) }
+            try {
+                daemonPushPool.submit { postJsonToDaemon("http://127.0.0.1:8080/api/music/state", state) }
+            } catch (_: Throwable) {}
         }
     }
 

@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.LruCache
 import android.widget.ImageView
+import com.openstation.launcher.ModernTlsCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -158,13 +159,15 @@ object MarketImageLoader {
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                ModernTlsCompat.installGlobal()
+                ModernTlsCompat.applyTo(this)
                 connectTimeout = 6000
                 readTimeout = 8000
                 instanceFollowRedirects = true
                 setRequestProperty("User-Agent", "OpenStationMarket/1.4")
             }
             if (conn.responseCode !in 200..299) return null
-            val contentLen = conn.contentLengthLong
+            val contentLen = ModernTlsCompat.contentLengthLong(conn)
             if (contentLen > MAX_IMAGE_BYTES.toLong()) return null
             val bytes = conn.inputStream.use { input ->
                 val out = ByteArrayOutputStream(if (contentLen in 1..MAX_IMAGE_BYTES) contentLen.toInt() else 16_384)

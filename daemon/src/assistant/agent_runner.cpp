@@ -1473,7 +1473,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
         return res;
     }
 
-    Value all_decls = build_tool_decls(exec_cfg.assistant, "gemini", exec_cfg.plugin_tools);
+    Value all_decls = build_tool_decls(exec_cfg.assistant, "gemini", exec_cfg.plugin_tools, exec_cfg.tool_options);
     {
         const Value extra = build_agent_extra_tool_decls();
         if (extra.is_arr()) {
@@ -2009,7 +2009,7 @@ AgentRunResult AgentOrchestrator::run_openai_compat(const AgentProfile& profile,
     }
     res.model_used = model;
 
-    Value all_decls = build_tool_decls(ac, "openai", exec_cfg.plugin_tools);
+    Value all_decls = build_tool_decls(ac, "openai", exec_cfg.plugin_tools, exec_cfg.tool_options);
     {
         const Value extra = build_agent_extra_tool_decls();
         if (extra.is_arr()) {

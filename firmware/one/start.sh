@@ -61,6 +61,10 @@ echo 0 > /sys/class/gpio/gpio234/value 2>/dev/null
 sleep 0.1
 echo 1 > /sys/class/gpio/gpio234/value 2>/dev/null
 [ -x /system/bin/i2c_ma ] && /system/bin/i2c_ma 2>/dev/null
+# Boost TLV320ADC3101 ch[7] (i2c-1 0x1b Right, 30W midbass speaker loopback) PGA from +0.5 dB (0x01) to +10.0 dB (0x14)
+/system/bin/i2cset -f -y 1 0x1b 0x00 0x01 2>/dev/null || true
+/system/bin/i2cset -f -y 1 0x1b 0x3c 0x14 2>/dev/null || true
+/system/bin/i2cset -f -y 1 0x1b 0x00 0x00 2>/dev/null || true
 
 # Release card 1 PCM before Android mediaserver / daemon opens it
 wait $TP 2>/dev/null

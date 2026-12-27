@@ -71,7 +71,7 @@ window.bindVolumeSlider = function (slider) {
 };
 
 for (const id of ["dashVol", "sysVol", "volQuick", "alarmVolume", "timerVolume",
-  "assistantVolume", "assistantMinVolume", "uiVolumeStep", "astVoiceVolStep",
+  "assistantVolume", "assistantMinVolume", "assistantVolumeOffset", "uiVolumeStep", "astVoiceVolStep",
   "wooferVol", "tweetersVol", "hpVol"]) {
   window.bindVolumeSlider(document.getElementById(id));
 }

@@ -1242,6 +1242,12 @@
                 </div>
 
                 <div class="form-row">
+                  <label for="assistantVolumeOffset">Баланс громкости ассистента к музыке <span id="lblAssistantVolumeOffset">0%</span></label>
+                  <input type="range" id="assistantVolumeOffset" min="-20" max="30" step="1" value="0" />
+                  <div class="hint">Относительная поправка (−20…+30%) к текущей громкости колонки во время речи ассистента (с мягким лимитером). Удобно, когда голос тише скомпрессированной музыки и днём, и ночью. Работает при «Громкость голоса ассистента» = 0%.</div>
+                </div>
+
+                <div class="form-row">
                   <label for="astVoiceVolStep">Шаг «Тише» / «Громче» <span id="lblAstVoiceVolStep">10%</span></label>
                   <input type="range" id="astVoiceVolStep" min="1" max="30" step="1" value="10" />
                   <div class="hint">На сколько процентов менять громкость по командам «Тише» и «Громче» (во время музыки и с именем ассистента).</div>

@@ -738,7 +738,7 @@ class SoundCloudStreamProxy {
                     return
                 }
                 val ct = conn.contentType ?: entry.mimeType.ifBlank { "audio/mpeg" }
-                val len = conn.contentLengthLong
+                val len = ModernTlsCompat.contentLengthLong(conn)
                 val cr = conn.getHeaderField("Content-Range")
                 val ar = conn.getHeaderField("Accept-Ranges") ?: "bytes"
                 val outCode = if (headOnly && headFallbackGet && code == 206) 200 else code
@@ -1216,7 +1216,7 @@ class SoundCloudStreamProxy {
             statusSeen = code
             val cr = conn.getHeaderField("Content-Range")
             if (code !in 200..299) return DownloadResult(code, null, cr, false)
-            val expectedLen = conn.contentLengthLong
+            val expectedLen = ModernTlsCompat.contentLengthLong(conn)
             conn.inputStream.use { ins ->
                 val baos = ByteArrayOutputStream(32768)
                 val buf = ByteArray(16384)

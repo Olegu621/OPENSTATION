@@ -2032,10 +2032,11 @@ std::string AssistantManager::build_session_prompt(const AssistantConfig& c, Ses
         if (profile_active) profile = profile_override_;
     }
     const bool male = is_male_voice(active_voice(effective), (uses_openai(effective) || uses_chatgpt_oauth(effective)) ? "openai" : "gemini");
+    const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
     std::string sys_text = build_system_prompt_text(effective, male,
         cb_.get_runtime_context ? cb_.get_runtime_context() : std::string(),
         cb_.get_plugin_instructions ? cb_.get_plugin_instructions() : std::string(),
-        std::time(nullptr)) + kConversationReplayInstructions;
+        std::time(nullptr), tool_opts) + kConversationReplayInstructions;
     if (profile_active && !profile.system_prompt.empty()) {
         sys_text += "\n\nХАРАКТЕР ПЕРСОНАЖА:\n" + profile.system_prompt + "\n";
         if (!profile.human_speech) sys_text += "Говори кратко и по делу, без лишних эмоций.\n";
@@ -2080,8 +2081,9 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
     if (thinking_config_disabled_.load()) effective.gemini_thinking_level = "minimal";
     effective.gemini_model = effective_gemini_live_model(effective.gemini_model);
     const std::string sys_text = build_session_prompt(effective, style);
+    const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
     Value decls = build_tool_decls(effective, "gemini",
-        cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr());
+        cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr(), tool_opts);
     Value msg = build_gemini_setup(effective, announcement, manual_activity, sys_text, decls, resume_handle);
     auto& setup = msg["setup"];
     std::string model = effective.gemini_model.empty() ? "gemini-4-live" : effective.gemini_model;
@@ -2230,8 +2232,9 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         return "Модель не вернула текст ответа.";
     }
 
+    const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
     Value all_decls = build_tool_decls(cfg, "openai",
-                                       cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr());
+                                       cb_.get_plugin_tools ? cb_.get_plugin_tools() : Value::make_arr(), tool_opts);
     // Convert Gemini-style declarations (UPPERCASE schema types) -> OpenAI Chat Completions tools[]
     std::vector<std::string> all_names;
     if (all_decls.is_arr()) {
@@ -2257,7 +2260,8 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
             " умной колонки OpenStation Max. Отвечай по-русски кратко (1-3 предложения, без markdown). "
             "Обязательно используй переданные инструменты (tools): music_control для музыки, get_weather для погоды, "
             "web_search/fetch_url для новостей и фактов, set_volume, manage_timer, set_alarm, zigbee_list_devices, "
-            "zigbee_control, zigbee_rename_device, ha_get_states, ha_call_service, ha_get_history, ha_get_statistics, smart_home_scene, tv_hdmi_cec, "
+            "zigbee_control, zigbee_rename_device, ha_get_states, ha_call_service, ha_get_history, ha_get_statistics, smart_home_scene, " +
+            std::string(tool_opts.include_tv_hdmi_cec ? "tv_hdmi_cec, " : "") +
             "manage_apps, shell_exec. Никогда не говори, что у тебя нет доступа к интернету или устройствам.";
         if (cb_.get_runtime_context) {
             const std::string ctx = cb_.get_runtime_context();
@@ -2521,8 +2525,9 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                         answer = "Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
                     } else {
                         const std::string instructions = build_session_prompt(cfg, style);
+                        const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
                         const json::Value tools = openai_rt::convert_tool_decls(
-                            build_tool_decls(cfg, "openai", cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr()));
+                            build_tool_decls(cfg, "openai", cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr(), tool_opts));
                         const auto history_snap = snapshot_context();
                         {
                             std::lock_guard<std::mutex> lk(hist_mu_);
@@ -2612,6 +2617,7 @@ std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
     }
     const std::string plugin_instr = cb_.get_plugin_instructions ? cb_.get_plugin_instructions() : std::string();
     const std::string plugin_tools = cb_.get_plugin_tools ? cb_.get_plugin_tools().dump(-1) : std::string();
+    const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
     std::string key;
     key.reserve(512 + c.system_prompt.size() + plugin_instr.size());
     auto add = [&](const std::string& s) {
@@ -2620,6 +2626,8 @@ std::string AssistantManager::build_warm_gemini_key(const AssistantConfig& c,
         key.append(s);
         key.push_back('|');
     };
+    add(tool_opts.include_tv_hdmi_cec ? "1" : "0");
+    add(tool_opts.include_new_year_mood ? "1" : "0");
     add(c.gemini_api_key);
     add(c.gemini_model);
     add(c.voice_name);
@@ -3875,8 +3883,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 if (!profile_override_active_ || profile_override_.human_speech)
                     params.delivery = cfg_snap.openai_delivery;
             }
+            const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
             params.tools = openai_rt::convert_tool_decls(build_tool_decls(cfg_snap, "openai",
-                                                                          cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr()));
+                                                                          cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr(),
+                                                                          tool_opts));
             if (command_error_mode) params.instructions = "Произнеси только переданную короткую фразу ошибки, дословно. Не добавляй объяснений.";
             params.keywords = openai_rt::clean_keywords(transcription_keywords(cfg_snap));
             params.event_id_prefix = "evt" + std::to_string(sid);
@@ -4110,8 +4120,9 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     json::Value args = call.args;
                     voice_intent::route(request, name, args);
                     if (name == "device_power" && args.is_obj()) {
+                        const ToolCatalogOptions cur_tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
                         const auto* dp_act = args.get("action");
-                        if (dp_act && dp_act->is_str()) {
+                        if (cur_tool_opts.include_tv_hdmi_cec && dp_act && dp_act->is_str()) {
                             const std::string cec_act = reroute_tv_power_tool(request, dp_act->as_str(), wake_name);
                             if (!cec_act.empty()) {
                                 LOGI("Assistant", "Rerouting device_power(%s) -> tv_hdmi_cec(%s) for TV request",

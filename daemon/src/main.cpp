@@ -143,7 +143,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.45";
+constexpr const char* kFirmwareVersion = "2.0.46";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -729,6 +729,19 @@ int main(int argc, char** argv) {
 
     DaemonConfig cfg;
     const bool loaded_cfg = cfg.load();
+    if (is_one) {
+        const std::string lb_marker = std::string(dev_prof.data_dir) + "/.one_loopback_ch7_v1";
+        if (!loaded_cfg) {
+            cfg.audio.loopback_channel = 7;
+        } else if (!file_exists_plain(lb_marker.c_str())) {
+            if (cfg.audio.loopback_channel == 8) {
+                cfg.audio.loopback_channel = 7;
+                cfg.save();
+                LOGI("Config", "Station 1: migrated loopbackChannel 8 -> 7 (30W midbass speaker ref)");
+            }
+            write_text_file_atomic(lb_marker.c_str(), "1\n");
+        }
+    }
     if (dev_prof.kind != platform::DeviceKind::Max) {
         const std::string brand_marker = std::string(dev_prof.data_dir) + "/.edition_brand_v1";
         if (!file_exists_plain(brand_marker.c_str())) {
@@ -4614,26 +4627,43 @@ int main(int argc, char** argv) {
         if (vst == VoiceVisualState::Speaking) {
             int fixed_target = 0;
             int min_floor = 0;
+            int rel_offset = 0;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 fixed_target = std::clamp(cfg.audio.assistant_volume, 0, 100);
                 min_floor = std::clamp(cfg.audio.assistant_min_volume, 0, 100);
+                rel_offset = std::clamp(cfg.audio.assistant_volume_offset, -20, 30);
             }
             const int sys_pct = std::max(1, volume_osd_pct.load());
             int effective_target = 0;
+            const char* mode_lbl = "none";
             if (fixed_target > 0) {
                 effective_target = fixed_target;
-            } else if (min_floor > 0 && sys_pct < min_floor) {
-                effective_target = std::min(min_floor, std::max(sys_pct, night_cap.load()));
+                mode_lbl = "fixed";
+            } else {
+                const int cap = std::max(sys_pct, night_cap.load());
+                int candidate = sys_pct;
+                if (rel_offset != 0) {
+                    candidate = std::clamp(sys_pct + rel_offset, 1, 100);
+                    if (rel_offset > 0) candidate = std::min(candidate, cap);
+                    mode_lbl = "offset";
+                }
+                if (min_floor > 0 && candidate < min_floor) {
+                    candidate = std::min(min_floor, std::max(candidate, cap));
+                    mode_lbl = (rel_offset != 0) ? "offset+floor" : "floor";
+                }
+                if (candidate != sys_pct) {
+                    effective_target = candidate;
+                }
             }
             if (effective_target > 0) {
                 const openstation::QuietLowEnd no_curve{};
                 const double delta_db = openstation::speaker_level_db(effective_target, no_curve) -
                                         openstation::speaker_level_db(sys_pct, no_curve);
-                const double gain = std::clamp(std::pow(10.0, delta_db / 20.0), 0.15, 5.6);
+                const double gain = std::clamp(std::pow(10.0, delta_db / 20.0), 0.15, 4.0);
                 audio.set_tts_gain(gain);
-                LOGI("Assistant", "Applied per-TTS gain: %.2fx (%.1f dB, target=%d%%, sys=%d%%, mode=%s)",
-                     gain, delta_db, effective_target, sys_pct, fixed_target > 0 ? "fixed" : "floor");
+                LOGI("Assistant", "Applied per-TTS gain: %.2fx (%.1f dB, target=%d%%, sys=%d%%, offset=%+d%%, mode=%s)",
+                     gain, delta_db, effective_target, sys_pct, rel_offset, mode_lbl);
             } else {
                 audio.set_tts_gain(1.0);
             }
@@ -4722,10 +4752,12 @@ int main(int argc, char** argv) {
                 }
                 uint64_t prev_seq = 0;
                 std::string prev_track_id;
+                bool prev_playing = false;
                 {
                     std::lock_guard<std::mutex> lk(music_mu);
                     prev_seq = music_state.seq;
                     prev_track_id = music_state.track_id;
+                    prev_playing = music_state.playing && !music_state.paused;
                 }
 
                 Value payload = Value::make_obj();
@@ -4758,7 +4790,7 @@ int main(int argc, char** argv) {
                 MusicPlaybackState cur;
                 uint64_t seen_seq = prev_seq;
                 bool saw_buffering = false;
-                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6500);
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(is_one ? 8500 : 6500);
                 while (!g_stop.load() && !(abort && abort->load()) && std::chrono::steady_clock::now() < deadline) {
                     {
                         std::lock_guard<std::mutex> lk(music_mu);
@@ -4768,11 +4800,11 @@ int main(int argc, char** argv) {
                         seen_seq = cur.seq;
                         if (cur.buffering) {
                             saw_buffering = true;
-                        } else if (!cur.error.empty()) {
+                        } else if (!cur.error.empty() && !cur.playing) {
                             break;
-                        } else if (saw_buffering && cur.playing && !cur.title.empty()) {
-                            break;
-                        } else if (!cur.track_id.empty() && cur.track_id != prev_track_id && cur.playing) {
+                        } else if (cur.playing && !cur.paused &&
+                                   (saw_buffering || !prev_playing ||
+                                    (!cur.track_id.empty() && cur.track_id != prev_track_id))) {
                             break;
                         }
                     }
@@ -4792,7 +4824,10 @@ int main(int argc, char** argv) {
                 // An old track / missing status update is not proof that this request succeeded.
                 const bool confirmed = cur.seq > prev_seq && voice_intent::yandex_source(cur.source) &&
                     cur.playing && !cur.paused && !cur.buffering &&
-                    (saw_buffering || (!cur.track_id.empty() && cur.track_id != prev_track_id));
+                    (saw_buffering || !prev_playing || (!cur.track_id.empty() && cur.track_id != prev_track_id));
+                if (confirmed && !auth_req) {
+                    err_clean.clear();
+                }
                 res["confirmed"] = Value::make_bool(confirmed);
                 if (err_clean.empty() && !confirmed) err_clean = "Не удалось подтвердить запуск музыки";
                 bool has_err = !err_clean.empty();
@@ -6454,6 +6489,12 @@ int main(int argc, char** argv) {
             }
         }
         ac.plugin_tools = plugins.get_assistant_tool_decls();
+        {
+            const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
+                                (!is_one || hw::read_yst1_hdmi_plugged());
+            ac.tool_options.include_tv_hdmi_cec = cec_ok;
+            ac.tool_options.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
+        }
         return ac;
     };
     auto perform_tool = [&](const std::string& name, const json::Value& args,
@@ -7378,6 +7419,13 @@ int main(int argc, char** argv) {
         }
 
         if (name == "new_year_mood") {
+            if (!new_year_plugin || !new_year_plugin->current_state().enabled) {
+                res["ok"] = Value::make_bool(false);
+                res["code"] = Value::make_str("plugin_disabled");
+                res["error"] = Value::make_str(
+                    "Плагин «Новогоднее настроение» выключен. Если речь об умной гирлянде или розетке, управляй ею через yandex_iot_control или ha_call_service.");
+                return res;
+            }
             const bool en = args.get("enabled") ? args.get("enabled")->as_bool(true) : true;
             const bool with_music = args.get("with_music") ? args.get("with_music")->as_bool(true) : true;
             std::string error;
@@ -8346,11 +8394,16 @@ int main(int argc, char** argv) {
 
         // --- TV, HDMI-CEC, Remote, Typing, Yandex Music & Apps ---
         if (name == "tv_hdmi_cec") {
-            if (is_midi) {
+            const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
+                                (!is_one || hw::read_yst1_hdmi_plugged());
+            if (!cec_ok) {
                 res["ok"] = Value::make_bool(false);
-                res["code"] = Value::make_str("not_supported_on_midi");
-                res["error"] = Value::make_str("HDMI-CEC недоступен на Yandex Station Midi");
-                res["stopSession"] = Value::make_bool(true);
+                res["code"] = Value::make_str(is_midi ? "not_supported_on_midi" : "hdmi_cec_unavailable");
+                res["error"] = Value::make_str(
+                    is_midi
+                        ? "HDMI-CEC недоступен на Yandex Station Midi"
+                        : "HDMI-CEC недоступен (нет /sys/class/cec/cmd или HDMI не подключён). Если телевизор добавлен в умный дом, управляй им через yandex_iot_control или ha_call_service.");
+                res["stopSession"] = Value::make_bool(is_midi);
                 return res;
             }
             std::string act = args.get("action") ? normalize_cec_action(args.get("action")->as_str()) : "";
@@ -9474,6 +9527,13 @@ int main(int argc, char** argv) {
     };
     acb.get_plugin_instructions = [&]() -> std::string {
         return plugins.get_assistant_prompt_suffix();
+    };
+    acb.get_tool_options = [&]() -> openstation::ToolCatalogOptions {
+        openstation::ToolCatalogOptions opts;
+        opts.include_tv_hdmi_cec = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
+                                   (!is_one || hw::read_yst1_hdmi_plugged());
+        opts.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
+        return opts;
     };
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
