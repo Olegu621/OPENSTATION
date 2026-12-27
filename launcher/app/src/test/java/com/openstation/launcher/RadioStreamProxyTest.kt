@@ -152,4 +152,39 @@ class RadioStreamProxyTest {
         assertEquals(0x12.toByte(), csd[0])
         assertEquals(0x10.toByte(), csd[1])
     }
+
+    @Test
+    fun rewritesHlsPlaylistUrisThroughLoopbackProxyAndDescribesFailures() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-KEY:METHOD=AES-128,URI="keys/enc.key"
+            #EXT-X-MAP:URI="https://cdn.example.org/init.mp4"
+            #EXTINF:4.0,
+            seg001.ts
+            #EXTINF:4.0,
+            https://edge.example.org/live/seg002.ts?a=1
+        """.trimIndent()
+        val out = RadioStreamProxy.rewriteHlsPlaylist(
+            body = m3u8,
+            baseUrl = "https://cdn.example.org/radio/index.m3u8",
+            localBaseUrl = "http://127.0.0.1:45678/hls/tok1"
+        )
+        assertTrue(out.contains("""#EXT-X-KEY:METHOD=AES-128,URI="http://127.0.0.1:45678/hls/tok1?u=https%3A%2F%2Fcdn.example.org%2Fradio%2Fkeys%2Fenc.key""""))
+        assertTrue(out.contains("""#EXT-X-MAP:URI="http://127.0.0.1:45678/hls/tok1?u=https%3A%2F%2Fcdn.example.org%2Finit.mp4""""))
+        assertTrue(out.contains("http://127.0.0.1:45678/hls/tok1?u=https%3A%2F%2Fcdn.example.org%2Fradio%2Fseg001.ts"))
+        assertTrue(out.contains("http://127.0.0.1:45678/hls/tok1?u=https%3A%2F%2Fedge.example.org%2Flive%2Fseg002.ts%3Fa%3D1"))
+        assertTrue(out.contains("#EXTM3U"))
+
+        val msg = RadioStreamProxy.describeFailure("https://radio.example/live", 403, null)
+        assertTrue(msg.contains("HTTP 403"))
+        assertTrue(msg.contains("https://radio.example/live"))
+        val tlsMsg = RadioStreamProxy.describeFailure(
+            "https://radio.example/live",
+            0,
+            javax.net.ssl.SSLHandshakeException("Trust anchor for certification path not found")
+        )
+        assertTrue(tlsMsg.contains("SSLHandshakeException"))
+        assertTrue(tlsMsg.contains("Trust anchor"))
+    }
 }

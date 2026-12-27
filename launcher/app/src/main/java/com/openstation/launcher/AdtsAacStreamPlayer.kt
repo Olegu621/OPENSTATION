@@ -175,8 +175,15 @@ class AdtsAacStreamPlayer(
                 setRequestProperty("User-Agent", USER_AGENT)
                 setRequestProperty("Icy-MetaData", "1")
             }
+            ModernTlsCompat.applyTo(conn)
             connRef = conn
-            val code = conn.responseCode
+            val code = try {
+                conn.responseCode
+            } catch (t: Throwable) {
+                connRef = null
+                conn.disconnect()
+                throw IllegalStateException(RadioStreamProxy.describeFailure(cur, 0, t), t)
+            }
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")?.trim()
                 connRef = null
@@ -189,7 +196,7 @@ class AdtsAacStreamPlayer(
             if (code !in 200..299) {
                 connRef = null
                 conn.disconnect()
-                throw IllegalStateException("HTTP $code")
+                throw IllegalStateException(RadioStreamProxy.describeFailure(cur, code, null))
             }
             return conn
         }
@@ -394,8 +401,9 @@ class AdtsAacStreamPlayer(
             if (!stopped) onEndedOrError("Поток прервался")
         } catch (t: Throwable) {
             if (!stopped) {
-                Log.w(TAG, "AAC stream failed ($upstreamUrl): ${t.message}")
-                onEndedOrError(t.message ?: "Ошибка AAC-потока")
+                val msg = "${t.javaClass.simpleName}: ${t.message ?: "Ошибка AAC-потока"}"
+                Log.w(TAG, "AAC stream failed ($upstreamUrl): $msg")
+                onEndedOrError(msg)
             }
         } finally {
             audioTrackRef = null

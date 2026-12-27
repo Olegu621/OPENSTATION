@@ -12,6 +12,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URI
 import java.net.URL
+import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
@@ -23,7 +25,8 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
 class RadioStreamProxy(
-    private val onMetadata: (token: String, artist: String, title: String) -> Unit
+    private val onMetadata: (token: String, artist: String, title: String) -> Unit,
+    private val onError: (token: String, detail: String) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "RadioStreamProxy"
@@ -135,6 +138,44 @@ class RadioStreamProxy(
                 null
             }
         }
+
+        private val HLS_URI_ATTR_REGEX = Regex("""URI="([^"]+)"""")
+
+        /**
+         * Rewrites relative and absolute HTTP(S) references in an HLS .m3u8 playlist so Android 6
+         * Stagefright/MediaPlayer fetches segments, sub-playlists, and keys through our loopback
+         * HTTP proxy (preserving strict TLS verification via ModernTlsCompat in Java).
+         */
+        fun rewriteHlsPlaylist(body: String, baseUrl: String, localBaseUrl: String): String {
+            fun proxied(rawRef: String): String? {
+                val resolved = resolveCandidate(rawRef.trim(), baseUrl) ?: return null
+                val enc = URLEncoder.encode(resolved, "UTF-8")
+                return "$localBaseUrl?u=$enc"
+            }
+            return body.lines().joinToString("\n") { raw ->
+                val trimmed = raw.trim()
+                when {
+                    trimmed.isEmpty() -> ""
+                    trimmed.startsWith("#") -> HLS_URI_ATTR_REGEX.replace(raw) { m ->
+                        val rewritten = proxied(m.groupValues[1]) ?: m.groupValues[1]
+                        """URI="$rewritten""""
+                    }
+                    else -> proxied(trimmed) ?: raw
+                }
+            }
+        }
+
+        fun describeFailure(url: String, httpStatus: Int, error: Throwable?): String {
+            val parts = ArrayList<String>(3)
+            if (httpStatus > 0) parts.add("HTTP $httpStatus")
+            if (error != null) {
+                val cls = error.javaClass.simpleName
+                val msg = error.message?.trim().orEmpty()
+                parts.add(if (msg.isNotEmpty()) "$cls: $msg" else cls)
+            }
+            val reason = if (parts.isEmpty()) "ошибка соединения" else parts.joinToString(" · ")
+            return "$reason ($url)"
+        }
     }
 
     data class PreparedTarget(
@@ -224,12 +265,16 @@ class RadioStreamProxy(
         if (isCancelled()) return null
         val id = UUID.randomUUID().toString().replace("-", "")
         if (resolved.isHls) {
+            val localPort = start()
             synchronized(registerLock) {
                 if (isCancelled()) return null
-                genCounter.incrementAndGet()
+                val gen = genCounter.incrementAndGet()
+                if (targets.size > 6) targets.clear()
+                targets[id] = StreamTarget(id, stationName, resolved.url, gen, resolved.contentType.ifBlank { "application/vnd.apple.mpegurl" })
             }
+            val enc = URLEncoder.encode(resolved.url, "UTF-8")
             return PreparedTarget(
-                playableUrl = resolved.url,
+                playableUrl = "http://127.0.0.1:$localPort/hls/$id?u=$enc",
                 token = id,
                 isHls = true,
                 isAac = false,
@@ -275,15 +320,20 @@ class RadioStreamProxy(
         var current = initialUrl.trim()
         for (hop in 0 until MAX_REDIRECTS) {
             var conn: HttpURLConnection? = null
+            var lastStatus = 0
             try {
                 conn = openConnection(current, withIcy = false)
                 val code = conn.responseCode
+                lastStatus = code
                 if (code in 300..399) {
                     val loc = conn.getHeaderField("Location")?.trim()
                     if (!loc.isNullOrEmpty()) {
                         current = URI(current).resolve(loc).toString()
                         continue
                     }
+                }
+                if (code !in 200..299) {
+                    Log.w(TAG, "Stream resolve non-2xx: ${describeFailure(current, code, null)}")
                 }
                 val ct = conn.contentType ?: ""
                 val lowerPath = current.substringBefore('?').lowercase(Locale.US)
@@ -313,7 +363,8 @@ class RadioStreamProxy(
                     }
                 }
                 return ResolvedUrl(current, isHls = false, contentType = ct)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                Log.w(TAG, "Stream resolve failed: ${describeFailure(current, lastStatus, t)}")
                 return ResolvedUrl(current, isHls = isHlsUrl(current), contentType = "")
             } finally {
                 try { conn?.disconnect() } catch (_: Throwable) {}
@@ -330,11 +381,124 @@ class RadioStreamProxy(
             setRequestProperty("User-Agent", USER_AGENT)
             if (withIcy) setRequestProperty("Icy-MetaData", "1")
         }
+        ModernTlsCompat.applyTo(conn)
         return conn
+    }
+
+    private fun handleHlsProxy(
+        id: String,
+        target: StreamTarget,
+        query: String,
+        method: String,
+        out: BufferedOutputStream
+    ) {
+        val rawUpstream = query.split('&')
+            .firstOrNull { it.startsWith("u=") }
+            ?.substringAfter("u=")
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            ?.trim()
+            .takeUnless { it.isNullOrEmpty() }
+            ?: target.upstreamUrl
+
+        val low = rawUpstream.lowercase(Locale.US)
+        if (!low.startsWith("http://") && !low.startsWith("https://")) {
+            out.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+            out.flush()
+            return
+        }
+
+        var upstreamConn: HttpURLConnection? = null
+        var activeUrl = rawUpstream
+        var lastStatus = 0
+        try {
+            for (hop in 0 until MAX_REDIRECTS) {
+                val c = openConnection(activeUrl, withIcy = false)
+                val code = c.responseCode
+                lastStatus = code
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location")?.trim()
+                    c.disconnect()
+                    if (!loc.isNullOrEmpty()) {
+                        activeUrl = URI(activeUrl).resolve(loc).toString()
+                        continue
+                    }
+                    break
+                }
+                upstreamConn = c
+                break
+            }
+            val conn = upstreamConn
+            if (conn == null || conn.responseCode !in 200..299) {
+                val status = conn?.responseCode ?: lastStatus
+                val detail = describeFailure(activeUrl, status, null)
+                Log.w(TAG, "HLS upstream failed: $detail")
+                onError(id, detail)
+                val httpLine = if (status in 400..599) "$status Error" else "502 Bad Gateway"
+                out.write("HTTP/1.1 $httpLine\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                out.flush()
+                return
+            }
+
+            val ct = conn.contentType ?: "application/octet-stream"
+            val looksManifest = isHlsUrl(activeUrl, ct)
+            if (method == "HEAD") {
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: $ct\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                out.flush()
+                return
+            }
+
+            if (looksManifest) {
+                val body = conn.inputStream.use { inp ->
+                    val buf = ByteArray(16384)
+                    val baos = ByteArrayOutputStream()
+                    while (baos.size() < 2 * 1024 * 1024) {
+                        val r = inp.read(buf)
+                        if (r <= 0) break
+                        baos.write(buf, 0, r)
+                    }
+                    baos.toString("UTF-8")
+                }
+                val rewritten = rewriteHlsPlaylist(body, activeUrl, "http://127.0.0.1:$port/hls/$id")
+                val bytes = rewritten.toByteArray(Charsets.UTF_8)
+                val headers = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n" +
+                    "Content-Length: ${bytes.size}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+                out.write(headers.toByteArray(Charsets.US_ASCII))
+                out.write(bytes)
+                out.flush()
+                return
+            }
+
+            val cleanCt = ct.substringBefore(';').trim().ifEmpty { "video/mp2t" }
+            val contentLen = conn.getHeaderFieldLong("Content-Length", -1L)
+            val lenHdr = if (contentLen >= 0L) "Content-Length: $contentLen\r\n" else ""
+            val headers = "HTTP/1.1 200 OK\r\nContent-Type: $cleanCt\r\n$lenHdr" +
+                "Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
+            out.write(headers.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val inp = BufferedInputStream(conn.inputStream, 16384)
+            val buf = ByteArray(8192)
+            while (running && genCounter.get() == target.generation) {
+                val r = inp.read(buf)
+                if (r < 0) break
+                out.write(buf, 0, r)
+            }
+            out.flush()
+        } catch (t: Throwable) {
+            if (running) {
+                val detail = describeFailure(activeUrl, lastStatus, t)
+                Log.w(TAG, "HLS proxy error: $detail")
+                onError(id, detail)
+            }
+        } finally {
+            try { upstreamConn?.disconnect() } catch (_: Throwable) {}
+        }
     }
 
     private fun handleClient(sock: Socket) {
         var upstreamConn: HttpURLConnection? = null
+        var streamUrl = ""
+        var lastStatus = 0
+        var targetId = ""
         try {
             sock.soTimeout = 15000
             val inp = BufferedInputStream(sock.getInputStream())
@@ -346,12 +510,23 @@ class RadioStreamProxy(
             val parts = reqLine.split(' ')
             val method = parts.getOrNull(0)?.uppercase(Locale.US) ?: "GET"
             val rawPath = parts.getOrNull(1) ?: ""
-            val id = rawPath.substringAfter("/radio/", "").substringBefore('?')
+            val query = rawPath.substringAfter('?', "")
+            val isHlsReq = rawPath.startsWith("/hls/")
+            val id = if (isHlsReq) {
+                rawPath.substringAfter("/hls/", "").substringBefore('?')
+            } else {
+                rawPath.substringAfter("/radio/", "").substringBefore('?')
+            }
+            targetId = id
             val target = targets[id]
             val out = BufferedOutputStream(sock.getOutputStream())
             if (target == null || genCounter.get() != target.generation) {
                 out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
+                return
+            }
+            if (isHlsReq) {
+                handleHlsProxy(id, target, query, method, out)
                 return
             }
             if (method == "HEAD") {
@@ -362,10 +537,11 @@ class RadioStreamProxy(
             }
 
             // Follow redirects right before streaming
-            var streamUrl = target.upstreamUrl
+            streamUrl = target.upstreamUrl
             for (hop in 0 until MAX_REDIRECTS) {
                 val c = openConnection(streamUrl, withIcy = true)
                 val code = c.responseCode
+                lastStatus = code
                 if (code in 300..399) {
                     val loc = c.getHeaderField("Location")?.trim()
                     c.disconnect()
@@ -380,13 +556,21 @@ class RadioStreamProxy(
             }
             val conn = upstreamConn
             if (conn == null) {
+                val detail = describeFailure(streamUrl, lastStatus, null)
+                Log.w(TAG, "Stream relay no response: $detail")
+                onError(id, detail)
                 out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
                 return
             }
             val code = conn.responseCode
+            lastStatus = code
             if (code !in 200..299) {
-                out.write("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                val detail = describeFailure(streamUrl, code, null)
+                Log.w(TAG, "Stream relay non-2xx: $detail")
+                onError(id, detail)
+                val httpLine = if (code in 400..599) "$code Error" else "502 Bad Gateway"
+                out.write("HTTP/1.1 $httpLine\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 out.flush()
                 return
             }
@@ -434,7 +618,11 @@ class RadioStreamProxy(
             }
             out.flush()
         } catch (t: Throwable) {
-            if (running) Log.d(TAG, "Stream relay ended: ${t.message}")
+            if (running) {
+                val detail = describeFailure(streamUrl, lastStatus, t)
+                Log.w(TAG, "Stream relay error: $detail")
+                if (targetId.isNotEmpty()) onError(targetId, detail)
+            }
         } finally {
             try { upstreamConn?.disconnect() } catch (_: Throwable) {}
             try { sock.close() } catch (_: Throwable) {}

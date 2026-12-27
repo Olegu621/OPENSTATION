@@ -94,8 +94,11 @@ bool ensure_launcher_service_udp(int port) {
     if (!platform::current_profile().has_android) return false;
     if (is_udp_port_bound(port)) return true;
     LOGI("Main", "StationAudioService UDP %d not bound yet; starting foreground service...", port);
+    const char* start_cmd = (platform::current_profile().kind == platform::DeviceKind::One)
+        ? "startservice"
+        : "start-foreground-service";
     spawn_detached({
-        "/system/bin/am", "start-foreground-service",
+        "/system/bin/am", start_cmd,
         "-n", "com.openstation.launcher/.StationAudioService"
     });
     for (int i = 0; i < 30 && !g_stop.load(); ++i) {

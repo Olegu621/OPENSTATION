@@ -57,6 +57,8 @@ class RadioPlayer(
     private var liveTitle = ""
     private var activeProxyToken = ""
     @Volatile
+    private var lastProxyError = ""
+    @Volatile
     private var isPlaying = false
     fun isPlayingFast(): Boolean = isPlaying
     private var isPaused = false
@@ -97,9 +99,18 @@ class RadioPlayer(
         }
     }
 
-    private val proxy = RadioStreamProxy { token, artist, title ->
-        updateLiveMetadata(token, artist, title)
-    }
+    private val proxy = RadioStreamProxy(
+        onMetadata = { token, artist, title ->
+            updateLiveMetadata(token, artist, title)
+        },
+        onError = { token, detail ->
+            synchronized(lock) {
+                if (!released && !yieldedToExternal && token == activeProxyToken) {
+                    lastProxyError = detail
+                }
+            }
+        }
+    )
 
     private val ticker = object : Runnable {
         override fun run() {
@@ -161,6 +172,7 @@ class RadioPlayer(
     }
 
     init {
+        ModernTlsCompat.installGlobal(context)
         setupMediaSession()
     }
 
@@ -278,6 +290,7 @@ class RadioPlayer(
                 proxy.invalidateStreams()
                 currentStation = station
                 activeProxyToken = ""
+                lastProxyError = ""
                 liveArtist = station.name
                 liveTitle = "Подключение к эфиру..."
                 isBuffering = true
@@ -380,9 +393,18 @@ class RadioPlayer(
                                 handleUnexpectedDrop(station, gen, "Поток прервался")
                             }
                             mp.setOnErrorListener { _, what, extra ->
-                                Log.w(TAG, "MediaPlayer radio error what=$what extra=$extra url=${station.url}")
+                                val detail = synchronized(lock) { lastProxyError }
+                                Log.w(TAG, "MediaPlayer radio error what=$what extra=$extra " +
+                                    "url=${station.url} upstream=${prepared.upstreamUrl} " +
+                                    "playable=${prepared.playableUrl}" +
+                                    (if (detail.isNotEmpty()) " cause=$detail" else ""))
                                 if (released || playGen.get() != gen) return@setOnErrorListener true
-                                handleUnexpectedDrop(station, gen, "Ошибка потока (код $what)")
+                                val human = if (detail.isNotEmpty()) {
+                                    "Ошибка потока (код $what/$extra): $detail"
+                                } else {
+                                    "Ошибка потока (код $what/$extra)"
+                                }
+                                handleUnexpectedDrop(station, gen, human)
                                 true
                             }
                             mediaPlayer = mp

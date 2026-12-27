@@ -1,7 +1,7 @@
 # OpenStation One — БЕТА (`YNDX-0001` / `tulip-d1`)
 
 > **Статус:** открытый **бета-тест** (на базе комьюнити-порта `OpenStation-YST1-v2.0.32-r2`, переработанного и интегрированного в основное дерево `2.0.36`). Полноценно и без проблем сейчас поддерживается только **OpenStation Max**.
-> **Бренд:** `OpenStation One` · **Адрес в сети:** `http://station-one.local:8080` · **Канал OTA:** `one` (`firmware/one/manifest.json`, тег `v2.0.40`).
+> **Бренд:** `OpenStation One` · **Адрес в сети:** `http://station-one.local:8080` · **Канал OTA:** `one` (`firmware/one/manifest.json`, тег `v2.0.43`).
 
 ## Характеристики и отличия
 
@@ -26,11 +26,11 @@
 - **Компактный пакет в установщике:** 4-байтовый `LIBC_N` ELF-патч `libonnxruntime.so` (`0x18C6`, `0x18EA`, `0x1A22`, `0x1A5C`) применяется на лету прямо во время установки (экономит ~22 МБ в APK), а `silence.wav` (2 с, 48 кГц стерео) генерируется локально.
 - **Изолированный OTA:** проверяет `device == "tulip-d1"` / `"yandexstation"` и `channel == "one"`, обновляет `one-openstationd`, `one-bootlogod`, `yst1_ampd`, `libyst1route.so`, `OpenStationLauncher.apk` и `OpenStationIME.apk` из `firmware/one/manifest.json`.
 
-## Установка через единый установщик `OpenStationInstaller-2.0.40.apk`
+## Установка через единый установщик `OpenStationInstaller-2.0.43.apk`
 
-1. **С нуля без ПК и без «Дома с Алисой» (по умолчанию):** нужен телефон с root (Android 11+) или Shizuku (Android 13+ arm64) и мобильный интернет. Скачайте [**`OpenStationInstaller-2.0.40.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.40/OpenStationInstaller-2.0.40.apk), выберите вкладку **«Станция 1 · БЕТА»** → **«С нуля (без ПК)»**.
+1. **С нуля без ПК и без «Дома с Алисой» (по умолчанию):** нужен телефон с root (Android 11+) или Shizuku (Android 13+ arm64) и мобильный интернет. Скачайте [**`OpenStationInstaller-2.0.43.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/OpenStationInstaller-2.0.43.apk), выберите вкладку **«Станция 1 · БЕТА»** → **«С нуля (без ПК)»**.
 2. Установщик сам поднимет точку доступа «OpenStation» (DNS/NTP/Quasar, `offerOta=false`). Переведите Станцию 1 в режим настройки и нажмите **«Передать Wi-Fi звуком (4.5 с)»** (громкость телефона ~50%, расстояние 0.3–1 м) — «Дом с Алисой» и аккаунт Яндекса не нужны! *(Запасной вариант: подключить через «Дом с Алисой» по видимому паролю.)*
-3. Установщик автоматически откроет ADB, заморозит `alicebridge-agent`, сделает бэкап `mmcblk0p6` на телефон (с проверкой SHA-256), прошьёт проверенный `boot-root.img` (read-back SHA-256 + автооткат при расхождении), перезагрузит колонку (поддерживает и прямой `uid=0`, и `su 0`), установит OpenStation One `2.0.40` и сохранит ваш домашний Wi-Fi.
+3. Установщик автоматически откроет ADB, заморозит `alicebridge-agent`, сделает бэкап `mmcblk0p6` на телефон (с проверкой SHA-256), прошьёт проверенный `boot-root.img` (read-back SHA-256 + автооткат при расхождении), перезагрузит колонку (проверяет полный root-telnet `:2323` по `CapEff`, `uid=0` / `su 0` и реальную перезагрузку по `boot_id`), установит OpenStation One `2.0.43` и сохранит ваш домашний Wi-Fi.
 4. **Если ADB уже открыт (`:5555` или root-telnet `:2323` / свой порт):** переключите режим на **«Уже есть ADB»** — root/Shizuku на телефоне не требуются. Если раздел `boot` уже содержит `boot-root.img` и работает `su 0`, установщик ставит напрямую без перезагрузки и ожидания `adb root`. Для возврата стоковой оболочки нажмите кнопку **отката** в установщике (`apply.sh rollback`).
 5. Для управления с телефона установите [**`OpenStationMobile-1.1.3.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/OpenStationMobile-1.1.3.apk) — пульт автоматически адаптирует кнопки под Станцию 1 и покажет бейдж `БЕТА`.
 

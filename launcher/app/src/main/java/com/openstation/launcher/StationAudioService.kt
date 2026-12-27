@@ -580,7 +580,7 @@ class StationAudioService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        ModernTlsCompat.installGlobal()
+        ModernTlsCompat.installGlobal(this)
         instance = this
         audioManager = getSystemService(AudioManager::class.java)
         musicPlayer = YandexMusicPlayer(this)

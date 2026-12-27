@@ -143,7 +143,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.42";
+constexpr const char* kFirmwareVersion = "2.0.43";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -694,7 +694,7 @@ int main(int argc, char** argv) {
         }
     });
 
-    std::thread ensure_launcher_ble_perms([is_midi] {
+    std::thread ensure_launcher_ble_perms([is_midi, is_one] {
         if (is_midi) return;
         for (int attempt = 0; attempt < 30 && !g_stop.load(); ++attempt) {
             char boot[PROP_VALUE_MAX] {};
@@ -709,7 +709,8 @@ int main(int argc, char** argv) {
                     run_argv_with_timeout({"/system/bin/settings", "put", "global", "bluetooth_on", "1"}, 4);
                     run_argv_with_timeout({"/system/bin/svc", "bluetooth", "enable"}, 4);
                 }
-                spawn_detached({"/system/bin/am", "start-foreground-service", "-n",
+                spawn_detached({"/system/bin/am",
+                                is_one ? "startservice" : "start-foreground-service", "-n",
                                 "com.openstation.launcher/.StationAudioService"});
                 ensure_openstation_ime_active(false, 8);
                 ensure_openstation_voice_recognizer_active();
@@ -1188,7 +1189,8 @@ int main(int argc, char** argv) {
     std::string dns_last_reason;
     std::atomic<bool> dns_scanning{false};
     auto refresh_private_dns_cache = [&]() {
-        if (is_midi) return;
+        // Private DNS (private_dns_mode/specifier) was added in Android 9 (SDK 28); skip on Midi and Station 1 (SDK 23).
+        if (is_midi || is_one) return;
         std::string m = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_mode 2>/dev/null"));
         std::string h = trim_ws_copy(run_cmd_capture("/system/bin/settings get global private_dns_specifier 2>/dev/null"));
         if (m == "null") m.clear();
@@ -1680,6 +1682,12 @@ int main(int argc, char** argv) {
             write_text_file_atomic(kVolumeTargetPath, std::to_string(init_pct) + "\n");
         }
         startup_volume_target.store(target_pct);
+        if (is_one) {
+            // Seed DSP shared memory with the saved/probed volume right away instead of the default 35%.
+            yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
+                s.current_volume_pct = std::clamp(target_pct, 0, 100);
+            });
+        }
         LOGI("Audio", "Initial %s volume probe: %d%% (maxSteps=%d, hp=%d), target %d%%",
              is_midi ? "Midi" : "Android", init_pct, init_max, hp_init ? 1 : 0, target_pct);
     }
@@ -1975,9 +1983,11 @@ int main(int argc, char** argv) {
             }
             if (route_snap != "speakers") audio.cancel_room_measurement();
             request_hdmi_route(uses_hdmi(route_snap));
-            yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
+            if (yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
                 s.current_volume_pct = p;
-            });
+            })) {
+                LOGI("Audio", "YST1 DSP SHM volume -> %d%%", p);
+            }
             last_applied_woo = p;
             last_applied_twe = p;
             last_applied_hp = 0;
@@ -2336,14 +2346,16 @@ int main(int argc, char** argv) {
         if (is_midi) return;
         const auto eq=playback_eq(c);
         if (is_one) {
-            yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
+            if (yst1_dsp_shm.update([&](hw::Yst1DspShm& s) {
                 s.dsp_enabled = (eq.eq_preset != "stock") ? 1u : 0u;
                 s.bass_boost_pct = std::clamp(eq.bass_boost, 0, 100);
                 for (size_t i = 0; i < 10; ++i) {
                     const float g = (i < eq.eq_bands.size()) ? eq.eq_bands[i] : 0.0f;
                     s.eq_bands_db[i] = std::clamp(g, -12.0f, 12.0f);
                 }
-            });
+            })) {
+                LOGI("Audio", "YST1 DSP SHM eq -> preset=%s bass=%d%%", eq.eq_preset.c_str(), eq.bass_boost);
+            }
         }
         if (!is_udp_port_bound(8086)) return;
         json::Value lcmd = json::Value::make_obj();
@@ -3512,16 +3524,60 @@ int main(int argc, char** argv) {
                 auto_time_enabled = true;
                 next_setting_poll = Clock::now() + std::chrono::hours(24);
             } else if (Clock::now() >= next_setting_poll) {
-                ShellResult setting = run_argv_with_timeout(
-                    {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
-                automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
-                if (setting.exit_code == 0) {
-                    auto_tz_cached.store(automatic);
-                }
-                ShellResult at_setting = run_argv_with_timeout(
-                    {"/system/bin/settings", "get", "global", "auto_time"}, 4, 64);
-                if (at_setting.exit_code == 0 && !trim_ws_copy(at_setting.output).empty()) {
-                    auto_time_enabled = (trim_ws_copy(at_setting.output) != "0");
+                auto read_global_xml = [](const char* key, bool& found) -> std::string {
+                    found = false;
+                    FILE* f = std::fopen("/data/system/users/0/settings_global.xml", "rb");
+                    if (!f) return "";
+                    std::string xml;
+                    char buf[4096];
+                    size_t n = 0;
+                    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+                        xml.append(buf, n);
+                        if (xml.size() >= 256 * 1024) break;
+                    }
+                    std::fclose(f);
+                    const std::string pat1 = std::string("name=\"") + key + "\"";
+                    const std::string pat2 = std::string("name='") + key + "'";
+                    size_t pos = xml.find(pat1);
+                    if (pos == std::string::npos) pos = xml.find(pat2);
+                    if (pos == std::string::npos) return "";
+                    const size_t ts = xml.rfind('<', pos);
+                    const size_t te = xml.find('>', pos);
+                    if (ts == std::string::npos || te == std::string::npos || te <= ts) return "";
+                    const std::string tag = xml.substr(ts, te - ts + 1);
+                    size_t vp = tag.find("value=\"");
+                    char q = '"';
+                    if (vp == std::string::npos) { vp = tag.find("value='"); q = '\''; }
+                    if (vp == std::string::npos) return "";
+                    vp += 7;
+                    const size_t ve = tag.find(q, vp);
+                    if (ve == std::string::npos) return "";
+                    found = true;
+                    return tag.substr(vp, ve - vp);
+                };
+                if (is_one) {
+                    bool found_tz = false, found_at = false;
+                    const std::string tz_v = read_global_xml("auto_time_zone", found_tz);
+                    if (found_tz) {
+                        automatic = (tz_v == "1");
+                        auto_tz_cached.store(automatic);
+                    }
+                    const std::string at_v = read_global_xml("auto_time", found_at);
+                    if (found_at && !at_v.empty()) {
+                        auto_time_enabled = (at_v != "0");
+                    }
+                } else {
+                    ShellResult setting = run_argv_with_timeout(
+                        {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
+                    automatic = setting.exit_code == 0 && trim_ws_copy(setting.output) == "1";
+                    if (setting.exit_code == 0) {
+                        auto_tz_cached.store(automatic);
+                    }
+                    ShellResult at_setting = run_argv_with_timeout(
+                        {"/system/bin/settings", "get", "global", "auto_time"}, 4, 64);
+                    if (at_setting.exit_code == 0 && !trim_ws_copy(at_setting.output).empty()) {
+                        auto_time_enabled = (trim_ws_copy(at_setting.output) != "0");
+                    }
                 }
                 next_setting_poll = Clock::now() + std::chrono::minutes(10);
             }
@@ -16368,16 +16424,18 @@ fi
                 if (launcher_budget.consecutive >= 2) {
                     LOGW("Health", "StationAudioService unresponsive (retry %d), force-restarting launcher process",
                          launcher_budget.consecutive);
+                    const std::string svc_cmd = is_one ? "startservice" : "start-foreground-service";
                     spawn_detached({"/system/bin/sh", "-c",
                                     "/system/bin/am force-stop com.openstation.launcher; "
                                     "sleep 0.5; "
-                                    "/system/bin/am start-foreground-service -n com.openstation.launcher/.StationAudioService; "
+                                    "/system/bin/am " + svc_cmd + " -n com.openstation.launcher/.StationAudioService; "
                                     "sleep 0.3; "
                                     "/system/bin/am start -a android.intent.action.MAIN -c android.intent.category.HOME "
                                     "-n com.openstation.launcher/.MainActivity"});
                 } else {
                     LOGW("Health", "StationAudioService unavailable, requesting service start");
-                    spawn_detached({"/system/bin/am", "start-foreground-service", "-n",
+                    spawn_detached({"/system/bin/am",
+                                    is_one ? "startservice" : "start-foreground-service", "-n",
                                     "com.openstation.launcher/.StationAudioService"});
                 }
             }

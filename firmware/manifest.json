@@ -1,49 +1,49 @@
 {
-  "name": "OpenStation Max",
-  "edition": "OpenStation Max",
-  "channel": "max",
-  "device": "yandexstation_2",
-  "isBeta": false,
-  "version": "2.0.42",
-  "autonomous": true,
-  "changelog": "Ускорили возврат из музыки к часам. Добавили выбор видимости Алисы, обновили столбики на экране Макс. Исправили перемотку, приём AAC-радио, запуск Navidrome и настройку эквалайзера. Проверка DNS работает в фоне. В пульте 1.1.3 громкость больше не меняется при прокрутке.",
-  "buildTimeUtc": "2026-12-27T14:10:26Z",
-  "files": {
-    "daemon": {
-      "fileName": "openstationd",
-      "size": 17974688,
-      "sha256": "155183cd7f0a05744d471ea317a969dc824114ea2d0181281ea93aa2963fc81e",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/openstationd"
-    },
-    "bootlogod": {
-      "fileName": "bootlogod",
-      "size": 672128,
-      "sha256": "72340c7336b621b9d30aad82488745869b24f0c79fa384ffbf09f16b0970f1e2",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/bootlogod"
-    },
-    "launcher": {
-      "fileName": "OpenStationLauncher.apk",
-      "size": 32187530,
-      "sha256": "06eff6d16f8ccf1c2e56fb8b0e056a80755a304182d31333dc716b5ddb69cca7",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/OpenStationLauncher.apk"
-    },
-    "ime": {
-      "fileName": "OpenStationIME.apk",
-      "size": 685999,
-      "sha256": "ca8ee61a0757cb9a43abe0c93874cf8356ac483bedf02dc9a1766e867367157b",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/OpenStationIME.apk"
-    },
-    "bootanimation": {
-      "fileName": "bootanimation.zip",
-      "size": 6709382,
-      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/bootanimation.zip"
-    },
-    "bootlogo": {
-      "fileName": "logo.img",
-      "size": 2252608,
-      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.42/logo.img"
-    }
-  }
+    "name":  "OpenStation Max",
+    "edition":  "OpenStation Max",
+    "channel":  "max",
+    "device":  "yandexstation_2",
+    "isBeta":  false,
+    "version":  "2.0.43",
+    "autonomous":  true,
+    "changelog":  "Станция 1 (One Beta): фикс обратного энкодера громкости (tulip-d1), прокси HLS/TLS с современными корнями (ISRG Root X1/X2, GTS, DigiCert) и расширенным логированием -1004, убраны штормы settings get и ложный usb_gadget_drift (AdbManager читает settings_*.xml напрямую), исправлен startservice на Android 6.0.1, дедупликация yst1_dsp.shm и 1 поток Sherpa-ONNX на R18.",
+    "buildTimeUtc":  "2026-12-27T15:21:55Z",
+    "files":  {
+                  "daemon":  {
+                                 "fileName":  "openstationd",
+                                 "size":  17982184,
+                                 "sha256":  "39920618fbd31de250d59c9ce876f94709f3fdaa79a614ea659e1f5d35dd2b82",
+                                 "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/openstationd"
+                             },
+                  "bootlogod":  {
+                                    "fileName":  "bootlogod",
+                                    "size":  672128,
+                                    "sha256":  "2980e1e014cd84619ca8b07c97e14bf8852e2f7272d6bbe230fde2cdb49db4e0",
+                                    "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/bootlogod"
+                                },
+                  "launcher":  {
+                                   "fileName":  "OpenStationLauncher.apk",
+                                   "size":  32202566,
+                                   "sha256":  "b119c027878a615e66411c26a18b7ae383362a9971005a660b41f6dcb28710cd",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/OpenStationLauncher.apk"
+                               },
+                  "ime":  {
+                              "fileName":  "OpenStationIME.apk",
+                              "size":  685999,
+                              "sha256":  "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
+                              "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/OpenStationIME.apk"
+                          },
+                  "bootanimation":  {
+                                        "fileName":  "bootanimation.zip",
+                                        "size":  6709382,
+                                        "sha256":  "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+                                        "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/bootanimation.zip"
+                                    },
+                  "bootlogo":  {
+                                   "fileName":  "logo.img",
+                                   "size":  2252608,
+                                   "sha256":  "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+                                   "url":  "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.43/logo.img"
+                               }
+              }
 }

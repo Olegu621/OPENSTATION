@@ -117,14 +117,23 @@ public:
         }
     }
 
-    void update(const std::function<void(Yst1DspShm&)>& fn) {
+    bool update(const std::function<void(Yst1DspShm&)>& fn) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (!map_) return;
-        Yst1DspShm snap = *map_;
+        if (!map_) return false;
+        Yst1DspShm prev = *map_;
+        Yst1DspShm snap = prev;
         snap.magic = kYst1DspMagic;
         snap.version = 1;
         fn(snap);
+        const bool header_ok = (prev.magic == kYst1DspMagic && prev.version == 1 && (prev.seq & 1u) == 0u);
+        if (header_ok &&
+            std::memcmp(reinterpret_cast<const uint8_t*>(&prev) + sizeof(uint32_t) * 3,
+                        reinterpret_cast<const uint8_t*>(&snap) + sizeof(uint32_t) * 3,
+                        sizeof(Yst1DspShm) - sizeof(uint32_t) * 3) == 0) {
+            return false;
+        }
         write_locked(snap);
+        return true;
     }
 
 private:

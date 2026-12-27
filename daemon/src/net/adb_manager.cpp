@@ -1,4 +1,5 @@
 #include "net/adb_manager.hpp"
+#include "platform/device_profile.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -310,6 +311,17 @@ bool AdbManager::is_tcp_port_listening_proc(const char* proc_path, int port) {
 }
 
 bool AdbManager::check_usb_gadget_ok(std::string* out_id_product, bool* out_f1_ffs) {
+    // Legacy android_usb platforms (e.g. Station 1 / tulip-d1 / Android 6.0.1) do not expose
+    // Max's ConfigFS gadget (/config/usb_gadget/g1). Never trigger spurious usb_gadget_drift
+    // adbd restarts when ConfigFS g1 is absent.
+    struct stat g1_sb {};
+    if (platform::current_profile().kind == platform::DeviceKind::One ||
+        stat("/config/usb_gadget/g1", &g1_sb) != 0) {
+        if (out_id_product) *out_id_product = "";
+        if (out_f1_ffs) *out_f1_ffs = true;
+        return true;
+    }
+
     std::string id_prod = read_small_file("/config/usb_gadget/g1/idProduct");
     if (out_id_product) *out_id_product = id_prod;
 
@@ -460,6 +472,32 @@ void AdbManager::apply_enable_props_if_needed(const AdbLiveStatus& st, int targe
     if (st.persist_usb_config != "adb") set_sys_prop("persist.sys.usb.config", "adb");
 }
 
+static std::string xml_read_setting_str(const std::string& xml, const char* key, bool& found) {
+    found = false;
+    if (xml.empty() || !key) return "";
+    const std::string pat1 = std::string("name=\"") + key + "\"";
+    const std::string pat2 = std::string("name='") + key + "'";
+    size_t pos = xml.find(pat1);
+    if (pos == std::string::npos) pos = xml.find(pat2);
+    if (pos == std::string::npos) return "";
+    size_t tag_start = xml.rfind('<', pos);
+    size_t tag_end = xml.find('>', pos);
+    if (tag_start == std::string::npos || tag_end == std::string::npos || tag_end <= tag_start) return "";
+    const std::string tag = xml.substr(tag_start, tag_end - tag_start + 1);
+    size_t vp = tag.find("value=\"");
+    char quote = '"';
+    if (vp == std::string::npos) {
+        vp = tag.find("value='");
+        quote = '\'';
+    }
+    if (vp == std::string::npos) return "";
+    vp += 7;
+    size_t ve = tag.find(quote, vp);
+    if (ve == std::string::npos) return "";
+    found = true;
+    return tag.substr(vp, ve - vp);
+}
+
 void AdbManager::ensure_android_settings(AdbLiveStatus& st, bool wifi_adb_enabled) {
     if (!st.boot_completed) return;
 
@@ -471,6 +509,59 @@ void AdbManager::ensure_android_settings(AdbLiveStatus& st, bool wifi_adb_enable
         set_sys_prop("persist.sys.usb.config", "adb");
     }
 
+    // Read settings_*.xml directly from disk first so steady-state checks spawn ZERO app_process VMs.
+    // On Android 6.0.1 (Allwinner R18), each `settings get` launches a full Java VM (~1.5-2s CPU spike).
+    const std::string xml_global = read_small_file("/data/system/users/0/settings_global.xml", 256 * 1024);
+    const std::string xml_secure = read_small_file("/data/system/users/0/settings_secure.xml", 256 * 1024);
+    if (!xml_global.empty() && !xml_secure.empty()) {
+        struct Want { const char* ns; const char* key; const char* val; };
+        std::vector<Want> wants = {
+            {"global", "development_settings_enabled", "1"},
+            {"global", "device_provisioned", "1"},
+            {"secure", "user_setup_complete", "1"},
+            {"secure", "install_non_market_apps", "1"},
+            {"global", "install_non_market_apps", "1"},
+            {"global", "stay_on_while_plugged_in", "7"},
+            {"global", "wifi_sleep_policy", "2"},
+        };
+        if (wifi_adb_enabled) {
+            wants.push_back({"global", "adb_enabled", "1"});
+        }
+        std::string puts;
+        for (const auto& w : wants) {
+            const std::string& xml = (std::strcmp(w.ns, "secure") == 0) ? xml_secure : xml_global;
+            bool found = false;
+            const std::string cur = xml_read_setting_str(xml, w.key, found);
+            if (!found || cur != w.val) {
+                puts += "settings put ";
+                puts += w.ns;
+                puts += ' ';
+                puts += w.key;
+                puts += ' ';
+                puts += w.val;
+                puts += " 2>/dev/null || true\n";
+            }
+        }
+        bool found_adb = false, found_ws = false;
+        const std::string adb_val = xml_read_setting_str(xml_global, "adb_enabled", found_adb);
+        const std::string ws_val = xml_read_setting_str(xml_global, "wifi_sleep_policy", found_ws);
+        if (found_adb && !adb_val.empty()) st.adb_setting = adb_val;
+        if (found_ws && !ws_val.empty()) st.wifi_sleep_policy = ws_val;
+        if (puts.empty()) {
+            return;
+        }
+        LOGI("WiFiADB", "Updating drifted Android settings from XML diff");
+        run_sh_timeout(puts, 8, 512, &stop_req_);
+        if (wifi_adb_enabled) st.adb_setting = "1";
+        st.wifi_sleep_policy = "2";
+        return;
+    }
+
+    // Fallback when settings_*.xml cannot be read directly: run once without re-querying duplicates.
+    if (platform::current_profile().kind == platform::DeviceKind::One) {
+        LOGW("WiFiADB", "settings_*.xml unreadable on Station 1; skipping periodic settings VM calls");
+        return;
+    }
     const std::string script =
         "put_diff() { cur=$(settings get \"$1\" \"$2\" 2>/dev/null | tr -d '\\r\\n'); "
         "[ \"$cur\" = \"$3\" ] || settings put \"$1\" \"$2\" \"$3\" 2>/dev/null || true; }\n"

@@ -7,6 +7,7 @@
 #include "assistant/wake_recovery_policy.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/voice_gain_policy.hpp"
+#include "platform/device_profile.hpp"
 #include "sherpa_onnx/c-api.h"
 #include "utils/logger.hpp"
 
@@ -637,7 +638,12 @@ void WakeWordEngine::worker_loop() {
             kws_cfg.model_config.transducer.decoder = dec_path.c_str();
             kws_cfg.model_config.transducer.joiner = join_path.c_str();
             kws_cfg.model_config.tokens = tok_path.c_str();
-            kws_cfg.model_config.num_threads = std::clamp(cur.num_threads, 1, 4);
+            // Allwinner R18 (Station 1) runs 32-bit mediaserver DSP alongside openstationd;
+            // keep Sherpa-ONNX single-threaded there to avoid intra-op spin-wait CPU spikes.
+            kws_cfg.model_config.num_threads =
+                (platform::current_profile().kind == platform::DeviceKind::One)
+                    ? 1
+                    : std::clamp(cur.num_threads, 1, 4);
             kws_cfg.model_config.provider = "cpu";
             kws_cfg.model_config.debug = 0;
             kws_cfg.max_active_paths = 4;

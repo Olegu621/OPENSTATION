@@ -677,7 +677,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        ModernTlsCompat.installGlobal()
+        ModernTlsCompat.installGlobal(this)
         activeInstance = java.lang.ref.WeakReference(this)
         window.setBackgroundDrawable(null)
         LiquidGlassKit.ensureInitialized(this)

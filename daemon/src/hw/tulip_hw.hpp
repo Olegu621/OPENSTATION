@@ -326,13 +326,15 @@ public:
                 rot_prev_ = cur;
                 if (delta != 0) {
                     rot_acc_ += delta;
+                    // On Yandex Station 1 (tulip-d1), gpio32/gpio33 phase order is inverted relative
+                    // to clockwise = louder; flip sign here only (does not affect Max evdev input).
                     while (rot_acc_ >= 2) {
                         rot_acc_ -= 2;
-                        emit(TulipInputEvent::RotaryUp);
+                        emit(TulipInputEvent::RotaryDown);
                     }
                     while (rot_acc_ <= -2) {
                         rot_acc_ += 2;
-                        emit(TulipInputEvent::RotaryDown);
+                        emit(TulipInputEvent::RotaryUp);
                     }
                 }
             }
