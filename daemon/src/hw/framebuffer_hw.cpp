@@ -4297,35 +4297,37 @@ void FramebufferHw::worker_loop() {
             bool startup_active_lk = (now < startup_until_);
             bool bt_active_lk = (now < bt_until_);
             bool task_active_lk = (now < task_icon_until_);
-            bool music_active = (music_playing_ || now < music_stop_grace_until_) && scfg.auto_music_visualizer && scfg.mode != "off";
-            bool timer_scr_active = (timer_remaining_sec_.load(std::memory_order_relaxed) >= 0) &&
+            bool scr_has = fb5_present_.load();
+            bool music_active = scr_has && (music_playing_ || now < music_stop_grace_until_) && scfg.auto_music_visualizer && scfg.mode != "off";
+            bool ring_music_active = (music_playing_ || now < music_stop_grace_until_) &&
+                                     (rcfg.mode == "music" || rcfg.mode == "spectrum");
+            bool timer_scr_active = scr_has && (timer_remaining_sec_.load(std::memory_order_relaxed) >= 0) &&
                                     scfg.timer_countdown && scfg.mode != "off";
             bool alert_scene_active = (!led_scene_kind_.empty() && now < led_scene_until_) ||
                                       !led_indicator_kind_.empty();
             bool ny_running = new_year_active_ && now < new_year_until_;
             bool transient_active = (voice_state_ != VoiceVisualState::Idle) || mic_muted_ ||
                                     (now < osd_until_) || (now < flash_until_) ||
-                                    (now < cal_until_) || (now < scr_text_until_) ||
+                                    (now < cal_until_) || (scr_has && now < scr_text_until_) ||
                                     startup_active_lk || bt_active_lk || task_active_lk ||
-                                    trans_active || weather_active || music_active || ota_active_ ||
+                                    (scr_has && trans_active) || weather_active || music_active || ring_music_active || ota_active_ ||
                                     timer_scr_active || alert_scene_active || ny_running;
             bool ring_static = (rcfg.mode == "off" || rcfg.mode == "solid");
-            bool scr_has = fb5_present_.load();
             // Every style with a breathing colon / moving element renders at full rate so the pulse is
             // smooth; only the plain "classic" text clock (hard 1 Hz colon blink) idles at 10 fps.
-            bool clock_smooth = (scfg.mode == "clock" && scfg.clock_style != "classic");
-            bool continuous_anim = (scfg.mode == "face" || scfg.mode == "snake" ||
-                                    scfg.mode == "text" || scfg.mode == "spectrum");
+            bool clock_smooth = scr_has && (scfg.mode == "clock" && scfg.clock_style != "classic");
+            bool continuous_anim = scr_has && (scfg.mode == "face" || scfg.mode == "snake" ||
+                                               scfg.mode == "text" || scfg.mode == "spectrum");
             bool scr_static = (!scr_has || scfg.mode == "off" || (scfg.mode == "clock" && !clock_smooth));
             const bool bl_ramping = scr_has && scr_bl_target_ >= 0 &&
                                     std::fabs(scr_bl_smooth_ - static_cast<float>(scr_bl_target_)) > 0.5f;
-            const bool clock_flipping = (scfg.mode == "clock") && (t_sec - clock_flip_start_t_ < kClockFlipTotalSec + 0.05);
-            bool active_scr_motion = music_active || trans_active || weather_active || startup_active_lk ||
+            const bool clock_flipping = scr_has && (scfg.mode == "clock") && (t_sec - clock_flip_start_t_ < kClockFlipTotalSec + 0.05);
+            bool active_scr_motion = music_active || (scr_has && trans_active) || weather_active || startup_active_lk ||
                                      bt_active_lk || task_active_lk || ota_active_ || continuous_anim ||
                                      clock_smooth || (voice_state_ != VoiceVisualState::Idle) ||
-                                     (now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping ||
-                                     timer_scr_active || alert_scene_active || ny_running;
-            int sleep_ms = active_scr_motion ? 20 : 55;
+                                     (scr_has && now < scr_text_until_) || (now < osd_until_) || bl_ramping || clock_flipping ||
+                                     timer_scr_active || alert_scene_active || ny_running || ring_music_active;
+            int sleep_ms = active_scr_motion ? (tulip_mode_ ? 35 : 20) : 55;
             if (!transient_active && ring_static && scr_static && !bl_ramping && !clock_flipping) {
                 sleep_ms = (scr_has && scfg.mode == "clock") ? 100 : 500;
             }

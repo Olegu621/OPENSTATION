@@ -646,7 +646,8 @@ void WakeWordEngine::worker_loop() {
                     : std::clamp(cur.num_threads, 1, 4);
             kws_cfg.model_config.provider = "cpu";
             kws_cfg.model_config.debug = 0;
-            kws_cfg.max_active_paths = 4;
+            kws_cfg.max_active_paths =
+                (platform::current_profile().kind == platform::DeviceKind::One) ? 2 : 4;
             kws_cfg.num_trailing_blanks = 1;
             kws_cfg.keywords_score = calibrated && !has_stop_graph ? name_score : cur.score;
             kws_cfg.keywords_threshold = has_stop_graph ?
@@ -746,7 +747,17 @@ void WakeWordEngine::worker_loop() {
         static auto next_card_probe = std::chrono::steady_clock::time_point{};
         const auto now = std::chrono::steady_clock::now();
         if (cached_card < 0 || now >= next_card_probe) {
-            const int idx = hw::probe_live_asound().hw_card_index();
+            const auto probe = hw::probe_live_asound();
+            int idx = -1;
+            if (platform::current_profile().kind == platform::DeviceKind::One) {
+                for (const auto& c : probe.cards) {
+                    if (hw::is_preferred_tulip_speaker_card(c)) {
+                        idx = c.index;
+                        break;
+                    }
+                }
+            }
+            if (idx < 0) idx = probe.hw_card_index();
             cached_card = (idx >= 0) ? idx : 0;
             next_card_probe = now + std::chrono::seconds(10);
         }

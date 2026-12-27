@@ -143,7 +143,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.44";
+constexpr const char* kFirmwareVersion = "2.0.45";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -701,10 +701,12 @@ int main(int argc, char** argv) {
             __system_property_get("sys.boot_completed", boot);
             if (strcmp(boot, "1") == 0) {
                 grant_post_install_app_permissions("com.openstation.launcher", false);
-                // Ensure Android 9 BLE/Wi-Fi scan visibility & unthrottled Wi-Fi provisioning on fresh flash
+                // Ensure BLE/Wi-Fi scan visibility & unthrottled Wi-Fi provisioning on fresh flash
                 run_argv_with_timeout({"/system/bin/settings", "put", "secure", "location_mode", "3"}, 4);
                 run_argv_with_timeout({"/system/bin/settings", "put", "global", "wifi_scan_always_enabled", "1"}, 4);
-                run_argv_with_timeout({"/system/bin/settings", "put", "global", "wifi_scan_throttle_enabled", "0"}, 4);
+                if (!is_one) {
+                    run_argv_with_timeout({"/system/bin/settings", "put", "global", "wifi_scan_throttle_enabled", "0"}, 4);
+                }
                 if (!file_exists_plain(kBtExplicitOffPath)) {
                     run_argv_with_timeout({"/system/bin/settings", "put", "global", "bluetooth_on", "1"}, 4);
                     run_argv_with_timeout({"/system/bin/svc", "bluetooth", "enable"}, 4);
@@ -1214,12 +1216,13 @@ int main(int argc, char** argv) {
         return false;
     };
     auto apply_private_dns_setting = [&](const std::string& mode, const std::string& host) -> json::Value {
-        if (is_midi) {
-            // Station Midi has no Android Private DNS; DNS lives in rootfs /etc/resolv.conf.
+        if (is_midi || is_one) {
+            // Station Midi has no Android Private DNS; Station 1 runs Android 6.0.1 (SDK 23),
+            // where private_dns_mode/specifier do not exist (Android 9+ feature).
             json::Value skipped = json::Value::make_obj();
             skipped["ok"] = json::Value::make_bool(false);
             skipped["skipped"] = json::Value::make_bool(true);
-            skipped["code"] = json::Value::make_str("not_supported_on_midi");
+            skipped["code"] = json::Value::make_str(is_one ? "not_supported_on_android6" : "not_supported_on_midi");
             return skipped;
         }
         std::string cmd;
@@ -3506,6 +3509,37 @@ int main(int argc, char** argv) {
         bool automatic = false;
         bool auto_time_enabled = true;
         int retry_seconds = 30;
+        auto read_global_xml = [](const char* key, bool& found) -> std::string {
+            found = false;
+            FILE* f = std::fopen("/data/system/users/0/settings_global.xml", "rb");
+            if (!f) return "";
+            std::string xml;
+            char buf[4096];
+            size_t n = 0;
+            while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
+                xml.append(buf, n);
+                if (xml.size() >= 256 * 1024) break;
+            }
+            std::fclose(f);
+            const std::string pat1 = std::string("name=\"") + key + "\"";
+            const std::string pat2 = std::string("name='") + key + "'";
+            size_t pos = xml.find(pat1);
+            if (pos == std::string::npos) pos = xml.find(pat2);
+            if (pos == std::string::npos) return "";
+            const size_t ts = xml.rfind('<', pos);
+            const size_t te = xml.find('>', pos);
+            if (ts == std::string::npos || te == std::string::npos || te <= ts) return "";
+            const std::string tag = xml.substr(ts, te - ts + 1);
+            size_t vp = tag.find("value=\"");
+            char q = '"';
+            if (vp == std::string::npos) { vp = tag.find("value='"); q = '\''; }
+            if (vp == std::string::npos) return "";
+            vp += 7;
+            const size_t ve = tag.find(q, vp);
+            if (ve == std::string::npos) return "";
+            found = true;
+            return tag.substr(vp, ve - vp);
+        };
         while (!g_stop.load()) {
             {
                 const std::string raw_cur = openstation::current_timezone_name();
@@ -3524,37 +3558,6 @@ int main(int argc, char** argv) {
                 auto_time_enabled = true;
                 next_setting_poll = Clock::now() + std::chrono::hours(24);
             } else if (Clock::now() >= next_setting_poll) {
-                auto read_global_xml = [](const char* key, bool& found) -> std::string {
-                    found = false;
-                    FILE* f = std::fopen("/data/system/users/0/settings_global.xml", "rb");
-                    if (!f) return "";
-                    std::string xml;
-                    char buf[4096];
-                    size_t n = 0;
-                    while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) {
-                        xml.append(buf, n);
-                        if (xml.size() >= 256 * 1024) break;
-                    }
-                    std::fclose(f);
-                    const std::string pat1 = std::string("name=\"") + key + "\"";
-                    const std::string pat2 = std::string("name='") + key + "'";
-                    size_t pos = xml.find(pat1);
-                    if (pos == std::string::npos) pos = xml.find(pat2);
-                    if (pos == std::string::npos) return "";
-                    const size_t ts = xml.rfind('<', pos);
-                    const size_t te = xml.find('>', pos);
-                    if (ts == std::string::npos || te == std::string::npos || te <= ts) return "";
-                    const std::string tag = xml.substr(ts, te - ts + 1);
-                    size_t vp = tag.find("value=\"");
-                    char q = '"';
-                    if (vp == std::string::npos) { vp = tag.find("value='"); q = '\''; }
-                    if (vp == std::string::npos) return "";
-                    vp += 7;
-                    const size_t ve = tag.find(q, vp);
-                    if (ve == std::string::npos) return "";
-                    found = true;
-                    return tag.substr(vp, ve - vp);
-                };
                 if (is_one) {
                     bool found_tz = false, found_at = false;
                     const std::string tz_v = read_global_xml("auto_time_zone", found_tz);
@@ -3597,9 +3600,17 @@ int main(int argc, char** argv) {
                 const std::string zone = detect_timezone_by_ip(&g_stop);
                 if (!g_stop.load() && timezone_available(zone)) {
                     // Respect a manual change made while the network request was in flight.
-                    ShellResult setting = run_argv_with_timeout(
-                        {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
-                    if (setting.exit_code == 0 && trim_ws_copy(setting.output) == "1") {
+                    bool still_auto_tz = false;
+                    if (is_one) {
+                        bool found_tz = false;
+                        const std::string tz_v = read_global_xml("auto_time_zone", found_tz);
+                        still_auto_tz = found_tz ? (tz_v == "1") : automatic;
+                    } else {
+                        ShellResult setting = run_argv_with_timeout(
+                            {"/system/bin/settings", "get", "global", "auto_time_zone"}, 4, 64);
+                        still_auto_tz = (setting.exit_code == 0 && trim_ws_copy(setting.output) == "1");
+                    }
+                    if (still_auto_tz) {
                         char current[PROP_VALUE_MAX]{};
                         __system_property_get("persist.sys.timezone", current);
                         const std::string eff_zone = openstation::canonical_system_timezone(zone);
@@ -6832,16 +6843,23 @@ int main(int argc, char** argv) {
             if (const auto* t = hw_st.get("socTempC")) res["socTempC"] = *t;
             res["activeTimers"] = timers.list_timers_json();
 
-            ShellResult sr = run_shell_with_timeout(
-                "printf 'rel=%s\\nsdk=%s\\ndns1=%s\\npdns=%s\\nbt=%s\\n' "
-                "\"$(getprop ro.build.version.release)\" "
-                "\"$(getprop ro.build.version.sdk)\" "
-                "\"$(getprop net.dns1)\" "
-                "\"$(settings get global private_dns_specifier 2>/dev/null)\" "
-                "\"$(settings get global bluetooth_on 2>/dev/null)\"; "
-                "dumpsys wifi 2>/dev/null | grep -m1 'mWifiInfo'; "
-                "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n1",
-                4, 2048);
+            const std::string diag_cmd = is_one
+                ? "printf 'rel=%s\\nsdk=%s\\ndns1=%s\\npdns=\\nbt=%s\\n' "
+                  "\"$(getprop ro.build.version.release)\" "
+                  "\"$(getprop ro.build.version.sdk)\" "
+                  "\"$(getprop net.dns1)\" "
+                  "\"$(settings get global bluetooth_on 2>/dev/null)\"; "
+                  "dumpsys wifi 2>/dev/null | grep -m1 'mWifiInfo'; "
+                  "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n1"
+                : "printf 'rel=%s\\nsdk=%s\\ndns1=%s\\npdns=%s\\nbt=%s\\n' "
+                  "\"$(getprop ro.build.version.release)\" "
+                  "\"$(getprop ro.build.version.sdk)\" "
+                  "\"$(getprop net.dns1)\" "
+                  "\"$(settings get global private_dns_specifier 2>/dev/null)\" "
+                  "\"$(settings get global bluetooth_on 2>/dev/null)\"; "
+                  "dumpsys wifi 2>/dev/null | grep -m1 'mWifiInfo'; "
+                  "dumpsys window windows 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n1";
+            ShellResult sr = run_shell_with_timeout(diag_cmd, 4, 2048);
             if (!sr.output.empty()) {
                 res["androidTelemetry"] = Value::make_str(sr.output);
             }
@@ -9949,6 +9967,14 @@ int main(int argc, char** argv) {
             out["code"] = json::Value::make_str("not_supported_on_midi");
             return out;
         }
+        if (is_one && !force_switch && !(c.assistant.enabled && c.assistant.mode == "gemini")) {
+            // Android 6.0.1 has no system Private DNS; skip periodic background probes unless Gemini is active.
+            out["ok"] = json::Value::make_bool(false);
+            out["skipped"] = json::Value::make_bool(true);
+            out["code"] = json::Value::make_str("not_supported_on_android6");
+            dns_auto_last_ms.store(steady_ms_now());
+            return out;
+        }
         if (!force_switch && !c.network.auto_dns) {
             out["ok"] = json::Value::make_bool(false);
             out["skipped"] = json::Value::make_bool(true);
@@ -10040,6 +10066,10 @@ int main(int argc, char** argv) {
             }
             if (best_idx == results.size()) break;
             auto& candidate = results[best_idx];
+            if (is_one) {
+                // Android 6.0.1 has no system Private DNS; only pin the proxy IP in-process without running `settings put`.
+                break;
+            }
             const bool change = cur_mode != "hostname" || cur_host != candidate.host;
             // Last cancellation point before committing the paired Android
             // settings. Complete a started transaction, including rollback.
@@ -16068,7 +16098,7 @@ fi
     });
     // Keep dumpsys and the TV's response time off the audio, UI and main loops.
     std::thread tv_power_worker([&] {
-        if (is_midi) return;
+        if (is_midi || is_one) return;
         openstation::TvPowerPolicy policy;
         bool monitoring = false, candidate = false;
         // The extcon state is initially zero on Max even with a live receiver.

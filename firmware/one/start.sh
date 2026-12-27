@@ -70,16 +70,18 @@ if [ -x "${OS_ROOT}/bin/yst1_ampd" ] && ! grep -q ' @yst1-amp$' /proc/net/unix 2
   LD_PRELOAD= "${OS_ROOT}/bin/yst1_ampd" >>"${OS_ROOT}/ampd.log" 2>&1 &
 fi
 
-# Station 1 RTC resets to 2020 on power loss; sync NTP once Wi-Fi has an IP so TLS works cleanly
-i=0
-while [ $i -lt 30 ]; do
-  if ip addr show wlan0 2>/dev/null | grep -q 'inet '; then
-    /system/vendor/quasar/ntpclient_aarch64 -s -h ru.pool.ntp.org >/dev/null 2>&1 && break
-    /system/vendor/quasar/ntpclient_aarch64 -s -h 0.pool.ntp.org >/dev/null 2>&1 && break
-  fi
-  i=$((i + 1))
-  sleep 2
-done
+# Station 1 RTC resets to 2020 on power loss; sync NTP in background so openstationd starts promptly
+(
+  i=0
+  while [ $i -lt 30 ]; do
+    if ip addr show wlan0 2>/dev/null | grep -q 'inet '; then
+      /system/vendor/quasar/ntpclient_aarch64 -s -h ru.pool.ntp.org >/dev/null 2>&1 && break
+      /system/vendor/quasar/ntpclient_aarch64 -s -h 0.pool.ntp.org >/dev/null 2>&1 && break
+    fi
+    i=$((i + 1))
+    sleep 2
+  done
+) &
 
 # Start OpenStation One daemon
 cd "${OS_ROOT}" 2>/dev/null || true

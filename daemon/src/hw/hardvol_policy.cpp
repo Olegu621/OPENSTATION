@@ -1,4 +1,5 @@
 #include "hw/hardvol_policy.hpp"
+#include "platform/device_profile.hpp"
 
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/hwcomposer_patch.hpp"
@@ -958,6 +959,35 @@ void probe_android_stream_music(const std::string& route, bool hp_plugged, int& 
         keys = {"volume_music", "volume_music_speaker", "volume_music_headset"};
     }
 
+    auto read_xml_volume = [&]() -> bool {
+        std::string xml;
+        if (FILE* f = fopen("/data/system/users/0/settings_system.xml", "rb")) {
+            char buf[4096];
+            size_t n = 0;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+                xml.append(buf, n);
+                if (xml.size() >= 256 * 1024) break;
+            }
+            fclose(f);
+        }
+        if (xml.empty()) return false;
+        for (const char* k : keys) {
+            int cur = -1;
+            if (read_android_setting_from_xml(xml, k, cur) && cur >= 0) {
+                out_pct = (cur <= 0)
+                              ? 0
+                              : std::clamp(static_cast<int>(std::lround(cur * 100.0 / out_max)), 1, 100);
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const bool is_one = (platform::current_profile().kind == platform::DeviceKind::One);
+    if (is_one && read_xml_volume()) {
+        return;
+    }
+
     char boot_prop[PROP_VALUE_MAX] = {};
     bool boot_done = (__system_property_get("sys.boot_completed", boot_prop) > 0 && strcmp(boot_prop, "1") == 0);
     if (boot_done) {
@@ -978,26 +1008,8 @@ void probe_android_stream_music(const std::string& route, bool hp_plugged, int& 
         }
     }
 
-    std::string xml;
-    if (FILE* f = fopen("/data/system/users/0/settings_system.xml", "rb")) {
-        char buf[4096];
-        size_t n = 0;
-        while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
-            xml.append(buf, n);
-            if (xml.size() >= 256 * 1024) break;
-        }
-        fclose(f);
-    }
-    if (!xml.empty()) {
-        for (const char* k : keys) {
-            int cur = -1;
-            if (read_android_setting_from_xml(xml, k, cur) && cur >= 0) {
-                out_pct = (cur <= 0)
-                              ? 0
-                              : std::clamp(static_cast<int>(std::lround(cur * 100.0 / out_max)), 1, 100);
-                return;
-            }
-        }
+    if (!is_one) {
+        read_xml_volume();
     }
 }
 

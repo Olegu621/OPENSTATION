@@ -226,7 +226,7 @@ void InputMonitor::poll_loop() {
         if (is_tulip && !tulip_gpio_.ready() && (now - last_rescan_tp >= std::chrono::milliseconds(2400))) {
             tulip_gpio_.open("/sys/class/gpio");
         }
-        const int poll_ms = (is_tulip && tulip_gpio_.ready()) ? 6 : 60;
+        const int poll_ms = (is_tulip && tulip_gpio_.ready()) ? 10 : 60;
         int ret = pfds.empty() ? (usleep(poll_ms * 1000), 0) : poll(pfds.data(), pfds.size(), poll_ms);
         now = clock::now();
 

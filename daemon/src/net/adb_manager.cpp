@@ -520,10 +520,13 @@ void AdbManager::ensure_android_settings(AdbLiveStatus& st, bool wifi_adb_enable
             {"global", "device_provisioned", "1"},
             {"secure", "user_setup_complete", "1"},
             {"secure", "install_non_market_apps", "1"},
-            {"global", "install_non_market_apps", "1"},
             {"global", "stay_on_while_plugged_in", "7"},
             {"global", "wifi_sleep_policy", "2"},
         };
+        if (platform::current_profile().kind != platform::DeviceKind::One) {
+            // Android 6.0.1 stores install_non_market_apps under secure; avoid phantom drift in global.
+            wants.push_back({"global", "install_non_market_apps", "1"});
+        }
         if (wifi_adb_enabled) {
             wants.push_back({"global", "adb_enabled", "1"});
         }
