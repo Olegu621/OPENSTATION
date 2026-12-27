@@ -813,6 +813,20 @@
                 <button id="btnRetryAssistant" class="btn btn-sm" type="button" hidden>Повторить</button>
               </div>
             </div>
+            <div class="form-row" id="astSearchBackendRow">
+              <label for="astSearchBackend">Поиск в интернете (web_search)</label>
+              <select id="astSearchBackend">
+                <option value="auto">Авто (облачный поиск с ключами, затем бесплатный резерв)</option>
+                <option value="searxng">SearXNG (свой сервер)</option>
+              </select>
+            </div>
+            <div id="astSearxngFields" hidden>
+              <div class="form-row">
+                <label for="astSearxngUrl">Адрес SearXNG (searxngUrl)</label>
+                <input type="text" id="astSearxngUrl" maxlength="512" placeholder="http://192.168.1.10:8888" autocomplete="off" />
+              </div>
+              <p class="hint">SearXNG запрашивается по адресу <code>searxngUrl/search?q=…&amp;format=json</code> без API-ключей и перенаправлений (лимит 4.5 с). На сервере SearXNG обязательно должен быть включён формат JSON (<code>format=json</code> в <code>settings.yml</code>): если сервер не разрешает JSON или возвращает <strong>403</strong> / ошибку / таймаут, колонка автоматически использует бесплатный встроенный поиск. Адрес берётся только из настроек (параметры URL от модели игнорируются). По <code>http://</code> поисковый запрос передаётся по локальной сети без шифрования.</p>
+            </div>
             <div id="astPcFields" hidden>
               <div class="form-row">
                 <label for="astPcAddress">Адрес ПК и порт</label>

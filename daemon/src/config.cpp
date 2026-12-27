@@ -283,6 +283,8 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_play_double, "next", true, false);
 
     if (!is_one_of(assistant.routing, {"live", "pc", "cloud", "chatgpt_oauth"})) assistant.routing = "live";
+    if (!is_one_of(assistant.search_backend, {"auto", "searxng"})) assistant.search_backend = "auto";
+    utf8_truncate(assistant.searxng_url, 512);
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);
@@ -794,6 +796,8 @@ json::Value DaemonConfig::to_json() const {
     ast["routing"] = Value::make_str(assistant.routing);
     ast["pcAddress"] = Value::make_str(assistant.pc_address);
     ast["pcModel"] = Value::make_str(assistant.pc_model);
+    ast["searchBackend"] = Value::make_str(assistant.search_backend);
+    ast["searxngUrl"] = Value::make_str(assistant.searxng_url);
     ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
     ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
     ast["cloudBaseUrl"] = Value::make_str(assistant.cloud_base_url);
@@ -1172,6 +1176,8 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
         if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
         if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
+        if (auto* x = ast->get("searchBackend"); x && x->is_str()) assistant.search_backend = x->as_str();
+        if (auto* x = ast->get("searxngUrl"); x && x->is_str()) assistant.searxng_url = x->as_str();
         const std::string prev_provider = assistant.cloud_provider;
         const std::string prev_workspace = assistant.cloud_workspace;
         const std::string prev_base_url = assistant.cloud_base_url;
