@@ -1,5 +1,7 @@
 #include "assistant/gemini_free_tier.hpp"
 #include "assistant/room_light.hpp"
+#include "assistant/speech_policy.hpp"
+#include "assistant/tts_probe.hpp"
 #include <sstream>
 #include <set>
 #include "assistant/assistant_intents.hpp"
@@ -18,6 +20,7 @@
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
+#include "assistant/custom_speech.hpp"
 #include "assistant/proxy_selector.hpp"
 #include "assistant/dns_auto.hpp"
 #include "assistant/dns_jobs.hpp"
@@ -11400,6 +11403,335 @@ fi
             if (req.method == "GET" && req.path == "/api/status") {
                 return HttpResponse::json(build_status_json().dump(-1));
             }
+            if (req.method == "POST" && (req.path == "/api/assistant/stt_models" || req.path == "/api/assistant/tts_models" ||
+                                         req.path == "/api/assistant/stt_check" || req.path == "/api/assistant/tts_check" ||
+                                         req.path == "/api/assistant/tts_preview")) {
+                if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"origin mismatch\"}", 403);
+                }
+                if (req.body.size() > 8192) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"payload too large\"}", 413);
+                }
+                json::Value v;
+                if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Некорректный запрос\"}", 400);
+                }
+                AssistantConfig cur_ast;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    cur_ast = cfg.assistant;
+                }
+                auto field_str = [&](const char* key, const std::string& fallback) -> std::string {
+                    const auto* x = v.get(key);
+                    return (x && x->is_str() && !speech::trim(x->as_str()).empty()) ? speech::trim(x->as_str()) : fallback;
+                };
+                std::string api_key = v.get("apiKey") && v.get("apiKey")->is_str()
+                                          ? v.get("apiKey")->as_str() : "";
+                const std::string is_stt = req.path.find("/stt_") != std::string::npos ? "1" : "0";
+                auto err_json = [](const std::string& msg, int code) {
+                    json::Value o = json::Value::make_obj();
+                    o["ok"] = json::Value::make_bool(false);
+                    o["error"] = json::Value::make_str(msg);
+                    return HttpResponse::json(o.dump(-1), code);
+                };
+                std::string tts_provider; // omitted: saved on saved URL; explicit "" or new URL: infer
+                if (is_stt == "0") {
+                    std::string ferr;
+                    const bool tts_probe = req.path == "/api/assistant/tts_check" ||
+                                           req.path == "/api/assistant/tts_preview";
+                    if (!speech::validate_tts_probe_fields(v, tts_probe, ferr))
+                        return err_json(ferr, 400);
+                    if (const auto* pv = v.get("ttsProvider")) {
+                        tts_provider = speech::trim(pv->as_str());
+                    }
+                }
+                const std::string url = field_str("url", is_stt == "1" ? cur_ast.stt_url : cur_ast.tts_url);
+                if (is_stt == "0" && !v.get("ttsProvider") && url == cur_ast.tts_url)
+                    tts_provider = cur_ast.tts_provider;
+                // Saved key/model/voice apply only to the same effective target (origin + provider).
+                const bool same_tts = is_stt == "0" &&
+                    speech::same_tts_target(url, tts_provider, cur_ast.tts_url, cur_ast.tts_provider);
+                std::string key = api_key;
+                if (key.empty()) {
+                    if (is_stt == "1") { if (speech::same_stt_target(url, cur_ast.stt_url)) key = cur_ast.stt_api_key; }
+                    else if (same_tts) key = cur_ast.tts_api_key; // no cross-origin/cross-provider auth reuse
+                }
+                if (!key.empty() && !speech::valid_api_key(key)) {
+                    return HttpResponse::json("{\"ok\":false,\"error\":\"Некорректный ключ API\"}", 400);
+                }
+
+                if (req.path == "/api/assistant/stt_models" || req.path == "/api/assistant/tts_models") {
+                    speech::HttpBaseUrl hu;
+                    std::string uerr;
+                    const bool http_stt_ok = req.path == "/api/assistant/tts_models"
+                        ? speech::validate_tts_base(url, tts_provider, hu, uerr)
+                        : speech::validate_http_base(url, hu, uerr);
+                    if (req.path == "/api/assistant/tts_models") {
+                        if (!http_stt_ok) return err_json("Некорректный адрес TTS: " + uerr, 400);
+                        if (hu.fish_tts) {
+                            json::Value out = json::Value::make_obj();
+                            out["ok"] = json::Value::make_bool(true);
+                            json::Value arr = json::Value::make_arr();
+                            for (const auto& m : speech::fish_tts_models()) arr.push(json::Value::make_str(m));
+                            out["models"] = arr;
+                            return HttpResponse::json(out.dump(-1), 200);
+                        }
+                        if (hu.elevenlabs_tts) {
+                            auto fetch_el_get = [&](const std::string& u2, int tms) -> std::string {
+                                openstation::HttpClientRequest gr;
+                                gr.method = "GET"; gr.url = u2; gr.timeout_ms = tms;
+                                gr.max_redirects = 0; gr.verify_tls = true; gr.max_body_bytes = 2 * 1024 * 1024;
+                                if (!key.empty()) gr.headers["xi-api-key"] = key;
+                                auto r = openstation::http_perform(gr);
+                                return (r.status_code == 200 && r.ok) ? r.body : std::string();
+                            };
+                            std::vector<std::string> ids;
+                            const std::string mb = fetch_el_get(hu.elevenlabs_models_endpoint(), 10000);
+                            json::Value mp;
+                            if (!mb.empty() && json::Parser::parse(mb, mp) && mp.is_arr()) {
+                                for (const auto& it : mp.arr_val) {
+                                    if (!it.is_obj()) continue;
+                                    if (const auto* c = it.get("can_do_text_to_speech"); c && c->is_bool() && !c->as_bool()) continue;
+                                    if (const auto* m = it.get("model_id"); m && m->is_str() && !m->as_str().empty() && m->as_str().size() <= 128)
+                                        ids.push_back(m->as_str());
+                                }
+                            }
+                            if (ids.empty()) ids = speech::elevenlabs_tts_models();
+                            json::Value voices = json::Value::make_arr();
+                            const std::string vb = fetch_el_get(hu.elevenlabs_voices_endpoint(), 8000);
+                            json::Value vp;
+                            if (!vb.empty() && json::Parser::parse(vb, vp) && vp.is_obj()) {
+                                if (const auto* va = vp.get("voices"); va && va->is_arr()) {
+                                    size_t cnt = 0;
+                                    for (const auto& vitem : va->arr_val) {
+                                        if (++cnt > 300) break;
+                                        if (!vitem.is_obj()) continue;
+                                        const auto* idv = vitem.get("voice_id");
+                                        if (!idv || !idv->is_str() || idv->as_str().empty()) continue;
+                                        json::Value vo = json::Value::make_obj();
+                                        vo["id"] = json::Value::make_str(idv->as_str());
+                                        const auto* nm = vitem.get("name");
+                                        vo["name"] = json::Value::make_str((nm && nm->is_str()) ? nm->as_str() : idv->as_str());
+                                        voices.push(vo);
+                                    }
+                                }
+                            }
+                            json::Value out = json::Value::make_obj();
+                            out["ok"] = json::Value::make_bool(true);
+                            json::Value list = json::Value::make_arr();
+                            for (const auto& m : ids) list.push(json::Value::make_str(m));
+                            out["models"] = list;
+                            out["voices"] = voices;
+                            return HttpResponse::json(out.dump(-1), 200);
+                        }
+                    }
+                    const std::string models_url = (req.path == "/api/assistant/stt_models")
+                        ? speech::stt_models_url_for(url) : (hu.base + "/v1/models");
+                    if (models_url.empty()) return err_json("Укажите корректный HTTP(S) или WS(S) адрес STT", 400);
+                    openstation::HttpClientRequest mreq;
+                    mreq.method = "GET";
+                    mreq.url = models_url;
+                    mreq.timeout_ms = 10000;
+                    mreq.max_redirects = 0;
+                    mreq.verify_tls = true;
+                    mreq.max_body_bytes = 512 * 1024;
+                    if (!key.empty()) mreq.headers["Authorization"] = (http_stt_ok ? "Bearer " : "Token ") + key;
+                    auto mresp = openstation::http_perform(mreq);
+                    if (!mresp.ok || mresp.status_code != 200) {
+                        return err_json(mresp.status_code > 0
+                            ? ("Сервер моделей вернул HTTP " + std::to_string(mresp.status_code))
+                            : "Не удалось подключиться к серверу моделей", 502);
+                    }
+                    json::Value parsed;
+                    if (!json::Parser::parse(mresp.body, parsed) || !parsed.is_obj()) {
+                        return err_json("Ответ сервера /models не является JSON", 502);
+                    }
+                    std::vector<std::string> ids;
+                    const json::Value* arr = parsed.get("data");
+                    if (!arr || !arr->is_arr()) arr = parsed.get("models");
+                    if (arr && arr->is_arr()) {
+                        for (const auto& item : arr->arr_val) {
+                            std::string id;
+                            if (item.is_str()) id = item.as_str();
+                            else if (item.is_obj()) {
+                                if (const auto* x = item.get("id"); x && x->is_str()) id = x->as_str();
+                                else if (const auto* n = item.get("name"); n && n->is_str()) id = n->as_str();
+                            }
+                            if (!id.empty() && id.size() <= 200) ids.push_back(id);
+                        }
+                    }
+                    if (ids.empty()) return err_json("Сервер не вернул модели в /models — введите модель вручную", 502);
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(true);
+                    json::Value list = json::Value::make_arr();
+                    for (const auto& m : ids) list.push(json::Value::make_str(m));
+                    out["models"] = list;
+                    return HttpResponse::json(out.dump(-1), 200);
+                }
+
+                if (req.path == "/api/assistant/stt_check") {
+                    speech::HttpBaseUrl hu;
+                    std::string uerr;
+                    if (speech::validate_http_base(url, hu, uerr)) {
+                        std::vector<int16_t> silence(8000, 0); // 0.5 s silence: проверяет URL, ключ и endpoint распознавания
+                        const auto wav = speech::make_pcm16_wav(silence, 16000);
+                        const std::string stt_model = field_str("model", cur_ast.stt_model.empty() ? "whisper-1" : cur_ast.stt_model);
+                        const auto mp = speech::make_stt_multipart("----openstationSttCheck7f3a9c1e", wav, stt_model);
+                        openstation::HttpClientRequest rq;
+                        rq.method = "POST";
+                        rq.url = hu.stt_endpoint();
+                        rq.headers["Content-Type"] = mp.content_type;
+                        rq.headers["Accept"] = "application/json";
+                        if (!key.empty()) rq.headers["Authorization"] = "Bearer " + key;
+                        rq.body = mp.body;
+                        rq.verify_tls = true;
+                        rq.max_redirects = 0;
+                        rq.timeout_ms = 15000;
+                        rq.max_body_bytes = 256 * 1024;
+                        auto resp = openstation::http_perform(rq);
+                        json::Value pv;
+                        const bool text_field = json::Parser::parse(resp.body, pv) && pv.is_obj() &&
+                                                pv.get("text") && pv.get("text")->is_str();
+                        if (resp.status_code == 200 && !resp.truncated && text_field) {
+                            json::Value out = json::Value::make_obj();
+                            out["ok"] = json::Value::make_bool(true);
+                            out["message"] = json::Value::make_str("STT работает: HTTP 200 от " + hu.stt_endpoint());
+                            return HttpResponse::json(out.dump(-1), 200);
+                        }
+                        return err_json("STT проверка не прошла: HTTP " + std::to_string(resp.status_code) + " от " + hu.stt_endpoint(), 502);
+                    }
+                    speech::WsSttUrl wu;
+                    if (!speech::validate_ws_stt_url(url, wu, uerr)) {
+                        return err_json("Некорректный адрес STT: " + uerr, 400);
+                    }
+                    TlsWsClient ws;
+                    std::vector<std::pair<std::string, std::string>> headers;
+                    if (!key.empty()) headers.push_back({"Authorization", "Token " + key});
+                    std::string cerr;
+                    WsUpgradeInfo up_info;
+                    const bool ws_ok = ws.connect(wu.host, wu.port, wu.path_query, "", cerr, 6000, "", false,
+                                                  headers, &up_info, false, wu.tls);
+                    ws.close();
+                    if (!ws_ok) {
+                        return err_json("WS STT handshake ошибка: " +
+                                        (up_info.status > 0 ? ("HTTP " + std::to_string(up_info.status)) : cerr), 502);
+                    }
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(true);
+                    out["message"] = json::Value::make_str("WS STT подключение установлено (HTTP 101)");
+                    return HttpResponse::json(out.dump(-1), 200);
+                }
+
+                // tts_check and tts_preview share the custom TTS request with temporary field overrides.
+                if (url.empty()) return err_json("Укажите адрес TTS (ttsUrl)", 400);
+                AssistantConfig probe_cfg = cur_ast;
+                probe_cfg.tts_url = url;
+                probe_cfg.tts_api_key = key;
+                if (const auto* mv = v.get("model"); mv && mv->is_str())
+                    probe_cfg.tts_model = speech::trim(mv->as_str());
+                else probe_cfg.tts_model = same_tts ? cur_ast.tts_model : "";
+                if (const auto* vv = v.get("voice"); vv && vv->is_str())
+                    probe_cfg.tts_voice = speech::trim(vv->as_str()); // explicit "" stays blank
+                else probe_cfg.tts_voice = same_tts ? cur_ast.tts_voice : "";
+                probe_cfg.tts_provider = tts_provider;
+                speech::HttpBaseUrl probe_hu;
+                std::string probe_uerr;
+                if (!speech::validate_tts_base(probe_cfg.tts_url, probe_cfg.tts_provider, probe_hu, probe_uerr))
+                    return err_json("Некорректный адрес TTS: " + probe_uerr, 400);
+                if (probe_cfg.tts_model.empty())
+                    probe_cfg.tts_model = probe_hu.fish_tts ? "s3-pro" :
+                                          (probe_hu.elevenlabs_tts ? "eleven_multilingual_v2" : "tts-1");
+                if (!speech::valid_tts_model(probe_cfg.tts_model))
+                    return err_json("Некорректная модель TTS", 400);
+                if (!probe_hu.fish_tts && !probe_hu.elevenlabs_tts && probe_cfg.tts_voice.empty())
+                    probe_cfg.tts_voice = "alloy"; // OpenAI / audio.cpp default voice
+                if (!speech::valid_tts_voice(probe_hu, probe_cfg.tts_voice))
+                    return err_json("Укажите voice_id голоса TTS (для ElevenLabs — в поле Голос или в URL)", 400);
+
+                if (req.path == "/api/assistant/tts_check") {
+                    std::atomic<bool> stop_flag{false};
+                    size_t samples = 0;
+                    std::string tts_err;
+                    const bool chk_fish = probe_hu.fish_tts;
+                    std::vector<int16_t> fish_pcm;
+                    const bool ok = chk_fish
+                        ? openstation::fetch_fish_tts_ws_buffer(probe_cfg, "Проверка", &stop_flag,
+                            fish_pcm, tts_err, 60000, 60 * 24000)
+                        : openstation::stream_tts_pcm(probe_cfg, "Проверка", &stop_flag,
+                            [&](const std::vector<int16_t>& pcm, bool) -> bool {
+                                samples += pcm.size();
+                                return true;
+                            }, tts_err, 180000);
+                    if (chk_fish) samples = fish_pcm.size();
+                    if (!ok || samples == 0) {
+                        const std::string full_err = std::string("TTS проверка не прошла [v") + kFirmwareVersion + "]: " +
+                            (tts_err.empty() ? "пустой ответ" : tts_err);
+                        return err_json(full_err, 502);
+                    }
+                    json::Value out = json::Value::make_obj();
+                    out["ok"] = json::Value::make_bool(true);
+                    out["message"] = json::Value::make_str(std::string("TTS работает: получено ") +
+                        std::to_string(samples * 2) + " байт PCM (24 кГц)" + (chk_fish ? " [fish-ws-mp3 v" : " [v") + kFirmwareVersion + "]");
+                    return HttpResponse::json(out.dump(-1), 200);
+                }
+
+                if (assistant.is_active()) {
+                    return err_json("Дождитесь завершения текущего диалога для предпрослушки", 409);
+                }
+                const uint64_t ticket = 0x59e0000000000000ULL |
+                    (static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count()) & 0xffffffffffffULL);
+                // Buffer full synthesis first: never push partial/unsealed audio to the speaker.
+                std::vector<int16_t> pcm_all;
+                pcm_all.reserve(240000);
+                std::atomic<bool> stop_flag{false};
+                std::string tts_err;
+                const bool pv_fish = probe_hu.fish_tts;
+                std::vector<int16_t> fish_pcm;
+                const bool ok = pv_fish
+                    ? openstation::fetch_fish_tts_ws_buffer(probe_cfg, "Привет, голосовая модель готова к работе",
+                        &stop_flag, fish_pcm, tts_err, 180000, 60 * 24000)
+                    : openstation::stream_tts_pcm(probe_cfg, "Привет, голосовая модель готова к работе", &stop_flag,
+                        [&](const std::vector<int16_t>& pcm, bool) -> bool {
+                            if (pcm_all.size() + pcm.size() > 60 * 24000) { stop_flag = true; return false; }
+                            pcm_all.insert(pcm_all.end(), pcm.begin(), pcm.end());
+                            return true;
+                        }, tts_err, 180000);
+                if (pv_fish) pcm_all = std::move(fish_pcm);
+                if (!ok || pcm_all.empty()) {
+                    return err_json("Предпрослушка TTS не удалась: " + (tts_err.empty() ? "пустой ответ" : tts_err), 502);
+                }
+                // Full PCM is ready: clear any prior leftover audio, push sealed chunks on one ticket.
+                audio.clear_playback_queue();
+                size_t sent_total = 0;
+                while (sent_total < pcm_all.size()) {
+                    const size_t n = std::min<size_t>(48000, pcm_all.size() - sent_total);
+                    const bool end_flag = (sent_total + n == pcm_all.size());
+                    audio.play_pcm_tagged(pcm_all.data() + sent_total, n, 24000, 1, ticket, end_flag);
+                    sent_total += n;
+                }
+                auto now_ms_local = []() -> int64_t {
+                    return std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                };
+                const int64_t t0 = now_ms_local();
+                bool drained = false;
+                while (now_ms_local() - t0 < 30000) {
+                    const auto info = audio.playback_drain_info(ticket);
+                    if (info.found && (info.state == openstation::DrainState::Drained ||
+                                      info.state == openstation::DrainState::Failed ||
+                                      info.state == openstation::DrainState::Cancelled)) {
+                        drained = (info.state == openstation::DrainState::Drained);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                }
+                if (!drained) {
+                    audio.clear_playback_queue();
+                    return err_json("Предпрослушка TTS: воспроизведение не завершилось", 504);
+                }
+                return HttpResponse::json("{\"ok\":true}", 200);
+            }
             if (req.method == "POST" && req.path == "/api/assistant/cloud_models") {
                 if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"origin mismatch\"}", 403);
@@ -12075,6 +12407,14 @@ fi
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
                     c.from_json(v);
+                    if (const auto* ast_p = v.get("assistant"); ast_p && ast_p->is_obj()) {
+                        std::string sp_err;
+                        if (!openstation::speech::validate_speech_patch(ast_p, c.assistant, sp_err)) {
+                            json::Value ev = json::Value::make_obj();
+                            ev["error"] = json::Value::make_str("Параметры речи: " + sp_err);
+                            return HttpResponse::json(ev.dump(-1), 400);
+                        }
+                    }
                     if (loc_v && loc_v->is_obj()) {
                         const bool coords_sent = loc_v->get("lat") || loc_v->get("lon");
                         if (!coords_sent && c.location.city != prev_loc_city) {
@@ -12200,6 +12540,11 @@ fi
                             def_ast.cloud_model = c.assistant.cloud_model;
                             def_ast.pc_address = c.assistant.pc_address;
                             def_ast.pc_model = c.assistant.pc_model;
+                            // Speech keys only kept together with their matching destinations.
+                            def_ast.stt_url = c.assistant.stt_url;
+                            def_ast.stt_api_key = c.assistant.stt_api_key;
+                            def_ast.tts_url = c.assistant.tts_url;
+                            def_ast.tts_api_key = c.assistant.tts_api_key;
                         }
                         c.assistant = std::move(def_ast);
                         c.saved_listeners.clear();

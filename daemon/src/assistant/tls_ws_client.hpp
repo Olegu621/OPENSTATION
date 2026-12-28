@@ -29,6 +29,23 @@ enum class WsRecvStatus {
     Error
 };
 
+// Read-only snapshot of receiver buffering state (diagnostics/idle progress only).
+struct WsRecvProgress {
+    uint64_t rx_plaintext_bytes = 0;  // plaintext bytes delivered into rx_buf_ since connect
+    size_t pending_bytes = 0;         // unconsumed bytes currently in rx_buf_
+    bool header_known = false;        // head frame header fully buffered
+    uint8_t frame_opcode = 0;         // head frame opcode (when header_known)
+    uint64_t frame_payload = 0;       // expected head frame payload bytes
+    size_t frame_header_bytes = 0;    // head frame header bytes incl. mask
+    uint64_t frame_body_bytes = 0;    // head frame payload bytes already buffered
+    bool in_fragment = false;         // inside a fragmented data message
+    uint8_t frag_opcode = 0;          // opcode of the open fragmented message
+    size_t frag_bytes = 0;            // assembled payload bytes in frag_acc_
+    // Payload bytes held for an open binary message (frag_acc_ + current binary frame body).
+    // Grows only when new binary payload bytes arrive for an incomplete binary message.
+    uint64_t partial_binary_bytes = 0;
+};
+
 // Diagnostics of a failed (non-101) HTTP upgrade response. Filled only when requested by the caller.
 struct WsUpgradeInfo {
     int status = 0; // 3-digit HTTP status code, 0 when the status line could not be parsed
@@ -116,14 +133,18 @@ public:
                  bool tls_probe_only = false,
                  const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
                  WsUpgradeInfo* upgrade_info = nullptr,
-                 bool fetch_error_body = false);
+                 bool fetch_error_body = false,
+                 bool use_tls = true);
 
     bool send_text(const std::string& text);
+    bool send_binary(const uint8_t* data, size_t len);
+    bool send_binary(const std::string& bytes);
     bool send_ping(const std::string& payload = "");
     bool send_pong(const std::string& payload);
     void send_close(uint16_t code = 1000);
 
     WsRecvStatus recv_frame(WsFrame& out, int timeout_ms, std::string& err_out);
+    WsRecvProgress recv_progress();
 
     void request_abort();
     void close();
@@ -168,8 +189,11 @@ private:
     mbedtls_ctr_drbg_context ctr_drbg_{};
     mbedtls_entropy_context entropy_{};
     bool tls_inited_ = false;
+    bool use_tls_ = true;
+    bool drbg_inited_ = false;
 
     std::vector<uint8_t> rx_buf_;
+    uint64_t rx_plaintext_bytes_ = 0;
     uint8_t frag_opcode_ = 0;
     bool in_fragment_ = false;
     std::string frag_acc_;

@@ -90,6 +90,7 @@ if(ANDROID OR OPENSTATION_PLATFORM_MIDI)
         src/assistant/dictation_manager.cpp
         src/assistant/timer_manager.cpp
         src/assistant/assistant_manager.cpp
+        src/assistant/custom_speech.cpp
         src/assistant/offline_asr.cpp
         src/wyoming/wyoming_server.cpp
         src/pulsar/pulsar_lan.cpp
@@ -419,6 +420,18 @@ if(OPENSTATION_BUILD_TESTS)
     target_link_libraries(native_wake_dispatcher_test PRIVATE Threads::Threads)
     openstation_add_test(smart_home_test tests/smart_home_test.cpp src/system/smart_home.cpp)
     openstation_add_test(local_commands_test tests/local_commands_test.cpp src/config.cpp)
+    openstation_add_test(speech_adapters_test tests/speech_adapters_test.cpp src/config.cpp)
+    target_link_libraries(speech_adapters_test PRIVATE Threads::Threads)
+    openstation_add_test(status_cues_test tests/status_cues_test.cpp)
+    openstation_add_test(custom_speech_test tests/custom_speech_test.cpp
+        src/assistant/custom_speech.cpp
+        src/config.cpp
+        src/net/http_client.cpp
+        src/assistant/tls_ws_client.cpp
+        src/assistant/proxy_selector.cpp
+        src/system/station_helpers.cpp
+    )
+    target_link_libraries(custom_speech_test PRIVATE mbedtls mbedx509 mbedcrypto Threads::Threads)
     openstation_add_test(assistant_personality_config_test
         tests/assistant_personality_config_test.cpp
         src/config.cpp

@@ -1,6 +1,7 @@
 #include "config.hpp"
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
+#include "assistant/speech_adapters.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
@@ -483,6 +484,27 @@ void DaemonConfig::sanitize_and_validate() {
     assistant.kws_threads = std::clamp(assistant.kws_threads, 1, 4);
     assistant.pre_roll_ms = std::clamp(assistant.pre_roll_ms, 0, 2000);
     assistant.follow_up_sec = std::clamp(assistant.follow_up_sec, 0, 30);
+    if (assistant.stt_backend != "custom") assistant.stt_backend = "stock";
+    if (assistant.tts_backend != "custom") assistant.tts_backend = "stock";
+    if (!speech::valid_tts_provider(assistant.tts_provider)) assistant.tts_provider.clear();
+    if (assistant.stt_url.size() > 1024) assistant.stt_url.clear();
+    if (assistant.stt_model.empty() || assistant.stt_model.size() > 128 || speech::has_url_bad_chars(assistant.stt_model))
+        assistant.stt_model = "whisper-1";
+    if (assistant.tts_url.size() > 1024) assistant.tts_url.clear();
+    if (!speech::valid_api_key(assistant.stt_api_key)) assistant.stt_api_key.clear();
+    if (!speech::valid_api_key(assistant.tts_api_key)) assistant.tts_api_key.clear();
+    speech::HttpBaseUrl tts_voice_url;
+    std::string tts_voice_url_err;
+    const bool tts_blank_voice_ok =
+        speech::validate_tts_base(assistant.tts_url, assistant.tts_provider, tts_voice_url, tts_voice_url_err) &&
+        (tts_voice_url.fish_tts || tts_voice_url.elevenlabs_tts);
+    if (assistant.tts_voice.empty()) {
+        if (!tts_blank_voice_ok) assistant.tts_voice = "alloy";
+    } else if (!speech::valid_tts_voice(tts_voice_url, assistant.tts_voice)) {
+        assistant.tts_voice = tts_blank_voice_ok ? "" : "alloy";
+    }
+    if (assistant.tts_model.empty() || assistant.tts_model.size() > 128 || speech::has_url_bad_chars(assistant.tts_model))
+        assistant.tts_model = "tts-1";
     assistant.max_session_sec = std::clamp(assistant.max_session_sec, 15, 600);
     assistant.vad_silence_ms = std::clamp(assistant.vad_silence_ms, 300, 3000);
     {
@@ -794,6 +816,18 @@ json::Value DaemonConfig::to_json() const {
     ast["routing"] = Value::make_str(assistant.routing);
     ast["pcAddress"] = Value::make_str(assistant.pc_address);
     ast["pcModel"] = Value::make_str(assistant.pc_model);
+    ast["sttBackend"] = Value::make_str(assistant.stt_backend);
+    ast["ttsBackend"] = Value::make_str(assistant.tts_backend);
+    ast["ttsProvider"] = Value::make_str(assistant.tts_provider);
+    ast["sttUrl"] = Value::make_str(assistant.stt_url);
+    ast["sttModel"] = Value::make_str(assistant.stt_model);
+    ast["ttsUrl"] = Value::make_str(assistant.tts_url);
+    ast["sttApiKey"] = Value::make_str(""); // write-only; raw persisted only by save()
+    ast["sttApiKeySet"] = Value::make_bool(!assistant.stt_api_key.empty());
+    ast["ttsApiKey"] = Value::make_str("");
+    ast["ttsApiKeySet"] = Value::make_bool(!assistant.tts_api_key.empty());
+    ast["ttsVoice"] = Value::make_str(assistant.tts_voice);
+    ast["ttsModel"] = Value::make_str(assistant.tts_model);
     ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
     ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
     ast["cloudBaseUrl"] = Value::make_str(assistant.cloud_base_url);
@@ -1172,6 +1206,40 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
         if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
         if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
+        if (auto* x = ast->get("sttBackend"); x && x->is_str()) assistant.stt_backend = x->as_str();
+        if (auto* x = ast->get("ttsBackend"); x && x->is_str()) assistant.tts_backend = x->as_str();
+        const std::string old_tts_url = assistant.tts_url;
+        const std::string old_tts_provider = assistant.tts_provider;
+        if (auto* x = ast->get("ttsProvider"); x && x->is_str() && speech::valid_tts_provider(x->as_str()))
+            assistant.tts_provider = x->as_str();
+        auto apply_speech_key = [&](const char* key_name, const char* clear_name, std::string& key_ref) {
+            const auto* x = ast->get(key_name);
+            bool replaced = false;
+            if (x && x->is_null()) { key_ref.clear(); replaced = true; }
+            else if (const auto* cl = ast->get(clear_name); cl && cl->as_bool(false)) { key_ref.clear(); replaced = true; }
+            else if (x && x->is_str() && !speech::trim(x->as_str()).empty() && speech::valid_api_key(x->as_str())) {
+                key_ref = x->as_str();
+                replaced = true;
+            }
+            return replaced;
+        };
+        const std::string old_stt_origin = speech::speech_origin(assistant.stt_url);
+        if (auto* x = ast->get("sttUrl"); x && x->is_str()) assistant.stt_url = x->as_str();
+        if (auto* x = ast->get("ttsUrl"); x && x->is_str()) assistant.tts_url = x->as_str();
+        const bool stt_key_replaced = apply_speech_key("sttApiKey", "sttApiKeyClear", assistant.stt_api_key);
+        const bool tts_key_replaced = apply_speech_key("ttsApiKey", "ttsApiKeyClear", assistant.tts_api_key);
+        // Endpoint origin or effective provider changed without a replacement key: drop the old secret.
+        if (ast->get("sttUrl") && !stt_key_replaced && speech::speech_origin(assistant.stt_url) != old_stt_origin)
+            assistant.stt_api_key.clear();
+        if ((ast->get("ttsUrl") || ast->get("ttsProvider")) && !tts_key_replaced &&
+            !speech::same_tts_target(old_tts_url, old_tts_provider, assistant.tts_url, assistant.tts_provider))
+            assistant.tts_api_key.clear();
+        if (auto* x = ast->get("ttsVoice"); x && x->is_str())
+            assistant.tts_voice = speech::trim(x->as_str());
+        if (auto* x = ast->get("ttsModel"); x && x->is_str() && !speech::trim(x->as_str()).empty())
+            assistant.tts_model = speech::trim(x->as_str());
+        if (auto* x = ast->get("sttModel"); x && x->is_str() && !speech::trim(x->as_str()).empty())
+            assistant.stt_model = speech::trim(x->as_str());
         const std::string prev_provider = assistant.cloud_provider;
         const std::string prev_workspace = assistant.cloud_workspace;
         const std::string prev_base_url = assistant.cloud_base_url;
@@ -1612,6 +1680,9 @@ bool DaemonConfig::save() const {
         return false;
     }
     auto persisted = to_json();
+    // Private 0600 file only: raw speech keys (ordinary to_json keeps them masked).
+    persisted["assistant"]["sttApiKey"] = json::Value::make_str(assistant.stt_api_key);
+    persisted["assistant"]["ttsApiKey"] = json::Value::make_str(assistant.tts_api_key);
     for (const auto& [name,prefs] : saved_listeners) {
         auto& p = persisted["savedListeners"][name];
         p["voice"] = json::Value::make_str(prefs.voice);

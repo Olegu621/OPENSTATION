@@ -30,6 +30,8 @@
 
 namespace openstation {
 
+class FishLiveTts;
+
 enum class AssistantState {
     Idle,
     Connecting,
@@ -237,8 +239,12 @@ private:
     std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
                                                 bool is_followup = false,
                                                 int followup_wait_ms = 0,
-                                                int vad_silence_ms = 900);
-    std::string chat_completion(const AssistantConfig&, const std::string&);
+                                                int vad_silence_ms = 900,
+                                                const std::function<void(const int16_t*, size_t)>& on_batch = {});
+    DrainWaitResult speak_custom_tts(const AssistantConfig& cfg,
+                                     const std::string& answer, int64_t route_start_ms);
+    std::string chat_completion(const AssistantConfig&, const std::string&,
+                                FishLiveTts* fish = nullptr);
     void abort_active_session_locked();
     void start_voice_stop_worker();
     void handle_voice_stop(bool bare_stop, uint64_t expected_epoch = UINT64_MAX);

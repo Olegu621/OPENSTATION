@@ -906,6 +906,92 @@
                 <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
               </div>
             </div>
+            <div id="astCustomSpeechFields" hidden>
+              <div class="form-row">
+                <label for="astSttBackend">Распознавание речи (STT)</label>
+                <select id="astSttBackend">
+                  <option value="stock">Стандартное (GigaAM / облако)</option>
+                  <option value="custom">Свой сервис (HTTP OpenAI или WebSocket Deepgram)</option>
+                </select>
+              </div>
+              <div id="astSttCustomFields" hidden>
+                <div class="form-row">
+                  <label for="astSttUrl">Адрес STT (sttUrl)</label>
+                  <input type="text" id="astSttUrl" placeholder="http://192.168.1.20:8000/v1 или ws://192.168.1.20:8080/v1/listen" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="astSttModel">Модель STT (sttModel)</label>
+                  <div class="cloud-model-row">
+                    <input type="text" id="astSttModel" list="astSttModelDatalist" maxlength="128" placeholder="whisper-1" autocomplete="off" />
+                    <button type="button" class="btn" id="btnAstSttModels">Список</button>
+                  </div>
+                  <datalist id="astSttModelDatalist"></datalist>
+                  <div id="astSttModelsBox" class="cloud-models-dropdown" hidden></div>
+                  <div class="hint" id="astSttModelsHint">Нажмите «Список» для получения моделей сервера (HTTP STT) или введите ID вручную.</div>
+                </div>
+                <div class="form-row">
+                  <label for="astSttApiKey">Ключ STT (необязательно)</label>
+                  <input type="password" id="astSttApiKey" placeholder="Оставьте пустым, чтобы не менять" autocomplete="new-password" />
+                </div>
+                <div class="form-row">
+                  <label style="display:flex;gap:8px;align-items:center;justify-content:flex-start"><input type="checkbox" id="astSttApiKeyClear" /> Удалить сохранённый ключ STT</label>
+                </div>
+                <div class="form-row">
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <button type="button" class="btn" id="btnAstSttCheck">Check</button>
+                    <span class="hint" id="astSttCheckStatus"></span>
+                  </div>
+                </div>
+              </div>
+              <div class="form-row">
+                <label for="astTtsBackend">Озвучка ответов (TTS)</label>
+                <select id="astTtsBackend">
+                  <option value="stock">Стандартная (локальный синтез на станции)</option>
+                  <option value="fish">Fish Audio</option>
+                  <option value="elevenlabs">ElevenLabs</option>
+                  <option value="audiocpp">audio.cpp (self-hosted)</option>
+                  <option value="openai">OpenAI Compatible</option>
+                </select>
+              </div>
+              <div id="astTtsCustomFields" hidden>
+                <div class="hint" id="astTtsProviderHint"></div>
+                <div class="form-row">
+                  <label for="astTtsUrl">Адрес TTS (ttsUrl)</label>
+                  <input type="text" id="astTtsUrl" placeholder="http://192.168.1.20:8000/v1, https://api.fish.audio/v1/tts или https://api.elevenlabs.io" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="astTtsVoice">Голос TTS (ttsVoice / reference_id / voice_id)</label>
+                  <input type="text" id="astTtsVoice" placeholder="alloy, Fish reference_id или ElevenLabs voice_id" autocomplete="off" />
+                </div>
+                <div class="form-row">
+                  <label for="astTtsModel">Модель TTS (ttsModel)</label>
+                  <div class="cloud-model-row">
+                    <input type="text" id="astTtsModel" list="astTtsModelDatalist" maxlength="128" placeholder="tts-1, s3-pro или eleven_multilingual_v2" autocomplete="off" />
+                    <button type="button" class="btn" id="btnAstTtsModels">Список</button>
+                  </div>
+                  <datalist id="astTtsModelDatalist"></datalist>
+                  <div id="astTtsModelsBox" class="cloud-models-dropdown" hidden></div>
+                  <div class="hint" id="astTtsModelsHint">Нажмите «Список», чтобы увидеть модели сервера (Fish: s3-pro…; ElevenLabs: eleven_multilingual_v2… — для ElevenLabs также подгрузятся подсказки голосов в поле «Голос TTS»).</div>
+                </div>
+                <div class="form-row">
+                  <label for="astTtsApiKey">Ключ TTS (необязательно)</label>
+                  <input type="password" id="astTtsApiKey" placeholder="Оставьте пустым, чтобы не менять" autocomplete="new-password" />
+                </div>
+                <div class="form-row">
+                  <label style="display:flex;gap:8px;align-items:center;justify-content:flex-start"><input type="checkbox" id="astTtsApiKeyClear" /> Удалить сохранённый ключ TTS</label>
+                </div>
+                <div class="form-row">
+                  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                    <button type="button" class="btn" id="btnAstTtsCheck">Check</button>
+                    <button type="button" class="btn" id="btnAstTtsPreview">Прослушать</button>
+                    <span class="hint" id="astTtsCheckStatus"></span>
+                  </div>
+                  <div class="hint">«Прослушать» озвучивает на колонке фразу «Привет, голосовая модель готова к работе» текущими полями выше (сохранение не требуется).</div>
+                </div>
+              </div>
+              <p class="hint">Форматы: HTTP STT — POST {sttUrl}/v1/audio/transcriptions (WAV 16 кГц mono, модель из поля STT); WS STT — полный Deepgram-совместимый адрес. TTS выбирается по сервису (ttsProvider, в конфиге ttsBackend=custom): Fish Audio — POST {origin}/v1/tts (text/reference_id/format=pcm, модель в заголовке model, голос — reference_id); ElevenLabs — POST /v1/text-to-speech/{voice_id}/stream (нужен свой voice_id); audio.cpp и OpenAI Compatible — POST {ttsUrl}/v1/audio/speech (OpenAI PCM 24 кГц, tts-1/alloy или свои значения). Пустой ttsProvider — прежнее автоопределение Fish/HTTP по адресу. При переключении сервиса подставляются редактируемые примеры адреса/модели, несохранённый введённый ключ сбрасывается (не переносится между сервисами). Ключи: Authorization Bearer для HTTP/Fish, xi-api-key для ElevenLabs, Token для WS STT; пустое поле ключа сохраняет старый (используется только для того же origin), смена адреса (origin) без нового ключа не отправляет старый ключ на чужой адрес.</p>
+              <p class="hint">Локальный запасной вариант: при ошибке своего STT станция один раз пробует GigaAM на сохранённом аудио (без повторной облачной загрузки). При ошибке своего TTS станция озвучивает текущее и следующие предложения штатной речью. При http:// или ws:// речь и ключи передаются по сети без шифрования — используйте только доверенную локальную сеть.</p>
+            </div>
             <div id="astChatGptOAuthFields" hidden>
               <div class="status-banner warn" id="cgOauthBanner" style="margin-bottom:10px">
                 Экспериментальный режим по подписке ChatGPT Plus/Pro (OAuth). Голосовая модель OpenAI Realtime с инструментами станции (при недоступности Realtime — Codex + озвучка).

@@ -2,6 +2,9 @@
 #include "assistant/gemini_location.hpp"
 #include "assistant/gemini_refusal.hpp"
 #include "assistant/listening_deadline.hpp"
+#include "assistant/custom_speech.hpp"
+#include "assistant/failure_cue_asset.hpp"
+#include "assistant/status_cues.hpp"
 #include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
 #include "hw/playback_drain.hpp"
@@ -2145,7 +2148,8 @@ void AssistantManager::clear_dialog() {
 std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
                                                               bool is_followup,
                                                               int followup_wait_ms,
-                                                              int vad_silence_ms) {
+                                                              int vad_silence_ms,
+                                                              const std::function<void(const int16_t*, size_t)>& on_batch) {
     set_state(AssistantState::Listening);
     const auto start = steady_now_ms();
     ChatInputWindow speech;
@@ -2166,6 +2170,7 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
             end = remote_end_pending_.load();
         }
         if (!batch.empty()) {
+            if (on_batch) on_batch(batch.data(), batch.size());
             const size_t max_samples = ChatInputWindow::max_samples;
             if (collected.size() < max_samples) {
                 const size_t keep = std::min(batch.size(), max_samples - collected.size());
@@ -2203,11 +2208,92 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
     return collected;
 }
 
-std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
+std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text,
+                                              FishLiveTts* fish) {
     using json::Value;
+    // Fish streaming is a cloud custom-TTS feature only; PC always uses plain non-streaming HTTP.
+    if (cfg.routing != "cloud") fish = nullptr;
+    bool stream_retry_used = false;
+    LiveReplyHandoff fish_handoff;
     const auto chat_interrupted = [&]() {
-        return session_abort_.load() || !running_.load() || mic_muted_.load() ||
-               state_.load() == AssistantState::Listening;
+        return LiveReplyHandoff::interrupted(session_abort_.load(), running_.load(),
+                                            mic_muted_.load(), state_.load() == AssistantState::Listening);
+    };
+    // SSE drives Fish streaming TTS. Never speak a provisional tool-capable round.
+    auto do_chat_http = [&](HttpClientRequest req, bool allow_stream_retry) -> HttpClientResponse {
+        if (!fish) return http_perform(req);
+        Value rb;
+        if (!json::Parser::parse(req.body, rb) || !rb.is_obj()) return http_perform(req);
+        const auto* tools = rb.get("tools");
+        const bool speak_deltas = fish && (!tools || (tools->is_arr() && tools->arr_val.empty()));
+        if (!speak_deltas) return http_perform(req);
+        rb["stream"] = Value::make_bool(true);
+        HttpClientRequest sreq = req;
+        sreq.body = rb.dump(-1);
+        sreq.stream_chunked = true;
+        sreq.max_body_bytes = 4 * 1024 * 1024;
+        SseChatAssembler assembler;
+        bool reply_200 = false;
+        sreq.on_headers = [&](const HttpClientResponse& h) {
+            reply_200 = h.status_code == 200;
+            if (chat_interrupted()) {
+                if (fish) fish->cancel();
+                return false;
+            }
+            return true;
+        };
+        auto offer_text = [&] {
+            if (speak_deltas && reply_200 && fish && !chat_interrupted()) {
+                if (const auto* content = assembler.speech_text()) {
+                    if (!content->empty()) fish_handoff.sse_offered = true;
+                    fish->offer(*content);
+                }
+            }
+        };
+        sreq.on_body_chunk = [&](const char* data, size_t len) {
+            if (chat_interrupted()) {
+                if (fish) fish->cancel();
+                return false;
+            }
+            if (!assembler.feed(data, len)) {
+                if (fish && speak_deltas) fish->cancel();
+                return false;
+            }
+            offer_text();
+            return true;
+        };
+        HttpClientResponse resp = http_perform(sreq);
+        if (chat_interrupted()) {
+            if (fish) fish->cancel();
+            return resp;
+        }
+        assembler.finish();
+        if (resp.status_code == 200 && (assembler.saw_sse() || !assembler.raw().empty())) {
+            if (assembler.saw_sse()) {
+                resp.body = assembler.to_chat_response().dump(-1);
+                if (assembler.done()) { resp.truncated = false; resp.ok = true; }
+                if (resp.ok && !resp.truncated && assembler.speech_text()) offer_text();
+                else if (speak_deltas) fish->cancel();
+            } else {
+                resp.body = assembler.raw();
+            }
+            return resp;
+        }
+        if (allow_stream_retry && !stream_retry_used && !assembler.meaningful() &&
+            is_unsupported_stream_rejection(resp.status_code, resp.body)) {
+            stream_retry_used = true;
+            LOGW("Assistant", "%s model rejected stream (HTTP %d); retrying without streaming", cfg.routing.c_str(), resp.status_code);
+            HttpClientRequest nreq = req;
+            Value nb;
+            if (json::Parser::parse(nreq.body, nb) && nb.is_obj()) {
+                nb["stream"] = Value::make_bool(false);
+                nreq.body = nb.dump(-1);
+            }
+            nreq.stream_chunked = false;
+            nreq.on_body_chunk = nullptr;
+            return http_perform(nreq);
+        }
+        return resp;
     };
     const bool hosted = cfg.routing == "cloud";
     HttpClientRequest base_req;
@@ -2219,8 +2305,11 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     const bool use_tools = hosted && static_cast<bool>(cb_.execute_tool);
     if (!use_tools) {
         base_req.abort_req = &session_abort_;
-        auto response = http_perform(base_req);
-        if (hosted && chat_interrupted()) return "";
+        auto response = do_chat_http(base_req, true);
+        if (hosted && chat_interrupted()) {
+            if (fish) fish->cancel();
+            return "";
+        }
         if (hosted) {
             if (response.status_code == 401 || response.status_code == 403)
                 return "Провайдер отклонил запрос. Проверьте ключ и доступ к модели.";
@@ -2234,7 +2323,14 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         Value value;
         if (json::Parser::parse(response.body, value)) {
             auto answer = trim_str(local_voice::chat_answer(value));
-            if (!answer.empty()) return answer;
+            if (!answer.empty()) {
+                // Verified non-tool final answer: prime Fish if SSE did not already stream it.
+                if (fish) {
+                    fish_handoff.prime_final(answer, chat_interrupted(),
+                                             [&](const std::string& s) { if (fish) fish->offer(s); });
+                }
+                return answer;
+            }
         }
         return "Модель не вернула текст ответа.";
     }
@@ -2278,6 +2374,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     }
 
     bool tools_supported = tools.is_arr() && !tools.arr_val.empty();
+    bool any_tool_dispatched = false;
     std::map<std::string, int> seen_calls;
     constexpr int kMaxCloudToolRounds = 6;
     for (int round = 0; round < kMaxCloudToolRounds; ++round) {
@@ -2297,8 +2394,11 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         req.body = req_body.dump(-1);
         req.max_body_bytes = 256 * 1024;
         req.abort_req = &session_abort_;
-        auto response = http_perform(req);
-        if (chat_interrupted()) return "";
+        auto response = do_chat_http(req, !any_tool_dispatched);
+        if (chat_interrupted()) {
+            if (fish) fish->cancel();
+            return "";
+        }
 
         // If a custom/older cloud model rejects `tools`, retry transparently without tools once.
         if (response.status_code == 400 && tools_supported && round == 0 &&
@@ -2315,7 +2415,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         if (response.status_code == 400 || response.status_code == 404)
             return "Проверьте название модели и поддержку Chat Completions.";
         if (!response.ok || response.status_code != 200 || response.truncated)
-            return "Облачная модель недоступна.";
+            return hosted ? "Облачная модель недоступна." : "Модель на ПК недоступна. Проверьте адрес, порт и название модели.";
 
         Value value;
         if (!json::Parser::parse(response.body, value) || !value.is_obj()) {
@@ -2331,6 +2431,11 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         const auto* tcs = msg->get("tool_calls");
         if (!tools_supported || final_round || !tcs || !tcs->is_arr() || tcs->arr_val.empty()) {
             auto answer = trim_str(local_voice::chat_answer(value));
+            if (fish && !answer.empty()) {
+                // Final round without tool dispatch: verified assistant text, never a placeholder.
+                fish_handoff.prime_final(answer, chat_interrupted(),
+                                         [&](const std::string& s) { if (fish) fish->offer(s); });
+            }
             return answer.empty() ? "Готово." : answer;
         }
 
@@ -2354,6 +2459,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
                 }
                 LOGI("Assistant", "Cloud tool call [%s]: %s", call_id.c_str(), tool_name.c_str());
                 SessionToolCallScope scope;
+                any_tool_dispatched = true;
                 std::string routed_tool = tool_name;
                 voice_intent::route(text, routed_tool, args_obj);
                 tool_res = cb_.execute_tool(routed_tool, args_obj, &session_abort_);
@@ -2449,6 +2555,123 @@ AssistantManager::DrainWaitResult AssistantManager::wait_reply_drain(uint64_t ti
     }
 }
 
+// Cloud custom streaming TTS: one HTTP request per <=1300-byte sentence segment, PCM16 24k streamed
+// through tagged AudioEngine playback. Each segment drains before advancing. On failure, flush the
+// failed ticket and use stock local_say for that segment and the remainder without replaying earlier
+// sentences. Abort/stop never trigger fallback. Launcher unavailable -> bundled failure cue, no follow-up.
+AssistantManager::DrainWaitResult AssistantManager::speak_custom_tts(
+    const AssistantConfig& cfg, const std::string& answer, int64_t route_start_ms) {
+    const auto segs = speech::split_tts_sentences(answer, 1300);
+    if (segs.empty()) return DrainWaitResult::Failed;
+
+    auto aborted_now = [&]() {
+        return session_abort_.load() || !running_.load() || mic_muted_.load();
+    };
+    auto play_failure_cue = [&]() {
+        if (!cb_.play_pcm_tagged || !cb_.audio_drain_info) return;
+        const uint64_t ct = 0x5600000000000000ULL + tts_ticket_seq_.fetch_add(1);
+        cb_.play_pcm_tagged(cue_assets::kFailureCuePcm, cue_assets::kFailureCueCount,
+                           cue_assets::kFailureCueSampleRate, 1, ct, true);
+        const int64_t t0 = steady_now_ms();
+        while (steady_now_ms() - t0 < 10000) {
+            if (aborted_now()) return;
+            const auto info = cb_.audio_drain_info(ct);
+            if (info.found && (info.state == DrainState::Drained || info.state == DrainState::Cancelled ||
+                               info.state == DrainState::Failed)) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    };
+    auto speak_stock_remainder = [&](size_t from) -> DrainWaitResult {
+        if (!cb_.speak_local) { if (cb_.clear_playback) cb_.clear_playback(); play_failure_cue(); return DrainWaitResult::Failed; }
+        DrainWaitResult last = DrainWaitResult::Drained;
+        for (size_t j = from; j < segs.size(); ++j) {
+            if (aborted_now()) return DrainWaitResult::Cancelled;
+            if (state_.load() == AssistantState::Listening) return DrainWaitResult::Interrupted;
+            const uint64_t fid = 0x5500000000000000ULL + tts_ticket_seq_.fetch_add(1);
+            const uint64_t fep = drain_epoch_seq_.fetch_add(1) + 1;
+            drain_tracker_.open(fid, {1, static_cast<uint64_t>(j), fep}, steady_now_ms());
+            bool sent = cb_.speak_local_tracked && cb_.speak_local_tracked(fid, fep, segs[j], true);
+            if (!sent && cb_.speak_local) sent = cb_.speak_local(fid, segs[j], true);
+            if (!sent) {
+                if (cb_.clear_playback) cb_.clear_playback();
+                if (aborted_now()) return DrainWaitResult::Cancelled;
+                play_failure_cue();
+                return DrainWaitResult::Failed;
+            }
+            last = wait_reply_drain(fid, route_start_ms, cfg.max_session_sec);
+            if (last == DrainWaitResult::Interrupted || last == DrainWaitResult::Cancelled) return last;
+            if (last != DrainWaitResult::Drained && last != DrainWaitResult::LegacyUnconfirmed) {
+                if (cb_.clear_playback) cb_.clear_playback();
+                if (aborted_now()) return DrainWaitResult::Cancelled;
+                play_failure_cue();
+                return DrainWaitResult::Failed;
+            }
+        }
+        return last == DrainWaitResult::Drained ? DrainWaitResult::Drained : DrainWaitResult::LegacyUnconfirmed;
+    };
+
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (aborted_now()) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Cancelled; }
+        if (state_.load() == AssistantState::Listening) return DrainWaitResult::Interrupted;
+        const uint64_t tkt = 0x5400000000000000ULL + tts_ticket_seq_.fetch_add(1);
+        std::vector<int16_t> pending;
+        std::string tts_err;
+        bool stream_ok = stream_tts_pcm(cfg, segs[i], &session_abort_,
+            [&](const std::vector<int16_t>& pcm, bool end_of_input) -> bool {
+                if (aborted_now()) return false;
+                pending.insert(pending.end(), pcm.begin(), pcm.end());
+                auto enqueue_block = [&](size_t n, bool seal) -> bool {
+                    int64_t backpressure_t0 = steady_now_ms();
+                    while (cb_.playback_queue_depth && cb_.playback_queue_depth() > 3) {
+                        if (aborted_now()) return false;
+                        if (steady_now_ms() - backpressure_t0 > 10000) return false;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                    if (aborted_now() || !cb_.play_pcm_tagged) return false;
+                    cb_.play_pcm_tagged(pending.data(), n, 24000, 1, tkt, seal);
+                    pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(n));
+                    return true;
+                };
+                if (!end_of_input) {
+                    while (pending.size() >= 4800) {
+                        if (!enqueue_block(4800, false)) return false;
+                    }
+                    return true;
+                }
+                while (!pending.empty()) {
+                    const size_t n = std::min<size_t>(pending.size(), 9600);
+                    if (!enqueue_block(n, n == pending.size())) return false;
+                }
+                return true;
+            }, tts_err);
+        if (!stream_ok) {
+            if (aborted_now()) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Cancelled; }
+            if (state_.load() == AssistantState::Listening) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Interrupted; }
+            if (cb_.clear_playback) cb_.clear_playback();
+            return speak_stock_remainder(i);
+        }
+        // Drain segment before advancing (45 s no-progress watchdog, session cap).
+        bool drained = false;
+        const int64_t seg_t0 = steady_now_ms();
+        while (steady_now_ms() - seg_t0 < cfg.max_session_sec * 1000LL) {
+            if (aborted_now()) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Cancelled; }
+            if (state_.load() == AssistantState::Listening) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Interrupted; }
+            const auto info = cb_.audio_drain_info ? cb_.audio_drain_info(tkt) : DrainTicketInfo{};
+            if (info.found && info.state == DrainState::Drained) { drained = true; break; }
+            if (info.found && (info.state == DrainState::Cancelled || info.state == DrainState::Failed)) break;
+            const int64_t last_prog = info.found && info.last_progress_ms > 0 ? info.last_progress_ms : seg_t0;
+            if (drain_wait_timed_out(steady_now_ms(), last_prog, seg_t0, cfg.max_session_sec * 1000)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        if (!drained) {
+            if (aborted_now()) { if (cb_.clear_playback) cb_.clear_playback(); return DrainWaitResult::Cancelled; }
+            if (cb_.clear_playback) cb_.clear_playback();
+            return speak_stock_remainder(i);
+        }
+    }
+    return DrainWaitResult::Drained;
+}
+
 // Return false when the turn should proceed directly into the Gemini Live WebSocket.
 bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                                   AssistantConfig& cfg, bool announcement, SessionStyle style) {
@@ -2463,6 +2686,10 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         return false;
     }
     const bool service = announcement || style!=SessionStyle::Normal;
+    // Custom speech adapters are cloud-only; PC route stays on stock speech.
+    const bool custom_speech_route = cfg.routing == "cloud" && speech::custom_speech_route_allowed(cfg.routing, service);
+    const bool custom_stt = custom_speech_route && cfg.stt_backend == "custom";
+    const bool custom_tts = custom_speech_route && cfg.tts_backend == "custom";
     const bool oauth_route = (cfg.routing == "chatgpt_oauth");
     const bool live_route = (cfg.routing != "pc" && cfg.routing != "cloud" && !oauth_route);
     const bool gemini = !cfg.gemini_api_key.empty() && live_route;
@@ -2479,7 +2706,16 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                           : (cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local"));
         std::string answer;
         bool sleep_after_turn = false;
+        bool force_stock_speech = false;
         bool entered_reply = false; // false for pre-reply input failures that leave state Listening
+        uint64_t fish_ticket = 0;
+        bool fish_started = false;
+        std::vector<int16_t> fish_pending;
+        const auto fish_interrupted = [&] {
+            return LiveReplyHandoff::interrupted(session_abort_.load(), running_.load(),
+                                                mic_muted_.load(), state_.load() == AssistantState::Listening);
+        };
+        std::unique_ptr<FishLiveTts> fish;
         if (service) {
             answer=text;
             if (style==SessionStyle::Greet) {
@@ -2490,8 +2726,8 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             if (src!=TriggerSource::Text) {
                 const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
                 const bool giga_am_avail = cfg.giga_am_asr_enabled && GigaAmAsr::model_files_available();
-                const bool deepseek_stt = !giga_am_avail && deepseek_voice::selected(cfg);
-                const bool whisper_stt = !giga_am_avail && !deepseek_stt && deepseek_voice::whisper_supported(cfg);
+                const bool deepseek_stt = !custom_stt && !giga_am_avail && deepseek_voice::selected(cfg);
+                const bool whisper_stt = !custom_stt && !giga_am_avail && !deepseek_stt && deepseek_voice::whisper_supported(cfg);
                 if (cfg.gemini_api_key.empty() && live_route) {
                     answer="Добавьте ключ Gemini API в веб-панели для общения с ассистентом.";
                 } else if (oauth_route && !oauth_logged) {
@@ -2501,15 +2737,69 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 } else if (!giga_am_avail && cfg.routing == "cloud" && cfg.cloud_provider == "deepseek" &&
                            !deepseek_stt && cfg.gemini_api_key.empty() && !oauth_logged) {
                     answer="Включите распознавание речи DeepSeek или GigaAM v4 в веб-панели или добавьте ключ Gemini.";
-                } else if (!giga_am_avail && !deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
+                } else if (!custom_stt && !giga_am_avail && !deepseek_stt && !whisper_stt && !cb_.transcribe_audio && !(oauth_logged && cb_.transcribe_oauth_audio)) {
                     answer="Облачное распознавание речи недоступно.";
                 } else {
                     const int fu_ms = listening_wait_seconds(cfg.follow_up_sec, auto_followup) * 1000;
-                    std::vector<int16_t> pcm = capture_voice_for_chat(src, auto_followup, fu_ms, cfg.vad_silence_ms);
+                    std::unique_ptr<CustomWsStt> ws_stt;
+                    bool custom_stt_failed_start = false;
+                    std::function<void(const int16_t*, size_t)> stt_batch_cb;
+                    if (custom_stt) {
+                        speech::WsSttUrl wu;
+                        speech::HttpBaseUrl hb;
+                        std::string uerr;
+                        if (speech::validate_ws_stt_url(cfg.stt_url, wu, uerr)) {
+                            ws_stt = std::make_unique<CustomWsStt>();
+                            CustomWsStt* ws_raw = ws_stt.get();
+                            if (ws_stt->start(cfg, uerr, [this](const std::string& partial) {
+                                    std::lock_guard<std::mutex> lk(hist_mu_);
+                                    live_user_text_ = partial; // replaceable partial only
+                                })) {
+                                stt_batch_cb = [ws_raw](const int16_t* s, size_t n) { ws_raw->push_pcm(s, n); };
+                            } else {
+                                LOGW("Assistant", "custom WS STT start failed");
+                                ws_stt.reset();
+                                custom_stt_failed_start = true;
+                            }
+                        } else if (!speech::validate_http_base(cfg.stt_url, hb, uerr)) {
+                            custom_stt_failed_start = true; // invalid custom URL -> fallback once on retained PCM
+                        }
+                    }
+                    std::vector<int16_t> pcm = capture_voice_for_chat(src, auto_followup, fu_ms, cfg.vad_silence_ms, stt_batch_cb);
                     if (session_abort_ || !running_ || mic_muted_) return true;
                     if (pcm.empty()) {
+                        ws_stt.reset(); // cancel and join worker on silence
+                        { std::lock_guard<std::mutex> lk(hist_mu_); live_user_text_.clear(); }
                         if (auto_followup) return true; // clean silent exit after follow-up window
                         answer="Не расслышала команду.";
+                    } else if (custom_stt) {
+                        set_state(AssistantState::Thinking);
+                        std::string stt_err, custom_text;
+                        bool stt_ok = false;
+                        if (ws_stt) {
+                            custom_text = ws_stt->finish_and_take_final(&session_abort_);
+                            ws_stt.reset();
+                        } else if (!custom_stt_failed_start) {
+                            http_stt_transcribe(cfg, pcm, custom_text, stt_err, &session_abort_);
+                        }
+                        { std::lock_guard<std::mutex> lk(hist_mu_); live_user_text_.clear(); }
+                        if (session_abort_ || !running_ || mic_muted_) return true; // never retry cancellation
+                        if (!trim_str(custom_text).empty()) {
+                            text = trim_str(custom_text);
+                            stt_ok = true;
+                        }
+                        // On custom STT failure/timeout/overflow/unusable final: enabled, installed GigaAM once; never cloud retry.
+                        if (!stt_ok && speech::custom_stt_allow_fallback(true, session_abort_.load() || mic_muted_.load()) && giga_am_avail) {
+                            std::string g_err;
+                            stt_ok = GigaAmAsr::shared().recognize(pcm, text, g_err, &session_abort_) && !trim_str(text).empty();
+                            if (!stt_ok) LOGW("Assistant", "GigaAM fallback failed after custom STT");
+                        }
+                        if (session_abort_ || !running_ || mic_muted_) return true;
+                        if (!stt_ok) {
+                            if (auto_followup) return true; // silent exit on follow-up
+                            answer = "Не удалось разобрать речь."; // stock local error on initial input
+                            force_stock_speech = true;
+                        }
                     } else {
                         set_state(AssistantState::Thinking);
                         std::string stt_err;
@@ -2623,16 +2913,53 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                     }
                 } else if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
                     route(cfg.routing);
-                    answer=chat_completion(cfg,text);
+                    if (custom_tts && !force_stock_speech && cb_.play_pcm_tagged && cb_.audio_drain_info && FishLiveTts::supported(cfg)) {
+                        fish_ticket = 0x5400000000000000ULL + tts_ticket_seq_.fetch_add(1);
+                        const auto t0 = steady_now_ms();
+                        fish = std::make_unique<FishLiveTts>(cfg,
+                            [&, t0](const std::vector<int16_t>& pcm, bool end) {
+                                constexpr size_t kBlock = 2400;
+                                if (fish_interrupted()) return false;
+                                fish_pending.insert(fish_pending.end(), pcm.begin(), pcm.end());
+                                // Retain a tail: AudioEngine needs a nonempty final block to seal.
+                                while (fish_pending.size() > kBlock || (end && !fish_pending.empty())) {
+                                    const auto wait_start = steady_now_ms();
+                                    while (cb_.playback_queue_depth && cb_.playback_queue_depth() > 3) {
+                                        if (fish_interrupted() || steady_now_ms() - wait_start > 10000) return false;
+                                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                                    }
+                                    if (fish_interrupted()) return false;
+                                    const size_t n = std::min(kBlock, fish_pending.size());
+                                    if (!fish_started) {
+                                        initial_wake_command_.store(false);
+                                        set_state(AssistantState::Speaking);
+                                        LOGI("FishTts", "first PCM queued %lld ms after chat start", static_cast<long long>(steady_now_ms() - t0));
+                                    }
+                                    cb_.play_pcm_tagged(fish_pending.data(), n, 24000, 1, fish_ticket, end && n == fish_pending.size());
+                                    fish_started = true;
+                                    fish_pending.erase(fish_pending.begin(), fish_pending.begin() + static_cast<ptrdiff_t>(n));
+                                }
+                                return true;
+                            }, fish_interrupted,
+                            [&] { if (fish_started && cb_.clear_playback) cb_.clear_playback(); });
+                    }
+                    answer=chat_completion(cfg,text,fish.get());
                 } else if (answer.empty()) {
                     answer="Добавьте ключ Gemini API, чтобы ассистент отвечал на любые вопросы.";
                 }
             }
         }
+        bool fish_ok = false;
+        if (fish) {
+            // finish() only completes when offered text matches answer; never finish errors/empty.
+            if (fish_interrupted() || answer.empty() || answer == "Готово") fish->cancel();
+            else fish_ok = fish->finish(answer);
+        }
         if (!running_ || session_abort_ || non_pc_chat_mic_muted(cfg.routing, mic_muted_.load())) return true;
         if (non_pc_chat_interrupted_listen(cfg.routing, service, entered_reply, state_.load() == AssistantState::Listening)) {
             // Interrupted chat must not record error/partial history or fall back to replaying it.
             // Preserve interrupted-listen flow exactly like an interrupted reply drain.
+            if (fish_started && cb_.clear_playback) cb_.clear_playback();
             auto_followup = false;
             src = TriggerSource::Manual;
             text.clear();
@@ -2670,22 +2997,40 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             }
             return true;
         }
-        if (answer=="Готово" || !cb_.speak_local) return true;
-        initial_wake_command_.store(false);
-        set_state(AssistantState::Speaking);
+        const bool use_custom_tts = custom_tts && !force_stock_speech && static_cast<bool>(cb_.play_pcm_tagged);
+        if (answer=="Готово" || (!cb_.speak_local && !use_custom_tts)) return true;
+        const bool fish_interrupted_listen = fish && state_.load() == AssistantState::Listening;
+        if (!fish_started && !fish_interrupted_listen) {
+            initial_wake_command_.store(false);
+            set_state(AssistantState::Speaking);
+        }
         DrainWaitResult drain_res = DrainWaitResult::Failed;
-        const uint64_t id=sid*16+turn+1;
-        const uint64_t epoch=drain_epoch_seq_.fetch_add(1)+1;
-        const bool pc_like = cfg.routing=="cloud" || oauth_route;
-        drain_tracker_.open(id, {sid, static_cast<uint64_t>(turn), epoch}, steady_now_ms());
-        bool sent = false;
-        if (cb_.speak_local_tracked) sent = cb_.speak_local_tracked(id, epoch, answer, pc_like);
-        if (!sent) sent = cb_.speak_local(id, answer, pc_like);
-        if (sent) {
-            drain_res = wait_reply_drain(id, route_start_ms, cfg.max_session_sec);
+        if (fish_interrupted_listen) {
+            if (fish_started && cb_.clear_playback) cb_.clear_playback();
+            drain_res = DrainWaitResult::Interrupted;
+        } else if (fish_started) {
+            // Live playback already owned this reply. Never synthesize it again after partial audio.
+            if (fish_ok) drain_res = wait_reply_drain(fish_ticket, route_start_ms, cfg.max_session_sec, true);
+        } else if (use_custom_tts) {
+            drain_res = speak_custom_tts(cfg, answer, route_start_ms);
         } else {
-            drain_tracker_.fail(id);
-            if (cb_.clear_playback) cb_.clear_playback();
+            const uint64_t id=sid*16+turn+1;
+            const uint64_t epoch=drain_epoch_seq_.fetch_add(1)+1;
+            const bool pc_like = cfg.routing=="cloud" || oauth_route;
+            drain_tracker_.open(id, {sid, static_cast<uint64_t>(turn), epoch}, steady_now_ms());
+            bool sent = false;
+            if (cb_.speak_local_tracked) sent = cb_.speak_local_tracked(id, epoch, answer, pc_like);
+            if (!sent) {
+                // Legacy launcher path (or no drain capability yet): speaks normally, but its
+                // unqualified completion can never open automatic follow-up.
+                sent = cb_.speak_local(id, answer, pc_like);
+            }
+            if (sent) {
+                drain_res = wait_reply_drain(id, route_start_ms, cfg.max_session_sec);
+            } else {
+                drain_tracker_.fail(id);
+                if (cb_.clear_playback) cb_.clear_playback();
+            }
         }
         const bool interrupted_listen = (state_ == AssistantState::Listening);
         if (service || session_abort_ || !running_) return true;
@@ -2698,7 +3043,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         if (drain_res != DrainWaitResult::Drained) return true;
         if (!sleep_after_turn && oauth_route && started_with_voice &&
             cfg.follow_up_sec > 0 && !mic_muted_.load() && running_.load() && !session_abort_.load() &&
-            state_.load() != AssistantState::Error && turn + 1 < 8) {
+            state_.load() != AssistantState::Error && !force_stock_speech && turn + 1 < 8) {
             // Interruptible 180 ms monotonic acoustic tail guard before follow-up window.
             if (!wait_drain_guard_ms(180)) {
                 if (oauth_route && state_ == AssistantState::Listening) {

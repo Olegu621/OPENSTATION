@@ -480,14 +480,16 @@ void TlsWsClient::cleanup_tls() {
     if (tls_inited_) {
         mbedtls_ssl_free(&ssl_);
         mbedtls_ssl_config_free(&conf_);
-        ca_ref_.reset();
+        tls_inited_ = false;
+    }
+    ca_ref_.reset();
+    if (drbg_inited_) {
         mbedtls_ctr_drbg_free(&ctr_drbg_);
         mbedtls_entropy_free(&entropy_);
-        tls_inited_ = false;
-    } else {
-        ca_ref_.reset();
+        drbg_inited_ = false;
     }
     rx_buf_.clear();
+    rx_plaintext_bytes_ = 0;
     frag_acc_.clear();
     frag_opcode_ = 0;
     in_fragment_ = false;
@@ -524,9 +526,11 @@ bool TlsWsClient::connect(const std::string& host,
                           bool tls_probe_only,
                           const std::vector<std::pair<std::string, std::string>>& extra_headers,
                           WsUpgradeInfo* upgrade_info,
-                          bool fetch_error_body) {
+                          bool fetch_error_body,
+                          bool use_tls) {
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
+    use_tls_ = use_tls;
     abort_req_.store(false);
     connected_ip_.clear();
 
@@ -548,7 +552,7 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     // Ensure valid RTC time for X.509 certificate verification
-    ensure_sntp_time(1800);
+    if (use_tls_) ensure_sntp_time(1800);
 
     const int64_t t_connect0 = steady_now_ms();
     const std::string& tcp_target = connect_host_override.empty() ? host : connect_host_override;
@@ -566,11 +570,9 @@ bool TlsWsClient::connect(const std::string& host,
         sock_fd_.store(fd);
     }
 
-    mbedtls_ssl_init(&ssl_);
-    mbedtls_ssl_config_init(&conf_);
     mbedtls_ctr_drbg_init(&ctr_drbg_);
     mbedtls_entropy_init(&entropy_);
-    tls_inited_ = true;
+    drbg_inited_ = true;
 
     const char* pers = "openstation_gemini_live";
     int rc = mbedtls_ctr_drbg_seed(&ctr_drbg_, mbedtls_entropy_func, &entropy_,
@@ -581,11 +583,17 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
+    int64_t ca_ms = 0, tls_ms = 0;
+    bool ca_hit = false;
+    if (use_tls_) {
+    mbedtls_ssl_init(&ssl_);
+    mbedtls_ssl_config_init(&conf_);
+    tls_inited_ = true;
+
     // Reuse parsed CA bundle across TLS handshakes (reloads automatically if file changes).
     const int64_t t_ca0 = steady_now_ms();
-    bool ca_hit = false;
     ca_ref_ = load_cached_ca_bundle(ca_pem_path, ca_hit);
-    const int64_t ca_ms = steady_now_ms() - t_ca0;
+    ca_ms = steady_now_ms() - t_ca0;
     if (!ca_ref_) {
         err_out = "No valid CA certificates loaded";
         cleanup_tls();
@@ -671,8 +679,12 @@ bool TlsWsClient::connect(const std::string& host,
         return false;
     }
 
-    const int64_t tls_ms = steady_now_ms() - t_tls0;
+    tls_ms = steady_now_ms() - t_tls0;
     if (tls_probe_only) {
+        cleanup_tls();
+        return true;
+    }
+    } else if (tls_probe_only) {
         cleanup_tls();
         return true;
     }
@@ -728,6 +740,7 @@ bool TlsWsClient::connect(const std::string& host,
     if (hdr_end + 4 < hdrs.size()) {
         const uint8_t* rest = reinterpret_cast<const uint8_t*>(hdrs.data() + hdr_end + 4);
         rx_buf_.assign(rest, rest + (hdrs.size() - hdr_end - 4));
+        rx_plaintext_bytes_ = rx_buf_.size();
     }
 
     size_t first_nl = header_block.find("\r\n");
@@ -798,14 +811,30 @@ bool TlsWsClient::connect(const std::string& host,
 
     connected_.store(true);
     const int64_t ws_ms = steady_now_ms() - t_ws0;
-    LOGI("TlsWs", "Connected wss://%s:%d (%s, ca=%lldms%s tls=%lldms ws=%lldms)",
-         host.c_str(), port, mbedtls_ssl_get_version(&ssl_),
+    LOGI("TlsWs", "Connected %s://%s:%d (%s, ca=%lldms%s tls=%lldms ws=%lldms)",
+         use_tls_ ? "wss" : "ws", host.c_str(), port,
+         use_tls_ ? mbedtls_ssl_get_version(&ssl_) : "plain",
          static_cast<long long>(ca_ms), ca_hit ? "(hit)" : "",
          static_cast<long long>(tls_ms), static_cast<long long>(ws_ms));
     return true;
 }
 
 bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms) {
+    if (!use_tls_) {
+        size_t off = 0;
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        while (off < len && !abort_req_.load()) {
+            int fd = sock_fd_.load();
+            if (fd < 0) return false;
+            ssize_t n = ::send(fd, data + off, len - off, MSG_NOSIGNAL);
+            if (n > 0) { off += static_cast<size_t>(n); continue; }
+            if (n < 0 && errno == EINTR) continue;
+            const int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count());
+            if (rem <= 0 || wait_fd_poll(fd, POLLOUT, rem, abort_req_) <= 0) return false;
+        }
+        return off == len;
+    }
     size_t off = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (off < len && !abort_req_.load()) {
@@ -846,6 +875,28 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
 
 int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err) {
     out_err = 0;
+    if (!use_tls_) {
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
+        while (!abort_req_.load()) {
+            int fd = sock_fd_.load();
+            if (fd < 0) { out_err = MBEDTLS_ERR_NET_RECV_FAILED; return -1; }
+            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                deadline - std::chrono::steady_clock::now()).count());
+            if (timeout_ms > 0 && rem <= 0) return 0;
+            if (timeout_ms == 0) rem = 0;
+            int pr = wait_fd_poll(fd, POLLIN, rem, abort_req_);
+            if (pr == 0) return 0;
+            if (pr < 0) { out_err = MBEDTLS_ERR_NET_RECV_FAILED; return -1; }
+            ssize_t n = ::recv(fd, dst, cap, 0);
+            if (n > 0) return static_cast<int>(n);
+            if (n == 0) return -2;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            out_err = errno;
+            return -1;
+        }
+        out_err = MBEDTLS_ERR_NET_RECV_FAILED;
+        return -1;
+    }
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     short wait_ev = POLLIN;
     while (!abort_req_.load()) {
@@ -912,12 +963,12 @@ int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& ou
 bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len) {
     if (!connected_.load()) return false;
     std::lock_guard<std::mutex> lk(send_mu_);
-    if (!connected_.load() || !tls_inited_ || abort_req_.load()) return false;
+    if (!connected_.load() || (use_tls_ && !tls_inited_) || abort_req_.load()) return false;
 
     uint8_t mask[4];
     {
         std::lock_guard<std::mutex> ilk(io_mu_);
-        if (!tls_inited_) return false;
+        if (!drbg_inited_) return false;
         mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask));
     }
 
@@ -945,6 +996,14 @@ bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len)
         connected_.store(false);
     }
     return ok;
+}
+
+bool TlsWsClient::send_binary(const uint8_t* data, size_t len) {
+    return send_ws_frame(0x02, data, len);
+}
+
+bool TlsWsClient::send_binary(const std::string& bytes) {
+    return send_ws_frame(0x02, reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
 }
 
 bool TlsWsClient::send_text(const std::string& text) {
@@ -977,40 +1036,60 @@ void TlsWsClient::send_close(uint16_t code) {
     send_ws_frame(0x08, buf, 2);
 }
 
+namespace {
+struct WsHeaderView {
+    uint8_t opcode = 0;
+    bool fin = false;
+    bool masked = false;
+    uint64_t payload = 0;
+    size_t mask_offset = 0;    // offset of 4-byte mask key (when masked)
+    size_t header_bytes = 0;   // full header size including mask key
+    bool header_ready = false; // all header bytes (incl. mask key) buffered
+};
+
+// Parses WS header length fields from a buffered prefix; false if ext-length bytes are missing.
+bool peek_ws_header(const uint8_t* data, size_t size, WsHeaderView& h) {
+    if (size < 2) return false;
+    h.fin = (data[0] & 0x80) != 0;
+    h.opcode = data[0] & 0x0F;
+    h.masked = (data[1] & 0x80) != 0;
+    uint64_t plen = data[1] & 0x7F;
+    size_t hdr = 2;
+    if (plen == 126) {
+        if (size < 4) return false;
+        plen = (static_cast<uint64_t>(data[2]) << 8) | data[3];
+        hdr = 4;
+    } else if (plen == 127) {
+        if (size < 10) return false;
+        plen = 0;
+        for (int i = 0; i < 8; ++i) plen = (plen << 8) | data[2 + i];
+        hdr = 10;
+    }
+    h.mask_offset = hdr;
+    if (h.masked) hdr += 4;
+    h.payload = plen;
+    h.header_bytes = hdr;
+    h.header_ready = size >= hdr;
+    return true;
+}
+} // namespace
+
 bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& protocol_err) {
     complete_msg = false;
     protocol_err = false;
-    if (rx_buf_.size() < 2) return false;
-
-    uint8_t b0 = rx_buf_[0];
-    uint8_t b1 = rx_buf_[1];
-    bool fin = (b0 & 0x80) != 0;
-    uint8_t opcode = b0 & 0x0F;
-    bool masked = (b1 & 0x80) != 0;
-    uint64_t plen = b1 & 0x7F;
-    size_t hdr_len = 2;
-
-    if (plen == 126) {
-        if (rx_buf_.size() < 4) return false;
-        plen = (static_cast<uint64_t>(rx_buf_[2]) << 8) | rx_buf_[3];
-        hdr_len = 4;
-    } else if (plen == 127) {
-        if (rx_buf_.size() < 10) return false;
-        plen = 0;
-        for (int i = 0; i < 8; ++i) {
-            plen = (plen << 8) | rx_buf_[2 + i];
-        }
-        hdr_len = 10;
-    }
-
-    if (plen > kMaxWsPayloadBytes) {
+    WsHeaderView h;
+    if (!peek_ws_header(rx_buf_.data(), rx_buf_.size(), h)) return false;
+    if (h.payload > kMaxWsPayloadBytes) {
         protocol_err = true;
         return false;
     }
-
-    size_t mask_off = hdr_len;
-    if (masked) hdr_len += 4;
-    if (rx_buf_.size() < hdr_len + static_cast<size_t>(plen)) return false;
+    if (!h.header_ready || rx_buf_.size() - h.header_bytes < h.payload) return false;
+    const size_t hdr_len = h.header_bytes;
+    const size_t mask_off = h.mask_offset;
+    const uint64_t plen = h.payload;
+    const uint8_t opcode = h.opcode;
+    const bool fin = h.fin;
+    const bool masked = h.masked;
 
     std::string body(static_cast<size_t>(plen), '\0');
     if (plen > 0) {
@@ -1087,9 +1166,39 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
     return true;
 }
 
+WsRecvProgress TlsWsClient::recv_progress() {
+    // Lock order state_mu_ -> recv_mu_ matches close(); state_mu_ also serializes connect() rx_buf_ writes.
+    std::lock_guard<std::mutex> slk(state_mu_);
+    std::lock_guard<std::mutex> rlk(recv_mu_);
+    WsRecvProgress p;
+    p.rx_plaintext_bytes = rx_plaintext_bytes_;
+    p.pending_bytes = rx_buf_.size();
+    p.in_fragment = in_fragment_;
+    p.frag_opcode = frag_opcode_;
+    p.frag_bytes = frag_acc_.size();
+    if (in_fragment_ && frag_opcode_ == 0x02) p.partial_binary_bytes = p.frag_bytes;
+    WsHeaderView h;
+    if (peek_ws_header(rx_buf_.data(), rx_buf_.size(), h)) {
+        if (h.header_ready) {
+            p.header_known = true;
+            p.frame_opcode = h.opcode;
+            p.frame_payload = h.payload;
+            p.frame_header_bytes = h.header_bytes;
+            p.frame_body_bytes = std::min<uint64_t>(h.payload, p.pending_bytes - h.header_bytes);
+        }
+        const bool binary_frame = (h.opcode == 0x02 && !in_fragment_) ||
+                                  (h.opcode == 0x00 && in_fragment_ && frag_opcode_ == 0x02);
+        // Only incomplete head binary frame bodies count; complete queued frames and metadata do not.
+        if (binary_frame && h.header_ready && p.frame_body_bytes < h.payload) {
+            p.partial_binary_bytes += p.frame_body_bytes;
+        }
+    }
+    return p;
+}
+
 WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& err_out) {
     std::lock_guard<std::mutex> rlk(recv_mu_);
-    if (!connected_.load() || !tls_inited_) {
+    if (!connected_.load() || (use_tls_ && !tls_inited_)) {
         err_out = "not connected";
         return WsRecvStatus::Closed;
     }
@@ -1140,6 +1249,7 @@ WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& 
         int n = tls_read_some(buf, sizeof(buf), rem, rerr);
         if (n > 0) {
             rx_buf_.insert(rx_buf_.end(), buf, buf + n);
+            rx_plaintext_bytes_ += static_cast<uint64_t>(n);
             continue;
         }
         if (n == 0) {
