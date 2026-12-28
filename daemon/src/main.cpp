@@ -6256,6 +6256,7 @@ int main(int argc, char** argv) {
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
+        ctx += yandex_iot_summary(c.yandex_iot);
         ctx += zigbee.get_assistant_summary();
         ctx += house.get_assistant_summary();
         if (c.tuya.enabled) {
@@ -6835,6 +6836,7 @@ int main(int argc, char** argv) {
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             res["activeTimers"] = timers.list_timers_json();
             res["music"] = get_music_json();
+            res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             return res;
         }
 
@@ -6847,6 +6849,7 @@ int main(int argc, char** argv) {
             res["ok"] = Value::make_bool(true);
             res["device"] = Value::make_str(platform::current_profile().display_name);
             res["hostname"] = Value::make_str(c.device_hostname);
+            res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             auto daemon_up = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::steady_clock::now() - start_tp)

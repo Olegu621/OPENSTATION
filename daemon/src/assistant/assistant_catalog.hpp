@@ -33,6 +33,10 @@ struct ToolCatalogOptions {
     bool include_new_year_mood = true;
 };
 
+// Контекст для голосовой сессии и безопасная сводка для системных инструментов.
+std::string yandex_iot_summary(const YandexIotConfig& cfg);
+json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg);
+
 // Body of the system instruction: persona/gender rules, personalized custom
 // prompt, date line, OpenStation capability notes, optional agent-mode note,
 // runtime context, plugin instructions and memory notes. `now` replaces the

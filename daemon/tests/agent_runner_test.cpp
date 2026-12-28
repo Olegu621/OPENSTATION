@@ -12,7 +12,32 @@
 
 using openstation::json::Value;
 
+// Контекст сеанса и обе системные сводки не должны путать настройку Яндекса с успешным запросом.
+static void check_yandex_iot_context() {
+    openstation::YandexIotConfig y;
+    y.enabled = true;
+    assert(openstation::yandex_iot_summary(y).find("не настроен") != std::string::npos);
+    y.token = "private-test-token";
+    y.disabled_device_ids.insert("hidden-device");
+    const auto summary = openstation::yandex_iot_summary(y);
+    assert(summary.find("Яндекс Умный дом настроен") != std::string::npos);
+    assert(summary.find("yandex_iot_devices") != std::string::npos);
+    assert(summary.find(y.token) == std::string::npos && summary.find("hidden-device") == std::string::npos);
+    const auto info = openstation::yandex_iot_diagnostics(y);
+    assert(info.get("enabled")->as_bool() && info.get("configured")->as_bool());
+    assert(info.get("checkTool")->as_str() == "yandex_iot_devices" && !info.get("connected"));
+    assert(info.dump(-1).find(y.token) == std::string::npos && info.dump(-1).find("hidden-device") == std::string::npos);
+    y.enabled = false;
+    assert(openstation::yandex_iot_summary(y).find("выключен") != std::string::npos);
+    const auto disabled = openstation::yandex_iot_diagnostics(y);
+    assert(!disabled.get("enabled")->as_bool() && disabled.get("configured")->as_bool());
+    assert(!disabled.get("checkTool"));
+    y.token.clear();
+    assert(!openstation::yandex_iot_diagnostics(y).get("configured")->as_bool());
+}
+
 int main() {
+    check_yandex_iot_context();
     // 1. All 17 built-in specialist profiles exist, have aliases, and clean tool allowlists
     const auto profiles = openstation::all_agent_profiles();
     assert(profiles.size() == 17);
@@ -52,6 +77,9 @@ int main() {
     assert(has_tool("calendar", "manage_memory"));
     assert(has_tool("planner", "manage_memory"));
     assert(!has_tool("diagnostics", "manage_memory")); // stays read-only
+    // Проверка связи с Яндекс Домом требует чтения, но не права отправлять команды.
+    assert(has_tool("diagnostics", "yandex_iot_devices"));
+    assert(!has_tool("diagnostics", "yandex_iot_control"));
     assert(openstation::find_agent_profile("diagnostics")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("calendar")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("accessibility")->requires_agent_mode == false);

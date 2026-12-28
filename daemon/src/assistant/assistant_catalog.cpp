@@ -97,6 +97,24 @@ json::Value make_func_decl(const char* name,
     return fn;
 }
 
+// Статус берём из настроек без сетевого запроса при каждом пробуждении станции.
+std::string yandex_iot_summary(const YandexIotConfig& cfg) {
+    if (cfg.token.empty()) return "- Яндекс Умный дом не настроен.\n";
+    if (!cfg.enabled) return "- Яндекс Умный дом выключен в настройках станции.\n";
+    return "- Яндекс Умный дом настроен независимо от Home Assistant и Zigbee. "
+           "При вопросе о подключении, комнатах, устройствах или сценариях Яндекса сначала вызови yandex_iot_devices. "
+           "О доступности суди по результату, а не по system_info. Для проверки ничего не переключай.\n";
+}
+
+// Наличие токена не доказывает доступность API. Не передаём секреты и идентификаторы устройств.
+json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg) {
+    auto info = json::Value::make_obj();
+    info["enabled"] = json::Value::make_bool(cfg.enabled);
+    info["configured"] = json::Value::make_bool(!cfg.token.empty());
+    if (cfg.enabled && !cfg.token.empty()) info["checkTool"] = json::Value::make_str("yandex_iot_devices");
+    return info;
+}
+
 // localtime_r is POSIX-only; host builds get the equivalent localtime_s.
 static void fill_local_tm(std::time_t t, struct tm& out) {
 #if defined(_WIN32)

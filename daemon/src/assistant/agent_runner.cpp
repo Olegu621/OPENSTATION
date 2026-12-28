@@ -544,10 +544,11 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             false,
             false,
             {"get_device_status", "system_info", "ha_get_states", "ha_get_history",
-             "ha_get_statistics", "zigbee_list_devices", "tuya_devices", "intercom_stations", "manage_apps", "pc_power_status", "a11y_status"},
+             "ha_get_statistics", "yandex_iot_devices", "zigbee_list_devices", "tuya_devices", "intercom_stations", "manage_apps", "pc_power_status", "a11y_status"},
             "Ты — безопасный READ-ONLY диагност OpenStation Max (работает без опасного Режима Агента).\n"
             "ПРАВИЛА:\n"
             "1. Параллельно собери факты по вопросу пользователя: состояние станции (get_device_status, system_info), оффлайн-устройства Zigbee (zigbee_list_devices), ошибки или историю/статистику Home Assistant (ha_get_states, ha_get_history, ha_get_statistics), статус ПК (pc_power_status), спецвозможности (a11y_status).\n"
+            "Для проверки Яндекс Умного дома вызови yandex_iot_devices: доступность Home Assistant и Zigbee от него не зависит.\n"
             "2. Ничего НЕ изменяй — только анализируй, находи корень проблемы или аномалию и давай чёткий совет, что сделать дальше.\n"
             "3. Ответь ясно и коротко по-русски (2-4 предложения для голосовой озвучки).",
             8192,
