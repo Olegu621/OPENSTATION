@@ -118,6 +118,7 @@ class RemoteSetupActivity : Activity() {
     // Сброс всех пар — самостоятельное действие, а не часть обычного повтора.
     private fun confirmForget() {
         val dialog = AlertDialog.Builder(this)
+            .setIcon(R.drawable.ic_sp_broom)
             .setTitle("Забыть пульты станции?")
             .setMessage("Станция удалит сохранённые подключения пультов Яндекса и начнёт новый поиск.")
             .setNegativeButton("Отмена", null)
