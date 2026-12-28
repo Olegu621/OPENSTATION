@@ -136,8 +136,9 @@ constexpr const char* kIntentionalCapabilitiesAddition =
     "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
     "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. "
     "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history "
-    "или ha_get_statistics. Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, "
-    "yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
+    "или ha_get_statistics. Дом с Алисой работает независимо от Home Assistant, Zigbee и Яндекс Музыки. При запросе к Яндексу или ненайденном приборе проверь yandex_iot_devices до ответа. "
+    "Для найденного прибора используй yandex_iot_control (on/off, brightness, temperature или scenario_id). Не повторяй команду через другую систему. "
+    "Отсутствие прибора, ошибка сети и отказ в доступе не означают, что токен не задан. Не проси секреты в диалоге. "
     "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
     "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
     "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
@@ -496,6 +497,8 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
                    "; для локальной полуночи и периодов используй смещение " +
                    format_iso_utc_offset(local_utc_offset_sec(fixed_now)) + ", НЕ Z/UTC)");
     project_phrase(kMusicSeedInstructions, "запрос песни/исполнителя -> play_query с query; ");
+    project_phrase("«подключи пульт», «переподключи пульт» или «сопряги пульт» сразу вызывай setup_remote()",
+                   "«подключи пульт» или «сопряги пульт» сразу вызывай setup_remote()");
     project_phrase("вести собственную долговременную память-заметки (manage_memory)",
                    "запоминать факты и предпочтения пользователя навсегда (manage_memory)");
     project_phrase(kMemoryInstructions);
@@ -763,12 +766,17 @@ int main(int argc, char** argv) {
         // Intentional policy addition: retain byte parity for every other setup field.
         auto& legacy_text = legacy["setup"]["systemInstruction"]["parts"].arr_val[0]["text"];
         legacy_text = json::Value::make_str(legacy_text.as_str() + kMusicReplyInstructions + kInformationPolicy);
-        // The station search tool keeps the same schema with an updated description.
+        // Search and location keep their schemas with updated usage guidance.
         if (legacy["setup"].get("tools")) {
             for (auto& tool : legacy["setup"]["tools"].arr_val) {
                 if (!tool.get("functionDeclarations")) continue;
                 for (auto& fn : tool["functionDeclarations"].arr_val) {
-                    if (!fn.get("name") || fn.get("name")->as_str() != "web_search") continue;
+                    if (!fn.get("name")) continue;
+                    if (fn.get("name")->as_str() == "set_location") {
+                        fn["description"] = json::Value::make_str("Change the speaker's home location only when explicitly requested. For a forecast elsewhere, use get_weather with city.");
+                        fn["parameters"]["properties"]["auto_detect"]["description"] = json::Value::make_str("Set true only when the user requests IP detection instead of a manual city.");
+                    }
+                    if (fn.get("name")->as_str() != "web_search") continue;
                     fn["description"] = json::Value::make_str(kWebSearchDescription);
                     fn["parameters"]["properties"]["query"]["description"] = json::Value::make_str("Full user question for web search. Preserve the user's exact names and entities; do not guess translations or replace them.");
                 }

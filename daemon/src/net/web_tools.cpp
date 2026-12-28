@@ -920,22 +920,15 @@ json::Value tool_get_weather(const std::string& city,
             use_lat = fallback_lat;
             use_lon = fallback_lon;
         } else {
-            GeoLocationResult geo = detect_location_by_ip(abort_req);
-            if (geo.ok) {
-                c = geo.city;
-                hint_city = geo.city;
-                use_lat = geo.lat;
-                use_lon = geo.lon;
-            }
+            // The caller owns the station's IP lookup policy and retries.
+            res["ok"] = Value::make_bool(false);
+            res["error"] = Value::make_str("Укажите город в настройках погоды или выберите «По IP».");
+            return res;
         }
         if (c.empty()) {
-            if (use_lat != 0.0 || use_lon != 0.0) {
-                char llbuf[48];
-                snprintf(llbuf, sizeof(llbuf), "%.3f,%.3f", use_lat, use_lon);
-                c = llbuf;
-            } else {
-                c = "Moscow";
-            }
+            char llbuf[48];
+            snprintf(llbuf, sizeof(llbuf), "%.3f,%.3f", use_lat, use_lon);
+            c = llbuf;
         }
     }
     int n_days = std::clamp(days, 1, 3);
@@ -964,8 +957,12 @@ json::Value tool_get_weather(const std::string& city,
             return false;
         }
         const auto& g0 = g_arr->arr_val[0];
-        lat = g0.get("latitude") ? g0.get("latitude")->as_double(55.7558) : 55.7558;
-        lon = g0.get("longitude") ? g0.get("longitude")->as_double(37.6176) : 37.6176;
+        const auto* latitude = g0.get("latitude");
+        const auto* longitude = g0.get("longitude");
+        if (!latitude || !latitude->is_num() || !longitude || !longitude->is_num() ||
+            !(std::abs(latitude->as_double()) <= 90 && std::abs(longitude->as_double()) <= 180)) return false;
+        lat = latitude->as_double();
+        lon = longitude->as_double();
         rname = g0.get("name") ? g0.get("name")->as_str(c) : c;
         rcountry = g0.get("country") ? g0.get("country")->as_str() : "";
         have_coords = true;

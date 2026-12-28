@@ -1,10 +1,13 @@
 #include "web/http_ws_server.hpp"
 #include "web/http_chunked.hpp"
+#include "web/ws_audio_frame.hpp"
 #include "web/http_origin_policy.hpp"
 #include "web/connect_room.hpp"
 #include "utils/logger.hpp"
 #include "web_assets.hpp"
 
+#include <algorithm>
+#include <array>
 #include <arpa/inet.h>
 #include <cctype>
 #include <cerrno>
@@ -22,6 +25,8 @@
 namespace openstation {
 
 namespace {
+
+constexpr size_t kMaxConnections = 64;
 
 // Compact RFC 3174 SHA-1 for WebSocket Sec-WebSocket-Accept handshake
 void sha1_digest(const std::string& input, uint8_t out[20]) {
@@ -191,7 +196,7 @@ void HttpWsServer::stop() {
             if (c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
         }
         ws_clients_.clear();
-        ws_client_count_.store(0, std::memory_order_relaxed);
+        refresh_ws_counts_locked();
     }
     std::vector<std::shared_ptr<ConnSlot>> all_conns;
     {
@@ -231,11 +236,12 @@ void HttpWsServer::accept_loop() {
                     ++it;
                 }
             }
-            if (!running_.load() || conns_.size() >= 64) {
+            if (!running_.load() || conns_.size() >= kMaxConnections) {
                 ::close(cfd);
             } else {
                 auto slot = std::make_shared<ConnSlot>();
                 slot->fd = cfd;
+                slot->from_loopback = ca.sin_family == AF_INET && ca.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
                 try {
                     slot->thr = std::thread(&HttpWsServer::handle_connection, this, slot);
                     conns_.push_back(std::move(slot));
@@ -251,6 +257,13 @@ void HttpWsServer::accept_loop() {
     }
 }
 
+void HttpWsServer::refresh_ws_counts_locked() {
+    ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
+    const bool audio = std::any_of(ws_clients_.begin(), ws_clients_.end(),
+                                   [](const auto& c) { return c->want_audio && !c->dead; });
+    has_audio_receivers_.store(audio, std::memory_order_relaxed);
+}
+
 void HttpWsServer::remove_ws_client(int cfd) {
     std::shared_ptr<WsClient> removed;
     {
@@ -259,7 +272,7 @@ void HttpWsServer::remove_ws_client(int cfd) {
             if ((*it)->fd == cfd) {
                 removed = *it;
                 ws_clients_.erase(it);
-                ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
+                refresh_ws_counts_locked();
                 break;
             }
         }
@@ -273,68 +286,34 @@ void HttpWsServer::remove_ws_client(int cfd) {
 
 bool HttpWsServer::send_ws_frame(int fd, uint8_t opcode, const uint8_t* data, size_t len) {
     uint8_t hdr[10];
-    size_t hlen = 0;
-    hdr[0] = static_cast<uint8_t>(0x80 | (opcode & 0x0F));
-    if (len <= 125) {
-        hdr[1] = static_cast<uint8_t>(len);
-        hlen = 2;
-    } else if (len <= 65535) {
-        hdr[1] = 126;
-        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-        hdr[3] = static_cast<uint8_t>(len & 0xFF);
-        hlen = 4;
-    } else {
-        hdr[1] = 127;
-        for (int i = 0; i < 8; ++i) {
-            hdr[2 + i] = static_cast<uint8_t>((static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
-        }
-        hlen = 10;
-    }
+    const size_t hlen = ws_wire::frame_header(hdr, opcode, len);
     if (!send_all(fd, hdr, hlen)) return false;
     if (len > 0 && !send_all(fd, data, len)) return false;
     return true;
 }
 
-void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_t len, bool audio_only) {
+void HttpWsServer::broadcast_ws_text(const std::string& text) {
     std::vector<std::shared_ptr<WsClient>> snap;
     {
         std::lock_guard<std::mutex> lk(ws_mu_);
         snap.reserve(ws_clients_.size());
         for (const auto& c : ws_clients_) {
             if (c->dead) continue;
-            if (audio_only && !c->want_audio) continue;
             snap.push_back(c);
         }
     }
     if (snap.empty()) return;
 
     uint8_t hdr[10];
-    size_t hlen = 0;
-    hdr[0] = static_cast<uint8_t>(0x80 | (opcode & 0x0F));
-    if (len < 126) {
-        hdr[1] = static_cast<uint8_t>(len);
-        hlen = 2;
-    } else if (len <= 65535) {
-        hdr[1] = 126;
-        hdr[2] = static_cast<uint8_t>((len >> 8) & 0xFF);
-        hdr[3] = static_cast<uint8_t>(len & 0xFF);
-        hlen = 4;
-    } else {
-        hdr[1] = 127;
-        for (int i = 0; i < 8; ++i) {
-            hdr[2 + i] = static_cast<uint8_t>((static_cast<uint64_t>(len) >> ((7 - i) * 8)) & 0xFF);
-        }
-        hlen = 10;
-    }
-    std::vector<uint8_t> pkt(hlen + len);
+    const size_t hlen = ws_wire::frame_header(hdr, 0x01, text.size());
+    std::vector<uint8_t> pkt(hlen + text.size());
     std::memcpy(pkt.data(), hdr, hlen);
-    if (len > 0) std::memcpy(pkt.data() + hlen, data, len);
+    if (!text.empty()) std::memcpy(pkt.data() + hlen, text.data(), text.size());
 
     std::vector<const WsClient*> failed_clients;
     for (const auto& c : snap) {
         std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
         if (!slk.owns_lock() || c->dead) continue;
-        // Non-blocking frame send so slow/stalled browser tabs never stall daemon loops or capture.
         size_t off = 0;
         while (off < pkt.size()) {
             ssize_t w = ::send(c->fd, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -372,17 +351,36 @@ void HttpWsServer::broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_
             if (rem) it = ws_clients_.erase(it);
             else ++it;
         }
-        ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
+        refresh_ws_counts_locked();
     }
 }
 
-void HttpWsServer::broadcast_ws_text(const std::string& text) {
-    broadcast_ws_frame(0x01, reinterpret_cast<const uint8_t*>(text.data()), text.size(), false);
-}
-
 void HttpWsServer::broadcast_ws_audio(const int16_t* pcm, size_t samples) {
-    if (!pcm || samples == 0) return;
-    broadcast_ws_frame(0x02, reinterpret_cast<const uint8_t*>(pcm), samples * sizeof(int16_t), true);
+    if (!pcm || !samples || !has_audio_receivers_.load(std::memory_order_relaxed)) return;
+    if (samples > (SIZE_MAX - 10) / sizeof(*pcm)) return;
+
+    // Called on the capture thread. Skip a monitor frame on contention and
+    // release the registry before touching sockets. accept_loop caps this list.
+    std::array<std::shared_ptr<WsClient>, kMaxConnections> receivers;
+    size_t count = 0;
+    {
+        std::unique_lock<std::mutex> lk(ws_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return;
+        for (const auto& c : ws_clients_) {
+            if (c->want_audio && !c->dead) receivers[count++] = c;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const auto& c = receivers[i];
+        std::unique_lock<std::mutex> slk(c->send_mu, std::try_to_lock);
+        if (!slk.owns_lock() || c->dead) continue;
+        if (ws_wire::try_audio_frame(c->fd, pcm, samples * sizeof(*pcm)) ==
+            ws_wire::AudioResult::Disconnect) {
+            c->dead = true;
+            // Wake the connection thread to remove and close its own socket.
+            ::shutdown(c->fd, SHUT_RDWR);
+        }
+    }
 }
 
 size_t HttpWsServer::ws_client_count() const {
@@ -465,6 +463,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     if (sp1 == std::string::npos || sp2 == std::string::npos) return;
 
     HttpRequest req;
+    req.from_loopback = slot->from_loopback;
     req.method = req_line.substr(0, sp1);
     std::string full_uri = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
     size_t qm = full_uri.find('?');
@@ -592,7 +591,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         if (!room) {
             std::lock_guard<std::mutex> lk(ws_mu_);
             ws_clients_.push_back(ws_client);
-            ws_client_count_.store(ws_clients_.size(), std::memory_order_relaxed);
+            refresh_ws_counts_locked();
         }
 
         // Read client WS frames with idle heartbeat so half-open sockets are reaped cleanly
@@ -716,6 +715,7 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
                         bool en = pl.find("true") != std::string::npos;
                         std::lock_guard<std::mutex> lk(ws_mu_);
                         ws_client->want_audio = en;
+                        refresh_ws_counts_locked();
                     } else if (ws_cb_) {
                         ws_cb_(pl);
                     }

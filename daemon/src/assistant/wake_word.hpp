@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assistant/giga_ezh_spotter.hpp"
+#include "assistant/wake_audio_buffer.hpp"
 #include "assistant/wake_word_diagnostics.hpp"
 #include "utils/json_min.hpp"
 
@@ -29,7 +30,6 @@ struct WakeWordSettings {
     float score = 1.5f;
     int num_threads = 1;
     int mic_sensitivity = 85;
-    bool quick_commands = false;
     bool quick_music_commands = false;
     bool giga_ezh_enabled = false;
     float giga_ezh_threshold = 0.518f;
@@ -38,14 +38,12 @@ struct WakeWordSettings {
 class WakeWordEngine {
 public:
     using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
-    using QuickCallback = std::function<void(const std::vector<int16_t>&, uint64_t end_sample)>;
-
     using MusicCallback = std::function<void(const std::string& action)>;
 
     WakeWordEngine() = default;
     ~WakeWordEngine();
 
-    bool start(const WakeWordSettings& settings, WakeCallback cb, QuickCallback quick_cb = {}, MusicCallback music_cb = {});
+    bool start(const WakeWordSettings& settings, WakeCallback cb, MusicCallback music_cb = {});
     void stop();
     void restart(const WakeWordSettings& settings);
 
@@ -53,8 +51,10 @@ public:
     void set_paused(bool paused);
     bool is_paused() const { return paused_.load(); }
     bool is_ready() const { return ready_.load(); }
+    bool is_giga_ready() const { return is_ready() && giga_ezh_.is_loaded(); }
 
-    void feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply, uint64_t end_sample = 0, bool music = false);
+    void feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply,
+                        uint64_t end_sample = 0, bool music = false, bool keep_name_tail = false);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     json::Value get_status_json();
@@ -63,6 +63,7 @@ public:
     bool confirm_recovery(const std::vector<int16_t>& pcm, const std::string& keyword);
 
 private:
+    void start_locked(const WakeWordSettings& settings, WakeCallback cb, MusicCallback music_cb, bool reset_stats);
     void worker_loop();
     struct RecoveryCheck {
         std::vector<float> pcm;
@@ -81,7 +82,6 @@ private:
     bool settings_dirty_ = false;
 
     WakeCallback cb_;
-    QuickCallback quick_cb_;
     MusicCallback music_cb_;
 
     std::atomic<bool> running_{false};
@@ -99,8 +99,8 @@ private:
     std::mutex q_mu_;
     std::mutex lifecycle_mu_;
     std::condition_variable q_cv_;
-    std::vector<float> pcm_q_;
-    std::vector<float> playback_q_;
+    WakeAudioQueue pcm_q_;
+    WakeAudioQueue playback_q_;
     int64_t playback_received_ms_ = 0;
     bool playback_gap_ = false;
     bool reset_req_ = false;

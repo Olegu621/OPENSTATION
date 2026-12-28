@@ -2,6 +2,7 @@
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "utils/logger.hpp"
+#include "net/bounded_resolver.hpp"
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
@@ -222,9 +223,11 @@ int connect_tcp(const std::string& host,
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     struct addrinfo* res = nullptr;
-    int gai = getaddrinfo(host.c_str(), port_str, &hints, &res);
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
+    int gai = resolver::resolve(host.c_str(), port_str, hints, &res, std::min(timeout_ms, 5000), abort_req);
     if (gai != 0 || !res) {
-        err_out = std::string("DNS failed: ") + gai_strerror(gai);
+        err_out = aborted(abort_req) ? "aborted" : std::string("DNS failed: ") + gai_strerror(gai);
         return -1;
     }
 
@@ -237,8 +240,6 @@ int connect_tcp(const std::string& host,
     }
 
     int last_err = ETIMEDOUT;
-    auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
     for (struct addrinfo* p : order) {
         if (aborted(abort_req)) {
             freeaddrinfo(res);

@@ -21,6 +21,7 @@ class Panel:
         self.fail_config = False
         self.ignore_config = False
         self.yiot = None
+        self.yiot_error = None
         self.reject_device = False
         self.hdmi = {"ok": True, "current": "1080p50hz", "modes": ["480i60hz", "1080p50hz", "1080p60hz"]}
         self.status = {
@@ -76,6 +77,8 @@ class Panel:
             if path.startswith("/api/yandex-iot/") and self.yiot is not None:
                 if path.endswith("/status"):
                     assert url.query == "manage=1"
+                    if self.yiot_error:
+                        return route.fulfill(status=self.yiot_error, json={"ok": False, "error": "Ошибка проверки"})
                     return route.fulfill(json=self.yiot)
                 if path.endswith("/config"):
                     self.yiot["enabled"] = body["enabled"]
@@ -86,6 +89,13 @@ class Panel:
                     item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
                     item["enabledForStation"] = body["enabledForStation"]
                     return route.fulfill(json={"ok": True, **body})
+                if path.endswith("/action") and "deviceId" in body:
+                    item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
+                    item[body["instance"]] = body["value"]
+                    return route.fulfill(json={"ok": True})
+            if path == "/api/audio/volume" and post:
+                self.status["audio"]["volumePercent"] = body["percent"]
+                return route.fulfill(json={"ok": True, **self.status["audio"]})
             if path == "/api/music/provider":
                 names = ["yandex", "radio", "spotify", "soundcloud", "tidal"]
                 return route.fulfill(json={"provider": body.get("provider", "yandex"),
@@ -197,7 +207,7 @@ def desktop_navigation(browser):
     for width, height in [(1920, 1080), (1280, 720), (768, 720)]:
         p.set_viewport_size(dict(width=width, height=height))
         for tab, controls in [
-            ("system", ("sysDnsChoice", "settingsBackup")),
+            ("system", ("sysAutoDns", "settingsBackup")),
             ("alice", ("captureMode", "newMemoryNote")),
             ("home", ("haLocalCard", "tuyaCard")),
             ("sound", ("eqPreset",))
@@ -222,7 +232,7 @@ def desktop_navigation(browser):
     ui.close()
 
     ui = Panel(browser, 1280, 720, "midi")
-    for tab, target in [("system", "sysDnsChoice"), ("alice", "captureMode"), ("home", "haLocalCard")]:
+    for tab, target in [("system", "sysAutoDns"), ("alice", "captureMode"), ("home", "haLocalCard")]:
         ui.navigate(tab)
         assert not ui.page.locator(f'.panel.active button[aria-controls="{target}"]').is_visible()
     ui.close()
@@ -237,10 +247,14 @@ def phone_entry(browser):
         # still have to reflect the saved settings, including a non-default pause.
         del ui.status["config"]["ledRing"]
         ui.status["config"]["assistant"]["followUpSec"] = 20
+        if model == "max":
+            ui.status["ota"] = {"state": "checking", "busy": True}
         p.goto(BASE + "/?from=tv#wizard/2")
         p.locator("#wizStep2").wait_for()
         assert p.locator("#wizJump").input_value() == "2"
         ui.wizard(7)
+        assert p.locator("#wizReview3").inner_text() == (
+            "Проверка обновлений" if model == "max" else "Версия 2.0.40")
         p.locator("#wizReview1").click()
         p.locator("#wizStep1").wait_for()
         p.locator("#btnWizUsePhone").click()
@@ -416,6 +430,15 @@ def settings_flow(browser):
         assert not p.locator("#btnResetFactory").is_visible()
         assert "другая сборка" in p.locator("#otaStatusBanner").inner_text().lower()
         assert p.locator("#sysDnsChoice").evaluate("e=>e.closest('details').getBoundingClientRect().height>0") == (model != "midi")
+        if model != "midi":
+            p.locator("#sysAutoDns").evaluate("e=>e.closest('details').open=true")
+            assert p.locator("#sysAutoDns").is_visible()
+            assert p.locator("#btnTestDns").is_visible()
+            assert p.locator("#sysDnsChoice").is_visible() == (model == "max")
+            assert p.locator("#btnApplyDns").is_visible() == (model == "max")
+            if model == "one":
+                assert "Станция 1" in p.locator("#dnsCurrent").inner_text()
+            p.locator("#sysAutoDns").evaluate("e=>e.closest('details').open=false")
         def decline(dialog):
             assert "Заменить сборку" in dialog.message, dialog.message
             dialog.dismiss()
@@ -436,6 +459,83 @@ def settings_flow(browser):
         assert not ui.writes("config/reset")
         ui.close()
         print("OK settings and follow-up", w, h, model)
+
+
+def music_volume(browser):
+    for w, h, model in ((320, 568, "one"), (390, 844, "max"), (1280, 800, "midi"), (1440, 900, "max")):
+        ui = Panel(browser, w, h, model)
+        p = ui.page
+        dash = p.locator("#dashVol")
+        dash.scroll_into_view_if_needed()
+        rect = dash.bounding_box()
+        p.touchscreen.tap(rect["x"] + rect["width"] - 3, rect["y"] + rect["height"] / 2)
+        p.wait_for_timeout(140)
+        assert not ui.writes("audio/volume") and dash.input_value() == "35"
+        ui.navigate("music")
+        if model != "midi":
+            ui.status["music"].update(sourceType="yandex", title="Трек", artist="Артист",
+                                      playing=True, hasAuth=True, positionMs=15000, durationMs=60000)
+            p.evaluate("""data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})""", ui.status)
+            p.locator("#musicMain .player #musicVol").wait_for()
+        else:
+            p.locator("#musicRadio #musicVol").wait_for()
+        slider = p.locator("#musicVol")
+        slider.scroll_into_view_if_needed()
+        box = slider.bounding_box()
+        row = p.locator("#musicVolumeBar")
+        assert row.count() == 1 and row.evaluate("e => e.scrollWidth <= e.clientWidth+1")
+        assert box["width"] >= 56 and 0 <= box["x"] < w, (w, box)
+        assert slider.input_value() == "35"
+        # A tap on the far end of the track must not send a volume change.
+        p.touchscreen.tap(box["x"] + box["width"] - 3, box["y"] + box["height"] / 2)
+        p.wait_for_timeout(140)
+        assert not ui.writes("audio/volume")
+        assert slider.input_value() == "35"
+        # A vertical swipe starting on the thumb scrolls. A horizontal drag
+        # starting there changes the volume without jumping to the first tap.
+        touch = p.context.new_cdp_session(p)
+        def swipe(dx, dy):
+            slider.scroll_into_view_if_needed()
+            bounds = slider.bounding_box()
+            x = bounds["x"] + 10.5 + (bounds["width"] - 21) * 0.35
+            y = bounds["y"] + bounds["height"] / 2
+            for kind, step in (("touchStart", 0), ("touchMove", .55), ("touchMove", 1), ("touchEnd", 1)):
+                points = [] if kind == "touchEnd" else [{"x":x+dx*step,"y":y+dy*step}]
+                touch.send("Input.dispatchTouchEvent", {"type":kind, "touchPoints":points})
+            p.wait_for_timeout(200)
+        swipe(3, -62)
+        assert not ui.writes("audio/volume") and slider.input_value() == "35"
+        swipe(29, -2)
+        dragged = int(slider.input_value())
+        assert 35 < dragged < 90 and ui.writes("audio/volume")[-1] == {"percent": dragged}
+        assert p.locator("#dashVol").input_value() == str(dragged)
+        with p.expect_response("**/api/audio/volume"):
+            slider.evaluate("""e=>{ e.value='35'; e.dispatchEvent(new Event('input',{bubbles:true})); }""")
+        touch.detach()
+        for control, expected in (("musicLouder", 40), ("musicQuieter", 35),
+                                  ("musicMute", 0), ("musicMute", 35)):
+            with p.expect_response("**/api/audio/volume"):
+                p.locator("#" + control).tap()
+            assert ui.writes("audio/volume")[-1] == {"percent": expected}
+            for other in ("musicVol", "sysVol", "dashVol", "volQuick"):
+                assert p.locator("#" + other).input_value() == str(expected)
+            assert p.locator("#musicPercent").text_content() == str(expected) + "%"
+        with p.expect_response("**/api/audio/volume"):
+            slider.press("ArrowRight")
+        assert ui.writes("audio/volume")[-1] == {"percent": 36}
+        p.locator("#musicPercent").click()
+        p.locator("#volumeDialog").wait_for()
+        p.keyboard.press("Escape")
+        if model != "midi":
+            if w < 700:
+                p.select_option("#musicSource", "radio")
+            else:
+                p.locator('#musicProvider [data-provider="radio"]').click()
+            p.locator("#musicRadio #musicVol").wait_for()
+            assert slider.input_value() == "36"
+            assert row.count() == 1
+        ui.close()
+        print("OK music volume, touch guard, steps, mute and sync", w, model)
 
 
 def dashboard_playback(browser):
@@ -615,11 +715,13 @@ def yandex_devices(browser):
         ui.yiot = {
             "ok": True, "enabled": True, "tokenSet": True,
             "devices": [
-                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "on":True,
+                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "type":"devices.types.light", "on":True,
                  "supportsOnOff":True, "supportsBrightness":True, "brightness":49, "enabledForStation":True},
                 {"id":"fan", "name":"Вентилятор", "room":"Спальня", "on":False,
                  "supportsOnOff":True, "enabledForStation":True},
-                {"id":"temp", "name":"Датчик температуры", "room":"Кухня", "enabledForStation":False}
+                {"id":"temp", "name":"Датчик температуры", "enabledForStation":False},
+                {"id":"ac", "name":"Кондиционер", "room":"Спальня", "type":"devices.types.thermostat.ac",
+                 "supportsTemp":True, "targetTemp":22, "enabledForStation":False}
             ],
             "scenarios":[{"id":"evening", "name":"Вечер"}]
         }
@@ -629,10 +731,19 @@ def yandex_devices(browser):
         p.locator('[aria-controls="yandexIotCard"]').first.click()
         rows = p.locator(".yiot-device")
         rows.first.wait_for()
-        assert rows.count() == 3 and p.locator("#yiotScenesGroup").is_visible()
+        assert rows.count() == 4 and p.locator("#yiotScenesGroup").is_visible()
+        assert p.locator("#yiotState").inner_text() == "Подключено"
+        assert p.locator("#yiotCredentials").is_hidden() and p.locator("#yiotToken").is_hidden()
+        assert p.locator(".yiot-room > summary").all_text_contents() == ["Гостиная", "Спальня", "Без комнаты"]
+        assert p.locator(".yiot-room").nth(1).locator("h3").all_text_contents() == ["Вентилятор", "Кондиционер"]
+        assert rows.first.locator(".yiot-power").get_attribute("aria-pressed") == "true"
+        assert rows.last.locator(".yiot-power").count() == 0
         assert rows.first.locator('input[type="range"]').is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 4"
         lamp = rows.first.locator('input[type="checkbox"]')
+        assert lamp.is_hidden()
+        p.locator("#btnYiotSettings").click()
+        assert lamp.is_visible() and p.locator("#yiotToken").is_hidden()
         ui.reject_device = True
         lamp.click()
         p.wait_for_function("() => yiotStatusMsg.textContent.includes('Ошибка записи')")
@@ -642,11 +753,14 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for(state="hidden")
         assert not lamp.is_checked() and rows.first.locator("input[type=range]").is_hidden()
         assert rows.nth(1).locator("button").is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 4"
+        assert p.locator("#yiotState").inner_text() == "Подключено"
         assert not ui.writes("yandex-iot/action") and not ui.writes("yandex-iot/config")
         assert ui.writes("yandex-iot/device") == [{"deviceId":"lamp","enabledForStation":False}] * 2
         p.locator("#yiotEnabled").click()
         rows.first.wait_for(state="hidden")
+        assert p.locator("#yiotState").inner_text() == "Отключено"
+        assert "сохранён" in p.locator("#yiotDetail").inner_text()
         p.locator("#yiotEnabled").click()
         rows.first.wait_for()
         assert not lamp.is_checked()
@@ -654,6 +768,35 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for()
         assert ui.writes("yandex-iot/device")[-1] == {"deviceId":"lamp","enabledForStation":True}
         assert not ui.writes("yandex-iot/action")
+        p.locator("#btnYiotSettings").click()
+        p.locator(".yiot-room > summary").nth(1).click()
+        rows.first.locator(".yiot-power").evaluate("el => { el.click(); el.click(); }")
+        p.wait_for_function("() => document.querySelector('.yiot-power')?.getAttribute('aria-pressed') === 'false'")
+        assert ui.writes("yandex-iot/action") == [{"deviceId":"lamp", "type":"devices.capabilities.on_off", "instance":"on", "value":False}]
+        assert not p.locator(".yiot-room").nth(1).evaluate("el => el.open")
+        # A partial response is not evidence that an account has zero devices.
+        original = ui.yiot.pop("devices")
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Нет связи'")
+        assert not rows.count()
+        ui.yiot["devices"] = []
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+        assert "нет устройств" in p.locator("#yiotStatusMsg").inner_text()
+        ui.yiot["devices"] = original
+        for code, text in [(502, "Нет связи"), (401, "Нужен вход")]:
+            ui.yiot_error = code
+            p.locator("#btnYiotRefresh").click()
+            p.wait_for_function("s => yiotState.textContent === s", arg=text)
+            assert p.locator("#yiotError").is_visible() and not rows.count()
+            assert p.locator("#btnYiotRefresh span").is_visible()
+            assert p.locator("#yiotToken").is_visible() == (code == 401)
+        ui.yiot_error = None
+        ui.yiot["devices"] = []
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+        assert p.locator("#yiotToken").is_hidden() and p.locator("#yiotError").is_hidden()
+        assert "нет устройств" in p.locator("#yiotStatusMsg").inner_text()
         assert p.locator("#yandexIotCard").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
         ui.close()
         print("OK Yandex device access, retry and restore", w, h)
@@ -730,6 +873,7 @@ def main():
             assistant_connection(browser)
             gemini_free_tier(browser)
             dashboard_playback(browser)
+            music_volume(browser)
             track_wave_from_search(browser)
             yandex_devices(browser)
             ring_and_volume(browser)

@@ -63,6 +63,39 @@ class FirmwarePackageTest(unittest.TestCase):
                 if key in ("daemon", "launcher", "ime"):
                     self.assertLessEqual(entry["size"], 32 * 1024**2)
 
+    def test_one_android6_upgrade_path(self):
+        one = FIRMWARE / "one"
+        legacy = json.loads((one / "manifest.json").read_text(encoding="utf-8-sig"))
+        active = json.loads((one / "manifest-v2.json").read_text(encoding="utf-8-sig"))
+        for manifest in (legacy, active):
+            self.assertEqual(manifest["channel"], "one")
+            self.assertEqual(manifest["device"], "tulip-d1")
+            self.assertEqual(manifest.get("releaseTrack", "stable"), "stable")
+        # 2.0.46 cannot install a changed APK on Marshmallow. Its first
+        # update must keep both APKs intact and only replace the daemon.
+        self.assertEqual(legacy["version"], "2.0.47")
+        self.assertEqual(legacy["files"]["launcher"]["sha256"],
+                         "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559")
+        self.assertEqual(legacy["files"]["ime"]["sha256"],
+                         "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb")
+        self.assertEqual(legacy["files"]["launcher"]["url"],
+                         "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk")
+        self.assertEqual(active["version"], self.manifest["version"])
+        if active["version"] == legacy["version"]:
+            self.assertGreaterEqual(active["buildTimeUtc"], legacy["buildTimeUtc"])
+            different = {key for key, entry in active["files"].items()
+                         if entry["sha256"] != legacy["files"][key]["sha256"]}
+            self.assertEqual(different, {"launcher"})
+        self.assertEqual(active["files"]["launcher"], self.manifest["files"]["launcher"])
+        for key, entry in active["files"].items():
+            folder = FIRMWARE if key in ("launcher", "ime") else one
+            path = folder / entry["fileName"]
+            self.assertEqual(path.stat().st_size, entry["size"])
+            self.assertEqual(sha256(path), entry["sha256"])
+            prefix = "one-" if key in ("daemon", "bootlogod") else ""
+            self.assertEqual(entry["url"], "https://github.com/Olegu621/OPENSTATION/releases/download/"
+                             f"v{active['version']}/{prefix}{path.name}")
+
     def test_home_assistant_installer_pin(self):
         header = (ROOT / "daemon/src/net/ha_installer_pin.hpp").read_text(encoding="utf-8")
         match = re.search(r'kHaInstallerSha256\[\]\s*=\s*"([0-9a-f]*)"', header)

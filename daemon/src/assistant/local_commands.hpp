@@ -290,7 +290,7 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         body["thinking"] = std::move(thinking);
     }
     const bool openai = hosted && cfg.cloud_provider == "openai";
-    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 8192 : 2048);
+    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(8192);
     auto messages=Value::make_arr();
     auto add=[&](const std::string& role,const std::string& content){
         auto m=Value::make_obj();
@@ -298,13 +298,39 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         m["content"]=Value::make_str(content);
         messages.push(std::move(m));
     };
-    add("system", hosted
-        ? ("Тебя зовут " + cfg.name + ". Ты — голосовой помощник умной колонки OpenStation Max. Отвечай по-русски кратко и по делу. Если переданы инструменты (tools) — обязательно вызывай их для музыки, погоды, таймеров, громкости, поиска, Zigbee и умного дома.")
-        : ("Тебя зовут " + cfg.name + ". Ответь по-русски кратко. Ты не управляешь устройствами и не имеешь инструментов."));
+    add("system", "Тебя зовут " + cfg.name + ". Ответь по-русски кратко. Если инструменты недоступны, не утверждай, что выполнил действие.");
     add("user",text);
     body["messages"]=std::move(messages);
     return body;
 }
+
+// PC and cloud speak the same Chat Completions protocol. The validated route
+// controls the URL and credentials, not the availability of station commands.
+inline void add_chat_tools(json::Value& body, const json::Value& tools, bool final_round) {
+    if (!final_round && tools.is_arr() && !tools.arr_val.empty()) {
+        body["tools"] = tools;
+        body["tool_choice"] = json::Value::make_str("auto");
+    }
+}
+
+enum class ChatRetry { None, SmallerBudget, TextOnly };
+inline ChatRetry chat_retry(const AssistantConfig& cfg, const HttpClientResponse& response,
+                            const json::Value& body, bool with_tools) {
+    if (response.status_code != 400 && response.status_code != 422) return ChatRetry::None;
+    std::string error = response.body;
+    for (char& ch : error) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    const auto* limit = body.get("max_tokens");
+    if (cfg.routing == "pc" && limit && limit->as_int() > 2048 &&
+        (error.find("max_tokens") != error.npos || error.find("context length") != error.npos ||
+         error.find("context_length") != error.npos))
+        return ChatRetry::SmallerBudget;
+    if (with_tools && (error.find("tool") != error.npos || error.find("function") != error.npos ||
+                       (cfg.routing == "pc" && (error.find("context length") != error.npos ||
+                                               error.find("context_length") != error.npos))))
+        return ChatRetry::TextOnly;
+    return ChatRetry::None;
+}
+
 inline bool make_chat_request(const AssistantConfig& cfg, const std::string& text, HttpClientRequest& req) {
     req = HttpClientRequest{};
     if (cfg.routing == "cloud") {

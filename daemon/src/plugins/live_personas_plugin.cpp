@@ -244,7 +244,7 @@ void LivePersonasPlugin::build_profile_locked(const personas::Persona& p, Assist
     ap.id = p.id;
     ap.name = name_override_.empty() ? p.name : name_override_;
     ap.voice_name = voice_override_.empty() ? p.voice_name : voice_override_;
-    ap.system_prompt = personas::profile_prompt(p, session_memory_ ? memory_text_locked() : "");
+    ap.system_prompt = personas::profile_prompt(p, session_memory_ ? memory_text_locked() : "", ap.name);
     ap.temperature = p.temperature;
     ap.follow_up_sec = std::clamp(follow_up_, 0, 30);
     ap.human_speech = human_speech_;
@@ -265,8 +265,6 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
     AssistantProfile ap;
     std::string greeting;
     std::string id;
-    std::string name;
-    std::string voice;
     std::string face;
     std::string ring_color;
     {
@@ -279,8 +277,6 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
             return err;
         }
         id = p->id;
-        name = p->name;
-        voice = p->voice_name;
         face = face_override_.empty() ? p->face_style : face_override_;
         ring_color = p->ring_color;
         greeting = p->greeting;
@@ -297,8 +293,8 @@ json::Value LivePersonasPlugin::apply_active(std::map<std::string, json::Value>&
     Value out = Value::make_obj();
     out["ok"] = Value::make_bool(true);
     out["active"] = Value::make_str(id);
-    out["name"] = Value::make_str(name);
-    out["voiceName"] = Value::make_str(voice);
+    out["name"] = Value::make_str(ap.name);
+    out["voiceName"] = Value::make_str(ap.voice_name);
     out["greeting"] = Value::make_str(greeting);
     out["faceStyle"] = Value::make_str(face);
     out["ringColor"] = Value::make_str(ring_color);
@@ -428,16 +424,22 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             std::lock_guard<std::mutex> lk(mu_);
             AssistantProfile before;
             if (const auto* p = find_active_locked()) build_profile_locked(*p, before);
+            bool preset_voice = false;
             if (const auto* n = args.get("name"); n && n->is_str()) {
                 const auto* preset = find_locked(n->as_str());
                 if (preset) {
-                    active_id_ = preset->id;
+                    if (active_id_ != preset->id || !name_override_.empty()) {
+                        active_id_ = preset->id;
+                        voice_override_.clear();
+                        face_override_.clear();
+                    }
                     name_override_.clear();
-                    voice_override_.clear();
-                    face_override_.clear();
+                    // Name buttons supply a gender fallback for custom names.
+                    // It must never mask a preset's voice (including older panels).
+                    preset_voice = args.get("autoVoice") && args.get("autoVoice")->as_bool(false);
                 } else name_override_ = utf8_prefix(n->as_str(), 48);
             }
-            if (const auto* v = args.get("voice"); v && v->is_str() &&
+            if (const auto* v = args.get("voice"); !preset_voice && v && v->is_str() &&
                 (voice_known("gemini", v->as_str()) || voice_known("openai", v->as_str())))
                 voice_override_ = v->as_str();
             if (const auto* f = args.get("followUpSec"); f && f->is_num())
@@ -498,7 +500,7 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             std::lock_guard<std::mutex> lk(mu_);
             const auto* p = find_active_locked();
             if (p) {
-                if (voice.empty()) voice = p->voice_name;
+                if (voice.empty()) voice = voice_override_.empty() ? p->voice_name : voice_override_;
                 if (text.empty()) text = p->greeting;
             }
         }
@@ -710,8 +712,8 @@ json::Value LivePersonasPlugin::get_runtime_json() const {
     rt["followUpSec"] = Value::make_int(follow_up_);
     const auto* active = find_active_locked();
     if (active) {
-        rt["activeName"] = Value::make_str(active->name);
-        rt["activeVoice"] = Value::make_str(active->voice_name);
+        rt["activeName"] = Value::make_str(name_override_.empty() ? active->name : name_override_);
+        rt["activeVoice"] = Value::make_str(voice_override_.empty() ? active->voice_name : voice_override_);
         rt["activeFace"] = Value::make_str(face_override_.empty() ? active->face_style : face_override_);
         rt["activeColor"] = Value::make_str(active->ring_color);
     }

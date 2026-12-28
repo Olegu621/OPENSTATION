@@ -1,0 +1,124 @@
+//! Select the detectors to load separately from the ones that need audio now.
+//! The removed command ASR is intentionally not an input. An installed model
+//! is kept warm for alarms and music without continuous duplicate decoding.
+
+const VOICE: u32 = 1;
+const WYOMING: u32 = 2;
+const NAME: u32 = 4;
+const STOCK: u32 = 8;
+const BARGE: u32 = 16;
+const MEDIA: u32 = 32;
+const SECOND: u32 = 64;
+const IDLE: u32 = 128;
+const RINGING: u32 = 256;
+const TRACK: u32 = 512;
+const COMMAND: u32 = 1024;
+const REPLY: u32 = 2048;
+const REFERENCE: u32 = 4096;
+const NAMED_TURN: u32 = 8192;
+
+const KWS: u32 = 1;
+const MUSIC: u32 = 2;
+const STOP: u32 = 4;
+const EXTRA: u32 = 8;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_streams(flags: u32) -> u32 {
+    if flags & WYOMING != 0 {
+        return if flags & NAME != 0 { KWS } else { 0 };
+    }
+    if flags & VOICE == 0 {
+        return 0;
+    }
+    let mut result = 0;
+    if flags & (BARGE | NAME | MEDIA) != 0 {
+        result |= KWS | STOP;
+    }
+    if flags & NAME != 0 {
+        if flags & MEDIA != 0 {
+            result |= MUSIC;
+        }
+        if flags & SECOND != 0 {
+            result |= EXTRA;
+        }
+    }
+    result
+}
+
+const FEED: u32 = 1;
+const MUSIC_ENV: u32 = 2;
+const CHECK_ECHO: u32 = 4;
+const KEEP_TAIL: u32 = 8;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_feed(flags: u32) -> u32 {
+    let alarm = flags & (IDLE | RINGING) == IDLE | RINGING && flags & (NAME | MEDIA) != 0;
+    let music = flags & (IDLE | TRACK | NAME | RINGING | REPLY) == IDLE | TRACK | NAME;
+    let local_name =
+        flags & (IDLE | NAME) == IDLE | NAME && (flags & STOCK == 0 || flags & SECOND != 0);
+    let command = flags & COMMAND != 0;
+    let reply = flags & REPLY != 0;
+    if !(alarm || local_name || (music && flags & MEDIA != 0) || command || reply) {
+        return 0;
+    }
+    let check = reply || alarm || (command && flags & REFERENCE != 0);
+    // The local name and the first command share one utterance. Do not lose
+    // "stop" when the name causes the music graph to give way to a session.
+    let tail = (command || reply) && flags & (NAMED_TURN | IDLE | RINGING) == NAMED_TURN;
+    FEED | if music { MUSIC_ENV } else { 0 }
+        | if check { CHECK_ECHO } else { 0 }
+        | if tail { KEEP_TAIL } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn carry_name_tail_only_into_an_active_voice_turn() {
+        assert_eq!(os_wake_feed(NAMED_TURN | COMMAND), FEED | KEEP_TAIL);
+        assert_eq!(
+            os_wake_feed(NAMED_TURN | COMMAND | REFERENCE),
+            FEED | KEEP_TAIL | CHECK_ECHO
+        );
+        assert_eq!(
+            os_wake_feed(NAMED_TURN | REPLY),
+            FEED | KEEP_TAIL | CHECK_ECHO
+        );
+        assert_eq!(
+            os_wake_feed(NAMED_TURN | IDLE | TRACK | NAME),
+            FEED | MUSIC_ENV
+        );
+        assert_eq!(os_wake_feed(NAMED_TURN | RINGING | COMMAND), FEED);
+        assert_eq!(os_wake_feed(COMMAND), FEED);
+    }
+
+    #[test]
+    fn native_detector_owns_idle_until_fallback_or_an_explicit_second_name() {
+        let config = VOICE | NAME | STOCK | MEDIA;
+        assert_eq!(os_wake_streams(config), KWS | MUSIC | STOP);
+        assert_eq!(os_wake_feed(config | IDLE), 0);
+        assert_eq!(os_wake_feed((config & !STOCK) | IDLE), FEED);
+        assert_eq!(os_wake_feed(config | IDLE | SECOND), FEED);
+        assert_eq!(os_wake_feed(config | IDLE | TRACK), FEED | MUSIC_ENV);
+        assert_eq!(
+            os_wake_feed(config | IDLE | TRACK | RINGING),
+            FEED | CHECK_ECHO
+        );
+    }
+
+    #[test]
+    fn preserve_music_acoustics_independently_of_short_commands() {
+        assert_eq!(os_wake_feed(IDLE | NAME | TRACK), FEED | MUSIC_ENV);
+        assert_eq!(os_wake_feed(IDLE | NAME | TRACK | STOCK), 0);
+        assert_eq!(os_wake_feed(IDLE | TRACK | MEDIA), 0);
+        assert_eq!(os_wake_feed(COMMAND | REFERENCE), FEED | CHECK_ECHO);
+        assert_eq!(os_wake_feed(COMMAND), FEED);
+        assert_eq!(
+            os_wake_feed(IDLE | REPLY | NAME | TRACK | MEDIA),
+            FEED | CHECK_ECHO
+        );
+        assert_eq!(os_wake_streams(WYOMING | NAME | MEDIA | BARGE), KWS);
+        assert_eq!(os_wake_streams(WYOMING | MEDIA), 0);
+    }
+}

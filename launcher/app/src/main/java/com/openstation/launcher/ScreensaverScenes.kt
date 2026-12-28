@@ -91,17 +91,22 @@ object ScreensaverScenes {
         return findScene(norm).title
     }
 
+    private val order = listOf(SCENE_AUTO) + SCENES.map { it.id }
+
+    private fun nextIndex(index: Int, delta: Int, count: Int): Int {
+        if (NativeNavigation.enabled) return NativeNavigation.scene(index, delta, count)
+        val offset = (index.toLong() + delta) % count
+        return ((offset + count) % count).toInt()
+    }
+
     fun nextPreference(currentPref: String?): String {
-        val order = listOf(SCENE_AUTO) + SCENES.map { it.id }
         val idx = order.indexOf(normalizePreference(currentPref))
-        return if (idx < 0) SCENE_AUTO else order[(idx + 1) % order.size]
+        return order[nextIndex(idx, 1, order.size)]
     }
 
     fun stepVisualScene(currentSceneId: String?, delta: Int): SceneSpec {
         val idx = SCENES.indexOfFirst { it.id == currentSceneId }.let { if (it < 0) 0 else it }
-        val n = SCENES.size
-        val next = ((idx + delta) % n + n) % n
-        return SCENES[next]
+        return SCENES[nextIndex(idx, delta, SCENES.size)]
     }
 
     enum class WeatherIconKind { THUNDER, SNOW, RAIN, FOG, PARTLY, CLOUD, NIGHT, SUN }

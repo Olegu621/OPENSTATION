@@ -44,8 +44,9 @@ public:
     void stop();
 
     void update_config(const OtaConfig& cfg);
-    bool check_now();
-    OtaInstallStartResult start_install(bool force = false);
+    bool check_now(const std::function<bool()>& commit_source = {});
+    OtaInstallStartResult start_install(bool force = false, const std::string& track = {},
+                                       const std::string& version = {}, const std::string& build_time = {});
 
     json::Value get_status_json() const;
     json::Value get_bootanim_status_json() const;
@@ -58,10 +59,12 @@ public:
     static std::string compute_file_sha256(const std::string& path, int64_t* out_size = nullptr);
     static std::string compute_bytes_sha256(const void* data, size_t len);
     static int compare_semver(const std::string& a, const std::string& b);
+    static std::string installed_asset_version(const std::string& version);
 
 private:
+    void clear_remote_locked();
     void refresh_local_hashes_locked();
-    bool fetch_and_parse_manifest(std::string& out_err);
+    bool fetch_and_parse_manifest(std::string& out_err, bool allow_missing_beta = false);
     bool download_verified_artifact(const OtaArtifactInfo& art,
                                     const std::vector<std::string>& urls,
                                     const std::string& dst_path,
@@ -70,12 +73,11 @@ private:
                                     int progress_start = -1, int progress_end = -1);
     void repair_mismatched_apks_on_boot();
     void run_check_sync(bool auto_startup = false);
-    void run_install_sync(bool force);
+    void run_install_sync(bool force, const OtaConfig& source, const std::string& expected_manifest);
     void emit_status();
-    std::vector<std::string> build_manifest_urls(const std::string& repo, const std::string& branch) const;
+    std::vector<std::string> build_manifest_urls(const OtaConfig& source) const;
     std::vector<std::string> build_artifact_urls(const OtaArtifactInfo& art,
-                                                 const std::string& repo,
-                                                 const std::string& branch,
+                                                 const OtaConfig& source,
                                                  const std::string& ver) const;
 
     mutable std::mutex mu_;
@@ -94,6 +96,9 @@ private:
     std::string state_ = "idle"; // idle, checking, up_to_date, available, downloading, verifying, installing, restarting, error
     std::string installed_version_ = "1.2.3";
     std::string installed_build_time_;
+    std::string installed_track_ = "stable";
+    bool beta_unavailable_ = false;
+    bool older_build_ = false;
     std::string latest_version_;
     std::string latest_build_time_;
     std::string changelog_;

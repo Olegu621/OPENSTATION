@@ -1,0 +1,176 @@
+//! Build the two optional Sherpa streams when configuration changes.
+//! The base and echo-reference streams must not inherit music triggers.
+use super::{Bytes, EMPTY, Lexicon, Output};
+use crate::gate::os_gate_confidence;
+
+struct Phrase(&'static str, f64, f64, &'static str);
+
+const MUSIC: &[Phrase] = &[
+    Phrase("дальше", 1.10, 0.19, "next"),
+    Phrase("следующая", 1.05, 0.18, "next_s"),
+    Phrase("следующее", 1.05, 0.18, "next_s"),
+    Phrase("следующий", 1.05, 0.18, "next_s"),
+    Phrase("предыдущая", 1.05, 0.18, "prev"),
+    Phrase("предыдущее", 1.05, 0.18, "prev"),
+    Phrase("предыдущий", 1.05, 0.18, "prev"),
+    Phrase("пауза", 1.10, 0.19, "pause"),
+    Phrase("громче", 1.15, 0.19, "louder"),
+    Phrase("погромче", 1.15, 0.18, "louder_long"),
+    Phrase("сделай громче", 1.20, 0.17, "louder_long"),
+    Phrase("сделай погромче", 1.20, 0.17, "louder_long"),
+    Phrase("прибавь звук", 1.20, 0.17, "louder_long"),
+    Phrase("прибавь громкость", 1.20, 0.17, "louder_long"),
+    Phrase("тише", 1.35, 0.16, "quieter"),
+    Phrase("потише", 1.25, 0.16, "quieter_long"),
+    Phrase("сделай тише", 1.20, 0.16, "quieter_long"),
+    Phrase("сделай потише", 1.20, 0.16, "quieter_long"),
+    Phrase("убавь звук", 1.20, 0.17, "quieter_long"),
+    Phrase("убавь громкость", 1.20, 0.17, "quieter_long"),
+];
+
+fn music(lex: &Lexicon, sensitivity: i32, out: &mut Output<'_>) {
+    if lex.index.is_empty() {
+        return;
+    }
+    let bump = if sensitivity < 75 {
+        0.0
+    } else {
+        (f64::from(sensitivity - 70) * 0.0006).min(0.015)
+    };
+    for &Phrase(text, boost, threshold, tag) in MUSIC {
+        let line = format!("{text} :{boost:.2} #{:.2} @music_{tag}", threshold + bump);
+        let before = out.required;
+        lex.phrase(&line, true, out);
+        if out.required > before {
+            out.push(b"\n");
+        }
+    }
+    // ru-vosk-small lacks the merged initial "▁ти". Only add alternative
+    // pronunciations when *all* their tokens are present in this dictionary.
+    for variant in ["ти ше", "ти ш е", "▁т и ш е", "▁ ти ше"] {
+        if variant
+            .split_ascii_whitespace()
+            .all(|s| lex.contains(s.as_bytes()))
+        {
+            out.push(variant.as_bytes());
+            out.push(format!(" :1.35 #{:.2} @music_quieter\n", 0.16 + bump).as_bytes());
+        }
+    }
+}
+
+fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
+    for line in names.split(|&v| v == b'\n').filter(|l| !l.is_empty()) {
+        // Keep explicit calibration and custom label bytes exactly as supplied.
+        if line.contains(&b':') || line.contains(&b'#') {
+            out.push(line);
+        } else {
+            let at = line
+                .windows(2)
+                .position(|w| w == b" @")
+                .unwrap_or(line.len());
+            let alisa = "@алиса".as_bytes();
+            let stock = line.starts_with("▁а ли са".as_bytes())
+                || line.windows(alisa.len()).any(|s| s == alisa);
+            let (score, base) = if stock {
+                (name_score.max(0.35), 0.24)
+            } else {
+                (1.25, 0.20)
+            };
+            let threshold = os_gate_confidence(base, sensitivity);
+            out.push(&line[..at]);
+            out.push(format!(" :{score:.2} #{threshold:.4}").as_bytes());
+            out.push(&line[at..]);
+        }
+        out.push(b"\n");
+    }
+}
+
+/// A null output is a sizing pass. Mode 0 calibrates names and mode 1
+/// builds only the music suffix of the idle music stream.
+///
+/// # Safety
+/// Caller keeps the optional lexicon and names readable for this call and
+/// lends capacity writable, non-overlapping bytes if out is non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_wake_graph(
+    value: *const Lexicon,
+    names: Bytes,
+    mode: u8,
+    sensitivity: i32,
+    name_score: f32,
+    out: *mut u8,
+    capacity: usize,
+) -> usize {
+    // SAFETY: size and exclusivity are part of the call contract.
+    let mut dst = unsafe { Output::new(out, capacity) };
+    match mode {
+        // SAFETY: the owner keeps all inputs live for this call.
+        0 => idle(unsafe { names.read() }, sensitivity, name_score, &mut dst),
+        // SAFETY: null represents the empty lexicon, otherwise a live handle.
+        1 => music(
+            unsafe { value.as_ref() }.unwrap_or(&EMPTY),
+            sensitivity,
+            &mut dst,
+        ),
+        _ => return 0,
+    }
+    dst.required
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(lex: &Lexicon, name: &str, mode: u8, sensitivity: i32) -> String {
+        let render = |p, n| {
+            // SAFETY: test borrows name and lex and owns all output buffers.
+            unsafe {
+                os_wake_graph(
+                    lex,
+                    Bytes {
+                        data: name.as_ptr(),
+                        size: name.len(),
+                    },
+                    mode,
+                    sensitivity,
+                    0.05,
+                    p,
+                    n,
+                )
+            }
+        };
+        let n = render(core::ptr::null_mut(), 0);
+        let mut bytes = vec![0xa7; n + 1];
+        assert_eq!(render(bytes.as_mut_ptr(), n), n);
+        assert_eq!(bytes.pop(), Some(0xa7));
+        let short = n.saturating_sub(3);
+        let mut prefix = vec![0xcc; n + 1];
+        assert_eq!(render(prefix.as_mut_ptr(), short), n);
+        assert_eq!(bytes[..short], prefix[..short]);
+        assert!(prefix[short..].iter().all(|&b| b == 0xcc));
+        String::from_utf8(bytes).unwrap()
+    }
+    #[test]
+    fn idle_keeps_overrides_and_labels_separate_from_music() {
+        let text = "▁а ли са @алиса\n\n▁ки бер @кибер\n▁им я :3 #0.2 @имя\n▁дом\n";
+        let result = run(&EMPTY, text, 0, 85);
+        assert_eq!(
+            result,
+            "▁а ли са :0.35 #0.1566 @алиса\n▁ки бер :1.25 #0.1305 @кибер\n▁им я :3 #0.2 @имя\n▁дом :1.25 #0.1305\n"
+        );
+        assert_eq!(run(&EMPTY, text, 1, 100), "");
+        assert_eq!(run(&EMPTY, text, 9, 10), "");
+    }
+    #[test]
+    fn music_requires_dictionary_and_preserves_every_available_pronunciation() {
+        let lex = Lexicon::parse("▁ 1\nти 2\nше 3\nш 4\nе 5\n▁т 6\nи 7\n".as_bytes());
+        let data = run(&lex, "", 1, 85);
+        assert_eq!(data.lines().count(), 24);
+        assert!(data.contains("▁ ти ше :1.35 #0.17 @music_quieter\n"));
+        assert!(data.contains("ти ше :1.35 #0.17 @music_quieter\n"));
+        assert!(data.contains("ти ш е :1.35 #0.17 @music_quieter\n"));
+        assert!(data.contains("▁т и ш е :1.35 #0.17 @music_quieter\n"));
+        assert!(run(&lex, "", 1, 10).contains("#0.16 @music_quieter"));
+        let small = Lexicon::parse("ти 0\nе 1\n".as_bytes());
+        assert!(!run(&small, "", 1, 100).contains("ти ш е "));
+    }
+}

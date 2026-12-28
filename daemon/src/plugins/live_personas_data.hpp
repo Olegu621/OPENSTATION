@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "assistant/assistant_voices.hpp"
+#include "plugins/live_personas_voice.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/json_min.hpp"
 #include "utils/text.hpp"
@@ -332,6 +333,7 @@ inline json::Value voices_json() {
         Value o = Value::make_obj();
         o["name"] = Value::make_str(v.name);
         o["provider"] = Value::make_str("gemini");
+        o["alternateVoice"] = Value::make_str(adapt_voice("openai", v.name));
         o["male"] = Value::make_bool(v.male);
         o["gender"] = Value::make_str(v.male ? "male" : "female");
         o["description"] = Value::make_str(v.description);
@@ -341,6 +343,7 @@ inline json::Value voices_json() {
         Value o = Value::make_obj();
         o["name"] = Value::make_str(v.id);
         o["provider"] = Value::make_str("openai");
+        o["alternateVoice"] = Value::make_str(adapt_voice("gemini", v.id));
         o["male"] = Value::make_bool(std::string(v.gender) == "male");
         o["gender"] = Value::make_str(v.gender);
         o["description"] = Value::make_str(v.tags_ru);
@@ -353,8 +356,19 @@ inline std::string face_scene(const std::string& style) {
     return "face_" + (is_known_face_style(style) ? style : std::string("classic"));
 }
 
-inline std::string profile_prompt(const Persona& p, const std::string& memory) {
+inline std::string profile_prompt(const Persona& p, const std::string& memory,
+                                  const std::string& assigned_name = {}) {
     std::string s = p.character_prompt;
+    const auto name = voices_detail::trim_ws(assigned_name);
+    if (!name.empty() && name != p.name) {
+        // Change just the persona's self-introduction. Never rewrite quotes or remembered speech.
+        const std::string prefix = "Ты — ";
+        const auto pos = prefix.size() + p.name.size();
+        if (!p.name.empty() && s.rfind(prefix + p.name, 0) == 0 &&
+            (s.size() == pos || s.find_first_of(".,:! \n", pos) == pos))
+            s.replace(prefix.size(), p.name.size(), name);
+        s += "\nПредставляйся именем «" + name + "». Сохраняй его, даже если в истории упоминают прежнее имя.";
+    }
     s += "\nЭмоциональность: " + std::to_string(p.expressiveness) + "/100.";
     s += " Юмор: " + std::to_string(p.humor) + "/100.";
     s += " Разговорчивость: " + std::to_string(p.talkativeness) + "/100.";

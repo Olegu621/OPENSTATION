@@ -21,10 +21,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
 #include <utility>
@@ -52,35 +52,6 @@ public:
     }
 private:
     std::vector<std::pair<uint32_t, uint64_t>> entries_;
-};
-
-// Device writes and queue waits both consume wall time. Silence keeps a backend
-// warm but does not extend the real-audio tail or count as a heard response.
-class PlaybackStreamClock {
-public:
-    static constexpr int kStreamedWarmKeepaliveMs = 1200;
-    bool tail_reported_done = false;
-    void on_real_audio(int64_t now_ms, bool streamed) {
-        last_audio_ms_ = now_ms;
-        elapsed_ms_ = 0;
-        streamed_ = streamed;
-        tail_reported_done = false;
-    }
-    PlaybackGapAction on_empty(int64_t now_ms) {
-        elapsed_ms_ = std::max<int64_t>(0, now_ms - last_audio_ms_);
-        if (elapsed_ms_ <= PlaybackKeepaliveTracker::kTailDrainMs) return PlaybackGapAction::DrainTail;
-        const int limit = streamed_ ? kStreamedWarmKeepaliveMs : PlaybackKeepaliveTracker::kWarmKeepaliveMs;
-        return elapsed_ms_ <= limit ? PlaybackGapAction::WarmIdle : PlaybackGapAction::CloseStream;
-    }
-    bool consume_tail_done_edge() {
-        if (elapsed_ms_ <= PlaybackKeepaliveTracker::kTailDrainMs || tail_reported_done) return false;
-        tail_reported_done = true;
-        return true;
-    }
-private:
-    int64_t last_audio_ms_ = 0;
-    int64_t elapsed_ms_ = 0;
-    bool streamed_ = false;
 };
 
 struct StudioDspConfig {
@@ -129,8 +100,8 @@ public:
     using SpectrumCallback = std::function<void(const std::array<float, 24>& bands)>;
     using SpectrumNeededCallback = std::function<bool()>;
     using StereoTapCallback = std::function<void(int16_t* stereo_48k, size_t frames)>;
-    using StereoLoopbackTapCallback = std::function<void(const float* clean_interleaved, size_t frames,
-                                                         int tracked_ch, int lb_ch, int sample_rate)>;
+    using StereoLoopbackTapCallback = std::function<void(const float* stereo, size_t frames, int sample_rate)>;
+    void set_stereo_master(bool connected);
     void set_tts_gain(double gain) { tts_gain_.store(std::clamp(gain, 0.10, 4.0)); }
     // Software volume applied on the Station Midi direct TDM-A playback path (0..100%).
     void set_playback_volume_percent(int percent) {
@@ -240,6 +211,7 @@ private:
         uint32_t hold_id = 0;
         int64_t room_session = -1;
     };
+    bool clocked_room_locked(size_t input_frames, int sample_rate) const;
 
     // Records frames of a held chunk as written; remembers where each hold id started
     // in the global written-frames counter so per-id playback can be derived.
@@ -255,7 +227,7 @@ private:
                                   const std::string& aaudio_err = "",
                                   const std::string& capture_mode = "aaudio",
                                   bool* out_live_audio = nullptr,
-                                  AlsaFailureStage* failure_stage = nullptr);
+                                  AlsaFailureStage* failure_stage = nullptr, bool stereo_only = false);
     bool input_retry_allowed() const;
     void playback_loop();
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,
@@ -269,7 +241,7 @@ private:
     // stock_vqe can temporarily fall back to AAudio without changing that setting.
     enum class CaptureFrameSource { Alsa, AAudioRaw, AAudioVqe, StockVqe };
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                       CaptureFrameSource frame_source, bool room_input = false);
+                       CaptureFrameSource frame_source, bool room_input = false, bool verified_reference = false);
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -291,6 +263,9 @@ private:
     std::atomic<bool> mic_muted_{false};
     std::atomic<bool> hardware_mute_{false};
     std::atomic<bool> reopen_capture_{false};
+    std::atomic<bool> stereo_master_{false};
+    std::atomic<bool> stereo_override_{false};
+    std::atomic<bool> stereo_reference_ready_{false};
     std::atomic<bool> playing_active_{false};
     std::atomic<uint64_t> playback_epoch_{0};
     std::atomic<int64_t> last_capture_ms_{0};
@@ -398,6 +373,7 @@ private:
     double resamp_phase_ = 0.0;
     double ref_resamp_phase_ = 0.0;
     std::vector<float> clean_buf_;
+    std::vector<float> stereo_reference_buf_;
     std::vector<float> f48_buf_;
     std::vector<float> f16_batch_buf_;
     std::vector<float> ref48_buf_;
@@ -429,7 +405,8 @@ private:
     std::mutex prec_room_worker_mu_;
     std::thread prec_room_worker_;
     mutable std::mutex play_mu_;
-    std::condition_variable play_cv_;    std::queue<PlayChunk> play_q_;
+    std::condition_variable play_cv_;
+    std::deque<PlayChunk> play_q_;
     bool playback_chunk_in_flight_ = false;
 
     mutable std::mutex hold_mu_;

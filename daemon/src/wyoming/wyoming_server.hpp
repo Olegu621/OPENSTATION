@@ -1,13 +1,15 @@
 #pragma once
 
 #include "config.hpp"
+#include "wyoming/capture.hpp"
+#include "wyoming/wire.hpp"
 #include "utils/json_min.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -33,7 +35,9 @@ public:
     void update_config(const WyomingConfig& cfg);
 
     // Feed 16 kHz mono 16-bit PCM from AudioEngine (320 samples / 20 ms chunks)
-    void feed_audio_16k(const int16_t* samples, size_t count, float rms);
+    // Returns a nonzero sample endpoint only for frames eligible for local KWS.
+    uint64_t feed_audio_16k(const int16_t* samples, size_t count, float rms, bool allow_local_wake = false);
+    bool trigger_local_wake(uint64_t detected_end);
 
     // Trigger manual voice session (e.g., Action button press or Web UI "Push to Talk")
     void trigger_button_session(int duration_ms = 5500);
@@ -43,6 +47,7 @@ public:
     // capture only for the same, still-idle HA connection and session.
     uint64_t election_token() const;
     bool start_pulsar_session(uint64_t token, const int16_t* buffer, size_t count);
+    // Called by PulsarWake for both local and satellite modes.
     void set_pulsar_muted(bool muted);
 
     bool satellite_running() const { return remote_run_pipeline_.load() && client_connected(); }
@@ -76,9 +81,9 @@ private:
                            const json::Value& data, const uint8_t* payload = nullptr,
                            size_t payload_len = 0);
     static bool send_raw(int fd, const void* buf, size_t len);
-    void enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
-                       const json::Value& data, const uint8_t* payload = nullptr,
-                       size_t payload_len = 0);
+    // Called with client_mu_ held. Only the TX thread writes to this socket.
+    void enqueue_locked(wyoming::Event kind, const int16_t* pcm = nullptr, size_t count = 0);
+    void clear_tx_locked();
     void tx_loop();
     void pulsar_deadline_loop();
     void report_state(const char* state);
@@ -87,6 +92,7 @@ private:
     bool connected_locked() const;
     uint64_t election_token_locked() const;
     void invalidate_election_locked();
+    uint32_t capture_flags_locked(bool eligible) const;
     void start_audio_locked(bool continuous);
     void enqueue_audio_locked(const int16_t* samples, size_t count);
     void finish_audio_locked(bool send_stop);
@@ -110,12 +116,11 @@ private:
     std::string peer_addr_;
     std::string last_stt_text_;
 
-    Clock::time_point stream_started_tp_{};
-    Clock::time_point stream_until_{};
-    Clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
+    wyoming::Capture capture_;
+    Clock::time_point local_tts_until_{};
     uint64_t election_epoch_ = 1; // 0 is reserved for "not eligible"
-    bool pulsar_muted_ = false;
+    bool mic_muted_ = false;
     // Wyoming responses have no turn ID. Keep the connection reserved between
     // microphone stop and the end of HA's reply. Guarded by client_mu_.
     Clock::time_point reply_until_{};
@@ -125,15 +130,11 @@ private:
     int tts_channels_ = 1;
     int tts_width_ = 2;
 
-    struct QueuedFrame {
-        std::shared_ptr<ClientConn> conn;
-        std::vector<uint8_t> bytes;
-        bool droppable = false;
-    };
-    static constexpr size_t kMaxTxQueue = 64;
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
-    std::deque<QueuedFrame> tx_q_;
+    // No PCM packets survive a client change. Allocate only while enabled.
+    std::shared_ptr<ClientConn> tx_owner_;
+    std::unique_ptr<wyoming::TxQueue> tx_q_;
     std::thread tx_thread_;
     std::thread accept_thread_;
     std::mutex client_thread_mu_;

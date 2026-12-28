@@ -116,7 +116,8 @@ public:
                  bool tls_probe_only = false,
                  const std::vector<std::pair<std::string, std::string>>& extra_headers = {},
                  WsUpgradeInfo* upgrade_info = nullptr,
-                 bool fetch_error_body = false);
+                 bool fetch_error_body = false,
+                 const std::atomic<bool>* probe_cancel = nullptr);
 
     bool send_text(const std::string& text);
     bool send_ping(const std::string& payload = "");

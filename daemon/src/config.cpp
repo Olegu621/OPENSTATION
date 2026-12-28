@@ -1,4 +1,5 @@
 #include "config.hpp"
+#include "ota/ota_release_track.hpp"
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
@@ -8,13 +9,16 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <set>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace openstation {
@@ -170,6 +174,59 @@ bool DaemonConfig::change_listener(const std::string& action, const std::string&
     return true;
 }
 
+void LocationConfig::apply_patch(const json::Value& patch) {
+    const auto* name = patch.get("city");
+    const auto* mode = patch.get("autoDetect");
+    const auto* latitude = patch.get("lat");
+    const auto* longitude = patch.get("lon");
+    const bool coords = latitude && latitude->is_num() && longitude && longitude->is_num();
+    const bool explicit_mode = mode && mode->is_bool();
+    const bool coordinates_only = coords && !patch.get("resolvedEpoch") &&
+        (!name || (name->is_str() && name->as_str().empty()));
+    const bool old_auto = auto_detect;
+    const std::string old_city = city;
+    if (explicit_mode) auto_detect = mode->as_bool();
+    if (name && name->is_str()) {
+        city = name->as_str();
+        city.erase(0, city.find_first_not_of(" \t\r\n"));
+        city.erase(city.find_last_not_of(" \t\r\n") + 1);
+        // Old panels sent only city, including an empty string to resume IP lookup.
+        if (!explicit_mode && city.empty() && !old_city.empty()) auto_detect = true;
+    }
+    if (coordinates_only) {
+        city.clear();
+        if (!explicit_mode) auto_detect = false;
+    }
+    if (!city.empty()) auto_detect = false;
+    if (coordinates_only || city != old_city || (!old_auto && auto_detect)) {
+        lat = lon = 0.0;
+        resolved_city.clear();
+        resolved_country.clear();
+        resolved_epoch = 0;
+    }
+    if (coords) {
+        lat = latitude->as_double();
+        lon = longitude->as_double();
+    }
+    if (auto* x = patch.get("resolvedCity"); x && x->is_str()) resolved_city = x->as_str();
+    if (auto* x = patch.get("resolvedCountry"); x && x->is_str()) resolved_country = x->as_str();
+    if (auto* x = patch.get("resolvedEpoch"); x && x->is_num()) resolved_epoch = x->as_i64();
+    if (!city.empty()) {
+        // Legacy files may contain both a manual city and another city's IP cache.
+        resolved_city = city;
+        resolved_country.clear();
+        resolved_epoch = 0;
+        lat = lon = 0.0;
+    }
+}
+
+std::string LocationConfig::weather_key() const {
+    // Keep the key stable across refreshes of the same place. Never include a timestamp.
+    const auto key = std::string(uses_ip() ? "auto:" : "manual:") + effective_city() +
+                     "|" + std::to_string(lat) + "|" + std::to_string(lon);
+    return std::to_string(std::hash<std::string>{}(key));
+}
+
 void DaemonConfig::sanitize_and_validate() {
     web_port = (web_port >= 1 && web_port <= 65535) ? web_port : 8080;
     device_hostname = sanitize_hostname(device_hostname);
@@ -194,7 +251,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
-    if (!is_one_of(led_screen.tv_companion, {"always", "active", "off"})) led_screen.tv_companion = "always";
+    if (!is_one_of(led_screen.tv_companion, {"always", "active", "alice", "alice_active", "off"})) led_screen.tv_companion = "always";
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
@@ -529,6 +586,7 @@ void DaemonConfig::sanitize_and_validate() {
 
     ota.repo = sanitize_github_repo(ota.repo);
     ota.branch = sanitize_git_branch(ota.branch);
+    if (!ota_track::valid(ota.release_track)) ota.release_track = "stable";
 
     if (network.wifi_adb_port < 1024 || network.wifi_adb_port > 65535) {
         network.wifi_adb_port = 5555;
@@ -916,6 +974,7 @@ json::Value DaemonConfig::to_json() const {
     ot["syncBootanimation"] = Value::make_bool(ota.sync_bootanimation);
     ot["repo"] = Value::make_str(ota.repo);
     ot["branch"] = Value::make_str(ota.branch);
+    ot["releaseTrack"] = Value::make_str(ota.release_track);
     root["ota"] = std::move(ot);
 
     Value nw = Value::make_obj();
@@ -1144,13 +1203,7 @@ void DaemonConfig::from_json(const json::Value& v) {
     }
 
     if (auto* loc = v.get("location"); loc && loc->is_obj()) {
-        if (auto* x = loc->get("autoDetect"); x && x->is_bool()) location.auto_detect = x->as_bool();
-        if (auto* x = loc->get("city"); x && x->is_str()) location.city = x->as_str();
-        if (auto* x = loc->get("lat"); x && x->is_num()) location.lat = x->as_double();
-        if (auto* x = loc->get("lon"); x && x->is_num()) location.lon = x->as_double();
-        if (auto* x = loc->get("resolvedCity"); x && x->is_str()) location.resolved_city = x->as_str();
-        if (auto* x = loc->get("resolvedCountry"); x && x->is_str()) location.resolved_country = x->as_str();
-        if (auto* x = loc->get("resolvedEpoch"); x && x->is_num()) location.resolved_epoch = x->as_i64();
+        location.apply_patch(*loc);
     }
 
     if (auto* in = v.get("input"); in && in->is_obj()) {
@@ -1372,6 +1425,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ot->get("syncBootanimation"); x && x->is_bool()) ota.sync_bootanimation = x->as_bool();
         if (auto* x = ot->get("repo"); x && x->is_str()) ota.repo = x->as_str();
         if (auto* x = ot->get("branch"); x && x->is_str()) ota.branch = x->as_str();
+        if (auto* x = ot->get("releaseTrack")) ota.release_track = x->as_str("stable");
     }
 
     if (auto* x = v.get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
@@ -1541,10 +1595,24 @@ void DaemonConfig::from_json(const json::Value& v) {
     sanitize_and_validate();
 }
 
+bool DaemonConfig::load_at_startup() {
+    if (load()) return true;
+    if (read_state == ReadState::Missing) return false;
+    // Storage can become available shortly after the process starts. Do not
+    // mark migrations as complete or create a fresh config during that window.
+    for (int delay : {150, 450}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        if (load()) return true;
+    }
+    return false;
+}
+
 bool DaemonConfig::load() {
     FILE* fp = fopen(path.c_str(), "rbe");
     if (!fp) {
-        LOGI("Config", "No existing config at %s, using defaults", path.c_str());
+        read_state = errno == ENOENT && !settings_read_failed() ? ReadState::Missing : ReadState::Unavailable;
+        if (settings_read_failed()) LOGE("Config", "Cannot read %s, preserving existing file", path.c_str());
+        else LOGI("Config", "No existing config at %s, using defaults", path.c_str());
         return false;
     }
     std::string data;
@@ -1552,12 +1620,15 @@ bool DaemonConfig::load() {
     while (size_t n = fread(buf, 1, sizeof(buf), fp)) {
         data.append(buf, n);
     }
+    const bool read_failed = ferror(fp) != 0;
     fclose(fp);
     json::Value v;
-    if (!json::Parser::parse(data, v)) {
-        LOGW("Config", "Failed to parse %s, using defaults", path.c_str());
+    if (read_failed || !json::Parser::parse(data, v) || !v.is_obj()) {
+        read_state = read_failed ? ReadState::Unavailable : ReadState::Malformed;
+        LOGE("Config", "Incomplete or invalid settings at %s, preserving existing file", path.c_str());
         return false;
     }
+    read_state = ReadState::Ready;
     from_json(v);
     saved_listeners.clear();
     assistant.listener = "Общий";
@@ -1585,12 +1656,13 @@ bool DaemonConfig::load() {
 }
 
 bool DaemonConfig::commit(const DaemonConfig& next) {
-    if (path != next.path || !next.save()) return false;
+    if (settings_read_failed() || path != next.path || !next.save()) return false;
     *this = next;
     return true;
 }
 
 bool DaemonConfig::save() const {
+    if (settings_read_failed()) return false;
     auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
         std::string dir = path.substr(0, slash);

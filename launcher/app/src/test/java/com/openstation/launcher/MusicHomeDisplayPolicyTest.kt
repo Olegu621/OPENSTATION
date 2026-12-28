@@ -21,6 +21,36 @@ class MusicHomeDisplayPolicyTest {
     )
 
     @Test
+    fun stoppedTrackIsNotAPauseAndDoesNotKeepScreensaverActive() {
+        val song = track("1", "Трек")
+        for (provider in listOf("my_wave", "radio", "spotify", "external", "plugin:music_assistant")) {
+            val stopped = YmPlayerSnapshot(sourceType = provider, currentTrack = song, durationMs = song.durationMs)
+            assertEquals("ОСТАНОВЛЕНО", MusicHomeDisplayPolicy.playbackLabel(stopped))
+            assertNull(MusicHomeDisplayPolicy.screensaverTrack(stopped))
+            assertEquals("yandex", MusicHomeDisplayPolicy.resolveTransportService(stopped, "yandex"))
+
+            val paused = stopped.copy(paused = true)
+            assertEquals("НА ПАУЗЕ", MusicHomeDisplayPolicy.playbackLabel(paused))
+            assertEquals(song, MusicHomeDisplayPolicy.screensaverTrack(paused))
+            assertEquals(provider, MusicHomeDisplayPolicy.resolveTransportService(paused, "yandex"))
+            val playing = stopped.copy(playing = true)
+            assertEquals("СЕЙЧАС ИГРАЕТ", MusicHomeDisplayPolicy.playbackLabel(playing))
+            assertEquals(song, MusicHomeDisplayPolicy.screensaverTrack(playing))
+        }
+    }
+
+    @Test
+    fun errorsAndBufferingDoNotLookLikeAStoppedTrack() {
+        val failed = YmPlayerSnapshot(currentTrack = track("2", "Песня"), lastError = "timeout")
+        assertEquals("ОШИБКА ВОСПРОИЗВЕДЕНИЯ", MusicHomeDisplayPolicy.playbackLabel(failed))
+        assertNull(MusicHomeDisplayPolicy.screensaverTrack(failed))
+        val loading = failed.copy(buffering = true, playing = true)
+        assertEquals("ЗАГРУЗКА", MusicHomeDisplayPolicy.playbackLabel(loading))
+        assertEquals(loading.currentTrack, MusicHomeDisplayPolicy.screensaverTrack(loading))
+        assertNull(MusicHomeDisplayPolicy.screensaverTrack(loading.copy(currentTrack = null)))
+    }
+
+    @Test
     fun spotifyPlayingOverridesPausedYandexOrSoundCloud() {
         val localPausedYm = YmPlayerSnapshot(
             playing = false,

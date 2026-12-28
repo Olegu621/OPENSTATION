@@ -1587,6 +1587,8 @@ textarea { resize: vertical; line-height: 1.45; }
 .conn-banner > div, .alarm-banner > div { flex: 1; display: flex; flex-direction: column; font-size: 0.84rem; }
 .conn-banner b, .alarm-banner b { font-size: 0.94rem; }
 .conn-banner { background: rgba(251, 66, 104, 0.16); border: 1px solid rgba(251, 66, 104, 0.42); color: var(--negative); }
+#settingsReadWarning > div { gap: 4px; }
+#settingsReadDetail { color: var(--text); }
 .alarm-banner { background: rgba(var(--accent-rgb), 0.16); border: 1px solid rgba(var(--accent-rgb), 0.44); color: var(--text); }
 body.offline .content { opacity: 0.45; pointer-events: none; }
 
@@ -1677,6 +1679,9 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   }
   .content { padding: 14px 14px 20px; }
   .conn-banner, .alarm-banner { width: calc(100% - 28px); flex-wrap: wrap; }
+  #settingsReadWarning { gap: 10px 8px; }
+  #settingsReadWarning > div { flex: 1 0 100%; }
+  #settingsReadWarning .btn { flex: 1 0 auto; padding-inline: 8px; min-height: 44px; }
   .grid-2-tight, .grid-3-tight { grid-template-columns: minmax(0, 1fr); }
 
   .bottom-nav {
@@ -1857,6 +1862,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
 }
 .dsp-eq16-track input.dsp-eq16-slider,
 #tab-plugins input.dsp-eq16-slider[type="range"] {
+  --volume-thumb: 18px;
   -webkit-appearance: none; appearance: none;
   width: 102px; height: 7px; flex-shrink: 0;
   padding: 0; margin: 0; border-radius: 9999px;
@@ -2274,8 +2280,8 @@ html.os-new-year .quick-menu{background:linear-gradient(160deg,#2a2218,#16120d)!
 html.os-new-year .page-title,html.os-new-year .card h2,html.os-new-year .card h3{color:#fff7ec!important}
 html.os-new-year .card,html.os-new-year .glass-container{background:var(--card)!important;border:1px solid rgba(246,195,106,.2)!important;box-shadow:0 10px 30px rgba(0,0,0,.28),inset 0 0 0 1px rgba(246,195,106,.04)!important}
 html.os-new-year .btn{background:rgba(58,45,32,.9)!important;color:#fff7ec!important;border:1px solid rgba(246,195,106,.22)!important}
-html.os-new-year .btn:hover{background:rgba(82,62,40,.95)!important;border-color:rgba(246,195,106,.42)!important}
-html.os-new-year .btn:active{background:rgba(46,35,25,.95)!important}
+html.os-new-year .btn:not(.btn-accent,.btn-danger):hover{background:rgba(82,62,40,.95)!important;border-color:rgba(246,195,106,.42)!important}
+html.os-new-year .btn:not(.btn-accent,.btn-danger):active{background:rgba(46,35,25,.95)!important}
 html.os-new-year .btn-accent{background:linear-gradient(135deg,#f3bb61,#d99942)!important;color:#211509!important;border-color:transparent!important}
 html.os-new-year .btn-accent .sp-ico{filter:brightness(0)!important}
 html.os-new-year .btn-danger{background:#3b2222!important;border-color:#6a3a35!important;color:#ffb4a4!important}

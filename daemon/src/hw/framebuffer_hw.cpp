@@ -1,4 +1,5 @@
 #include "hw/framebuffer_pixel.hpp"
+#include "utils/thread_label.hpp"
 #include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
 #include "hw/led_ring_policy.hpp"
@@ -4149,6 +4150,7 @@ void FramebufferHw::render_tulip_leds(const LedRingConfig& cfg) {
 }
 
 void FramebufferHw::worker_loop() {
+    name_worker("os.display");
     using clock = std::chrono::steady_clock;
     auto start_tp = clock::now();
     auto last_sensor_tp = clock::now() - std::chrono::seconds(5);

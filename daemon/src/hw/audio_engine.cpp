@@ -1,8 +1,10 @@
 #include "hw/audio_engine.hpp"
+#include "utils/thread_label.hpp"
 #include "hw/midi_alice_wake.hpp"
 #include "hw/opensles_output.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/loopback_channels.hpp"
+#include "hw/stereo_capture_policy.hpp"
 #include "hw/playback_gap_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
 #include "hw/stock_vqe.hpp"
@@ -473,6 +475,10 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
         measurement_changed = cfg_.output_route != cfg.output_route ||
                               cfg_.primary_mic_channel != cfg.primary_mic_channel;
         reopen = (cfg_.capture_mode != cfg.capture_mode) ||
+                 (stereo_master_.load() && platform::current_profile().kind == platform::DeviceKind::Max &&
+                  (cfg_.loopback_enable != cfg.loopback_enable ||
+                   cfg_.loopback_channel != cfg.loopback_channel ||
+                   cfg_.primary_mic_channel != cfg.primary_mic_channel)) ||
                  (cfg_.pdm_gain != cfg.pdm_gain) ||
                  (cfg_.pdm_filter != cfg.pdm_filter);
         if (reopen) retry_selected_input_ = true;
@@ -572,8 +578,23 @@ void AudioEngine::reset_capture_dsp() {
     aec_hangover_ = 0;
 }
 
+void AudioEngine::set_stereo_master(bool connected) {
+    if (stereo_master_.exchange(connected) == connected) return;
+    if (platform::current_profile().kind != platform::DeviceKind::Max) return;
+    if (!connected) {
+        if (stereo_override_.load()) reopen_capture_.store(true);
+        return;
+    }
+    // Keep a working reference, explicit native VQE, and disabled inputs intact.
+    std::lock_guard<std::mutex> lk(cfg_mu_);
+    if (!stereo_reference_ready_.load() && cfg_.capture_mode != "stock_vqe" &&
+        stereo_reference_allowed(StereoNode::MaxPdm, 16, 48000, cfg_.loopback_channel,
+                                 cfg_.primary_mic_channel, cfg_.loopback_enable))
+        reopen_capture_.store(true);
+}
+
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                                CaptureFrameSource frame_source, bool room_input) {
+                                CaptureFrameSource frame_source, bool room_input, bool verified_reference) {
     const bool native_stock = frame_source == CaptureFrameSource::StockVqe;
     const bool vqe_input = native_stock || frame_source == CaptureFrameSource::AAudioVqe;
     // A read already in flight can finish after the switch closes. Gate both
@@ -665,13 +686,26 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     const bool measuring = room_.active(steady_now_ms());
     // Tap full-system TDMOUT_A stereo loopback (Android music + BT + daemon audio) before decimation.
     // Channels lb_ch/lb_ch+1 are the speaker output reference, never microphones 0..6.
-    if (!room_input && !measuring && !midi_capture && is_stereo_loopback(tap_channel, tracked_ch) && frames > 0) {
+    if (verified_reference && stereo_master_.load() && frame_source == CaptureFrameSource::Alsa &&
+        !room_input && !measuring && frames > 0 &&
+        stereo_reference_allowed(max_alsa ? StereoNode::MaxPdm : StereoNode::OneTdm,
+                                 ch_count, sample_rate, tap_channel, cfg_copy.primary_mic_channel,
+                                 cfg_copy.loopback_enable)) {
         StereoLoopbackTapCallback lb_tap;
         {
             std::lock_guard<std::mutex> tlk(stereo_tap_mu_);
             lb_tap = stereo_lb_tap_cb_;
         }
-        if (lb_tap) lb_tap(clean, frames, tracked_ch, tap_channel, sample_rate);
+        if (lb_tap) {
+            // The plugin cannot index the microphone channels, even on a bad configuration.
+            stereo_reference_buf_.resize(frames * 2);
+            for (size_t i = 0; i < frames; ++i) {
+                const float* ref = clean + i * tracked_ch + tap_channel;
+                stereo_reference_buf_[i*2] = ref[0];
+                stereo_reference_buf_[i*2 + 1] = ref[1];
+            }
+            if (!blocked() && stereo_master_.load()) lb_tap(stereo_reference_buf_.data(), frames, sample_rate);
+        }
     }
     // 2. Mix/select mono mic channel and aligned loopback reference in float32
     f48_buf_.resize(frames);
@@ -1329,7 +1363,7 @@ bool AudioEngine::input_retry_allowed() const {
 
 bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_errno, const std::string& aaudio_err,
                                              const std::string& capture_mode, bool* out_live_audio,
-                                             AlsaFailureStage* failure_stage) {
+                                             AlsaFailureStage* failure_stage, bool stereo_only) {
     if (failure_stage) *failure_stage = AlsaFailureStage::Open;
     if (out_live_audio) *out_live_audio = false;
     const auto asound_probe = hw::probe_live_asound();
@@ -1470,10 +1504,13 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
 
     for (size_t cand_idx = 0; cand_idx < candidates.size(); ++cand_idx) {
         const auto& cand = candidates[cand_idx];
+        if (stereo_only && stereo_capture_node(dev_kind == platform::DeviceKind::Max, false,
+                cand.dev_path, asound_probe.cards, asound_probe.pcm_entries) != StereoNode::MaxPdm) continue;
         const bool has_fallback_cand = (cand_idx + 1 < candidates.size());
         int busy_grace_tries = 0;
         for (size_t att_idx = 0; att_idx < attempt_count; ++att_idx) {
             const auto& att = attempts[att_idx];
+            if (stereo_only && (att.ch != 16 || att.rate != 48000)) continue;
             // Midi hw:0,2: period 3072 frames @ 96 kHz is the VQE chunk (buffer = 4 periods);
             // Max keeps its 1024/512 cadence.
             const unsigned int want_per = is_tulip
@@ -1600,6 +1637,11 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     mic_spec_zero_sent_ = false;
 
     const unsigned int logical_ch = packed_s16 ? (ch * 2u) : ch;
+    const auto stereo_node = stereo_capture_node(dev_kind == platform::DeviceKind::Max, is_tulip,
+                                                opened_dev, asound_probe.cards, asound_probe.pcm_entries);
+    const bool verified_reference = packed_s16 == is_tulip &&
+            stereo_reference_allowed(stereo_node, logical_ch, rate, 8, -1, true);
+    stereo_reference_ready_.store(verified_reference);
     const std::string backend_tag =
         "alsa_" + std::to_string(logical_ch) + "ch_" + std::to_string(rate / 1000) + "k" +
         (packed_s16 ? "_packed" : "");
@@ -1760,12 +1802,14 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                     capture_backend_ = backend_tag;
                 }
             }
-            process_frame(buf.data(), got_frames, static_cast<int>(logical_ch), static_cast<int>(rate), CaptureFrameSource::Alsa);
+            process_frame(buf.data(), got_frames, static_cast<int>(logical_ch), static_cast<int>(rate),
+                          CaptureFrameSource::Alsa, false, verified_reference);
         }
     }
 
     ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     ::close(fd);
+    stereo_reference_ready_.store(false);
     active_channels_.store(0);
     if (alsa_dead_abort || read_error) {
         if (failure_stage) {
@@ -1785,6 +1829,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
 }
 
 void AudioEngine::capture_loop() {
+    name_worker("os.capture");
     bool prefer_alsa_after_silence = false;
     bool alsa_pinned_after_vqe_failure = false;
     bool prev_alsa_was_live = false;
@@ -1825,6 +1870,7 @@ void AudioEngine::capture_loop() {
     int alsa_mode_fail_streak = 0;
     bool alsa_mode_fallback_to_aaudio = false;
     Pcm1Fallback pcm1_fallback;
+    bool stereo_attempted = false;
 
     while (running_.load()) {
         if (manual_recovery_requested_.exchange(false)) {
@@ -1838,6 +1884,7 @@ void AudioEngine::capture_loop() {
             alsa_mode_fallback_to_aaudio = false;
         }
         if (reopen_capture_.exchange(false)) {
+            stereo_attempted = false;
             prefer_alsa_after_silence = false;
             alsa_pinned_after_vqe_failure = false;
             prev_alsa_was_live = false;
@@ -1865,13 +1912,30 @@ void AudioEngine::capture_loop() {
         }
 
         std::string mode;
+        bool request_stereo = false;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             mode = cfg_.capture_mode;
+            request_stereo = stereo_master_.load() && !stereo_attempted && mode != "stock_vqe" &&
+                platform::current_profile().kind == platform::DeviceKind::Max &&
+                stereo_reference_allowed(StereoNode::MaxPdm, 16, 48000, cfg_.loopback_channel,
+                                         cfg_.primary_mic_channel, cfg_.loopback_enable);
             if (retry_selected_input_) {
                 pcm1_fallback.reset();
                 retry_selected_input_ = false;
             }
+        }
+        // A connected master needs the two output references missing on a mono
+        // Android fallback. Probe the known D1c layout once, preserving the user's
+        // input preference and existing fallback backoff on failure.
+        if (request_stereo) {
+            stereo_attempted = true;
+            stereo_override_.store(true);
+            if (stereo_master_.load() && !reopen_capture_.load() &&
+                !run_alsa_capture_session(0, nullptr, "", "alsa_pcm1", nullptr, nullptr, true))
+                LOGW("StereoPair", "No verified stereo reference, resuming configured capture");
+            stereo_override_.store(false);
+            continue;
         }
         // Non-Android Linux targets (Station Midi) and Android 6 targets without AAudio (Station 1)
         // use direct ALSA capture continuously without periodic 30-second AAudio/VQE retry interruptions.
@@ -2282,10 +2346,29 @@ void AudioEngine::play_wyoming_pcm(const int16_t* samples, size_t frame_count, i
     play_pcm_impl(samples, frame_count, sample_rate, channels, false, 0, false, -1, &wyoming_resampler_);
 }
 
+bool AudioEngine::clocked_room_locked(size_t input_frames, int sample_rate) const {
+    // Keep the existing two slots for large batches. A stereo UDP packet can
+    // be only 10 ms, so allow short bursts to cover a scheduling stall without
+    // prebuffering or delaying normal output. Never extend a mixed queue.
+    if (play_q_.size() < 2) return true;
+    constexpr size_t burst_frames = 40 * 48;
+    if (play_q_.size() >= 8 || input_frames > static_cast<size_t>(sample_rate)) return false;
+    const uint64_t input48 = (static_cast<uint64_t>(input_frames) * 48000 + sample_rate - 1) / sample_rate;
+    uint64_t frames = input48;
+    for (const auto& pending : play_q_) {
+        if (!pending.clocked) return false;
+        frames += pending.samples_48k_stereo.size() / 2;
+        // The streaming resampler carries a fractional phase between chunks.
+        if (frames > burst_frames + 1) return false;
+    }
+    return true;
+}
+
 void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                                 bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
                                 WyomingTtsResampler* wyoming) {
     if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
+    const auto cur_epoch = playback_epoch_.load();
 
     FirstSoundCallback first_sound;
     {
@@ -2304,7 +2387,7 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
     // frames never burn CPU or corrupt stateful Pro-C 2 / Pro-L 2 / resampler history.
     if (clocked) {
         std::lock_guard<std::mutex> lk(play_mu_);
-        if (play_q_.size() >= 2) return;
+        if (!clocked_room_locked(frame_count, sample_rate)) return;
     }
 
     StudioDspConfig sdsp;
@@ -2313,16 +2396,15 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
         sdsp = studio_dsp_cfg_;
     }
 
-    bool playback_was_idle = false;
-    {
-        std::lock_guard<std::mutex> lk(play_mu_);
-        playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
-    }
-
-    uint64_t cur_epoch = 0;
     {
         std::lock_guard<std::mutex> dlk(dsp_play_mu_);
-        cur_epoch = playback_epoch_.load();
+        bool playback_was_idle;
+        {
+            std::lock_guard<std::mutex> lk(play_mu_);
+            if (playback_epoch_.load() != cur_epoch) return;
+            if (clocked && !clocked_room_locked(frame_count, sample_rate)) return;
+            playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
+        }
         if (cur_epoch != play_dsp_epoch_ || (room_session < 0 && playback_was_idle)) {
             play_resampler_.reset();
             play_resampler_oneshot_.reset();
@@ -2465,20 +2547,21 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
                 std::lock_guard<std::mutex> tlk(stereo_tap_mu_);
                 tap = stereo_tap_cb_;
             }
-            if (tap) tap(chunk.samples_48k_stereo.data(), out_frames);
+            // DSP may have outlived a stop request. Check before forwarding to
+            // the peer, without holding the playback lock across its callback.
+            if (tap && playback_epoch_.load() == cur_epoch)
+                tap(chunk.samples_48k_stereo.data(), out_frames);
         }
-    }
-
-    {
+        // Publish in DSP order. The playback worker only takes play_mu_.
         std::lock_guard<std::mutex> lk(play_mu_);
         // Never resurrect a chunk cancelled by clear_playback_queue() while DSP was executing.
         if (playback_epoch_.load() != cur_epoch) return;
         chunk.epoch = cur_epoch;
-        if (clocked && play_q_.size() >= 2) return; // bounded delay, never displace an alert
+        if (clocked && !clocked_room_locked(frame_count, sample_rate)) return;
         while (play_q_.size() >= kMaxPlayQueueChunks) {
-            play_q_.pop();
+            play_q_.pop_front();
         }
-        play_q_.push(std::move(chunk));
+        play_q_.push_back(std::move(chunk));
     }
     play_cv_.notify_one();
 }
@@ -2568,8 +2651,8 @@ void AudioEngine::start_room_tone() {
             {
                 std::lock_guard<std::mutex> lk(play_mu_);
                 chunk.epoch = playback_epoch_.load();
-                while (play_q_.size() >= kMaxPlayQueueChunks) play_q_.pop();
-                play_q_.push(std::move(chunk));
+                while (play_q_.size() >= kMaxPlayQueueChunks) play_q_.pop_front();
+                play_q_.push_back(std::move(chunk));
             }
             play_cv_.notify_one();
         }
@@ -2655,9 +2738,7 @@ void AudioEngine::clear_playback_queue() {
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         playback_epoch_.fetch_add(1);
-        while (!play_q_.empty()) {
-            play_q_.pop();
-        }
+        play_q_.clear();
         playback_rms_.store(0.0f);
     }
     play_cv_.notify_all();
@@ -3353,7 +3434,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             if (!running_.load() || playback_epoch_.load() != active_epoch) break;
             if (!play_q_.empty()) {
                 next_c = std::move(play_q_.front());
-                play_q_.pop();
+                play_q_.pop_front();
                 got_next = true;
             }
         }
@@ -3496,7 +3577,7 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
             if (!keep_going(active_epoch)) break;
             if (!play_q_.empty()) {
                 next_c = std::move(play_q_.front());
-                play_q_.pop();
+                play_q_.pop_front();
                 got_next = true;
             }
         }
@@ -3542,6 +3623,7 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
 }
 
 void AudioEngine::playback_loop() {
+    name_worker("os.playback");
     // Keep the current chunk across AAudio reopen attempts so a route switch
     // (e.g. Speaker <-> HDMI Out) resumes seamlessly instead of truncating TTS.
     PlayChunk chunk;
@@ -3557,7 +3639,7 @@ void AudioEngine::playback_loop() {
             play_cv_.wait(lk, [&] { return !running_.load() || !play_q_.empty(); });
             if (!running_.load()) break;
             chunk = std::move(play_q_.front());
-            play_q_.pop();
+            play_q_.pop_front();
             chunk_off = 0;
             chunk_reopens = 0;
             last_aaudio_play_err.clear();
@@ -3741,7 +3823,7 @@ void AudioEngine::playback_loop() {
                 if (!running_.load() || playback_epoch_.load() != active_epoch) break;
                 if (!play_q_.empty()) {
                     next_c = std::move(play_q_.front());
-                    play_q_.pop();
+                    play_q_.pop_front();
                     got_next = true;
                 }
             }

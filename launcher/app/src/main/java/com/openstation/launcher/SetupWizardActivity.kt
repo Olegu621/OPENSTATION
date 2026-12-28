@@ -200,8 +200,8 @@ class SetupWizardActivity : Activity() {
     private var curWifiEnabled = false
     private var curFwVersion = BuildConfig.VERSION_NAME
     private var curAgentMode = true
-    private var curDnsMode = ""
-    private var curDnsHost = ""
+    private var dnsCatalogLoaded = false
+    private var dnsState: WizardDns? = null
     private var curTimezone = ""
     private var curAutoTimezone = true
     private var curLocalHHMM = ""
@@ -211,7 +211,8 @@ class SetupWizardActivity : Activity() {
     private val pollInFlight = java.util.concurrent.atomic.AtomicBoolean(false)
     private var curOtaState = "idle"
     private var curOtaBusy = false
-    private var curOtaLatest = ""
+    private var curOtaSelection = OtaSelection.from(null)
+    private val curOtaLatest get() = curOtaSelection.version
     private var curOtaUpdateAvailable = false
     private var otaInstallRequested = false
     private var awaitingOtaBoot = false
@@ -257,6 +258,16 @@ class SetupWizardActivity : Activity() {
         Thread(job, "WizardSettings").apply { isDaemon = true }
     }
     private var remoteAutoSearching = false
+    private var cancelRemoteSearch: (() -> Unit)? = null
+    private var searchRevision = 0
+
+    private fun stopRemoteSearch() {
+        searchRevision++
+        handler.removeCallbacks(remoteRetryRunnable)
+        remoteAutoSearching = false
+        cancelRemoteSearch?.invoke()
+        cancelRemoteSearch = null
+    }
     private var initialWindowFocusHandled = false
     private var remoteSearchDetail = "Ищем пульт по Bluetooth…"
     private val remoteRetryRunnable =
@@ -321,6 +332,8 @@ class SetupWizardActivity : Activity() {
     }
 
     override fun onStop() {
+        // A system pairing dialog can pause the wizard without hiding it.
+        stopRemoteSearch()
         StationAudioService.setWizardVisible(false)
         super.onStop()
     }
@@ -340,12 +353,7 @@ class SetupWizardActivity : Activity() {
         handler.removeCallbacks(pollRunnable)
         handler.removeCallbacks(remoteRetryRunnable)
         ledRingPreview.setPreviewActive(false)
-        remoteAutoSearching = false
         dismissActiveDialog()
-        try {
-            StationAudioService.instance?.bleRemoteManager?.stopScan()
-        } catch (_: Throwable) {
-        }
         super.onPause()
     }
 
@@ -789,21 +797,21 @@ class SetupWizardActivity : Activity() {
         btnRow.addView(btnWifiOpenSettings)
 
         btnWifiDnsToggle =
-            makeActionButton("DNS: Авто") {
-                val useComss = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", true)
+            makeActionButton("DNS") {
+                val dns = dnsState
+                if (dns == null || changes.saving) {
+                    Toast.makeText(this, if (dns == null) "Ждём ответ станции…" else "Сохраняем изменения…", Toast.LENGTH_SHORT).show()
+                    pollDaemonStatus()
+                    return@makeActionButton
+                }
                 showOptionPicker(
-                    title = "Частный DNS",
-                    subtitle = "Меняйте этот параметр, только если он нужен для вашей сети.",
-                    labels = listOf("Автоматически", "Сервер dns.comss.one"),
-                    selected = when {
-                        useComss -> 1
-                        curDnsMode == "opportunistic" -> 0
-                        else -> -1
-                    },
+                    title = if (dns.routeOnly) "Подключение к Gemini" else "Настройка DNS",
+                    subtitle = dns.subtitle,
+                    labels = dns.choices.map { it.label },
+                    selected = dns.selected,
                     anchor = btnWifiDnsToggle,
                 ) { index ->
-                    if (index == 1) applyPrivateDns("hostname", "dns.comss.one")
-                    else applyPrivateDns("opportunistic", "")
+                    if (index != dns.selected) applyPrivateDns(dns.choices[index])
                 }
             }.apply {
                 SpriteIcons.setStart(this, R.drawable.ic_sp_shield, 15, 6, WizardColors.text)
@@ -918,9 +926,10 @@ class SetupWizardActivity : Activity() {
 
         btnOtaInstall =
             makeActionButton("Установить обновление") {
-                val target = curOtaLatest
-                val prompt = otaInstallPrompt(this, curFwVersion, target, false) {
-                    if (target != curOtaLatest || !curOtaUpdateAvailable || curOtaBusy ||
+                val selection = curOtaSelection
+                val target = selection.version
+                val prompt = otaInstallPrompt(this, curFwVersion, target, false, selection.beta) {
+                    if (selection != curOtaSelection || !curOtaUpdateAvailable || curOtaBusy ||
                         awaitingOtaBoot || otaInstallRequested || changes.saving
                     ) {
                         Toast.makeText(this, "Проверьте статус обновления ещё раз.", Toast.LENGTH_SHORT).show()
@@ -929,7 +938,7 @@ class SetupWizardActivity : Activity() {
                     otaInstallRequested = true
                     btnOtaInstall.isEnabled = false
                     thread(isDaemon = true) {
-                        val ok = httpPostJson("http://127.0.0.1:8080/api/ota/install", """{"force":false}""") {
+                        val ok = httpPostJson("http://127.0.0.1:8080/api/ota/install", selection.request(false).toString()) {
                             it.optBoolean("ok")
                         }
                         handler.post {
@@ -1235,7 +1244,7 @@ class SetupWizardActivity : Activity() {
                         httpPostJson("http://127.0.0.1:8080/api/audio/route", JSONObject().put("route", id).toString()) {
                             it.optBoolean("ok")
                         }
-                    })
+                    }, fields = setOf("audio.route"))
                     syncChoicesHighlight()
                 }
             routePills[id] = p
@@ -1556,11 +1565,7 @@ class SetupWizardActivity : Activity() {
                 handler.postDelayed(remoteRetryRunnable, 350L)
             }
         } else {
-            remoteAutoSearching = false
-            try {
-                StationAudioService.instance?.bleRemoteManager?.stopScan()
-            } catch (_: Throwable) {
-            }
+            stopRemoteSearch()
         }
     }
 
@@ -1665,7 +1670,7 @@ class SetupWizardActivity : Activity() {
             httpPostJson("http://127.0.0.1:8080/api/assistant/agent_mode", JSONObject().put("enabled", next).toString()) {
                 it.optBoolean("ok") && it.has("agentMode") && it.optBoolean("agentMode") == next
             }
-        })
+        }, fields = setOf("assistant.agentMode"))
     }
 
     private fun applyAssistantNameChoice(newName: String) {
@@ -1924,14 +1929,26 @@ class SetupWizardActivity : Activity() {
         }
     }
 
-    private fun applyPrivateDns(
-        mode: String,
-        host: String,
-    ) {
-        val payload = JSONObject().put("mode", mode).put("host", host).toString()
-        writeSetting(if (host.isBlank()) "DNS · авто" else "DNS · $host", {
-            httpPostJson("http://127.0.0.1:8080/api/system/dns", payload) { it.optBoolean("ok") }
-        })
+    private fun applyPrivateDns(choice: WizardDns.Choice) {
+        var error = "Станция не подтвердила настройку DNS. Проверьте подключение."
+        val report: (JSONObject) -> Unit = { reply ->
+            val reason = reply.optString("error").trim()
+            if (reason.any { it in 'А'..'я' }) error = reason.take(180)
+        }
+        writeSetting(choice.confirmation, {
+            if (choice.auto != null) {
+                val body = JSONObject().put("network", JSONObject().put("autoDns", choice.auto))
+                httpPostJson("http://127.0.0.1:8080/api/config", body.toString(), onHttpError = report) {
+                    val network = it.optJSONObject("config")?.optJSONObject("network")
+                    network?.opt("autoDns") == choice.auto
+                }
+            } else {
+                val body = JSONObject().put("mode", choice.mode).put("host", choice.host).put("autoDns", false)
+                httpPostJson("http://127.0.0.1:8080/api/system/dns", body.toString(), readTimeoutMs = 16_000, onHttpError = report) {
+                    it.optBoolean("ok")
+                }
+            }
+        }, fields = setOf("network.dns"), onFailureMessage = { error })
     }
 
     private fun timezoneShortLabel(rawTz: String): String {
@@ -1967,7 +1984,14 @@ class SetupWizardActivity : Activity() {
     ) {
         if (isFinishing || isDestroyed || labels.isEmpty()) return
         showTrackedDialog(tvOptionPicker(title, subtitle, labels, selected, onSelect)) {
-            if (!isFinishing && !isDestroyed && anchor.isShown) anchor.requestFocus()
+            // The parent window can still be in touch mode when a pointer
+            // opened the list and the remote closed it. Restore the button
+            // after the dialog's window has released focus.
+            anchor.post {
+                if (!isFinishing && !isDestroyed && activeDialog == null && anchor.isShown) {
+                    anchor.requestFocusFromTouch()
+                }
+            }
         }
     }
 
@@ -2007,7 +2031,7 @@ class SetupWizardActivity : Activity() {
                     resp.optBoolean("ok")
                 }
             handler.post {
-                changes.complete(ok)
+                changes.complete(ok, setOf("time.zone"))
                 if (isFinishing || isDestroyed) return@post
                 updateStepCounter()
                 if (seq != tzPatchSeq) return@post
@@ -2048,7 +2072,7 @@ class SetupWizardActivity : Activity() {
         val payload = WizardLaunchPolicy.completionPayload(manualLaunch)
         saveExecutor.execute {
             val ok = httpPostJson("http://127.0.0.1:8080/api/setup/complete", payload) {
-                it.optJSONObject("config")?.optBoolean("setupCompleted") == true
+                WizardLaunchPolicy.confirmedSetup(it) == true
             }
             handler.post {
                 if (isFinishing || isDestroyed) return@post
@@ -2119,6 +2143,8 @@ class SetupWizardActivity : Activity() {
     private fun pollDaemonStatus() {
         val revision = changes.pollRevision() ?: return
         if (!pollInFlight.compareAndSet(false, true)) return
+        val requestCatalog = !dnsCatalogLoaded && android.os.Build.VERSION.SDK_INT >= 28
+        val statusUrl = "http://127.0.0.1:8080/api/status" + if (requestCatalog) "?dnsProviders=1" else ""
         thread(isDaemon = true) {
             var conn: HttpURLConnection? = null
             try {
@@ -2135,13 +2161,14 @@ class SetupWizardActivity : Activity() {
                     }
                 }
                 conn =
-                    (URL("http://127.0.0.1:8080/api/status").openConnection() as HttpURLConnection).apply {
+                    (URL(statusUrl).openConnection() as HttpURLConnection).apply {
                         connectTimeout = 900
                         readTimeout = 900
                     }
                 if (conn.responseCode == 200) {
                     val txt = conn.inputStream.bufferedReader().use { it.readText() }
                     val root = JSONObject(txt)
+                    val setupDone = WizardLaunchPolicy.confirmedSetup(root) ?: return@thread
                     StationCapabilities.syncFromDaemonOnce()
                     val fw = root.optString("firmwareVersion", BuildConfig.VERSION_NAME)
                     val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
@@ -2149,13 +2176,21 @@ class SetupWizardActivity : Activity() {
                     val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, fw)
                     val dnsMode = root.optString("privateDnsMode", "")
                     val dnsHost = root.optString("privateDnsHost", "")
+                    val routeOnly = android.os.Build.VERSION.SDK_INT < 28 || root.optBoolean("privateDnsRouteOnly")
+                    val dnsProviders = root.optJSONArray("privateDnsProviders")?.let { items ->
+                        (0 until minOf(items.length(), 64)).mapNotNull { index ->
+                            val item = items.optJSONObject(index) ?: return@mapNotNull null
+                            WizardDns.Provider(item.optString("host"), item.optString("name"))
+                        }
+                    }
                     val timeObj = root.optJSONObject("time")
                     val polledTz = timeObj?.optString("tz", "")?.trim() ?: ""
                     val polledAutoTz = if (timeObj?.has("autoTimeZone") == true) timeObj.optBoolean("autoTimeZone", true) else null
                     val polledHHMM = timeObj?.optString("localHHMM", "")?.trim() ?: ""
                     val ota = root.optJSONObject("ota")
                     val cfg = root.optJSONObject("config")
-                    val setupDone = cfg?.optBoolean("setupCompleted", false) ?: false
+                    val automatic = cfg?.optJSONObject("network")?.opt("autoDns") as? Boolean
+                        ?: (dnsMode != "hostname" && dnsMode != "off")
                     val astCfg = cfg?.optJSONObject("assistant")
                     val auCfg = cfg?.optJSONObject("audio")
                     val ringCfg = cfg?.optJSONObject("ledRing")
@@ -2193,8 +2228,13 @@ class SetupWizardActivity : Activity() {
                         curWifiEnabled = wifiOn
                         curIp = localIp
                         curFwVersion = fw
-                        curDnsMode = dnsMode
-                        curDnsHost = dnsHost
+                        val old = dnsState
+                        if (old == null || old.mode != dnsMode || old.host != dnsHost || old.automatic != automatic ||
+                            old.routeOnly != routeOnly || dnsProviders != null
+                        ) {
+                            dnsState = WizardDns(automatic, routeOnly, dnsMode, dnsHost, dnsProviders ?: old?.providers.orEmpty())
+                        }
+                        if (requestCatalog) dnsCatalogLoaded = true
                         if (SystemClock.uptimeMillis() >= tzPatchPendingUntilMs) {
                             if (polledTz.isNotEmpty()) curTimezone = polledTz
                             if (polledAutoTz != null) curAutoTimezone = polledAutoTz
@@ -2202,8 +2242,10 @@ class SetupWizardActivity : Activity() {
                         if (polledHHMM.isNotEmpty()) curLocalHHMM = polledHHMM
                         curOtaState = ota?.optString("state", "idle") ?: "idle"
                         curOtaBusy = ota?.optBoolean("busy", false) ?: false
-                        curOtaLatest = ota?.optString("latestVersion", "") ?: ""
-                        curOtaUpdateAvailable = ota?.optBoolean("updateAvailable", false) ?: false
+                        curOtaSelection = OtaSelection.from(ota)
+                        curOtaUpdateAvailable = ota != null && curOtaSelection.installable &&
+                            ota.optBoolean("updateAvailable") && !ota.optBoolean("olderBuild") &&
+                            !ota.optBoolean("betaUnavailable")
                         awaitingOtaBoot = ota?.optBoolean("awaitingBoot") == true
                         curOtaPct = ota?.optInt("progressPct", 0) ?: 0
                         curOtaProgressText = ota?.optString("progressText", "") ?: ""
@@ -2331,15 +2373,8 @@ class SetupWizardActivity : Activity() {
             WizardColors.text,
         )
         btnWifiOpenSettings.text = if (curEthernetActive) "Настройки сети" else "Выбрать сеть Wi-Fi"
-        val comssOn = curDnsMode == "hostname" && curDnsHost.equals("dns.comss.one", ignoreCase = true)
-        val dnsLabel = when {
-            comssOn -> "DNS · comss.one"
-            curDnsMode == "hostname" -> "DNS · свой сервер"
-            curDnsMode == "off" -> "DNS · выкл."
-            else -> "DNS · авто"
-        }
+        val dnsLabel = dnsState?.badge ?: "DNS"
         SpriteIcons.setBadge(btnWifiDnsToggle, R.drawable.ic_sp_shield, dnsLabel, 15, 6, WizardColors.text)
-        btnWifiDnsToggle.setTextColor(if (comssOn) WizardColors.success else WizardColors.text)
         val tzShort = timezoneShortLabel(curTimezone)
         val tzPillText =
             if (curAutoTimezone) {
@@ -2399,7 +2434,8 @@ class SetupWizardActivity : Activity() {
             R.drawable.ic_sp_warn -> WizardColors.warning
             else -> WizardColors.accent
         }
-        SpriteIcons.setBadge(tvOtaStatus, otaIco, otaMsg, 15, 7, otaColor)
+        val trackNote = if (curOtaSelection.beta) "Канал «Бета» · " else ""
+        SpriteIcons.setBadge(tvOtaStatus, otaIco, trackNote + otaMsg, 15, 7, otaColor)
         btnOtaInstall.visibility = if (curOtaUpdateAvailable && !curOtaBusy) View.VISIBLE else View.GONE
         btnOtaInstall.text = if (replacement) "Заменить сборку" else "Установить обновление"
         btnOtaInstall.isEnabled = !curOtaBusy && !awaitingOtaBoot && !otaInstallRequested
@@ -2664,7 +2700,7 @@ class SetupWizardActivity : Activity() {
 
     private fun startRemoteAutoPair(forceScan: Boolean = false) {
         handler.removeCallbacks(remoteRetryRunnable)
-        if (!wizardResumed || (!forceScan && remoteAutoSearching)) return
+        if (!wizardResumed || currentStep != 1 || remoteAutoSearching) return
         val mgr = StationAudioService.instance?.bleRemoteManager
         if (mgr == null) {
             handler.removeCallbacks(remoteRetryRunnable)
@@ -2685,9 +2721,11 @@ class SetupWizardActivity : Activity() {
         SpriteIcons.setBadge(tvRemoteConnection, R.drawable.ic_sp_antenna, "Ищем пульт…", 15, 6, WizardColors.accent)
         tvRemoteConnection.setTextColor(WizardColors.accent)
 
-        mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
+        val revision = ++searchRevision
+        cancelRemoteSearch = mgr.startAutoScanAndPair(30000L, forceScan = forceScan) { st, detail ->
             handler.post {
-                if (isFinishing || isDestroyed) return@post
+                if (revision != searchRevision || currentStep != 1 || isFinishing || isDestroyed) return@post
+                if (st == "connected" || st == "not_found" || st == "error") cancelRemoteSearch = null
                 val col =
                     when (st) {
                         "connected" -> WizardColors.success
@@ -2778,11 +2816,18 @@ class SetupWizardActivity : Activity() {
         toastMsg: String,
         onSuccess: () -> Unit = {},
     ) {
+        val fields = buildSet {
+            patch.keys().forEach { section ->
+                val part = patch.optJSONObject(section)
+                if (part == null) add(section)
+                else part.keys().forEach { field -> add("$section.$field") }
+            }
+        }
         writeSetting(toastMsg, {
             httpPostJson("http://127.0.0.1:8080/api/config", patch.toString()) {
                 it.optJSONObject("config") != null
             }
-        }, onSuccess)
+        }, onSuccess, fields)
     }
 
     private fun updateStepCounter() {
@@ -2799,6 +2844,8 @@ class SetupWizardActivity : Activity() {
         toastMsg: String,
         request: () -> Boolean,
         onSuccess: () -> Unit = {},
+        fields: Set<String>,
+        onFailureMessage: () -> String = { "Не удалось сохранить изменение. Проверьте настройку ещё раз." },
     ) {
         if (savingSetup) return
         changes.begin()
@@ -2806,14 +2853,14 @@ class SetupWizardActivity : Activity() {
         saveExecutor.execute {
             val ok = runCatching { request() }.getOrDefault(false)
             handler.post {
-                changes.complete(ok)
+                changes.complete(ok, fields)
                 if (isFinishing || isDestroyed) return@post
                 updateStepCounter()
                 if (ok) onSuccess()
                 if (wizardResumed) {
                     if (!ok || !changes.saving) {
-                        val msg = if (ok) toastMsg else "Не удалось сохранить изменение. Проверьте настройку ещё раз."
-                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                        val msg = if (ok) toastMsg else onFailureMessage()
+                        Toast.makeText(this, msg, if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
                     }
                     if (!changes.saving) pollDaemonStatus()
                 }
@@ -2832,6 +2879,7 @@ class SetupWizardActivity : Activity() {
         url: String,
         jsonBody: String,
         readTimeoutMs: Int = 4000,
+        onHttpError: ((JSONObject) -> Unit)? = null,
         confirmed: ((JSONObject) -> Boolean)? = null,
     ): Boolean {
         var conn: HttpURLConnection? = null
@@ -2846,7 +2894,12 @@ class SetupWizardActivity : Activity() {
                     setRequestProperty("Content-Type", "application/json")
                 }
             conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
-            if (conn.responseCode !in 200..299) return false
+            if (conn.responseCode !in 200..299) {
+                if (onHttpError != null) conn.errorStream?.bufferedReader(Charsets.UTF_8)?.use {
+                    onHttpError(JSONObject(it.readText()))
+                }
+                return false
+            }
             if (confirmed == null) return true
             val result = conn.inputStream.bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
             confirmed(result)
@@ -2871,10 +2924,7 @@ class SetupWizardActivity : Activity() {
             if (::ivQrScreen2.isInitialized) ivQrScreen2.setImageDrawable(null)
         } catch (_: Throwable) {
         }
-        try {
-            StationAudioService.instance?.bleRemoteManager?.stopScan()
-        } catch (_: Throwable) {
-        }
+        stopRemoteSearch()
         super.onDestroy()
     }
 }

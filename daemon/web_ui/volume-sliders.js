@@ -4,31 +4,38 @@
 window.bindVolumeSlider = function (slider) {
   if (!slider || !window.PointerEvent) return;
   const row = slider.parentElement;
-  const vertical = slider.getAttribute("aria-orientation") === "vertical";
+  const eq = row.matches(".eq-slider-wrap, .dsp-eq16-track");
+  if (eq) slider.setAttribute("aria-orientation", "vertical");
+  const vertical = eq || slider.getAttribute("aria-orientation") === "vertical";
   let drag = null;
   // The actual range still handles keyboard and accessibility actions.
   slider.style.pointerEvents = "none";
-  row.style.touchAction = vertical ? "none" : "pan-y pinch-zoom";
+  row.style.touchAction = vertical && !eq ? "none" : "pan-y pinch-zoom";
   // The phone app interprets a horizontal swipe on an empty row as a tab change.
-  // Keep this passive so scrolling the page remains browser-controlled.
+  // An EQ track shares its axis with scrolling. Only claim the exact thumb,
+  // while a gesture on the rest of the track keeps native vertical scrolling.
   row.addEventListener("touchstart", e => {
-    if (e.target === row) e.stopPropagation();
-  }, {passive:true});
+    if (e.target !== row) return;
+    e.stopPropagation();
+    if (eq && drag && e.touches.length === 1 && e.cancelable) e.preventDefault();
+  }, {passive:!eq});
 
   row.addEventListener("pointerdown", e => {
     if (e.target !== row || !e.isPrimary || e.button !== 0 || slider.disabled) return;
     const box = slider.getBoundingClientRect();
-    const min = Number(slider.min);
-    const max = Number(slider.max);
+    const min = Number(slider.min || 0);
+    const max = Number(slider.max || 100);
     const start = slider.valueAsNumber;
     const fraction = (start - min) / (max - min);
     // The vertical quick control draws its own marker, inset at either end.
-    const thumb = vertical ? 22 : parseFloat(getComputedStyle(slider).getPropertyValue("--volume-thumb")) || 22;
+    const thumb = parseFloat(getComputedStyle(slider).getPropertyValue("--volume-thumb")) || 22;
     const length = (vertical ? box.height : box.width) - thumb;
     if (length <= 0 || !Number.isFinite(fraction)) return;
-    const center = vertical ? box.bottom - Math.max(11, Math.min(box.height - 11, fraction * box.height))
-      : box.left + thumb / 2 + fraction * length;
-    const pad = e.pointerType === "mouse" ? 13 : 22;
+    const offset = thumb / 2 + fraction * length;
+    const center = eq ? box.bottom - offset
+      : vertical ? box.bottom - Math.max(11, Math.min(box.height - 11, fraction * box.height))
+      : box.left + offset;
+    const pad = eq ? thumb / 2 + 2 : e.pointerType === "mouse" ? 13 : 19;
     const axis = vertical ? e.clientY : e.clientX;
     const cross = vertical ? e.clientX : e.clientY;
     const middle = vertical ? box.left + box.width / 2 : box.top + box.height / 2;
@@ -46,8 +53,8 @@ window.bindVolumeSlider = function (slider) {
     const delta = vertical ? drag.axis - e.clientY : e.clientX - drag.axis;
     if (!drag.moving) {
       const across = Math.abs((vertical ? e.clientX : e.clientY) - drag.cross);
-      if (Math.max(Math.abs(delta), across) < (e.pointerType === "mouse" ? 1 : 7)) return;
-      if (Math.abs(delta) <= across * 1.2) {
+      if (Math.max(Math.abs(delta), across) < (e.pointerType === "mouse" ? 1 : 10)) return;
+      if (Math.abs(delta) <= across * (e.pointerType === "mouse" ? 1.2 : 1.6)) {
         drag = null;
         return;
       }
@@ -70,8 +77,8 @@ window.bindVolumeSlider = function (slider) {
   for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) row.addEventListener(name, finish);
 };
 
-for (const id of ["dashVol", "sysVol", "volQuick", "alarmVolume", "timerVolume",
-  "assistantVolume", "assistantMinVolume", "assistantVolumeOffset", "uiVolumeStep", "astVoiceVolStep",
-  "wooferVol", "tweetersVol", "hpVol"]) {
-  window.bindVolumeSlider(document.getElementById(id));
-}
+// Track seeking intentionally accepts taps. All settings use thumb-only drags.
+window.bindSettingSliders = root => {
+  root.querySelectorAll('input[type="range"]:not([data-mini="seek"])').forEach(window.bindVolumeSlider);
+};
+window.bindSettingSliders(document);

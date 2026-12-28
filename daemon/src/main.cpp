@@ -19,6 +19,8 @@
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "assistant/proxy_selector.hpp"
+#include "net/bounded_resolver.hpp"
+#include "system/display_request.hpp"
 #include "assistant/dns_auto.hpp"
 #include "assistant/dns_jobs.hpp"
 #include "assistant/agent_runner.hpp"
@@ -66,6 +68,7 @@
 #include "net/tidal_music.hpp"
 #include "net/timezone_db.hpp"
 #include "net/web_tools.hpp"
+#include "net/station_weather.hpp"
 #include "net/midi_wifi.hpp"
 #include "net/wifi_scan_parser.hpp"
 #include "net/grounded_search.hpp"
@@ -73,9 +76,11 @@
 #include "ota/ota_trial.hpp"
 #include "system/stability.hpp"
 #include "ota/ota_manager.hpp"
+#include "ota/ota_release_track.hpp"
 #include "plugins/dsp_plugin.hpp"
 #include "plugins/alerts_plugin.hpp"
 #include "plugins/live_personas_plugin.hpp"
+#include "plugins/live_personas_voice.hpp"
 #include "plugins/volume_curve_plugin.hpp"
 #include "plugins/stereo_pair_plugin.hpp"
 #include "plugins/volume_display_plugin.hpp"
@@ -143,7 +148,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.46";
+constexpr const char* kFirmwareVersion = "2.0.47";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -656,6 +661,9 @@ int main(int argc, char** argv) {
         }
     }
     Logger::instance().init((std::string(dev_prof.data_dir) + "/openstationd.log").c_str());
+#ifdef OPENSTATION_RUST_DISPLAY
+    if (dev_prof.has_android) picture::os_display_recover();
+#endif
     LOGI("Main", "=== %s%s Daemon v%s starting ===",
          dev_prof.edition_name, dev_prof.is_beta ? " [BETA]" : "", kFirmwareVersion);
     std::thread wireless_startup_thread([](bool midi) { if (!midi) startup_wireless_hardware(); }, is_midi);
@@ -728,8 +736,15 @@ int main(int argc, char** argv) {
     });
 
     DaemonConfig cfg;
-    const bool loaded_cfg = cfg.load();
-    if (is_one) {
+    const bool loaded_cfg = cfg.load_at_startup();
+    if (cfg.settings_read_failed()) {
+        // A missing user preference is not permission to change network settings,
+        // enable the mic or mark one-time upgrades as finished.
+        cfg.location.auto_detect = false;
+        cfg.network.auto_dns = false;
+        cfg.audio.mic_muted = true;
+    }
+    if (is_one && !cfg.settings_read_failed()) {
         const std::string lb_marker = std::string(dev_prof.data_dir) + "/.one_loopback_ch7_v1";
         if (!loaded_cfg) {
             cfg.audio.loopback_channel = 7;
@@ -742,7 +757,7 @@ int main(int argc, char** argv) {
             write_text_file_atomic(lb_marker.c_str(), "1\n");
         }
     }
-    if (dev_prof.kind != platform::DeviceKind::Max) {
+    if (!cfg.settings_read_failed() && dev_prof.kind != platform::DeviceKind::Max) {
         const std::string brand_marker = std::string(dev_prof.data_dir) + "/.edition_brand_v1";
         if (!file_exists_plain(brand_marker.c_str())) {
             bool changed = false;
@@ -778,7 +793,7 @@ int main(int argc, char** argv) {
         }
         if (saved) write_text_file_atomic(kVqeInputMigratedPath, "1\n");
     }
-    if (!file_exists_plain(kSmartProxyMigratedPath)) {
+    if (!cfg.settings_read_failed() && !file_exists_plain(kSmartProxyMigratedPath)) {
         bool saved = true;
         if (cfg.assistant.gemini_proxy_host == "ai-pool.comss.one") {
             cfg.assistant.gemini_proxy_host = "smart-auto";
@@ -787,7 +802,7 @@ int main(int argc, char** argv) {
         }
         if (saved) write_text_file_atomic(kSmartProxyMigratedPath, "1\n");
     }
-    if (!file_exists_plain(kVoiceTimeoutMigratedPath)) {
+    if (!cfg.settings_read_failed() && !file_exists_plain(kVoiceTimeoutMigratedPath)) {
         bool saved = true;
         if (cfg.assistant.follow_up_sec == 8) {
             cfg.assistant.follow_up_sec = 4;
@@ -796,7 +811,7 @@ int main(int argc, char** argv) {
         }
         if (saved) write_text_file_atomic(kVoiceTimeoutMigratedPath, "1\n");
     }
-    if (!file_exists_plain(kStockAgentMigratedPath)) {
+    if (!cfg.settings_read_failed() && !file_exists_plain(kStockAgentMigratedPath)) {
         if (!cfg.assistant.agent_mode) {
             cfg.assistant.agent_mode = true;
             cfg.save();
@@ -804,7 +819,7 @@ int main(int argc, char** argv) {
         }
         write_text_file_atomic(kStockAgentMigratedPath, std::string(kFirmwareVersion) + "\n");
     }
-    if (!file_exists_plain(kMicV3MigratedPath)) {
+    if (!cfg.settings_read_failed() && !file_exists_plain(kMicV3MigratedPath)) {
         bool changed = false;
         if (cfg.assistant.pre_roll_ms <= 500) {
             cfg.assistant.pre_roll_ms = 750;
@@ -823,7 +838,7 @@ int main(int argc, char** argv) {
         write_text_file_atomic(kMicV3MigratedPath, "1\n");
         // Mark v4 migration done on fresh installs so Boot 2 does not downgrade default pdm_gain 3->2.
         write_text_file_atomic("/data/local/openstation/.mic_v4_208", "1\n");
-    } else if (!file_exists_plain("/data/local/openstation/.mic_v4_208")) {
+    } else if (!cfg.settings_read_failed() && !file_exists_plain("/data/local/openstation/.mic_v4_208")) {
         // Undo only the v2.0.5-v2.0.7 automatic pdm_gain 2->3 overdrive bump while keeping manual overrides above 3.
         if (cfg.audio.pdm_gain == 3) {
             cfg.audio.pdm_gain = 2;
@@ -833,7 +848,7 @@ int main(int argc, char** argv) {
         }
         write_text_file_atomic("/data/local/openstation/.mic_v4_208", "1\n");
     }
-    if (!file_exists_plain(kNoOfflineAsrPath)) {
+    if (!cfg.settings_read_failed() && !file_exists_plain(kNoOfflineAsrPath)) {
         bool changed = false;
         if (cfg.assistant.routing == "hybrid" || cfg.assistant.routing == "offline") {
             cfg.assistant.routing = "live";
@@ -1220,7 +1235,8 @@ int main(int argc, char** argv) {
             hints.ai_family = AF_INET;
             hints.ai_socktype = SOCK_STREAM;
             struct addrinfo* res = nullptr;
-            if (::getaddrinfo(host, "443", &hints, &res) == 0 && res) {
+            if (resolver::resolve(host, "443", hints, &res, 1500,
+                                  nullptr, ::getaddrinfo, resolver::Purpose::VerifySwitch) == 0 && res) {
                 ::freeaddrinfo(res);
                 return true;
             }
@@ -1277,6 +1293,11 @@ int main(int argc, char** argv) {
     DictationManager dictation;
     TimerManager timers;
     WyomingServer wyoming;
+    const auto wyoming_local_wake = [](const DaemonConfig& c) {
+        return c.assistant.mode == "wyoming" && c.assistant.wake_word_enabled &&
+               c.wyoming.enabled && c.wyoming.use_local_kws &&
+               !c.wyoming.pulsar_nearest && !c.wyoming.always_stream;
+    };
     pulsar::PulsarWake pulsar_wake(wyoming);
     MdnsResponder mdns;
     AdbManager adb_mgr;
@@ -2405,14 +2426,16 @@ int main(int argc, char** argv) {
         scmd["eqBands"] = std::move(bands);
         std::string loc_city = !c.location.city.empty() ? c.location.city : c.location.resolved_city;
         scmd["locationCity"] = json::Value::make_str(loc_city);
+        scmd["stationLocationKey"] = json::Value::make_str(c.location.weather_key());
         scmd["assistantName"] = json::Value::make_str(c.assistant.name);
-        scmd["voiceName"] = json::Value::make_str(active_voice(c.assistant));
+        const auto effective_voice = assistant.get_profile_override_json()["effectiveVoiceName"].as_str();
+        scmd["voiceName"] = json::Value::make_str(effective_voice);
         // The launcher picks the grammatical gender from the voice catalogue of the
         // active backend (OpenAI voice ids are not in its Gemini table).
         const bool is_oa = (c.assistant.mode == "openai" || c.assistant.routing == "chatgpt_oauth");
         scmd["provider"] = json::Value::make_str(is_oa ? "openai" : c.assistant.mode);
         scmd["voiceGender"] = json::Value::make_str(
-            voice_is_male(is_oa ? "openai" : "gemini", active_voice(c.assistant)) ? "male" : "female");
+            voice_is_male(is_oa ? "openai" : "gemini", effective_voice) ? "male" : "female");
         if (new_year_plugin) {
             scmd["newYear"] = new_year_plugin->state_json();
         }
@@ -2421,7 +2444,6 @@ int main(int argc, char** argv) {
 
     std::mutex last_weather_mu;
     json::Value last_weather_json = json::Value::make_obj();
-    bool has_last_weather = false;
     auto trigger_weather_visuals = [&](const json::Value& w, bool show_visuals = true) {
         if (!w.get("ok") || !w.get("ok")->as_bool(false)) return;
         const json::Value* cur = w.get("current");
@@ -2441,7 +2463,8 @@ int main(int argc, char** argv) {
         flat["ok"] = json::Value::make_bool(true);
         flat["city"] = json::Value::make_str(city_str);
         if (const auto* sc = w.get("country")) flat["country"] = *sc;
-        if (const auto* sl = w.get("stationLocation")) flat["stationLocation"] = *sl;
+        flat["stationLocation"] = *w.get("stationLocation");
+        flat["stationLocationKey"] = *w.get("stationLocationKey");
         if (const auto* pv = w.get("provider")) flat["provider"] = *pv;
         flat["tempNum"] = json::Value::make_int(temp_i);
         flat["tempC"] = cur->get("tempC") ? *cur->get("tempC") : json::Value::make_str(std::to_string(temp_i));
@@ -2453,12 +2476,12 @@ int main(int argc, char** argv) {
         if (const auto* wm = cur->get("windMs")) flat["windMs"] = *wm;
         if (const auto* fc = w.get("forecast")) flat["forecast"] = *fc;
         flat["current"] = *cur;
-        flat["updatedEpoch"] = json::Value::make_int(static_cast<int64_t>(std::time(nullptr)));
+        flat["updatedEpoch"] = *w.get("updatedEpoch");
 
-        {
-            std::lock_guard<std::mutex> lk(last_weather_mu);
+        if (flat["stationLocation"].as_bool(false)) {
+            std::scoped_lock lk(cfg_mu, last_weather_mu);
+            if (!weather_for_station(flat, cfg.location.weather_key(), std::time(nullptr))) return;
             last_weather_json = flat;
-            has_last_weather = true;
         }
         if (show_visuals) {
             leds.trigger_weather(temp_i, cond_code, 12000);
@@ -2473,6 +2496,56 @@ int main(int argc, char** argv) {
                 http.broadcast_ws_text(ws_evt.dump(-1));
             }
         }
+    };
+
+    auto location_snapshot = [&]() {
+        std::lock_guard<std::mutex> lk(cfg_mu);
+        return cfg.location;
+    };
+    auto detect_station_location = [&](const LocationConfig& before, bool explicit_request,
+                                       const std::atomic<bool>* abort, DaemonConfig& updated) -> int {
+        if (!explicit_request && !before.uses_ip()) return 409;
+        const auto geo = detect_location_by_ip(abort);
+        if (!geo.ok || geo.city.empty() || (abort && abort->load())) return 502;
+        {
+            std::scoped_lock lk(cfg_mu, save_mu);
+            updated = cfg;
+            if (updated.settings_read_failed()) return 500;
+            if (!apply_station_geo(updated.location, before, geo, explicit_request, std::time(nullptr))) return 409;
+            updated.sanitize_and_validate();
+            if (!cfg.commit(updated)) return 500;
+        }
+        push_style_sync_to_launcher(updated);
+        return 200;
+    };
+    auto location_error = [](int status) -> const char* {
+        if (status == 409) return "Город уже изменился. Проверьте текущую настройку.";
+        if (status == 500) return "Не удалось сохранить местоположение.";
+        return "Не удалось определить город по IP. Укажите его вручную.";
+    };
+    // Voice, the TV widget and the remote must all use the same station location.
+    auto request_weather = [&](const std::string& query, int days, const std::atomic<bool>* abort, bool show) {
+        const auto city = trim_ws_copy(query);
+        auto loc = location_snapshot();
+        if (city.empty() && loc.uses_ip() && loc.effective_city().empty() && !loc.has_coords()) {
+            DaemonConfig updated;
+            detect_station_location(loc, false, abort, updated);
+            loc = location_snapshot();
+        }
+        auto result = tool_get_weather(city, days, loc.lat, loc.lon, loc.effective_city(), abort);
+        if (result.get("ok") && result.get("ok")->as_bool(false)) {
+            result["stationLocation"] = json::Value::make_bool(city.empty());
+            result["stationLocationKey"] = json::Value::make_str(loc.weather_key());
+            result["updatedEpoch"] = json::Value::make_int(static_cast<int64_t>(std::time(nullptr)));
+            if (city.empty() && loc.weather_key() != location_snapshot().weather_key()) {
+                result = json::Value::make_obj();
+                result["ok"] = json::Value::make_bool(false);
+                result["error"] = json::Value::make_str(location_error(409));
+            } else {
+                trigger_weather_visuals(result, show);
+            }
+        }
+        return result;
     };
 
     std::mutex config_apply_mu;
@@ -2510,7 +2583,7 @@ int main(int argc, char** argv) {
         assistant.set_mic_muted(c.audio.mic_muted);
         assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
-        assistant.set_wyoming_local_kws(c.wyoming.enabled && c.wyoming.use_local_kws && !c.wyoming.pulsar_nearest);
+        assistant.set_wyoming_local_kws(wyoming_local_wake(c));
         pulsar_wake.configure(c);
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
@@ -3291,39 +3364,17 @@ int main(int argc, char** argv) {
         }
     }
     std::thread geo_thread([&]() {
-        bool need_geo = false;
-        {
-            std::lock_guard<std::mutex> lk(cfg_mu);
-            int64_t age = static_cast<int64_t>(std::time(nullptr)) - cfg.location.resolved_epoch;
-            need_geo = cfg.location.auto_detect &&
-                       (cfg.location.resolved_city.empty() || age < 0 || age > 21600);
-        }
-        if (!need_geo) return;
+        const auto before = location_snapshot();
+        const int64_t now = std::time(nullptr);
+        if (!before.uses_ip() || (!before.resolved_city.empty() &&
+            before.resolved_epoch <= now && before.resolved_epoch >= now - 21600)) return;
         for (int i = 0; i < 10 && !g_stop.load(); ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
         for (int attempt = 0; attempt < 3 && !g_stop.load(); ++attempt) {
-            GeoLocationResult geo = detect_location_by_ip(&g_stop);
-            if (geo.ok && !geo.city.empty()) {
-                DaemonConfig c;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.location.resolved_city = geo.city;
-                    cfg.location.resolved_country = geo.country;
-                    cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
-                    if (cfg.location.city.empty()) {
-                        cfg.location.lat = geo.lat;
-                        cfg.location.lon = geo.lon;
-                    }
-                    cfg.sanitize_and_validate();
-                    c = cfg;
-                }
-                save_cfg();
-                push_style_sync_to_launcher(c);
-                LOGI("Location", "Auto-detected station city: %s (%s, %.3f, %.3f)",
-                     geo.city.c_str(), geo.country.c_str(), geo.lat, geo.lon);
-                return;
-            }
+            if (location_snapshot().weather_key() != before.weather_key()) return;
+            DaemonConfig updated;
+            if (detect_station_location(before, false, &g_stop, updated) != 502) return;
             for (int w = 0; w < 25 && !g_stop.load(); ++w) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(160));
             }
@@ -3821,9 +3872,9 @@ int main(int argc, char** argv) {
              a.id, a.time.c_str(), a.label.c_str(), a.sound.c_str(), a.music_query.c_str());
         std::string banner="БУДИЛЬНИК "+a.time+(a.label.empty()?"":" "+a.label);
         if(a.morning){
+            const auto key = location_snapshot().weather_key();
             std::lock_guard<std::mutex> lk(last_weather_mu);
-            const auto age=time(nullptr)-last_weather_json["updatedEpoch"].as_i64();
-            if(has_last_weather&&age>=0&&age<7200)
+            if (weather_for_station(last_weather_json, key, std::time(nullptr)))
                 banner+="   "+std::to_string(last_weather_json["tempNum"].as_int())+" C "+last_weather_json["condition"].as_str();
         }else leds.trigger_flash(255,140,0,2200);
         leds.trigger_screen_text(banner,255,165,0,8000);
@@ -6195,7 +6246,7 @@ int main(int argc, char** argv) {
         std::string weather_summary;
         {
             std::lock_guard<std::mutex> lk(last_weather_mu);
-            if (has_last_weather) {
+            if (weather_for_station(last_weather_json, c.location.weather_key(), std::time(nullptr))) {
                 std::string wcity = last_weather_json.get("city") ? last_weather_json.get("city")->as_str() : "";
                 std::string wt = last_weather_json.get("tempC") ? last_weather_json.get("tempC")->as_str() : "";
                 std::string wc = last_weather_json.get("condition") ? last_weather_json.get("condition")->as_str() : "";
@@ -6205,17 +6256,17 @@ int main(int argc, char** argv) {
             }
         }
         std::string eff_city = !c.location.city.empty() ? c.location.city : c.location.resolved_city;
-        if (eff_city.empty()) eff_city = "автоопределение";
+        if (eff_city.empty()) eff_city = c.location.has_coords() ? "по координатам" : "не задан";
         std::string ctx = "Текущее состояние колонки:\n";
         ctx += "- Местоположение: " + eff_city +
-               (c.location.city.empty() ? " (авто по IP)" : " (указано вручную)") + "\n";
+               (c.location.uses_ip() ? " (авто по IP)" : " (указано вручную)") + "\n";
         {
             const std::time_t tz_now = std::time(nullptr);
             ctx += "- Часовой пояс станции: " + openstation::format_station_timezone_label(tz_now) +
                    " (смещение " + openstation::format_iso_utc_offset(openstation::local_utc_offset_sec(tz_now)) +
                    "; локальная полночь — 00:00:00 с этим смещением, не Z).\n";
         }
-        ctx += "- Голос: " + active_voice(c.assistant) +
+        ctx += "- Голос: " + assistant.get_profile_override_json()["effectiveVoiceName"].as_str() +
                "; стиль часов: " + c.led_screen.clock_style +
                "; стиль визуализатора: " + c.led_screen.visualizer_style +
                "; авто-визуализатор музыки: " + std::string(c.led_screen.auto_music_visualizer ? "вкл" : "выкл") + "\n";
@@ -6256,6 +6307,7 @@ int main(int argc, char** argv) {
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
+        ctx += yandex_iot_assistant_summary(c.yandex_iot);
         ctx += zigbee.get_assistant_summary();
         ctx += house.get_assistant_summary();
         if (c.tuya.enabled) {
@@ -6735,46 +6787,7 @@ int main(int argc, char** argv) {
         if (name == "get_weather") {
             std::string city = args.get("city") ? args.get("city")->as_str() : "";
             int days = args.get("days") ? args.get("days")->as_int(3) : 3;
-            std::string fb_city;
-            double fb_lat = 0.0, fb_lon = 0.0;
-            bool auto_det = true;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                auto_det = cfg.location.auto_detect;
-                fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
-                if (cfg.location.city.empty()) {
-                    fb_lat = cfg.location.lat;
-                    fb_lon = cfg.location.lon;
-                }
-            }
-            if (city.empty() && fb_city.empty() && fb_lat == 0.0 && fb_lon == 0.0 && auto_det) {
-                GeoLocationResult geo = detect_location_by_ip(abort);
-                if (geo.ok) {
-                    fb_city = geo.city;
-                    fb_lat = geo.lat;
-                    fb_lon = geo.lon;
-                    DaemonConfig c;
-                    {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        cfg.location.resolved_city = geo.city;
-                        cfg.location.resolved_country = geo.country;
-                        cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
-                        if (cfg.location.city.empty()) {
-                            cfg.location.lat = geo.lat;
-                            cfg.location.lon = geo.lon;
-                        }
-                        cfg.sanitize_and_validate();
-                        c = cfg;
-                    }
-                    save_cfg();
-                    push_style_sync_to_launcher(c);
-                }
-            }
-            Value wres = tool_get_weather(city, days, fb_lat, fb_lon, fb_city, abort);
-            if (wres.get("ok") && wres.get("ok")->as_bool(false)) {
-                trigger_weather_visuals(wres, true);
-            }
-            return wres;
+            return request_weather(city, days, abort, true);
         }
 
         if (name == "fetch_url") {
@@ -6817,7 +6830,7 @@ int main(int argc, char** argv) {
             res["headphonePlugged"] = Value::make_bool(inputs.headphone_plugged());
             res["micMuted"] = Value::make_bool(c.audio.mic_muted);
             res["micSensitivity"] = Value::make_int(c.audio.mic_sensitivity);
-            res["voiceName"] = Value::make_str(active_voice(c.assistant));
+            res["voiceName"] = assistant.get_profile_override_json()["effectiveVoiceName"];
             res["clockStyle"] = Value::make_str(c.led_screen.clock_style);
             res["visualizerStyle"] = Value::make_str(c.led_screen.visualizer_style);
             res["autoMusicVisualizer"] = Value::make_bool(c.led_screen.auto_music_visualizer);
@@ -6835,6 +6848,7 @@ int main(int argc, char** argv) {
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             res["activeTimers"] = timers.list_timers_json();
             res["music"] = get_music_json();
+            res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             return res;
         }
 
@@ -6847,6 +6861,7 @@ int main(int argc, char** argv) {
             res["ok"] = Value::make_bool(true);
             res["device"] = Value::make_str(platform::current_profile().display_name);
             res["hostname"] = Value::make_str(c.device_hostname);
+            res["yandexIot"] = yandex_iot_diagnostics(c.yandex_iot);
             res["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
             auto daemon_up = std::chrono::duration_cast<std::chrono::seconds>(
                                  std::chrono::steady_clock::now() - start_tp)
@@ -7685,6 +7700,15 @@ int main(int argc, char** argv) {
             if (const auto* vp = args.get("voice"); vp && vp->is_str()) req_voice = vp->as_str();
             else if (const auto* vp2 = args.get("voice_name"); vp2 && vp2->is_str()) req_voice = vp2->as_str();
 
+            const auto profile = assistant.get_profile_override_json();
+            if (profile.get("active")->as_bool()) {
+                const std::string current = profile.get("effectiveVoiceName")->as_str();
+                const auto chosen = openstation::voice_known("openai", current)
+                    ? normalize_openai_voice(req_voice, current) : normalize_voice_name(req_voice, current);
+                return openstation::personas::change_profile_voice(current, chosen, [&](const Value& patch) {
+                    return plugins.run_action("live-personas", "configure_assistant", patch, &g_stop);
+                });
+            }
             DaemonConfig c;
             std::string chosen;
             bool changed = true;
@@ -7780,26 +7804,52 @@ int main(int argc, char** argv) {
                 res["error"] = Value::make_str("name is required");
                 return res;
             }
-            bool update_ww = args.get("update_wake_word") ? args.get("update_wake_word")->as_bool(true) : true;
+            const bool update_ww = args.get("update_wake_word") ? args.get("update_wake_word")->as_bool(true) : true;
+            std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+            std::string previous_name, previous_keywords;
             DaemonConfig c;
             {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                cfg.assistant.name = new_name;
+                std::scoped_lock lk(cfg_mu, save_mu);
+                previous_name = cfg.assistant.name;
+                previous_keywords = cfg.assistant.kws_keywords;
+                c = cfg;
+                c.assistant.name = new_name;
                 if (update_ww) {
                     const std::string low_nm = ascii_and_ru_lower(new_name);
                     if (low_nm == "алиса" || low_nm == "alisa") {
-                        cfg.assistant.kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
+                        c.assistant.kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
                     } else {
-                        cfg.assistant.kws_keywords = new_name;
+                        c.assistant.kws_keywords = new_name;
                     }
                 }
-                cfg.sanitize_and_validate();
-                c = cfg;
+                c.sanitize_and_validate();
+                if (!cfg.commit(c)) {
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str("Не удалось сохранить имя ассистента");
+                    return res;
+                }
+            }
+            // The profile overrides the base name on reconnect. Its host callback takes cfg_mu.
+            if (assistant.has_profile_override()) {
+                auto patch = Value::make_obj();
+                patch["name"] = Value::make_str(c.assistant.name);
+                patch["autoVoice"] = Value::make_bool(true);
+                const auto applied = plugins.run_action("live-personas", "configure_assistant", patch, &g_stop);
+                if (!applied.get("ok") || !applied.get("ok")->as_bool(false)) {
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    auto rollback = cfg;
+                    rollback.assistant.name = previous_name;
+                    rollback.assistant.kws_keywords = previous_keywords;
+                    res["ok"] = Value::make_bool(false);
+                    res["error"] = Value::make_str(cfg.commit(rollback)
+                        ? "Не удалось изменить имя персонажа"
+                        : "Не удалось изменить имя персонажа и восстановить настройки активации");
+                    return res;
+                }
             }
             assistant.update_config(c.assistant);
             push_style_sync_to_launcher(c);
-            save_cfg();
-            leds.trigger_screen_text(new_name, 0, 212, 255, 3600);
+            leds.trigger_screen_text(c.assistant.name, 0, 212, 255, 3600);
             res["ok"] = Value::make_bool(true);
             res["name"] = Value::make_str(c.assistant.name);
             res["kwsKeywords"] = Value::make_str(c.assistant.kws_keywords);
@@ -7808,43 +7858,37 @@ int main(int argc, char** argv) {
         }
 
         if (name == "set_location") {
-            bool has_city = (args.get("city") && args.get("city")->is_str());
-            std::string city_val = has_city ? trim_ws_copy(args.get("city")->as_str()) : "";
-            bool run_auto = false;
+            const auto* name_arg = args.get("city");
+            const auto* mode = args.get("auto_detect");
+            const bool has_city = name_arg && name_arg->is_str();
+            const auto city = has_city ? trim_ws_copy(name_arg->as_str()) : std::string{};
+            const bool use_ip = city.empty() && (mode && mode->is_bool() ? mode->as_bool() : has_city);
             DaemonConfig c;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                if (const auto* ad = args.get("auto_detect"); ad && ad->is_bool()) {
-                    cfg.location.auto_detect = ad->as_bool(true);
-                } else if (!has_city || city_val.empty()) {
-                    cfg.location.auto_detect = true;
-                }
-                if (has_city) {
-                    cfg.location.city = city_val;
-                    if (!city_val.empty()) {
-                        cfg.location.lat = 0.0;
-                        cfg.location.lon = 0.0;
-                    }
-                }
-                run_auto = cfg.location.auto_detect && cfg.location.city.empty();
-                cfg.sanitize_and_validate();
-                c = cfg;
-            }
-            if (run_auto) {
-                GeoLocationResult geo = detect_location_by_ip(abort);
-                if (geo.ok) {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.location.resolved_city = geo.city;
-                    cfg.location.resolved_country = geo.country;
-                    cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
-                    cfg.location.lat = geo.lat;
-                    cfg.location.lon = geo.lon;
-                    cfg.sanitize_and_validate();
+            int status = 200;
+            if (use_ip) {
+                status = detect_station_location(location_snapshot(), true, abort, c);
+            } else if (has_city || (mode && mode->is_bool())) {
+                Value patch = Value::make_obj();
+                if (has_city) patch["city"] = Value::make_str(city);
+                patch["autoDetect"] = Value::make_bool(false);
+                {
+                    std::scoped_lock lk(cfg_mu, save_mu);
                     c = cfg;
+                    c.location.apply_patch(patch);
+                    c.sanitize_and_validate();
+                    if (!cfg.commit(c)) status = 500;
                 }
+                if (status == 200) push_style_sync_to_launcher(c);
+            } else {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str("Укажите город или включите автоопределение.");
+                return res;
             }
-            save_cfg();
-            push_style_sync_to_launcher(c);
+            if (status != 200) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(location_error(status));
+                return res;
+            }
             res["ok"] = Value::make_bool(true);
             res["autoDetect"] = Value::make_bool(c.location.auto_detect);
             res["city"] = Value::make_str(c.location.city);
@@ -9193,21 +9237,24 @@ int main(int argc, char** argv) {
             const std::string command = args.get("command") ? args.get("command")->as_str() : "";
             std::string cap_type, instance;
             Value val;
-            if (command == "on" || command == "off") {
+            const auto* arg = args.get("value");
+            const auto number = arg ? arg->as_double(0.0) : 0.0;
+            const auto action = yiot_policy::action(command, number);
+            if (action == yiot_policy::On || action == yiot_policy::Off) {
                 cap_type = "devices.capabilities.on_off";
                 instance = "on";
-                val = Value::make_bool(command == "on");
-            } else if (command == "brightness") {
+                val = Value::make_bool(action == yiot_policy::On);
+            } else if (action == yiot_policy::Brightness) {
                 cap_type = "devices.capabilities.range";
                 instance = "brightness";
-                val = Value::make_int(std::clamp(args.get("value") ? args.get("value")->as_int(100) : 100, 1, 100));
-            } else if (command == "temperature") {
+                val = Value::make_int(static_cast<int>(number));
+            } else if (action == yiot_policy::Temperature) {
                 cap_type = "devices.capabilities.range";
                 instance = "temperature";
-                val = Value::make_num(std::clamp(args.get("value") ? args.get("value")->as_double(22.0) : 22.0, 5.0, 40.0));
+                val = Value::make_num(number);
             } else {
                 res["ok"] = Value::make_bool(false);
-                res["error"] = Value::make_str("Specify scenario_id or command (on/off/brightness/temperature)");
+                res["error"] = Value::make_str("Уточните действие. Для brightness нужен целый процент от 1 до 100, для temperature — значение от 5 до 40 °C.");
                 return res;
             }
             auto r = openstation::yandex_iot_control_with(
@@ -9573,7 +9620,23 @@ int main(int argc, char** argv) {
             }
         });
     plugins.register_native_plugin(new_year_plugin);
-    plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>());
+    plugins.register_native_plugin(std::make_shared<openstation::PcPowerPlugin>(
+        [&](PcPowerPlugin::Check state) {
+            using Check = PcPowerPlugin::Check;
+            switch (state) {
+                case Check::Checking: leds.led_animation("hourglass", 5000); break;
+                case Check::Online: leds.led_animation("pc_on", 3000); break;
+                case Check::Offline: leds.led_animation("pc_off", 3000); break;
+                case Check::Error:
+                    // Finish the hourglass promptly, then show an exclamation
+                    // mark without implying that power changed.
+                    leds.led_animation("hourglass", 500);
+                    leds.trigger_task_icon("custom", 255, 170, 45, 2400,
+                        "|||...........###|...........###|...........###|...........###|"
+                        "...........###|............#||...........###|...........###");
+                    break;
+            }
+        }));
     plugins.register_native_plugin(std::make_shared<openstation::GoogleCalendarPlugin>());
     plugins.register_native_plugin(std::make_shared<openstation::CalDavCalendarPlugin>());
     plugins.register_native_plugin(navidrome_plugin);
@@ -9681,14 +9744,15 @@ int main(int argc, char** argv) {
             false,
             "",
             0,
-            {}
+            {},
+            [&](bool connected) { audio.set_stereo_master(connected); }
         });
     audio.set_stereo_tap_cb([stereo_pair_plugin](int16_t* stereo_48k, size_t frames) {
         stereo_pair_plugin->on_master_pcm_48k_stereo(stereo_48k, frames);
     });
     audio.set_stereo_loopback_tap_cb(
-        [stereo_pair_plugin](const float* clean, size_t frames, int tracked_ch, int lb_ch, int sample_rate) {
-            stereo_pair_plugin->on_master_loopback_pcm(clean, frames, tracked_ch, lb_ch, sample_rate);
+        [stereo_pair_plugin](const float* stereo, size_t frames, int sample_rate) {
+            stereo_pair_plugin->on_master_loopback_pcm(stereo, frames, sample_rate);
         });
     plugins.register_native_plugin(stereo_pair_plugin);
 
@@ -9720,10 +9784,16 @@ int main(int argc, char** argv) {
     };
     pcb.assistant_apply_profile = [&](const openstation::AssistantProfile& p) -> bool {
         assistant.set_profile_override(p);
+        DaemonConfig c;
+        { std::lock_guard<std::mutex> lk(cfg_mu); c = cfg; }
+        push_style_sync_to_launcher(c);
         return true;
     };
     pcb.assistant_clear_profile = [&]() -> bool {
         assistant.clear_profile_override();
+        DaemonConfig c;
+        { std::lock_guard<std::mutex> lk(cfg_mu); c = cfg; }
+        push_style_sync_to_launcher(c);
         return true;
     };
     pcb.assistant_preview = [&](const std::string& voice, const std::string& text) -> bool {
@@ -9972,11 +10042,11 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
-        assistant.set_wyoming_local_kws(start_cfg.wyoming.enabled && start_cfg.wyoming.use_local_kws && !start_cfg.wyoming.pulsar_nearest);
-        acb.on_wyoming_wake = [&]() -> bool {
-            if (!wyoming.client_connected() || wyoming.is_turn_active()) return false;
-            wyoming.trigger_button_session(6500);
-            return true;
+        assistant.set_wyoming_local_kws(wyoming_local_wake(start_cfg));
+        acb.on_wyoming_wake = [&](uint64_t detected_end) -> bool {
+            if (!wyoming.satellite_running() || wyoming.is_turn_active() || dictation.capturing() ||
+                audio.is_playback_or_tail_active()) return false;
+            return wyoming.trigger_local_wake(detected_end);
         };
         assistant.start(start_cfg.assistant, std::move(acb));
     }
@@ -10052,7 +10122,7 @@ int main(int argc, char** argv) {
             ~ScanGuard() { flag.store(false); }
         } scan_guard{dns_scanning};
         auto results = openstation::probe_all_dns_for_gemini(
-            {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
+            "/data/local/openstation/cacert.pem",
             true, &direct_ok, &dns_auto_abort);
         if (cancelled()) return dns_deferred();
         for (auto& result : results) {
@@ -10082,7 +10152,7 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lk(dns_mu);
             cur_mode = private_dns_mode_cache;
-            cur_host = private_dns_host_cache;
+            cur_host = is_one ? dns_auto_best_host : private_dns_host_cache;
         }
         const bool verify_live = smart_auto && c.assistant.enabled && c.assistant.mode == "gemini" &&
             c.assistant.routing == "live" && !c.assistant.gemini_api_key.empty();
@@ -10100,7 +10170,7 @@ int main(int argc, char** argv) {
         }
         DnsLiveScan scan;
         scan.location = location;
-        if (location && verify_live && cur_mode == "hostname")
+        if (location && verify_live && (is_one || cur_mode == "hostname"))
             dns_live_history.reject(cur_host, steady_ms_now());
         auto confirm = [&](const std::string& ip) {
             if (cancelled()) return GeminiSetupCheck::Aborted;
@@ -10115,13 +10185,13 @@ int main(int argc, char** argv) {
             if (cancelled()) return dns_deferred();
             if (verify_live) {
                 best_idx = scan.select(results, dns_live_history, steady_ms_now(),
-                    cur_mode == "hostname" ? cur_host : "", recent, reason == "boot",
+                    is_one || cur_mode == "hostname" ? cur_host : "", recent, reason == "boot",
                     reason == "periodic" && same_incumbent, confirm);
                 if (scan.aborted || cancelled()) return dns_deferred();
             } else if (!location) {
                 // A manual proxy, another assistant or an empty key must not
                 // trigger a Gemini setup on a third-party route.
-                best_idx = choose_private_dns(results, cur_mode == "hostname" ? cur_host : "",
+                best_idx = choose_private_dns(results, is_one || cur_mode == "hostname" ? cur_host : "",
                     false, smart_auto, reason == "boot" || reason == "periodic", reason == "boot");
             }
             if (best_idx == results.size()) break;
@@ -10222,7 +10292,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(dns_mu);
             dns_last_reason = reason;
             dns_recovery.completed(steady_ms_now(), best_idx == results.size() &&
-                                   !scan.refused && !scan.rejected && (!location || verify_live));
+                                   scan.retryable() && (!location || verify_live));
             out["mode"] = json::Value::make_str(private_dns_mode_cache);
             out["host"] = json::Value::make_str(private_dns_host_cache);
         }
@@ -10249,7 +10319,7 @@ int main(int argc, char** argv) {
                     return HttpResponse::json(dns_deferred().dump(-1), 409);
                 dns_scanning.store(true);
                 results = openstation::probe_all_dns_for_gemini(
-                    {}, c.assistant.gemini_model, "/data/local/openstation/cacert.pem",
+                    "/data/local/openstation/cacert.pem",
                     false, nullptr, &dns_auto_abort);
                 dns_scanning.store(false);
                 if (dns_auto_abort.load() || dns_voice_busy())
@@ -10504,18 +10574,21 @@ fi
             // Only routing flags are needed on this audio callback.
             bool to_assistant = false;
             bool to_wyoming = false;
+            bool local_wake = false;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
-                to_assistant = cfg.assistant.enabled && is_voice_mode(cfg.assistant.mode);
+                local_wake = wyoming_local_wake(cfg);
+                to_assistant = local_wake || (cfg.assistant.enabled && is_voice_mode(cfg.assistant.mode));
                 to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
             }
+            const uint64_t wyoming_end = to_wyoming
+                ? wyoming.feed_audio_16k(pcm, count, rms, local_wake && !audio.is_playback_or_tail_active()) : 0;
             if (to_assistant) {
                 const bool echo_ready = vqe_input || (audio.aec_source() == 2 && audio.echo_reference_aligned());
                 assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), echo_ready,
-                                         raw_rms, raw_noise, audio.echo_reference_aligned());
+                                         raw_rms, raw_noise, audio.echo_reference_aligned(), wyoming_end);
             }
             if (to_wyoming) {
-                wyoming.feed_audio_16k(pcm, count, rms);
                 pulsar_wake.feed(pcm, count, pre_gain, audio.processed_noise_level(),
                                   audio.is_playback_or_tail_active(100));
             }
@@ -10756,34 +10829,40 @@ fi
             std::lock_guard<std::mutex> lk(dns_mu);
             root["privateDnsMode"] = Value::make_str(private_dns_mode_cache);
             root["privateDnsHost"] = Value::make_str(private_dns_host_cache);
+            root["privateDnsRouteOnly"] = Value::make_bool(is_one);
             root["privateDnsAutoBest"] = Value::make_str(dns_auto_best_host);
             root["privateDnsWorkingIp"] = Value::make_str(dns_auto_working_ip);
             root["privateDnsPingMs"] = Value::make_int(dns_auto_ping_ms);
-            root["privateDnsGeminiOk"] = Value::make_bool(dns_auto_gemini_ok);
+            const int64_t last = dns_auto_last_ms.load();
+            // The one-hour connection cache is a routing hint. A missed automatic
+            // scan must not keep an old successful check green in the panel.
+            const bool fresh = last > 0 && steady_ms_now() - last < 20 * 60 * 1000;
+            root["privateDnsGeminiOk"] = Value::make_bool(fresh && dns_auto_gemini_ok);
             const auto& ac = c.assistant;
             const bool same_profile = ac.enabled && ac.mode == "gemini" && ac.routing == "live" &&
                 ac.gemini_proxy_host == "smart-auto" && !ac.gemini_api_key.empty() &&
                 dns_live_key_tag == std::hash<std::string>{}(ac.gemini_api_key) &&
                 dns_live_model == assistant.effective_gemini_live_model(ac.gemini_model);
-            root["privateDnsLiveVerified"] = Value::make_bool(same_profile && dns_live_verified &&
-                !dns_auto_needed.load() && private_dns_host_cache == dns_auto_best_host &&
+            root["privateDnsLiveVerified"] = Value::make_bool(fresh && same_profile && dns_live_verified &&
+                !dns_auto_needed.load() && !dns_auto_best_host.empty() &&
+                (is_one || (private_dns_mode_cache == "hostname" && private_dns_host_cache == dns_auto_best_host)) &&
                 !dns_auto_working_ip.empty() && dns_auto_working_ip == recent_gemini_setup_ip());
             root["privateDnsLiveIssue"] = Value::make_str(same_profile ? dns_live_issue : "");
             root["privateDnsCheckReason"] = Value::make_str(dns_last_reason);
             root["privateDnsChecking"] = Value::make_bool(dns_scanning.load() || dns_jobs.active());
             root["privateDnsLocationPending"] = Value::make_bool(dns_auto_needed.load());
-            const int64_t last = dns_auto_last_ms.load();
             root["privateDnsRetryInSec"] = Value::make_int(c.network.auto_dns && dns_recovery.retry_at > 0
                 ? std::max<int64_t>(0, (dns_recovery.retry_at - steady_ms_now() + 999) / 1000) : -1);
             root["privateDnsCheckAgeSec"] = Value::make_int(last > 0 ? (steady_ms_now()-last)/1000 : -1);
         }
         root["hardware"] = leds.get_status_json();
 
-        Value au = Value::make_obj();
-        Value mixer_json = mixer.get_status_json();
-        Value eng_json = audio.get_status_json();
-        au["mixer"] = mixer_json;
-        au["engine"] = eng_json;
+        auto& au = root["audio"];
+        au = Value::make_obj();
+        au["mixer"] = mixer.get_status_json();
+        au["engine"] = audio.get_status_json();
+        const auto& mixer_json = au["mixer"];
+        const auto& eng_json = au["engine"];
         {
             static std::once_flag diag_once;
             static std::string cached_dt_id;
@@ -10830,7 +10909,6 @@ fi
         au["jackInserted"] = Value::make_bool(AudioConfig::jack_inserted.load());
         au["micHardwareMuted"] = Value::make_bool(inputs.mic_hardware_muted());
         au["tvActive"] = Value::make_bool(AudioConfig::tv_on.load());
-        root["audio"] = std::move(au);
 
         root["assistant"] = assistant.get_status_json();
         if (is_midi) {
@@ -10939,12 +11017,18 @@ fi
         root["bluetooth"] = std::move(bt);
 
         {
+            const auto key = c.location.weather_key();
+            root["stationLocationKey"] = Value::make_str(key);
             std::lock_guard<std::mutex> lk(last_weather_mu);
-            if (has_last_weather) {
+            if (weather_for_station(last_weather_json, key, std::time(nullptr))) {
                 root["lastWeather"] = last_weather_json;
             }
         }
         Value public_config = c.to_json();
+        if (c.settings_read_failed()) {
+            root["settingsReadFailed"] = Value::make_bool(true);
+            root["settingsMalformed"] = Value::make_bool(c.read_state == DaemonConfig::ReadState::Malformed);
+        }
         public_config["assistant"].obj_val.erase("cloudApiKey");
         public_config["assistant"].obj_val.erase("cloudApiKeys");
         public_config["assistant"]["cloudKeySet"] = Value::make_bool(!c.assistant.cloud_api_key.empty());
@@ -11205,7 +11289,8 @@ fi
             }
         }
     });
-    LocalHomeAssistant local_home_assistant(kFirmwareVersion);
+    LocalHomeAssistant local_home_assistant(is_midi ? kFirmwareVersion :
+                                           OtaManager::installed_asset_version(kFirmwareVersion));
     if (!is_midi) local_home_assistant.start();
     stability::RecoveryBudget capture_budget, launcher_budget;
     std::atomic<int> capture_retries{0}, launcher_retries{0};
@@ -11234,6 +11319,8 @@ fi
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
             s.muted = cfg.audio.mic_muted;
+            s.settings_unavailable = cfg.settings_read_failed();
+            s.settings_malformed = cfg.read_state == DaemonConfig::ReadState::Malformed;
             s.zigbee_enabled = cfg.zigbee.enabled;
         }
         s.capturing = audio.capture_enabled();
@@ -11263,6 +11350,22 @@ fi
             e["error"] = json::Value::make_str(msg);
             return HttpResponse::json(e.dump(-1), code);
         };
+        const char* read_error = "Настройки не прочитаны. Нажмите «Прочитать снова» в панели станции.";
+        if (req.method == "POST" && (req.path == "/api/config" || req.path == "/api/config/reset" ||
+            req.path == "/api/system/dns" || req.path == "/api/system/dns/auto" ||
+            req.path == "/api/location/detect" || req.path == "/api/alarms" ||
+            req.path == "/api/audio/eq" || req.path == "/api/setup/complete" ||
+            req.path == "/api/setup/reset" || req.path == "/api/setup/dismiss_ota_wizard")) {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            if (cfg.settings_read_failed()) return json_err(read_error, 409);
+        }
+            if (req.path == "/api/system/display") {
+#ifdef OPENSTATION_RUST_DISPLAY
+                return picture::handle(req, dev_prof.has_android, ota.is_busy(), picture::os_display_request);
+#else
+                return json_err("Системная калибровка недоступна на этой сборке.", 501);
+#endif
+            }
             if (req.method == "GET" && req.path == "/api/system/health") {
                 auto res = HttpResponse::json(health_report().dump(-1));
                 if (get_query_param(req.query, "download") == "1") {
@@ -11273,6 +11376,7 @@ fi
             if (req.method == "GET" && req.path == "/api/settings/backup") {
                 DaemonConfig copy;
                 { std::lock_guard<std::mutex> lk(cfg_mu); copy = cfg; }
+                if (copy.settings_read_failed()) return json_err(read_error, 409);
                 auto res = HttpResponse::json(stability::backup(copy, kFirmwareVersion,
                     OtaManager::compute_bytes_sha256).dump(-1));
                 if (get_query_param(req.query, "download") == "1") {
@@ -11280,23 +11384,43 @@ fi
                 }
                 return res;
             }
-            if (req.method == "POST" && req.path == "/api/settings/restore") {
+            if (req.method == "POST" && (req.path == "/api/settings/restore" || req.path == "/api/settings/reload")) {
                 if (ota.is_busy() || file_exists_plain((std::string(dev_prof.data_dir) + "/ota_apply.sh").c_str()))
-                    return HttpResponse::json("{\"error\":\"Дождитесь завершения обновления\"}", 409);
+                    return json_err("Дождитесь завершения обновления", 409);
+                const bool reload = req.path == "/api/settings/reload";
+                const bool recover = get_query_param(req.query, "preserveDamaged") == "1";
                 json::Value file;
-                if (req.body.size() > 131072 || !json::Parser::parse(req.body, file))
-                    return HttpResponse::json("{\"error\":\"Некорректный файл настроек\"}", 400);
+                if (!reload && (req.body.size() > 131072 || !json::Parser::parse(req.body, file)))
+                    return json_err("Некорректный файл настроек");
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig next;
+                if (ota.is_busy()) return json_err("Дождитесь завершения обновления", 409);
                 {
                     std::scoped_lock lk(cfg_mu, save_mu);
-                    next = cfg;
-                    if (!stability::restore(file, next, OtaManager::compute_bytes_sha256))
-                        return HttpResponse::json("{\"error\":\"Копия повреждена или несовместима с " + std::string(dev_prof.edition_name) + "\"}", 400);
-                    next.audio.mic_muted |= inputs.mic_hardware_muted();
-                    if (!next.save())
-                        return HttpResponse::json("{\"error\":\"Не удалось записать настройки\"}", 500);
-                    cfg = next;
+                    if (reload) {
+                        if (!cfg.settings_read_failed()) return json_err("Настройки уже загружены. Обновите страницу.", 409);
+                        next.path = cfg.path;
+                        if (!next.load()) {
+                            cfg.read_state = next.read_state == DaemonConfig::ReadState::Malformed ?
+                                next.read_state : DaemonConfig::ReadState::Unavailable;
+                            return json_err(cfg.read_state == DaemonConfig::ReadState::Malformed ?
+                                "Файл настроек повреждён. Можно восстановить параметры из копии." :
+                                "Файл настроек пока недоступен. Повторите после запуска станции.", 409);
+                        }
+                        next.audio.mic_muted |= inputs.mic_hardware_muted();
+                        cfg = next;
+                    } else {
+                        using Result = stability::RestoreStatus;
+                        const auto result = stability::restore_settings(file, cfg, OtaManager::compute_bytes_sha256,
+                            recover, inputs.mic_hardware_muted());
+                        if (result == Result::BadBackup)
+                            return json_err("Копия повреждена или несовместима с " + std::string(dev_prof.edition_name));
+                        if (result == Result::RetryRead) return json_err(read_error, 409);
+                        if (result == Result::CannotPreserve)
+                            return json_err("Не удалось сохранить исходный файл. Настройки не изменены.", 409);
+                        if (result == Result::WriteFailed) return json_err("Не удалось записать настройки", 500);
+                        next = cfg;
+                    }
                     mic_muted_by_assistant.store(false);
                 }
                 apply_hw_config(next, inputs.headphone_plugged());
@@ -11374,7 +11498,22 @@ fi
                 return HttpResponse::json(reply,result.get("error") ? 400 : 200);
             }
             if (req.method == "GET" && req.path == "/api/status") {
-                return HttpResponse::json(build_status_json().dump(-1));
+                auto status = build_status_json();
+                // The TV wizard asks once for the same provider list used by
+                // the transport. Keep regular status and BLE frames small.
+                if (!is_one && !is_midi && get_query_param(req.query, "dnsProviders")=="1") {
+                    auto providers = json::Value::make_arr();
+                    for (const auto& spec : known_dns_servers()) {
+                        auto item = json::Value::make_obj();
+                        item["host"] = json::Value::make_str(spec.host);
+                        item["name"] = json::Value::make_str(spec.label);
+                        item["smart"] = json::Value::make_bool(spec.is_smart_dns);
+                        item["manualOnly"] = json::Value::make_bool(spec.manual_only);
+                        providers.push(std::move(item));
+                    }
+                    status["privateDnsProviders"] = std::move(providers);
+                }
+                return HttpResponse::json(status.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/assistant/cloud_models") {
                 if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
@@ -12041,9 +12180,6 @@ fi
                     c = cfg;
                     const std::string prev_name = cfg.assistant.name;
                     const std::string prev_kws = cfg.assistant.kws_keywords;
-                    const std::string prev_loc_city = cfg.location.city;
-                    const bool prev_loc_auto = cfg.location.auto_detect;
-                    const auto* loc_v = v.get("location");
                     const auto* au = v.get("audio");
                     const auto* mute = au ? au->get("micMuted") : nullptr;
                     if (mute && mute->is_bool()) {
@@ -12051,29 +12187,11 @@ fi
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
                     c.from_json(v);
-                    if (loc_v && loc_v->is_obj()) {
-                        const bool coords_sent = loc_v->get("lat") || loc_v->get("lon");
-                        if (!coords_sent && c.location.city != prev_loc_city) {
-                            // Keep coordinates consistent with the new city (avoid stale VPN coords).
-                            c.location.lat = 0.0;
-                            c.location.lon = 0.0;
-                            if (!c.location.city.empty()) {
-                                c.location.resolved_city = c.location.city;
-                                c.location.resolved_country.clear();
-                                c.location.resolved_epoch = 0;
-                            } else {
-                                c.location.resolved_city.clear();
-                                c.location.resolved_country.clear();
-                                c.location.resolved_epoch = 0;
-                            }
-                        } else if (!coords_sent && !prev_loc_auto && c.location.auto_detect && c.location.city.empty()) {
-                            c.location.lat = 0.0;
-                            c.location.lon = 0.0;
-                            c.location.resolved_city.clear();
-                            c.location.resolved_country.clear();
-                            c.location.resolved_epoch = 0;
-                        }
-                    }
+                    if (const auto* ot = v.get("ota"); ot && ot->get("releaseTrack") &&
+                        !ota_track::valid(ot->get("releaseTrack")->as_str()))
+                        return json_err("Неизвестный канал обновлений");
+                    if (!cfg.ota.same_source(c.ota) && ota.is_busy())
+                        return json_err("Дождитесь завершения обновления", 409);
                     assistant_name_changed = c.assistant.name != prev_name;
                     if (c.audio.capture_mode != cfg.audio.capture_mode)
                         LOGI("Config", "Capture mode changed: %s -> %s", cfg.audio.capture_mode.c_str(), c.audio.capture_mode.c_str());
@@ -12101,11 +12219,17 @@ fi
                     const auto persona = plugins.get_plugin_json("live-personas");
                     if (persona.get("enabled") && persona.get("enabled")->as_bool(false)) {
                         auto args = json::Value::make_obj();
-                        if (assistant_name_changed || (ast->get("applyPersona") && ast->get("applyPersona")->as_bool(false)))
+                        const bool apply_persona = ast->get("applyPersona") && ast->get("applyPersona")->as_bool(false);
+                        if (assistant_name_changed || apply_persona)
                             args["name"] = json::Value::make_str(c.assistant.name);
                         const char* voice_key = c.assistant.mode == "openai" ? "openaiVoice" :
                             c.assistant.routing == "chatgpt_oauth" ? "openaiOauthVoice" : "voiceName";
                         if (ast->get(voice_key)) args["voice"] = json::Value::make_str(active_voice(c.assistant));
+                        if (apply_persona) {
+                            args["autoVoice"] = json::Value::make_bool(true);
+                            if (const auto* fallback = ast->get("fallbackVoice"); fallback && fallback->is_str())
+                                args["voice"] = *fallback;
+                        }
                         if (ast->get("followUpSec")) args["followUpSec"] = json::Value::make_int(c.assistant.follow_up_sec);
                         if (!args.obj_val.empty()) {
                             const auto result = plugins.run_action("live-personas", "configure_assistant", args, &g_stop);
@@ -12224,6 +12348,7 @@ fi
                         c.intercom = std::move(def_intercom);
                     }
                     if (wanted.count("network")) {
+                        if (ota.is_busy()) return json_err("Дождитесь завершения обновления", 409);
                         c.network = NetworkConfig{};
                         c.location = LocationConfig{};
                         c.ota = OtaConfig{};
@@ -12675,79 +12800,19 @@ fi
                 if (!ds.empty()) days = std::clamp(atoi(ds.c_str()), 1, 3);
                 bool silent = (get_query_param(req.query, "silent") == "1");
 
-                std::string fb_city;
-                double fb_lat = 0.0, fb_lon = 0.0;
-                bool auto_det = true;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    auto_det = cfg.location.auto_detect;
-                    fb_city = !cfg.location.city.empty() ? cfg.location.city : cfg.location.resolved_city;
-                    if (cfg.location.city.empty()) {
-                        fb_lat = cfg.location.lat;
-                        fb_lon = cfg.location.lon;
-                    }
-                }
-                if (city.empty() && fb_city.empty() && fb_lat == 0.0 && fb_lon == 0.0 && auto_det) {
-                    GeoLocationResult geo = detect_location_by_ip(&g_stop);
-                    if (geo.ok) {
-                        fb_city = geo.city;
-                        fb_lat = geo.lat;
-                        fb_lon = geo.lon;
-                        DaemonConfig c;
-                        {
-                            std::lock_guard<std::mutex> lk(cfg_mu);
-                            cfg.location.resolved_city = geo.city;
-                            cfg.location.resolved_country = geo.country;
-                            cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
-                            if (cfg.location.city.empty()) {
-                                cfg.location.lat = geo.lat;
-                                cfg.location.lon = geo.lon;
-                            }
-                            cfg.sanitize_and_validate();
-                            c = cfg;
-                        }
-                        save_cfg();
-                        push_style_sync_to_launcher(c);
-                    } else {
-                        // Avoid a redundant second detect_location_by_ip() inside tool_get_weather
-                        fb_city = "Moscow";
-                    }
-                }
-                json::Value wres = tool_get_weather(city, days, fb_lat, fb_lon, fb_city, &g_stop);
-                if (wres.get("ok") && wres.get("ok")->as_bool(false)) {
-                    trigger_weather_visuals(wres, !silent);
-                }
+                json::Value wres = request_weather(city, days, &g_stop, !silent);
                 return HttpResponse::json(wres.dump(-1), (wres.get("ok") && wres.get("ok")->as_bool(false)) ? 200 : 502);
             }
             if (req.method == "POST" && req.path == "/api/location/detect") {
-                GeoLocationResult geo = detect_location_by_ip(&g_stop);
-                if (!geo.ok) {
-                    json::Value err = json::Value::make_obj();
-                    err["ok"] = json::Value::make_bool(false);
-                    err["error"] = json::Value::make_str(geo.error.empty() ? "IP geolocation failed" : geo.error);
-                    return HttpResponse::json(err.dump(-1), 502);
-                }
                 DaemonConfig c;
-                {
-                    std::lock_guard<std::mutex> lk(cfg_mu);
-                    cfg.location.auto_detect = true;
-                    cfg.location.city.clear();
-                    cfg.location.resolved_city = geo.city;
-                    cfg.location.resolved_country = geo.country;
-                    cfg.location.resolved_epoch = static_cast<int64_t>(std::time(nullptr));
-                    cfg.location.lat = geo.lat;
-                    cfg.location.lon = geo.lon;
-                    cfg.sanitize_and_validate();
-                    c = cfg;
-                }
-                save_cfg();
-                push_style_sync_to_launcher(c);
+                const int status = detect_station_location(location_snapshot(), true, &g_stop, c);
+                if (status != 200) return json_err(location_error(status), status);
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(true);
-                out["city"] = json::Value::make_str(geo.city);
-                out["country"] = json::Value::make_str(geo.country);
-                out["lat"] = json::Value::make_num(geo.lat);
-                out["lon"] = json::Value::make_num(geo.lon);
+                out["city"] = json::Value::make_str(c.location.resolved_city);
+                out["country"] = json::Value::make_str(c.location.resolved_country);
+                out["lat"] = json::Value::make_num(c.location.lat);
+                out["lon"] = json::Value::make_num(c.location.lon);
                 out["location"] = c.to_json()["location"];
                 return HttpResponse::json(out.dump(-1));
             }
@@ -13226,7 +13291,7 @@ fi
                 if (!json::Parser::parse(req.body, body) || !body.is_obj() || !body.get("mode") ||
                     !body.get("mode")->is_str()) return json_err("Укажите режим персонажей", 400);
                 const auto mode = body.get("mode")->as_str();
-                if (mode != "always" && mode != "active" && mode != "off")
+                if (mode != "always" && mode != "active" && mode != "alice" && mode != "alice_active" && mode != "off")
                     return json_err("Неизвестный режим персонажей", 400);
                 // Changing a visual preference must not restart audio or a live conversation.
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -13431,14 +13496,14 @@ fi
                     if (json::Parser::parse(req.body, v) && v.is_obj()) {
                         if (const auto* ad = v.get("autoDns"); ad && ad->is_bool()) {
                             std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                            DaemonConfig c;
                             {
-                                std::lock_guard<std::mutex> lk(cfg_mu);
-                                if (!ad->as_bool(true) || !cfg.network.auto_dns) dns_jobs.cancel(dns_auto_abort);
-                                cfg.network.auto_dns = ad->as_bool(true);
-                                c = cfg;
+                                std::scoped_lock lk(cfg_mu, save_mu);
+                                const bool cancel = !ad->as_bool(true) || !cfg.network.auto_dns;
+                                auto next = cfg;
+                                next.network.auto_dns = ad->as_bool(true);
+                                if (!cfg.commit(next)) return json_err("Не удалось сохранить режим DNS", 500);
+                                if (cancel) dns_jobs.cancel(dns_auto_abort);
                             }
-                            save_cfg();
                             if (!ad->as_bool(true)) {
                                 return HttpResponse::json("{\"ok\":true,\"autoDns\":false}");
                             }
@@ -13451,6 +13516,9 @@ fi
                 return manual_dns();
             }
             if (req.method == "POST" && req.path == "/api/system/dns") {
+                if (is_one || is_midi) return json_err(
+                    is_one ? "На Станции 1 доступен только автоподбор для Gemini." :
+                             "Эта модель не поддерживает системный частный DNS.", 400);
                 json::Value v;
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
@@ -13472,16 +13540,48 @@ fi
                 std::unique_lock<std::timed_mutex> op_lk(dns_auto_op_mu, std::chrono::milliseconds(1200));
                 if (!op_lk.owns_lock()) return DnsJobs::busy();
                 if (dns_voice_busy()) return HttpResponse::json(dns_deferred().dump(-1), 409);
+                std::string old_mode, old_host;
+                {
+                    std::lock_guard<std::mutex> lk(dns_mu);
+                    old_mode = private_dns_mode_cache;
+                    old_host = private_dns_host_cache;
+                }
+                const bool changed = old_mode != mode || (mode == "hostname" && host != old_host);
+                auto restore = [&]() {
+                    if (!changed) return true;
+                    const bool strict = old_mode == "hostname" && is_valid_dns_host(old_host);
+                    auto reverted = apply_private_dns_setting(strict ? "hostname" :
+                        (old_mode == "off" ? "off" : "opportunistic"), strict ? old_host : "");
+                    return reverted.get("ok") && reverted.get("ok")->as_bool(false);
+                };
+                if (changed && mode == "hostname") {
+                    if (!dns_jobs.begin_scan(dns_auto_abort)) return DnsJobs::busy();
+                    const bool ready = check_private_dns_provider(host, "/data/local/openstation/cacert.pem", &dns_auto_abort);
+                    if (dns_voice_busy() || dns_auto_abort.load() || g_stop.load())
+                        return HttpResponse::json(dns_deferred().dump(-1),409);
+                    if (!ready) return json_err("Сервер не ответил по защищённому DNS. Настройки не изменены.", 422);
+                }
                 json::Value out = apply_private_dns_setting(mode, host);
                 if (out.get("ok") && out.get("ok")->as_bool(false)) {
+                    if (changed && mode == "hostname") {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(350));
+                        if (!verify_system_dns_resolves()) return json_err(restore()
+                            ? "После смены DNS сеть недоступна. Вернули прежние настройки."
+                            : "Не удалось восстановить DNS. Выберите системный DNS.", 502);
+                    }
                     const auto* ad = v.get("autoDns");
                     const bool enabled = mode != "off" && ad && ad->is_bool() && ad->as_bool(false);
-                    std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                    bool saved;
                     {
-                        std::lock_guard<std::mutex> lk(cfg_mu);
-                        cfg.network.auto_dns = enabled;
+                        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                        std::scoped_lock lk(cfg_mu, save_mu);
+                        auto next = cfg;
+                        next.network.auto_dns = enabled;
+                        saved = cfg.commit(next);
                     }
-                    save_cfg();
+                    if (!saved) return json_err(restore()
+                        ? "Не удалось сохранить режим DNS. Прежние настройки сохранены."
+                        : "Не удалось сохранить режим и восстановить DNS. Выберите системный DNS.", 500);
                     if (!enabled) {
                         dns_auto_needed.store(false);
                         openstation::set_proxy_route_preferred(false);
@@ -13495,6 +13595,9 @@ fi
                         dns_live_issue.clear();
                         dns_live_history.denied_until.clear();
                     }
+                } else {
+                    return json_err(restore() ? "Android не применил DNS. Прежние настройки сохранены."
+                                              : "Android не подтвердил смену DNS. Проверьте настройки сети.", 502);
                 }
                 return HttpResponse::json(out.dump(-1));
             }
@@ -13792,57 +13895,49 @@ fi
                 return HttpResponse::json(ota.get_status_json().dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/ota/check") {
-                if (!req.body.empty()) {
-                    json::Value v;
-                    if (json::Parser::parse(req.body, v) && v.is_obj()) {
-                        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
-                        DaemonConfig c;
-                        bool updated = false;
-                        {
-                            std::lock_guard<std::mutex> lk(cfg_mu);
-                            if (const auto* rp = v.get("repo"); rp && rp->is_str()) {
-                                cfg.ota.repo = rp->as_str();
-                                updated = true;
-                            }
-                            if (const auto* br = v.get("branch"); br && br->is_str()) {
-                                cfg.ota.branch = br->as_str();
-                                updated = true;
-                            }
-                            if (const auto* ac = v.get("autoCheck"); ac && ac->is_bool()) {
-                                cfg.ota.auto_check = ac->as_bool(cfg.ota.auto_check);
-                                updated = true;
-                            }
-                            if (const auto* sb = v.get("syncBootanimation"); sb && sb->is_bool()) {
-                                cfg.ota.sync_bootanimation = sb->as_bool(cfg.ota.sync_bootanimation);
-                                updated = true;
-                            }
-                            if (updated) {
-                                cfg.sanitize_and_validate();
-                                c = cfg;
-                            }
-                        }
-                        if (updated) {
-                            ota.update_config(c.ota);
-                            save_cfg();
-                        }
+                json::Value v = json::Value::make_obj();
+                if (!req.body.empty() && (!json::Parser::parse(req.body, v) || !v.is_obj()))
+                    return json_err("Некорректный запрос обновлений");
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                std::string message;
+                if (const auto* track = v.get("releaseTrack"); track && !ota_track::valid(track->as_str()))
+                    message = "Неизвестный канал обновлений";
+                const bool started = message.empty() && ota.check_now([&]() {
+                    if (!v.get("repo") && !v.get("branch") && !v.get("autoCheck") &&
+                        !v.get("syncBootanimation") && !v.get("releaseTrack")) return true;
+                    std::scoped_lock lk(cfg_mu, save_mu);
+                    DaemonConfig next = cfg;
+                    json::Value patch = json::Value::make_obj();
+                    patch["ota"] = v;
+                    next.from_json(patch);
+                    if (!cfg.commit(next)) {
+                        message = "Не удалось сохранить настройки обновлений";
+                        return false;
                     }
-                }
-                bool started = ota.check_now();
+                    ota.update_config(next.ota);
+                    return true;
+                });
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(started);
                 out["started"] = json::Value::make_bool(started);
+                if (!started) out["message"] = json::Value::make_str(message.empty() ?
+                    "Проверка или установка уже выполняется. Дождитесь завершения" : message);
                 out["ota"] = ota.get_status_json();
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/ota/install") {
-                bool force = false;
-                if (!req.body.empty()) {
-                    json::Value v;
-                    if (json::Parser::parse(req.body, v) && v.is_obj()) {
-                        if (const auto* fp = v.get("force"); fp) force = fp->as_bool(false);
-                    }
-                }
-                OtaInstallStartResult r = ota.start_install(force);
+                json::Value v = json::Value::make_obj();
+                if (!req.body.empty() && (!json::Parser::parse(req.body, v) || !v.is_obj()))
+                    return json_err("Некорректный запрос установки");
+                const auto* track = v.get("releaseTrack");
+                const auto* version = v.get("version");
+                const auto* build_time = v.get("buildTime");
+                if ((track && !ota_track::valid(track->as_str())) || (version && !version->is_str()) ||
+                    (build_time && !build_time->is_str())) return json_err("Некорректные данные обновления");
+                std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                OtaInstallStartResult r = ota.start_install(v.get("force") && v.get("force")->as_bool(false),
+                    track ? track->as_str() : "", version ? version->as_str() : "",
+                    build_time ? build_time->as_str() : "");
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(r.accepted);
                 out["message"] = json::Value::make_str(r.message);
@@ -15051,6 +15146,7 @@ fi
                 return HttpResponse::json(out.dump(-1), ok ? 200 : 409);
             }
             if (req.method == "POST" && (req.path == "/api/yandex-iot/auth/start" ||
+                req.path == "/api/yandex-iot/auth/token" ||
                 req.path == "/api/yandex-iot/auth/poll" || req.path == "/api/yandex-iot/auth/cancel")) {
                 if (is_midi) return json_err("Подключение недоступно на этой модели.", 400);
                 json::Value v;
@@ -15069,6 +15165,10 @@ fi
                     next.sanitize_and_validate();
                     return next.yandex_iot.token == token && cfg.commit(next);
                 };
+                if (req.path == "/api/yandex-iot/auth/token") {
+                    auto result = yiot_pairing.connect(str_field(v, "token"), http_perform, save_token, &g_stop);
+                    return HttpResponse::json(result.body.dump(-1), result.http_status);
+                }
                 auto r = req.path == "/api/yandex-iot/auth/start"
                     ? yiot_pairing.start(str_field(v, "clientId"), str_field(v, "secret"),
                         YandexIotPairing::handle(), steady_ms_now(), http_perform, &g_stop)
@@ -15137,6 +15237,10 @@ fi
                 json::Value v;
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"invalid json\"}", 400);
+                }
+                if (const auto* token = v.get("token"); token &&
+                    (!token->is_str() || !yiot_policy::field(yiot_policy::Token, token->str_val))) {
+                    return json_err("Вставьте OAuth-токен «Дома с Алисой» без ссылки и пробелов.", 400);
                 }
                 yiot_pairing.invalidate();
                 YandexIotConfig saved;
@@ -15756,6 +15860,18 @@ fi
                     leds.trigger_screen_text(line,60,225,230,5000);
                     return HttpResponse::json(R"({"ok":true})");
                 }
+                const auto* rule = command.get("rule");
+                const auto* actions = rule ? rule->get("actions") : nullptr;
+                if (command["op"].as_str()=="save" && actions && actions->is_arr()) {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    for (const auto& action : actions->arr_val) {
+                        const auto* target = action.get("target");
+                        if (!target || !target->is_str() || target->as_str().rfind("yiot:",0)!=0) continue;
+                        if (!cfg.yandex_iot.enabled || cfg.yandex_iot.token.empty() ||
+                            !cfg.yandex_iot.allows_device(target->as_str().substr(5)))
+                            return json_err("Устройство Яндекса недоступно. Проверьте подключение и доступ на станции.",400);
+                    }
+                }
                 auto result=house.request(command,time(nullptr));
                 return HttpResponse::json(result.body.dump(-1),result.status);
             }
@@ -16140,6 +16256,14 @@ fi
             }
             return false;
         }
+        if(target.rfind("yiot:",0)==0){
+            YandexIotConfig yiot;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                yiot=cfg.yandex_iot;
+            }
+            return yandex_iot_rule_action(yiot,http_perform,target.substr(5),op,n,&g_stop);
+        }
         if(target.rfind("ha:",0)!=0||!house.ha_enabled())return false;
         const auto id=target.substr(3);
         Value data=Value::make_obj();
@@ -16311,6 +16435,7 @@ fi
     bool initial_udp_synced = false;
     int music_sync_attempts = 0;
     auto next_music_sync = std::chrono::steady_clock::now();
+    int64_t ext_music_until_ms = 0;
     bool initial_startup_show_played = false;
     auto last_voice_udp_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     auto last_ws_tp = std::chrono::steady_clock::now();
@@ -16412,6 +16537,7 @@ fi
                         }
                         if (cmd_v && cmd_v->is_str() && cmd_v->as_str() == "music_active") {
                             const bool pl = v.get("playing") && v.get("playing")->as_bool(false);
+                            ext_music_until_ms = pl ? steady_ms_now() + 6000 : 0;
                             if (ext_music_playing.exchange(pl) != pl) update_led_music_playing();
                         }
                         const json::Value* arr = v.get("bands");
@@ -16431,6 +16557,11 @@ fi
             }
         }
 
+        // The launcher reports playback every 1.5 s. A dead service cannot send stop.
+        if (ext_music_until_ms && steady_ms_now() >= ext_music_until_ms) {
+            ext_music_until_ms = 0;
+            if (ext_music_playing.exchange(false)) update_led_music_playing();
+        }
         auto now = std::chrono::steady_clock::now();
         static auto last_fast_reconcile_tp = now;
         const bool in_boot_audio_window =

@@ -1,6 +1,11 @@
 // Actual streaming engine on local PCM fixtures; no microphone, playback or network.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "assistant/wake_word.hpp"
 #include "assistant/wake_interrupt_policy.hpp"
+#include "assistant/wake_routing.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
@@ -16,7 +21,8 @@ int main(int argc, char** argv) {
     using namespace std::chrono_literals;
     // Optional trailing --max exercises a full pre-name history with the
     // two-thread, sensitivity-85 setup used by the 2.0.40 Max.
-    const bool max_profile = argc >= 3 && std::string(argv[argc-1]) == "--max";
+    const bool handoff = argc >= 3 && std::string(argv[argc-1]) == "--handoff";
+    const bool max_profile = handoff || (argc >= 3 && std::string(argv[argc-1]) == "--max");
     if (max_profile) --argc;
     if (argc < 2 || argc > 3) return 2;
     struct Case { const char* file; const char* name; const char* wanted; bool reference; };
@@ -33,18 +39,23 @@ int main(int argc, char** argv) {
         {"alice", "Алиса", "", true},
         {"stop", "Алиса", "", true},
     };
-    int failures=0;
-    WakeWordEngine engine;
+    int failures=0, executed=0;
     std::mutex mutex;std::vector<std::string> hits;
     std::string current_name;
     std::atomic<size_t> fed_samples{0};
+    std::atomic<bool> named{false};
+    WakeWordEngine engine;
     for (const auto& test : cases) {
         if (argc == 3 && std::string(argv[2]) != test.file) continue;
-        std::ifstream input(std::string(argv[1])+"/"+test.file+".pcm", std::ios::binary);
-        assert(input);
+        if (handoff && std::string(test.file)!="alice_stop" && std::string(test.file)!="jarvis_stop") continue;
+        ++executed;
+        std::ifstream input(std::string(argv[1])+"/"+test.file+".pcm", std::ios::binary|std::ios::ate);
+        const auto size = static_cast<std::streamoff>(input.tellg());
+        if (size<=0 || size%2!=0 || size>320000) return 3;
+        input.seekg(0);
         const std::vector<char> bytes{std::istreambuf_iterator<char>(input),{}};
-        assert(bytes.size()%2==0);
-        std::vector<int16_t> pcm(max_profile ? 48000 : 8000, 0);
+        if (bytes.size()!=static_cast<size_t>(size)) return 4;
+        std::vector<int16_t> pcm(max_profile && !handoff ? 48000 : 8000, 0);
         for(size_t i=0;i<bytes.size();i+=2) pcm.push_back(static_cast<int16_t>(static_cast<unsigned char>(bytes[i]) | (static_cast<unsigned char>(bytes[i+1])<<8)));
         pcm.resize(pcm.size()+24000,0);
         WakeWordSettings settings;
@@ -59,6 +70,7 @@ int main(int argc, char** argv) {
             settings.score = .5f;
         }
         settings.keywords=test.name;
+        settings.quick_music_commands=handoff;
         settings.stop_keywords=with_voice_stop_keywords("",settings.mic_sensitivity);
         if(current_name != test.name) {
           engine.stop();
@@ -68,6 +80,7 @@ int main(int argc, char** argv) {
             const auto action=wake_keyword_action(is_voice_stop_keyword(kw),true,true,false,true);
             assert(action==(is_voice_stop_keyword(kw)?WakeKeywordAction::Stop:WakeKeywordAction::Interrupt));
             if (!is_voice_stop_keyword(kw)) {
+                named=true;
                 // Simulate session teardown without clearing the next word.
                 std::this_thread::sleep_for(200ms);
                 if (pause_wake_for_session_start(true,true)) engine.set_paused(true);
@@ -82,11 +95,22 @@ int main(int argc, char** argv) {
         }
         {std::lock_guard<std::mutex> lock(mutex);hits.clear();}
         fed_samples.store(0);
+        named=false;
         for(size_t off=0;off<pcm.size();off+=512) {
             const auto n=std::min<size_t>(512,pcm.size()-off);
             fed_samples.store(off+n);
             if(test.reference)engine.feed_playback_16k(pcm.data()+off,n);
-            engine.feed_audio_16k(pcm.data()+off,n,50,true,off+n);
+            if (handoff) {
+                namespace wr = wake_route;
+                const auto f = wr::feed(named.load()
+                    ? wr::Command | wr::NamedTurn | wr::Reference
+                    : wr::Idle | wr::Track | wr::Name | wr::Media);
+                assert(f & wr::Decode);
+                engine.feed_audio_16k(pcm.data()+off,n,50,f & wr::CheckEcho,off+n,
+                                      f & wr::Playing,f & wr::KeepTail);
+            } else {
+                engine.feed_audio_16k(pcm.data()+off,n,50,true,off+n);
+            }
             std::this_thread::sleep_for(32ms);
         }
         std::this_thread::sleep_for(600ms);
@@ -98,6 +122,7 @@ int main(int argc, char** argv) {
         bool pass=false;
         {std::lock_guard<std::mutex> lock(mutex);
             pass=test.reference?hits.empty():std::find(hits.begin(),hits.end(),test.wanted)!=hits.end();
+            if(handoff) pass=hits.size()==2 && hits[0]==(std::string(test.name)=="Алиса"?"алиса":"джарвис") && hits[1]=="стоп";
             if(!test.reference && !is_voice_stop_keyword(test.wanted))
                 for(const auto& hit:hits)if(is_voice_stop_keyword(hit))pass=false;
             std::printf("CASE %s reference=%d %s hits=",test.file,test.reference,pass?"PASS":"FAIL");
@@ -108,6 +133,7 @@ int main(int argc, char** argv) {
         if(!pass)++failures;
     }
     engine.stop();
+    if (!executed) return 5;
     std::printf("RESULT failures=%d\n",failures);
     return failures?1:0;
 }

@@ -12,6 +12,44 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  daemon-rust-parity:
+    name: Rust core and C++ compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the Rust core
+        working-directory: daemon/rust
+        run: |
+          cargo fetch --locked
+          cargo fmt -- --check
+          cargo clippy --locked --offline --all-targets -- -D warnings
+          cargo test --locked --offline
+          cargo test --locked --offline --release
+          python3 ../tools/gen_resampler_taps.py --check
+
+      - name: Compare both implementations on the same inputs
+        run: |
+          cmake -S daemon -B daemon/build-rust \
+            -DCMAKE_BUILD_TYPE=Release -DOPENSTATION_BUILD_TESTS=ON
+          cmake --build daemon/build-rust -j"$(nproc)" --target \
+            wifi_scan_parity_test startup_volume_parity_test youtube_id_parity_test \
+            resampler_parity_test realtime_audio_parity_test openai_realtime_test player_parity_test agent_action_test \
+            audio_recovery_parity_test audio_recovery_policy_test playback_gap_policy_test \
+            wake_policy_parity_test wake_interrupt_policy_test wake_recovery_test wake_word_tokens_test \
+            gate_policy_parity_test wake_word_policy_test voice_gain_policy_test voice_command_parity_test \
+            wake_input_parity_test wyoming_capture_parity_test wyoming_handshake_test \
+            gemini_frame_parity_test live_event_gemini_parser_test \
+            yandex_policy_parity_test yandex_iot_oauth_test yandex_iot_access_test pc_and_yandex_rules_test \
+            ota_policy_parity_test ota_health_test apk_path_test download_progress_test \
+            dns_policy_parity_test smart_dns_test \
+            volume_command_test short_music_command_test \
+            onset_parity_test live_policy_parity_test listening_parity_test recording_parity_test \
+            live_turn_policy_test barge_onset_buffer_test listening_deadline_test
+          daemon/build-rust/wake_policy_parity_test assets/alice/models/ru-vosk-small/tokens.txt
+          ctest --test-dir daemon/build-rust --output-on-failure --no-tests=error \
+            -R '^(wifi_scan_parity|startup_volume_parity|youtube_id_parity|resampler_parity|realtime_audio_parity|openai_realtime|player_parity|agent_action|audio_recovery_parity|audio_recovery_policy|playback_gap_policy|wake_policy_parity|wake_interrupt_policy|wake_recovery|wake_word_tokens|gate_policy_parity|wake_word_policy|voice_gain_policy|voice_command_parity|wake_input_parity|wyoming_capture_parity|wyoming_handshake|gemini_frame_parity|live_event_gemini_parser|yandex_policy_parity|yandex_iot_oauth|yandex_iot_access|pc_and_yandex_rules|ota_policy_parity|ota_health|apk_path|download_progress|dns_policy_parity|smart_dns|volume_command|short_music_command|onset_parity|live_policy_parity|listening_parity|recording_parity|live_turn_policy|barge_onset_buffer|listening_deadline)_test$'
+
   daemon-host-tests-and-scripts:
     name: CTest (ASan+UBSan), Python & Web UI
     runs-on: ubuntu-latest
@@ -23,7 +61,7 @@ jobs:
           cmake -S daemon -B daemon/build-host \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DOPENSTATION_BUILD_TESTS=ON \
-            -DOPENSTATION_ENABLE_SANITIZERS=ON
+            -DOPENSTATION_RUST_CORE=OFF -DOPENSTATION_ENABLE_SANITIZERS=ON
           cmake --build daemon/build-host -j"$(nproc)"
 
       - name: Run CTest unit suite
@@ -87,6 +125,7 @@ jobs:
 
       - name: Configure and build openstationd + bootlogod
         run: |
+          rustup target add aarch64-linux-android
           cmake -S daemon -B daemon/build-ndk \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -119,12 +158,16 @@ jobs:
           [ -x "$SDKMGR" ] || SDKMGR="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n1 || true)"
           if [ -n "$SDKMGR" ] && [ -x "$SDKMGR" ]; then
             yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            [ -d "$SDK/ndk/26.3.11579264" ] || "$SDKMGR" "ndk;26.3.11579264"
             [ -d "$SDK/platforms/android-34" ] || "$SDKMGR" "platforms;android-34" "build-tools;34.0.0"
           fi
 
+      - name: Install Android Rust targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+
       - name: Build and test Launcher
         working-directory: launcher
-        run: gradle :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --no-daemon
+        run: gradle :app:testDebugUnitTest :app:testReleaseUnitTest :app:lintDebug :app:assembleRelease --no-daemon
 
       - name: Build IME
         working-directory: ime

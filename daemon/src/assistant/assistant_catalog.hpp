@@ -20,6 +20,7 @@ json::Value make_func_decl(const char* name,
                            bool non_blocking);
 int parse_pcm_sample_rate(const std::string& mime);
 bool contains_ci(const std::string& hay, const std::string& needle);
+json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg);
 
 // --- Tool catalogue / system prompt / Gemini setup builder ---
 //

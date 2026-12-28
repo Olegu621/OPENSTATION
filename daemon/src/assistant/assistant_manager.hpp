@@ -4,10 +4,13 @@
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/wake_word.hpp"
 #include "assistant/conversation_input.hpp"
+#include "assistant/recording.hpp"
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
+#include "assistant/voice_stop_policy.hpp"
 #include "assistant/conversation_context.hpp"
 #include "assistant/live_turn_policy.hpp"
+#include "assistant/live_resumption.hpp"
 #include "assistant/barge_onset_buffer.hpp"
 #include "assistant/speaker_classifier.hpp"
 #include "config.hpp"
@@ -100,7 +103,7 @@ struct AssistantCallbacks {
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
     // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".
-    std::function<bool()> on_wyoming_wake;
+    std::function<bool(uint64_t)> on_wyoming_wake;
 };
 
 struct DialogEntry {
@@ -129,7 +132,8 @@ public:
     void set_wyoming_local_kws(bool enabled);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
-                        float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false);
+                        float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false,
+                        uint64_t wyoming_end = 0);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     bool trigger_session(const std::string& reason = "manual");
@@ -215,10 +219,10 @@ private:
                         AssistantConfig cfg_snap,
                         bool announcement,
                         std::vector<ContextTurn> replay_context,
-                        SessionStyle style = SessionStyle::Normal);
+                        SessionStyle style, uint64_t resume_generation);
     void run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
                   AssistantConfig cfg_snap, bool announcement,
-                  std::vector<ContextTurn> replay_context, SessionStyle style);
+                  std::vector<ContextTurn> replay_context, SessionStyle style, uint64_t resume_generation);
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                     AssistantConfig& cfg, bool announcement, SessionStyle style);
     std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
@@ -254,6 +258,7 @@ private:
     void emit_event(const std::string& kind, const std::string& role = "", const std::string& text = "");
     void set_error(const std::string& msg, bool play_chime = true);
 
+    std::string profile_voice_locked(const AssistantConfig& c) const;
     AssistantConfig apply_session_profile(AssistantConfig c, bool announcement, SessionStyle style) const;
     std::string build_session_prompt(const AssistantConfig& c, SessionStyle style) const;
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
@@ -265,17 +270,20 @@ private:
     std::atomic<bool> native_spotter_ready_{false};
 
     AssistantConfig cfg_;
+    // Pin one immutable revision while processing a frame. Avoid copying
+    // provider maps, prompts and credentials fifty times per second.
+    std::shared_ptr<const AssistantConfig> capture_cfg_;
     int mic_sensitivity_ = 85;
     mutable std::mutex cfg_mu_;
     AssistantCallbacks cb_;
     WakeWordEngine wake_word_;
 
-    // Asynchronous music stop worker triggered by Sherpa KWS stop keywords (no Vosk).
+    // At most one command for the current player/session generation.
     std::mutex quick_worker_mu_;
     std::thread quick_worker_;
     std::mutex quick_pcm_mu_;
     std::condition_variable quick_pcm_cv_;
-    bool quick_stop_pending_ = false;
+    MusicTrigger quick_music_trigger_ = MusicTrigger::Idle;
     QuickCommand quick_music_pending_ = QuickCommand::None;
     uint64_t quick_music_epoch_ = 0;
     std::atomic<uint64_t> quick_epoch_{0};
@@ -287,15 +295,12 @@ private:
 
     // Circular pre-roll PCM buffer (16 kHz mono) for wake and interruption.
     std::mutex pre_mu_;
-    std::vector<int16_t> pre_ring_;
-    size_t pre_head_ = 0;
-    size_t pre_count_ = 0;
-    uint64_t pre_end_sample_ = 0;
+    VoicePcm pre_;
 
     // Outgoing audio & prompt queue for active session
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
-    std::vector<int16_t> tx_pcm_;
+    VoicePcm tx_pcm_;
     std::atomic<uint64_t> preserved_followups_{0};
     std::atomic<int> last_followup_prefix_ms_{0};
     FollowUpOnset followup_onset_;  // protected by tx_mu_
@@ -308,6 +313,7 @@ private:
     std::atomic<int64_t> named_reply_stop_until_ms_{0};
     std::atomic<bool> initial_wake_command_{false};
     std::mutex voice_stop_mu_;
+    SessionStopClaim stop_claim_;
     std::atomic<float> last_mic_rms_{0.0f};
     std::atomic<float> last_noise_rms_{50.0f};
     std::atomic<bool> quiet_reply_active_{false};
@@ -383,9 +389,7 @@ private:
     std::atomic<bool> proactivity_disabled_{false};
     std::atomic<bool> extra_tools_disabled_{false};
     std::atomic<bool> thinking_config_disabled_{false};
-    mutable std::mutex resumption_mu_;
-    std::string resume_handle_;
-    int64_t resume_handle_ms_ = 0;
+    LiveResumption resumption_;
     std::string last_interaction_status_;
 
     // Guard to avoid self-retriggering right after a session ends

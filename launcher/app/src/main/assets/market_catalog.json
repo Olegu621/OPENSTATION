@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "catalogVersion": "2026.12.20",
-  "generatedAt": "2026-12-20T17:30:00Z",
+  "catalogVersion": "2026.12.28",
+  "generatedAt": "2026-12-28T06:36:00Z",
   "apps": [
     {
       "id": "portal_connect",
@@ -274,6 +274,22 @@
       "sizeBytes": 39458029,
       "minSdk": 23,
       "accentColor": "#F97316"
+    },
+    {
+      "id": "incy",
+      "name": "INCY",
+      "package": "llc.itdev.incy",
+      "versionName": "4.0.8",
+      "versionCode": 408,
+      "category": "VPN и сеть",
+      "description": "VPN для Android TV. Добавьте свой профиль через «Отправить на ТВ» в INCY на телефоне.",
+      "changelog": "Официальная версия 4.0.8 для ARM и ARM64.",
+      "iconUrl": "https://play-lh.googleusercontent.com/-c18-MNZlXWoErwBXYxIuygXeaud2KBN96E9SU_RpKgsOE3nGTDD-YghIAjvCWasLMyJOIaMfApSz-gThCaclg=s256",
+      "downloadUrl": "https://github.com/INCY-DEV/incy-platforms/releases/download/android-v4.0.8/Incy.apk",
+      "sha256": "c49f3d1ea70750d6201f9a6f54ae465353d2eb4b3d7672d74360fc119ec37b19",
+      "sizeBytes": 65140307,
+      "minSdk": 24,
+      "accentColor": "#539CFE"
     },
     {
       "id": "happ_tv",

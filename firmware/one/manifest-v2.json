@@ -1,0 +1,49 @@
+{
+  "name": "OpenStation One",
+  "edition": "OpenStation One",
+  "channel": "one",
+  "device": "tulip-d1",
+  "isBeta": true,
+  "version": "2.0.47",
+  "autonomous": true,
+  "changelog": "Станция 1 (Beta). На втором шаге установится новый лаунчер 2.0.47. Добавили док, заставку с большими часами и громкость в разделе «Музыка». Исправили установку APK на Android 6.",
+  "buildTimeUtc": "2026-12-28T17:20:31Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 18614392,
+      "sha256": "a364b10dad079d9b404c188c05dcfc9c76a478808688530cca344523f7f2bf16",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/one-openstationd"
+    },
+    "bootlogod": {
+      "fileName": "bootlogod",
+      "size": 672000,
+      "sha256": "287d432d40dd4c6b75e8fb90cb6654806018a89cee71468cd08ff31b2ba7dbdb",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/one-bootlogod"
+    },
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 33204688,
+      "sha256": "4aae48137409e91ca6c6f6a7e29ee965741bd75e737f8728ec3c74745c94e7e0",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 685999,
+      "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationIME.apk"
+    },
+    "yst1_ampd": {
+      "fileName": "yst1_ampd",
+      "size": 13160,
+      "sha256": "f1b72c3d58967b8ca6f95ae8f7f0c55dfa8b7f92891e0afd8756b80e4d66b01c",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/yst1_ampd"
+    },
+    "libyst1route": {
+      "fileName": "libyst1route.so",
+      "size": 18800,
+      "sha256": "28fda1e8fdf42ead3ad9d71ee7c4d2ad3f1af8c65668b26f1242df6e782ffbf4",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/libyst1route.so"
+    }
+  }
+}

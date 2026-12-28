@@ -6,7 +6,16 @@
 #include <cstdint>
 #include <vector>
 
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/onset_ffi.hpp"
+#endif
+
 namespace openstation {
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_ONSET_PARITY)
+#ifdef OPENSTATION_ONSET_PARITY
+namespace legacy_onset {
+#endif
+
 
 // Only after the output FIFO has drained, on hardware echo-cancelled
 // capture. Never interrupt a running reply with this audio. The session
@@ -80,7 +89,38 @@ public:
         return ok;
     }
 };
+#ifdef OPENSTATION_ONSET_PARITY
+} // namespace legacy_onset
+#endif
+#endif
 
+#ifdef OPENSTATION_RUST_WAKE
+class FollowUpOnset {
+    onset_ffi::Owner state_{onset_ffi::os_onset_new(0)};
+public:
+    void clear() { onset_ffi::os_onset_reset(state_.get(), 0, 0); }
+    void observe(const int16_t* data, size_t count, float rms, float noise,
+                 int64_t now_ms, bool eligible, bool echo) {
+        onset_ffi::os_onset_follow(state_.get(), data, count, rms, noise, now_ms, eligible, echo);
+    }
+    bool take(std::vector<int16_t>& out, int64_t now_ms, size_t required_ms = 60) {
+        const auto count = onset_ffi::os_onset_ready(state_.get(), now_ms, required_ms);
+        if (!count) return false;
+        const auto start = out.size();
+        if (count > out.max_size() - start) { clear(); return false; }
+        out.resize(start + count);
+        if (onset_ffi::os_onset_take(state_.get(), out.data() + start, count, true)) return true;
+        out.resize(start);
+        clear();
+        return false;
+    }
+};
+#endif
+
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
+#ifdef OPENSTATION_TIMING_PARITY
+namespace legacy_timing {
+#endif
 // Let the local silence preference describe the actual pause. Give the
 // server a margin for the client end marker to arrive over the network.
 inline int gemini_pause_ms(int configured_ms) {
@@ -103,4 +143,26 @@ inline bool awaiting_live_answer(int64_t closed_ms, int64_t model_ms, int64_t no
     return closed_ms > 0 && model_ms < closed_ms && now_ms >= closed_ms &&
            now_ms - closed_ms <= 8000;
 }
+#ifdef OPENSTATION_TIMING_PARITY
+} // namespace legacy_timing
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+extern "C" int os_stream_pause(int, bool, bool);
+extern "C" bool os_awaiting_answer(int64_t, int64_t, int64_t);
+extern "C" size_t os_continuation_offset(size_t, bool);
+
+inline int gemini_pause_ms(int ms) { return os_stream_pause(ms,true,false); }
+inline int stream_end_pause_ms(int ms, bool gemini) { return os_stream_pause(ms,gemini,false); }
+inline int gemini_server_pause_ms(int ms) { return os_stream_pause(ms,true,true); }
+inline bool awaiting_live_answer(int64_t closed, int64_t model, int64_t now) {
+    return os_awaiting_answer(closed,model,now);
+}
+inline void keep_continuation_prefix(std::vector<int16_t>& pcm, bool allow) {
+    const auto offset = os_continuation_offset(pcm.size(),allow);
+    if (offset >= pcm.size()) pcm.clear();
+    else if (offset) pcm.erase(pcm.begin(), pcm.begin() + static_cast<ptrdiff_t>(offset));
+}
+#endif
 } // namespace openstation

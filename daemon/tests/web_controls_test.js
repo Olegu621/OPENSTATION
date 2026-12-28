@@ -12,6 +12,73 @@ function fragment(file, start, end) {
   return src.slice(a, b);
 }
 
+test("saved and streaming replies follow the active name, including a rename with unchanged history", () => {
+  const code = fragment("app.js", "function dialogSpeaker(", "function applyMusicState(");
+  const createElement = () => ({
+    children: [], appendChild(el) { this.children.push(el); }, querySelector() { return null; },
+    set innerHTML(_) { this.children = []; }
+  });
+  const box = createElement();
+  const state = {config: {assistant: {name: "  Серёга "}}, assistant: {}};
+  const context = {state, $: () => box, document: {createElement}, lastHistSig: "",
+    formatStationHMS: () => "12:00", formatStationTime: () => "12:00"};
+  vm.runInNewContext(code, context);
+  const name = i => box.children[i].children[0].children[0].textContent;
+  const history = [{role:"model",text:"Привет"}];
+  context.renderAliceHistory(history);
+  assert.equal(name(0), "Серёга");
+  state.assistant.profileOverride = {active:true,name:"Лиза"};
+  context.renderAliceHistory(history);
+  assert.equal(name(0), "Лиза");
+  context.appendAliceHistoryItem("model","И снова привет");
+  context.appendAliceHistoryItem("user","тест");
+  context.appendAliceHistoryItem("tool","готово");
+  assert.deepEqual([name(1),name(2),name(3)], ["Лиза","Вы","Действие"]);
+  state.assistant.profileOverride.active = false;
+  state.config.assistant.name = " ";
+  context.renderAliceHistory(history);
+  assert.equal(name(0), "Алиса");
+});
+
+test("Gemini 1008 gives priority to the actual denial over the generic close code", () => {
+  const c = {state:{}};
+  vm.runInNewContext(fragment("app.js", "function geminiTestError(", "async function runAssistantTest("), c);
+  const error = (text, more = {}) => c.geminiTestError({code:1008, error:text, ...more});
+  assert.match(error("policy violation"), /модели Live/);
+  assert.match(error("API_KEY_INVALID"), /ключ/);
+  assert.match(error("", {locationRejected:true}), /региона/);
+  assert.match(error("", {kind:"free_tier_verification"}), /Подтвердите/);
+  assert.match(error("free tier is not available"), /бесплатный/);
+  assert.equal(error("Достигнут лимит запросов Gemini"), "");
+});
+
+test("Кнопка подключения отправляет одну команду и направляет к мастеру на ТВ", async () => {
+  const controls = {}, calls = [], notices = [];
+  const $ = id => controls[id] ||= {addEventListener(event, callback) { this[event] = callback; }};
+  let answer;
+  const api = (path, method, body) => {
+    calls.push([path, method, body.force]);
+    return new Promise(resolve => { answer = resolve; });
+  };
+  vm.runInNewContext(fragment("app.js", "async function triggerPairRemote(", 'if ($("btnRecoverScreen"))'),
+    {$, api, showToast: (message, failed) => notices.push({message, failed})});
+  const btn = $("btnPairBleRemote");
+  const first = btn.click();
+  assert.equal(btn.disabled, true);
+  btn.click();
+  assert.deepEqual(calls, [["/api/remote/pair", "POST", true]]);
+  answer({ok:true});
+  await first;
+  assert.equal(btn.disabled, false);
+  assert.match(notices[0].message, /на (ТВ|телевизоре)/);
+  assert.equal(notices[0].failed, false);
+  const retry = $("btnWizPairBle").click();
+  answer({ok:false});
+  await retry;
+  assert.match($("wizPairResult").className, /warn/);
+  assert.equal($("btnWizPairBle").disabled, false);
+});
+
 test("F_ckCensor loads on demand, confirms cache removal and stops polling when closed", async () => {
   const code = fragment("app.js", "function bindFkPanel()", "async function sendMusicCmd");
   const controls = {}, calls = [];
@@ -97,6 +164,62 @@ function dnsPanel(autoResult) {
   ctx.syncDnsControls(state);
   return { $, state, calls, sync:ctx.syncDnsControls };
 }
+
+test("A Bluetooth bridge without a daemon reports service failure and clears it on recovery", async () => {
+  const controls = {};
+  const $ = id => controls[id] ||= {dataset:{},addEventListener(){}};
+  const ctx = { $, panel:{connected(){}}, document:{body:{classList:{toggle(){}}}},
+    startHttpFallbackPoll(){}, location:{host:"station.local"}, showToast(){} };
+  vm.runInNewContext(fragment("app.js","async function api(","function saveJson(") +
+    fragment("app.js","let connFails = 0;",'if ($("btnConnRetry"))') +
+    fragment("app.js","let dnsRequestActive =", "async function setAutoDns("),ctx);
+  const check = () => ctx.withDnsControls(() => ctx.api("/api/system/dns/auto?async=1", "POST", {}));
+  for (const body of [
+    {reason:"daemon_unavailable", error:"Недоступно"},
+    {error:"Служба станции запускается, подождите пару секунд…"}
+  ]) {
+    ctx.fetch = async () => ({status:503, ok:false, json:async () => body});
+    await check();
+    assert.equal($("connBanner").hidden, false);
+    assert.match($("connBannerTitle").textContent, /Служба OpenStation/);
+    assert.match($("dnsProbeInfo").textContent, /Bluetooth/);
+    assert.doesNotMatch($("dnsProbeInfo").textContent, /Ошибка DNS/);
+    assert.equal($("btnApplyDns").disabled, false);
+    ctx.setConn(true);
+    assert.equal($("connBanner").hidden, true);
+    assert.equal($("dnsProbeInfo").textContent, "");
+  }
+  ctx.fetch = async () => { throw new Error("offline"); };
+  await check();
+  assert.doesNotMatch($("dnsProbeInfo").textContent, /Ошибка DNS|Bluetooth/);
+  ctx.fetch = async () => ({status:503, ok:false, json:async () => ({error:"Проверка DNS недоступна"})});
+  await check();
+  ctx.setConn(true);
+  assert.match($("dnsProbeInfo").textContent, /Ошибка DNS/);
+});
+
+test("The provider menu matches the daemon and Station One reports the accepted route", () => {
+  const { $, state, sync } = dnsPanel();
+  const listed = $("sysDnsChoice").options.filter(o => o.value.includes(".")).map(o => o.value);
+  const source = fs.readFileSync(path.join(__dirname, "../src/assistant/smart_dns.hpp"), "utf8");
+  const specs = source.slice(source.indexOf("kServers ="), source.indexOf("return kServers;"));
+  const hosts = [...specs.matchAll(/\{\s*"([a-z0-9.-]+)"\s*,\s*"[^"]+"\s*,\s*"[^"]+"\s*,\s*(?:true|false),/g)].map(m=>m[1]);
+  assert.ok(hosts.length>=16);
+  assert.deepEqual(listed.sort(),hosts.sort());
+  state.privateDnsHost = "";
+  state.privateDnsMode = "";
+  state.privateDnsAutoBest = "dns.bezmezhau.com";
+  state.privateDnsRouteOnly = true;
+  state.privateDnsLiveVerified = true;
+  state.config.network.autoDns = true;
+  sync(state);
+  assert.match($("dnsCurrent").textContent,/Маршрут к Gemini · dns\.bezmezhau\.com/);
+  assert.match($("dnsCurrent").textContent,/Gemini Live подтвердила/);
+  state.privateDnsLiveVerified = false;
+  state.privateDnsAutoBest = "";
+  sync(state);
+  assert.doesNotMatch($("dnsCurrent").textContent,/подтвердила|bezmezhau/);
+});
 
 test("DNS comparison runs on demand, distinguishes TLS from ping and recovers after a busy assistant", async () => {
   const { $, calls } = dnsPanel();
@@ -354,6 +477,54 @@ test("Pulsar shows actual decisions only and keeps polling independent of edits"
   assert.equal(stats.hidden, true);
   assert.equal(stats.textContent, "");
   assert.equal(n.wyoPulsarName.value, "draft");
+});
+
+test("persona name buttons never pin the previous voice to a new preset", async () => {
+  const code = fragment("app.js", "async function applyAssistantNameChoice(", 'if ($("btnApplyAstName"))');
+  for (const [mode, oauth, key] of [["gemini", false, "voiceName"], ["openai", false, "openaiVoice"], ["gemini", true, "openaiOauthVoice"]]) {
+    const voice = key === "voiceName" ? "Puck" : "verse";
+    const fields = {astVoice: {value: voice}};
+    const ctx = {state: {assistant: {profileOverride: {active:true}}}, dirtySections: new Set(["assistantVoice"]),
+      $: id => fields[id], uiProviderMode: () => mode, providerOf: c => c.mode, isChatGptOAuthActive: () => oauth,
+      syncAssistantNameLabels() {}, isMaleVoice: () => true, isFemaleVoice: () => false,
+      inferGender: (_, g) => g, defaultVoiceFor: () => "femaleFallback", save(p) { ctx.request = p.assistant; }};
+    vm.runInNewContext(code, ctx);
+    await ctx.applyAssistantNameChoice("Джарвис", "male", ctx.save);
+    assert.equal(ctx.request[key], undefined);
+    assert.equal(ctx.request.applyPersona, true);
+    assert.equal(ctx.dirtySections.has("assistantVoice"), false);
+    await ctx.applyAssistantNameChoice("Валя", "female", ctx.save);
+    assert.equal(ctx.request.fallbackVoice, "femaleFallback");
+    ctx.state.assistant.profileOverride.active = false;
+    await ctx.applyAssistantNameChoice("Макс", "male", ctx.save);
+    assert.equal(ctx.request[key], voice);
+  }
+});
+
+test("persona voice is sent only after editing the active voice picker", () => {
+  const code = fragment("app.js", 'if (want("assistant") && $("astEnabled"))', 'if (want("assistantMode")');
+  for (const [mode, routing, key] of [["gemini", "live", "voiceName"], ["openai", "live", "openaiVoice"], ["gemini", "chatgpt_oauth", "openaiOauthVoice"]]) {
+    for (const edited of [true, false]) {
+      const payload = {}, fields = {}, voice = key === "voiceName" ? "Puck" : "verse";
+      const $ = id => fields[id] ||= {value: id.includes("Voice") ? voice : "", checked:true, hidden:false};
+      vm.runInNewContext(code, {payload, $, state:{}, want: s => s === "assistant" || (edited && s === "assistantVoice"),
+        uiProviderMode: () => mode, providerOf: c => c.mode, providerEntry: () => ({}), getWakePhrase: () => "alisa",
+        assistantSelection: () => ({mode, routing}), voicesForProvider: () => [{id: voice}],
+        document:{}, GEMINI_MODEL:"test", currentMemoryNotes:[]});
+      assert.equal(payload.assistant[key], edited ? voice : undefined);
+    }
+  }
+});
+
+test("persona preview uses the station mapping and active manual voice", () => {
+  const code = fragment("plugins.js", "function effectivePersonaVoice(", "function openPersonaBuilder(");
+  const ctx = {personaVoiceContext:{ready:true, provider:"openai", voices:[{id:"cedar"},{id:"echo"},{id:"verse"}],
+    profile:{active:true, id:"jarvis", voiceName:"verse", effectiveVoiceName:"verse"}}};
+  vm.runInNewContext(code, ctx);
+  const pl = {runtime:{voices:[{name:"Charon", male:true, alternateVoice:"echo"}]}};
+  assert.equal(ctx.effectivePersonaVoice("Charon", pl, "jarvis"), "verse");
+  assert.equal(ctx.effectivePersonaVoice("Charon", pl, "other"), "echo");
+  assert.equal(ctx.effectivePersonaVoice("cedar", pl, "other"), "cedar");
 });
 
 test("assistant controls show the effective persona settings for each provider", () => {
@@ -860,7 +1031,7 @@ test("Zigbee updates on moving from a field to a button and keeps unavailable ch
 test("Zigbee scene editor filters unsupported brightness and RGB, preserves black and leading zeroes", () => {
   const devices=[{ieee:"0011",supportsColor:true,supportsBrightness:true},
     {ieee:"0022",category:"light",supportsColorTemp:true,supportsBrightness:false}];
-  const root={children:[],append(a){this.children.push(a);}};
+  const root={children:[],append(a){this.children.push(a);},after(status){this.status=status;}};
   const el=tag=>({tag,children:[],append(...items){this.children.push(...items);},
     replaceChildren(){this.children=[];},setAttribute(){},
     querySelectorAll(){return this.children.flatMap(n=>[n,...n.querySelectorAll()]).filter(n=>n.name);}});
@@ -870,6 +1041,7 @@ test("Zigbee scene editor filters unsupported brightness and RGB, preserves blac
     el,button:()=>el("button"),devices,$:()=>root,home:{haDevices:[{id:"ha:light.spot"}]},
     options:(select,rows,id)=>{select.value=id||rows[0][0];}
   });
+  assert.equal(root.status.tag, "div");
   assert.deepEqual(Array.from(api.targets("color"),r=>r[0]),["zb:0011"]);
   assert.deepEqual(Array.from(api.targets("brightness"),r=>r[0]),["zb:0011","ha:light.spot"]);
   for(const value of [0,255,0xff0000,0x10ff]){
@@ -949,9 +1121,13 @@ test("speaker mute restores the last volume without a microphone configuration w
   await turn();
   assert.equal(ui.$("badgeVol").classList["btn-danger"],true);
   assert.equal(ui.$("dashPercent").textContent,"0%");
+  assert.equal(ui.$("musicPercent").textContent,"0%");
+  assert.equal(ui.$("musicQuieter").disabled,true);
   ui.$("volSilence").onclick();
   await turn();
   assert.equal(ui.$("sysVol").value,29);
+  assert.equal(ui.$("musicVol").value,29);
+  assert.equal(ui.$("musicQuieter").disabled,false);
   assert.equal(ui.$("badgeVol").classList["btn-danger"],false);
   assert.deepEqual(requests,[["/api/audio/volume","POST",0],["/api/audio/volume","POST",29]]);
 });
@@ -977,6 +1153,8 @@ test("volume keeps the latest edit, respects the night cap and rolls back a fail
   ui.pushSystemVolume(0,true);
   await turn();
   assert.equal(ui.$("dashPercent").textContent,"12%");
+  assert.equal(ui.$("musicPercent").textContent,"12%");
+  assert.equal(ui.$("musicVol").value,12);
   assert.equal(ui.$("volQuick").value,12);
 });
 

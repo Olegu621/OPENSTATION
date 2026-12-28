@@ -2,6 +2,7 @@
 #include "ota/apk_path.hpp"
 #include "ota/download_progress.hpp"
 #include "ota/ota_health.hpp"
+#include "ota/ota_release_track.hpp"
 #include "ota/ota_launcher.hpp"
 #include "ota/ota_trial.hpp"
 #include "platform/device_profile.hpp"
@@ -702,6 +703,31 @@ enum class ApkInstallResult {
     Failed
 };
 
+bool legacy_package_manager() {
+#ifdef __ANDROID__
+    char sdk[PROP_VALUE_MAX] = {};
+    __system_property_get("ro.build.version.sdk", sdk);
+    return strcmp(sdk, "23") == 0 || strcmp(sdk, "22") == 0 || strcmp(sdk, "21") == 0;
+#else
+    return false;
+#endif
+}
+
+std::string installed_apk_path(const std::string& package) {
+    const std::string arg = escape_sh_single(package);
+    std::string paths;
+    int rc = -1;
+    if (!legacy_package_manager() &&
+        run_shell_capture("/system/bin/pm path --user 0 " + arg, 8, rc, paths) && rc == 0) {
+        std::string base = base_apk_path_from_pm(paths);
+        if (!base.empty()) return base;
+    }
+    rc = -1;
+    paths.clear();
+    return run_shell_capture("/system/bin/pm path " + arg, 8, rc, paths) && rc == 0 ?
+        base_apk_path_from_pm(paths) : std::string();
+}
+
 ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
                                                const std::string& pkg_name,
                                                const std::string& system_app_dir_name,
@@ -718,6 +744,23 @@ ApkInstallResult install_apk_with_sig_fallback(const std::string& apk_path,
 
     int rc = -1;
     std::string out;
+    if (pkg_name == "com.openstation.ime" && legacy_package_manager()) {
+        std::string cmd = "IME_APK=" + sh_apk + "\n";
+        cmd += kLauncherInstall;
+        cmd += "install_legacy_ime";
+        if (!run_shell_capture(cmd, 225, rc, out) || rc != 0) {
+            LOGW("OTA", "Legacy IME install could not be verified (exit %d): %s", rc, out.c_str());
+            out_err = out.find("INSUFFICIENT_STORAGE") != std::string::npos ||
+                      out.find("No space left") != std::string::npos ?
+                "Недостаточно места для установки клавиатуры." :
+                out.find("OPENSTATION_PM_STAGE_FAILED") != std::string::npos ?
+                "Не удалось подготовить копию клавиатуры. Проверьте доступ к временной папке." :
+                "Android не подтвердил установку клавиатуры. Подробности в журнале обновления.";
+            return ApkInstallResult::Failed;
+        }
+        apply_post_install_pkg_setup(pkg_name);
+        return ApkInstallResult::Ok;
+    }
     if (pkg_name == "com.openstation.launcher") {
         // Never uninstall HOME on a signature error. Keep its data and the
         // existing launcher usable even when the new package is rejected.
@@ -856,6 +899,16 @@ std::string OtaManager::compute_bytes_sha256(const void* data, size_t len) {
     return "";
 }
 
+std::string OtaManager::installed_asset_version(const std::string& version) {
+    std::string raw;
+    json::Value mv;
+    if ((read_file_bytes(local_manifest_path(), raw) || read_file_bytes(kSystemManifestPath, raw)) &&
+        json::Parser::parse(raw, mv) && mv.is_obj()) {
+        return ota_track::asset_version(mv, platform::current_profile(), version);
+    }
+    return version;
+}
+
 std::string OtaManager::compute_file_sha256(const std::string& path, int64_t* out_size) {
     FILE* f = fopen(path.c_str(), "rbe");
     if (!f) return "";
@@ -888,6 +941,9 @@ std::string OtaManager::compute_file_sha256(const std::string& path, int64_t* ou
 }
 
 int OtaManager::compare_semver(const std::string& a, const std::string& b) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_compare(a, b);
+#else
     struct ParsedSemver {
         std::vector<uint64_t> core;
         std::vector<std::string> prerelease;
@@ -983,6 +1039,7 @@ int OtaManager::compare_semver(const std::string& a, const std::string& b) {
         return pa.prerelease.size() < pb.prerelease.size() ? -1 : 1;
     }
     return 0;
+#endif
 }
 
 void OtaManager::refresh_local_hashes_locked() {
@@ -998,6 +1055,7 @@ void OtaManager::refresh_local_hashes_locked() {
         if (read_file_bytes(local_manifest_path(), raw)) {
             json::Value mv;
             if (json::Parser::parse(raw, mv) && mv.is_obj()) {
+                installed_track_ = ota_track::from_manifest(mv) == "beta" ? "beta" : "stable";
                 if (const auto* bt = mv.get("buildTimeUtc"); bt && bt->is_str()) {
                     installed_build_time_ = bt->as_str();
                 }
@@ -1013,6 +1071,7 @@ void OtaManager::refresh_local_hashes_locked() {
     if (read_file_bytes(local_manifest_path(), raw)) {
         json::Value mv;
         if (json::Parser::parse(raw, mv) && mv.is_obj()) {
+            installed_track_ = ota_track::from_manifest(mv) == "beta" ? "beta" : "stable";
             if (const auto* bt = mv.get("buildTimeUtc"); bt && bt->is_str()) {
                 installed_build_time_ = bt->as_str();
             }
@@ -1093,6 +1152,9 @@ void OtaManager::start(const std::string& current_version,
     {
         std::lock_guard<std::mutex> lk(mu_);
         installed_version_ = current_version.empty() ? "1.2.3" : current_version;
+        installed_track_ = "stable";
+        installed_build_time_.clear();
+        clear_remote_locked();
         cfg_ = cfg;
         broadcast_cb_ = std::move(broadcast_cb);
         stop_req_.store(false);
@@ -1202,6 +1264,7 @@ void OtaManager::start(const std::string& current_version,
                 std::lock_guard<std::mutex> lk(mu_);
                 check_ok = error_.empty();
             }
+            emit_status();
             if (check_ok) {
                 error_streak = 0;
                 next_wait_sec = 4 * 3600; // periodic check every 4 hours
@@ -1227,8 +1290,36 @@ void OtaManager::stop() {
     if (o.joinable()) o.join();
 }
 
+void OtaManager::clear_remote_locked() {
+    latest_version_.clear();
+    latest_build_time_.clear();
+    changelog_.clear();
+    manifest_url_.clear();
+    changed_components_.clear();
+    update_available_ = false;
+    beta_unavailable_ = false;
+    older_build_ = false;
+    last_check_epoch_ = 0;
+    remote_manifest_raw_.clear();
+    remote_daemon_ = {};
+    remote_wake_ = {};
+    remote_launcher_ = {};
+    remote_ime_ = {};
+    remote_bootanim_ = {};
+    remote_bootlogod_ = {};
+    remote_ampd_ = {};
+    remote_route_lib_ = {};
+}
+
 void OtaManager::update_config(const OtaConfig& cfg) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (!cfg_.same_source(cfg)) {
+        clear_remote_locked();
+        state_ = "idle";
+        progress_pct_ = 0;
+        progress_text_.clear();
+        error_.clear();
+    }
     cfg_ = cfg;
 }
 
@@ -1236,11 +1327,13 @@ bool OtaManager::is_busy() const {
     return op_active_.load();
 }
 
-std::vector<std::string> OtaManager::build_manifest_urls(const std::string& repo, const std::string& branch) const {
+std::vector<std::string> OtaManager::build_manifest_urls(const OtaConfig& source) const {
     const auto& prof = platform::current_profile();
+    const auto& repo = source.repo;
+    const auto& branch = source.branch;
     int64_t ts = static_cast<int64_t>(std::time(nullptr));
     std::string q = "?t=" + std::to_string(ts);
-    const std::string rel = prof.ota_manifest_rel_path;
+    const std::string rel = ota_track::manifest_path(prof, source.release_track);
     return {
         "https://raw.githubusercontent.com/" + repo + "/" + branch + "/" + rel + q,
         "https://github.com/" + repo + "/raw/" + branch + "/" + rel + q
@@ -1248,20 +1341,30 @@ std::vector<std::string> OtaManager::build_manifest_urls(const std::string& repo
 }
 
 std::vector<std::string> OtaManager::build_artifact_urls(const OtaArtifactInfo& art,
-                                                         const std::string& repo,
-                                                         const std::string& branch,
+                                                         const OtaConfig& source,
                                                          const std::string& ver) const {
     const auto& prof = platform::current_profile();
-    const std::string dir = prof.ota_manifest_dir;
+    const auto& repo = source.repo;
+    const auto& branch = source.branch;
+    const std::string dir = ota_track::directory(prof, source.release_track);
     std::vector<std::string> urls;
     std::string h8 = art.sha256.size() >= 8 ? art.sha256.substr(0, 8) : "0";
     std::string q = "?v=" + ver + "&h=" + h8;
-    if (!art.url.empty() && is_trusted_github_url(art.url)) {
+    const bool beta = source.release_track == "beta";
+    const std::string tag = ota_track::beta_tag(prof, ver);
+    const std::string beta_url = "https://github.com/" + repo + "/releases/download/" + tag + "/" + art.file_name;
+    if (beta && !ver.empty()) {
+        urls.push_back(beta_url);
+    } else if (!beta && !art.url.empty() && is_trusted_github_url(art.url)) {
         urls.push_back(art.url);
     }
     urls.push_back("https://raw.githubusercontent.com/" + repo + "/" + branch + "/" + dir + "/" + art.file_name + q);
     urls.push_back("https://github.com/" + repo + "/raw/" + branch + "/" + dir + "/" + art.file_name + q);
     if (!ver.empty()) {
+        if (beta) {
+            urls.push_back("https://raw.githubusercontent.com/" + repo + "/" + tag + "/" + dir + "/" + art.file_name + q);
+            return urls;
+        }
         urls.push_back("https://raw.githubusercontent.com/" + repo + "/v" + ver + "/" + dir + "/" + art.file_name + q);
         if (prof.kind != platform::DeviceKind::Max) {
             urls.push_back("https://github.com/" + repo + "/releases/download/v" + ver + "-" + prof.ota_channel + "/" + art.file_name);
@@ -1376,6 +1479,10 @@ json::Value OtaManager::get_status_json() const {
     o["busy"] = Value::make_bool(op_active_.load());
     o["awaitingBoot"] = Value::make_bool(access(ota_trial_file_path().c_str(), F_OK) == 0);
     o["channel"] = Value::make_str(prof.ota_channel);
+    o["releaseTrack"] = Value::make_str(cfg_.release_track);
+    o["installedTrack"] = Value::make_str(installed_track_);
+    o["betaUnavailable"] = Value::make_bool(beta_unavailable_);
+    o["olderBuild"] = Value::make_bool(older_build_);
     o["device"] = Value::make_str(prof.ota_device);
     o["edition"] = Value::make_str(prof.edition_name);
     o["isBeta"] = Value::make_bool(prof.is_beta);
@@ -1441,7 +1548,7 @@ json::Value OtaManager::get_bootanim_status_json() const {
     return b;
 }
 
-bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
+bool OtaManager::fetch_and_parse_manifest(std::string& out_err, bool allow_missing_beta) {
     out_err.clear();
     OtaConfig c_snap;
     std::string inst_ver;
@@ -1452,7 +1559,8 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         refresh_local_hashes_locked();
     }
 
-    auto urls = build_manifest_urls(c_snap.repo, c_snap.branch);
+    auto urls = build_manifest_urls(c_snap);
+    bool all_not_found = !urls.empty();
     HttpClientResponse resp;
     std::string used_url;
     std::string last_err = "GitHub manifest request failed";
@@ -1475,11 +1583,23 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
             used_url = resp.final_url.empty() ? u : resp.final_url;
             break;
         }
+        if (resp.status_code != 404) all_not_found = false;
         if (!resp.error.empty()) last_err = resp.error;
         else if (resp.status_code > 0) last_err = "HTTP " + std::to_string(resp.status_code);
     }
 
     if (used_url.empty()) {
+        if (all_not_found && c_snap.release_track == "beta") {
+            out_err = "Для этой модели пока нет бета-версии";
+            if (!allow_missing_beta) return false;
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!cfg_.same_source(c_snap)) return false;
+            clear_remote_locked();
+            beta_unavailable_ = true;
+            last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
+            out_err.clear();
+            return true;
+        }
         out_err = "Не удалось получить manifest.json с GitHub: " + last_err;
         return false;
     }
@@ -1499,6 +1619,10 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
     std::string ch = mv.get("channel") ? mv.get("channel")->as_str("") : "";
     if (!platform::is_manifest_channel_allowed(ch, prof)) {
         out_err = "Манифест из чужого канала обновлений (" + ch + ", ожидался " + std::string(prof.ota_channel) + ")";
+        return false;
+    }
+    if (!ota_track::accepts(mv, c_snap.release_track, prof)) {
+        out_err = "Манифест не соответствует выбранному каналу обновлений";
         return false;
     }
 
@@ -1589,6 +1713,10 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
 
     if (!prof.has_android) {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.same_source(c_snap)) {
+            out_err = "Канал обновлений изменился. Повторите проверку";
+            return false;
+        }
         if (local_daemon_sha_ != rd.sha256) changed.push_back("daemon");
         if (has_remote_wake && local_wake_sha_ != rwk.sha256) changed.push_back("midi_alice_wake");
         bool avail = false;
@@ -1615,7 +1743,9 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         remote_route_lib_ = OtaArtifactInfo{};
         remote_manifest_raw_ = resp.body;
         changed_components_ = std::move(changed);
-        update_available_ = avail;
+        beta_unavailable_ = false;
+        older_build_ = ota_track::older(cmp, remote_bt, installed_build_time_);
+        update_available_ = avail && !older_build_;
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
         refresh_local_hashes_locked();
         return true;
@@ -1623,17 +1753,9 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
 
     // Verify actual on-device Launcher & IME APK presence/SHA so partial or missing APKs are always detected.
     auto probe_live_pkg_sha = [](const char* pkg, bool& out_missing) -> std::string {
-        int prc = -1;
-        std::string paths;
         out_missing = false;
-        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 8, prc, paths) ||
-            prc != 0 || base_apk_path_from_pm(paths).empty()) {
-            prc = -1;
-            paths.clear();
-            run_shell_capture("pm path " + escape_sh_single(pkg), 8, prc, paths);
-        }
-        const std::string base = base_apk_path_from_pm(paths);
-        if (prc != 0 || base.empty()) {
+        const std::string base = installed_apk_path(pkg);
+        if (base.empty()) {
             bool installed = false;
             std::string version;
             out_missing = parse_dumpsys_package(pkg, installed, version) && !installed;
@@ -1653,6 +1775,10 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
 
     {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg_.same_source(c_snap)) {
+            out_err = "Канал обновлений изменился. Повторите проверку";
+            return false;
+        }
         const std::string eff_launcher_sha =
             !live_launcher_sha.empty() ? live_launcher_sha
                                        : (live_launcher_missing ? std::string() : local_launcher_sha_);
@@ -1705,7 +1831,9 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err) {
         remote_route_lib_ = has_remote_route_lib ? std::move(rroute) : OtaArtifactInfo{};
         remote_manifest_raw_ = resp.body;
         changed_components_ = std::move(changed);
-        update_available_ = avail;
+        beta_unavailable_ = false;
+        older_build_ = ota_track::older(cmp, remote_bt, installed_build_time_);
+        update_available_ = avail && !older_build_;
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
         refresh_local_hashes_locked();
         if (!live_launcher_sha.empty()) local_launcher_sha_ = live_launcher_sha;
@@ -1738,8 +1866,9 @@ void OtaManager::run_check_sync(bool auto_startup) {
     if (!preserve_boot_err) emit_status();
 
     std::string err;
-    if (!fetch_and_parse_manifest(err)) {
+    if (!fetch_and_parse_manifest(err, /*allow_missing_beta=*/true)) {
         std::lock_guard<std::mutex> lk(mu_);
+        clear_remote_locked();
         last_check_epoch_ = static_cast<int64_t>(std::time(nullptr));
         if (!preserve_boot_err || last_ota_error_.empty()) {
             state_ = "error";
@@ -1773,29 +1902,36 @@ void OtaManager::run_check_sync(bool auto_startup) {
                      latest_version_.c_str(), installed_version_.c_str(), changed_components_.size());
             } else {
                 state_ = "up_to_date";
-                progress_text_ = "Установлена актуальная версия v" + installed_version_;
+                if (beta_unavailable_) progress_text_ = "Для этой модели пока нет бета-версии";
+                else if (older_build_) progress_text_ = "Установленная сборка новее. Дождитесь следующего выпуска";
+                else progress_text_ = "Установлена актуальная версия v" + installed_version_;
                 LOGI("OTA", "Firmware is up to date (v%s)", installed_version_.c_str());
             }
         }
     }
-    emit_status();
+    // Both callers publish completion after releasing op_active_, so a web
+    // client following only WebSocket messages can start the next operation.
 }
 
-bool OtaManager::check_now() {
+bool OtaManager::check_now(const std::function<bool()>& commit_source) {
     if (apply_launched_.load() || access(ota_apply_script_path().c_str(), F_OK) == 0) return false;
 
     std::thread prev;
     {
         std::lock_guard<std::mutex> tlk(thread_mu_);
         if (stop_req_.load() || op_active_.exchange(true)) return false;
-        if (op_thread_.joinable()) prev = std::move(op_thread_);
+        // Reserve the operation before changing persistent settings. A second
+        // client must not switch tracks under an active download or install.
         try {
+            if (commit_source && !commit_source()) {
+                op_active_.store(false);
+                return false;
+            }
+            if (op_thread_.joinable()) prev = std::move(op_thread_);
             op_thread_ = std::thread([this]() {
-                struct Guard {
-                    std::atomic<bool>& f;
-                    ~Guard() { f.store(false); }
-                } g{op_active_};
                 run_check_sync();
+                op_active_.store(false);
+                emit_status();
             });
         } catch (...) {
             op_active_.store(false);
@@ -1884,10 +2020,7 @@ void OtaManager::repair_mismatched_apks_on_boot() {
     bool check_ime = has_ime_art && parse_dumpsys_package("com.openstation.ime", ime_ok, ime_ver);
 
     auto installed_sha = [](const char* pkg) -> std::string {
-        int rc = -1;
-        std::string paths;
-        if (!run_shell_capture("pm path --user 0 " + escape_sh_single(pkg), 10, rc, paths) || rc != 0) return "";
-        const std::string base = base_apk_path_from_pm(paths);
+        const std::string base = installed_apk_path(pkg);
         return base.empty() ? std::string() : compute_file_sha256(base);
     };
 
@@ -1930,7 +2063,9 @@ void OtaManager::repair_mismatched_apks_on_boot() {
         bool ready = (compute_file_sha256(dst_path) == t.art.sha256);
 
         if (!ready) {
-            auto urls = build_artifact_urls(t.art, c_snap.repo, c_snap.branch, manifest_ver);
+            // Self-repair follows the installed manifest, never the selected feed.
+            c_snap.release_track = ota_track::from_manifest(mv);
+            auto urls = build_artifact_urls(t.art, c_snap, manifest_ver);
             std::string dl_err;
             for (int attempt = 0; attempt < 3 && !ready && !stop_req_.load(); ++attempt) {
                 if (attempt > 0) {
@@ -1974,7 +2109,8 @@ void OtaManager::repair_mismatched_apks_on_boot() {
     emit_status();
 }
 
-OtaInstallStartResult OtaManager::start_install(bool force) {
+OtaInstallStartResult OtaManager::start_install(bool force, const std::string& track,
+                                               const std::string& version, const std::string& build_time) {
     if (apply_launched_.load() || access(ota_apply_script_path().c_str(), F_OK) == 0) {
         return {false, "Установка обновления уже запущена, дождитесь перезапуска станции"};
     }
@@ -1991,14 +2127,32 @@ OtaInstallStartResult OtaManager::start_install(bool force) {
         if (op_active_.exchange(true)) {
             return {false, "Обновление или проверка уже выполняются"};
         }
+        OtaConfig source;
+        std::string expected_manifest;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (cfg_.release_track == "beta" && track.empty()) {
+                op_active_.store(false);
+                return {false, "Для установки бета-версии откройте раздел обновлений в веб-панели станции"};
+            }
+            if (!ota_track::matches_request(cfg_.release_track, latest_version_, latest_build_time_,
+                                           track, version, build_time)) {
+                op_active_.store(false);
+                return {false, "Канал или сборка изменились. Проверьте обновления ещё раз"};
+            }
+            if (older_build_) {
+                op_active_.store(false);
+                return {false, "Установленная сборка новее. Дождитесь следующего выпуска"};
+            }
+            source = cfg_;
+            expected_manifest = remote_manifest_raw_;
+        }
         if (op_thread_.joinable()) prev = std::move(op_thread_);
         try {
-            op_thread_ = std::thread([this, force]() {
-                struct Guard {
-                    std::atomic<bool>& f;
-                    ~Guard() { f.store(false); }
-                } g{op_active_};
-                run_install_sync(force);
+            op_thread_ = std::thread([this, force, source, expected_manifest = std::move(expected_manifest)]() {
+                run_install_sync(force, source, expected_manifest);
+                op_active_.store(false);
+                emit_status();
             });
         } catch (...) {
             op_active_.store(false);
@@ -2010,7 +2164,7 @@ OtaInstallStartResult OtaManager::start_install(bool force) {
     return {true, force ? "Запуск полной переустановки с GitHub..." : "Запуск OTA-обновления с GitHub..."};
 }
 
-void OtaManager::run_install_sync(bool force) {
+void OtaManager::run_install_sync(bool force, const OtaConfig& source, const std::string& expected_manifest) {
     const auto& prof = platform::current_profile();
     const std::string data_dir = data_dir_path();
     const std::string tmp_dir = ota_tmp_dir_path();
@@ -2053,10 +2207,12 @@ void OtaManager::run_install_sync(bool force) {
     std::string target_ver, target_bt, raw_manifest, inst_ver;
     std::vector<std::string> to_update;
     bool avail = false;
+    bool stale_build = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
         c_snap = cfg_;
         inst_ver = installed_version_;
+        stale_build = older_build_;
         rd = remote_daemon_;
         rwk = remote_wake_;
         rl = remote_launcher_;
@@ -2086,8 +2242,15 @@ void OtaManager::run_install_sync(bool force) {
         }
     }
 
-    if (!force && compare_semver(target_ver, inst_ver) < 0) {
-        fail_ota("Отмена отката версии: удалённый манифест (" + target_ver + ") старше текущей v" + inst_ver);
+    // Re-fetch is intentional. A changed tag or replacement under the same
+    // version must be shown to the user before downloading any artifact.
+    if (!source.same_source(c_snap) || raw_manifest.empty() ||
+        (!expected_manifest.empty() && raw_manifest != expected_manifest)) {
+        fail_ota("Список обновлений изменился. Проверьте обновления и подтвердите установку ещё раз");
+        return;
+    }
+    if (stale_build || compare_semver(target_ver, inst_ver) < 0) {
+        fail_ota("Установленная сборка новее. Дождитесь следующего выпуска");
         return;
     }
 
@@ -2144,14 +2307,14 @@ void OtaManager::run_install_sync(bool force) {
     const uint64_t backup_bytes = need_daemon && stat(daemon_bin_path().c_str(), &current_daemon) == 0 &&
                                   current_daemon.st_size > 0 ? current_daemon.st_size : 0;
     const uint64_t required_free_bytes = ota_required_bytes(
-        total_dl_bytes, backup_bytes, need_launcher ? rl.size : 0, need_ime ? ri.size : 0);
+        total_dl_bytes, backup_bytes, need_launcher ? rl.size : 0, need_ime ? ri.size : 0, legacy_package_manager());
     struct statvfs vfs {};
     if (statvfs("/data", &vfs) == 0) {
         uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
         if (free_bytes < required_free_bytes) {
             fail_ota("Недостаточно места для обновления. Свободно " +
                      std::to_string(free_bytes / 1048576) + " МБ, нужно не менее " +
-                     std::to_string((required_free_bytes + 1048575) / 1048576) + " МБ.");
+                     std::to_string(1 + (required_free_bytes - 1) / 1048576) + " МБ.");
             return;
         }
     }
@@ -2172,7 +2335,7 @@ void OtaManager::run_install_sync(bool force) {
         }
         emit_status();
 
-        auto urls = build_artifact_urls(art, c_snap.repo, c_snap.branch, target_ver);
+        auto urls = build_artifact_urls(art, c_snap, target_ver);
         std::string dst_path = (art.key == "daemon")
             ? (tmp_dir + "/openstationd")
             : (art.key == "midi_alice_wake" ? (tmp_dir + "/midi_alice_wake") : (tmp_dir + "/" + art.file_name));
@@ -2257,7 +2420,10 @@ void OtaManager::run_install_sync(bool force) {
                     return;
                 }
             }
-            write_file_atomic(local_mf_path, raw_manifest.data(), raw_manifest.size(), 0644);
+            if (!write_file_atomic(local_mf_path, raw_manifest.data(), raw_manifest.size(), 0644)) {
+                fail_ota("Не удалось сохранить манифест обновления");
+                return;
+            }
             run_shell_capture("rm -rf " + sh_tmp_dir + " && sync", 5, dummy_rc, dummy_out);
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -3021,7 +3187,7 @@ BootAnimOpResult OtaManager::install_openstation_bootanimation_sync() {
         return {true, "Фирменная заставка OpenStation Max уже установлена"};
     }
 
-    auto urls = build_artifact_urls(rb, c_snap.repo, c_snap.branch, ver);
+    auto urls = build_artifact_urls(rb, c_snap, ver);
     std::string dl_err = "Нет ответа от GitHub";
     std::string ok_body;
     for (const auto& u : urls) {

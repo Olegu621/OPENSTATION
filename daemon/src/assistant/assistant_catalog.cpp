@@ -97,6 +97,15 @@ json::Value make_func_decl(const char* name,
     return fn;
 }
 
+// Наличие токена не доказывает доступность API. Не передаём секреты и идентификаторы устройств.
+json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg) {
+    auto info = json::Value::make_obj();
+    info["enabled"] = json::Value::make_bool(cfg.enabled);
+    info["configured"] = json::Value::make_bool(!cfg.token.empty());
+    if (cfg.enabled && !cfg.token.empty()) info["checkTool"] = json::Value::make_str("yandex_iot_devices");
+    return info;
+}
+
 // localtime_r is POSIX-only; host builds get the equivalent localtime_s.
 static void fill_local_tm(std::time_t t, struct tm& out) {
 #if defined(_WIN32)
@@ -197,7 +206,7 @@ sp += "Системный контекст OpenStation Max:\n"
       "ВСЕГДА сразу вызывай bluetooth_control(action=\"discoverable\"). Колонка станет видимой на телефоне как OpenStation Max, и пользователь сможет "
       "транслировать музыку с телефона на Станцию (A2DP Sink). На «выключи блютуз», «отключи блютуз» вызывай bluetooth_control(action=\"disable\").\n"
       "- Поиск пульта (find_remote): если пользователь просит найти пульт («где пульт», «найди пульт», «попищи пультом»), сразу вызывай find_remote().\n"
-      "- Настройка пульта (setup_remote): при просьбе «настрой пульт», «подключи пульт» или «сопряги пульт» сразу вызывай setup_remote(), это открывает интерактивную пошаговую инструкцию и поиск BLE-пульта на телевизоре.\n"
+      "- Настройка пульта (setup_remote): при просьбе «настрой пульт», «подключи пульт», «переподключи пульт» или «сопряги пульт» сразу вызывай setup_remote(), это открывает интерактивную пошаговую инструкцию и поиск BLE-пульта на телевизоре.\n"
       "- Перезагрузка демона и службы (device_power): если пользователь просит перезагрузить или перезапустить демон, ассистента, службу или оболочку OpenStation («перезагрузи демон», «перезапусти демон», «рестарт демона/сервиса»), ВСЕГДА вызывай device_power(action=\"restart_daemon\") и кратко подтверди 1 фразой («Перезагружаю демон, вернусь через пару секунд»). НИКОГДА не перезапускай openstationd через shell_exec или adb_exec (убийство процесса через дочерний shell прервёт перезапуск).\n"
       "- Если музыкальный сервис требует авторизацию, сообщи об этом для указанного сервисом аккаунта; не предлагай вход в Яндекс для других сервисов.\n"
       "- Никогда не выдумывай погоду, новости, время или факты — вызывай соответствующий инструмент. "
@@ -298,7 +307,9 @@ if (!c.memory_notes.empty()) {
     sp += "\n- Интернет-радио: radio_control(play, query) вызывай ТОЛЬКО если пользователь прямо сказал слово «радио» или назвал конкретную радиостанцию; НЕ используй radio_control для обычной музыки, жанров или подборок вроде «детская музыка» (для них используй music_control). "
           "next/prev переключают станции, stop останавливает радио, open открывает его экран.\n"
           "- Home Assistant: сначала ha_get_states для реальных устройств и состояний, затем ha_call_service для управления. Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics. "
-          "Яндекс Умный дом (если настроен API-токен): yandex_iot_devices для списка устройств/сценариев, yandex_iot_control для управления (on/off, brightness, temperature или scenario_id). "
+          "Дом с Алисой работает независимо от Home Assistant, Zigbee и Яндекс Музыки. При запросе к Яндексу или ненайденном приборе проверь yandex_iot_devices до ответа. "
+          "Для найденного прибора используй yandex_iot_control (on/off, brightness, temperature или scenario_id). Не повторяй команду через другую систему. "
+          "Отсутствие прибора, ошибка сети и отказ в доступе не означают, что токен не задан. Не проси секреты в диалоге. "
           "Локальные сценарии колонки («Дом»): smart_home_scene(action='run', name='...'). "
           "СЦЕНАРИИ БЕЗ ПРЕФИКСА: если пользователь говорит фразу сценария напрямую без слов «выполни сценарий» (например: «Спокойной ночи», «Доброй ночи», «Я дома», «Я ухожу», «Доброе утро», «Кино» или название любой сцены/скрипта), СРАЗУ проверь и запусти соответствующий локальный сценарий (smart_home_scene) и/или сцену/скрипт Home Assistant (ha_get_states -> ha_call_service для scene/script). При «Спокойной ночи» или запуске сценария ответь максимально кратко (например, «Спокойной ночи» или «Готово») и НЕ задавай никаких вопросов для продолжения — колонка сразу уснёт.\n"
           "Встроенный Zigbee: zigbee_list_devices, zigbee_control, zigbee_rename_device (переименование и назначение комнаты) и zigbee_permit_join для сопряжения.\n"
@@ -510,10 +521,10 @@ json::Value build_tool_decls(const AssistantConfig& c,
     {
         Value p = Value::make_obj();
         p["city"] = make_prop("STRING", "Manual city override e.g. Казань, Сочи, or empty to clear override");
-        p["auto_detect"] = make_prop("BOOLEAN", "Auto detect city/coordinates by IP (default true when city omitted)");
+        p["auto_detect"] = make_prop("BOOLEAN", "Set true only when the user requests IP detection instead of a manual city.");
         decls.push(make_func_decl(
             "set_location",
-            "Set or auto-detect the speaker's city for weather and local context.",
+            "Change the speaker's home location only when explicitly requested. For a forecast elsewhere, use get_weather with city.",
             std::move(p),
             {},
             nb));
@@ -971,7 +982,7 @@ json::Value build_tool_decls(const AssistantConfig& c,
         p["query"] = make_prop("STRING", "Optional case-insensitive Russian or English substring to match friendly name, room/area, or entity_id");
         decls.push(make_func_decl(
             "ha_get_states",
-            "Fetch live devices, sensors, climate, scenes, and states from Home Assistant. Always call this before saying smart home devices are unavailable or unknown.",
+            "Fetch devices, sensors and scenes from Home Assistant only. For Yandex Smart Home use yandex_iot_devices independently.",
             std::move(p),
             {},
             nb));
@@ -1037,7 +1048,7 @@ json::Value build_tool_decls(const AssistantConfig& c,
         Value p = Value::make_obj();
         decls.push(make_func_decl(
             "yandex_iot_devices",
-            "List Yandex Smart Home devices, rooms, live states and scenarios via the configured Yandex IoT API token.",
+            "List allowed devices, rooms, live states and scenarios in Yandex Smart Home (Дом с Алисой). Call before saying a device or account is unavailable. Independent of Home Assistant and Zigbee.",
             std::move(p),
             {},
             nb));
@@ -1048,7 +1059,7 @@ json::Value build_tool_decls(const AssistantConfig& c,
         p["device_id"] = make_prop("STRING", "Yandex Smart Home device ID from yandex_iot_devices (omit when running scenario_id)");
         p["scenario_id"] = make_prop("STRING", "Yandex Smart Home scenario ID from yandex_iot_devices");
         p["command"] = make_enum_prop("Action to perform on a device", {"on", "off", "brightness", "temperature"});
-        p["value"] = make_prop("NUMBER", "Numeric value for brightness (1..100) or temperature (C)");
+        p["value"] = make_prop("NUMBER", "Required for brightness (integer 1..100) and temperature (5..40 C). Ask if missing.");
         decls.push(make_func_decl(
             "yandex_iot_control",
             "Control a Yandex Smart Home device or run a Yandex Smart Home scenario via api.iot.yandex.net.",

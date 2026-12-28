@@ -63,7 +63,7 @@ struct LedScreenConfig {
     bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
     bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
     bool disable_reply_marquee = false;  // suppress scrolling answer text banner on LED matrix during assistant replies
-    std::string tv_companion = "always"; // always, active (voice/actions only), off
+    std::string tv_companion = "always"; // always, active, alice, alice_active, off
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
@@ -125,6 +125,12 @@ struct LocationConfig {
     std::string resolved_city;
     std::string resolved_country;
     int64_t resolved_epoch = 0;
+
+    bool uses_ip() const { return auto_detect && city.empty(); }
+    bool has_coords() const { return lat != 0.0 || lon != 0.0; }
+    const std::string& effective_city() const { return city.empty() ? resolved_city : city; }
+    void apply_patch(const json::Value& patch);
+    std::string weather_key() const;
 };
 
 struct InputConfig {
@@ -280,6 +286,11 @@ struct OtaConfig {
     bool sync_bootanimation = true;
     std::string repo = "Olegu621/OPENSTATION";
     std::string branch = "main";
+    std::string release_track = "stable";
+
+    bool same_source(const OtaConfig& other) const {
+        return release_track == other.release_track && repo == other.repo && branch == other.branch;
+    }
 };
 
 struct NetworkConfig {
@@ -395,6 +406,12 @@ struct DaemonConfig {
     int web_port = 8080;
     std::string device_hostname = platform::current_profile().default_hostname;
     bool setup_completed = false;
+    // Transient. A missing file on first boot and a failed read need different handling.
+    enum class ReadState { Ready, Missing, Unavailable, Malformed };
+    ReadState read_state = ReadState::Ready;
+    bool settings_read_failed() const {
+        return read_state == ReadState::Unavailable || read_state == ReadState::Malformed;
+    }
     LedRingConfig led_ring;
     LedScreenConfig led_screen;
     AudioConfig audio;
@@ -421,6 +438,7 @@ struct DaemonConfig {
     void from_json(const json::Value& v);
     void sanitize_and_validate();
     bool load();
+    bool load_at_startup();
     bool save() const;
     // Call while holding the live configuration and persistence locks.
     bool commit(const DaemonConfig& next);

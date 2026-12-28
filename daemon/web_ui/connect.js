@@ -99,8 +99,8 @@ function pair(host,code,name){
     input.oninput=()=>s.textContent=title+" · "+input.value+unit;input.oninput();l.append(s,input);el.append(l);return input;
   }
   r.gain=range("Громкость потока",0,100,70,"%");
-  window.bindVolumeSlider?.(r.gain);
   r.trim=range("Поправка задержки",-200,200,0," мс");
+  window.bindSettingSliders?.(el);
   r.trim.onchange=()=>send(r,{op:"stop"});
   $("rooms").append(el);summary();
   const ping=()=>send(r,{op:"ping",ping:performance.now()});

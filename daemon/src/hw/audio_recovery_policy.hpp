@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace openstation {
@@ -23,6 +24,11 @@ struct CaptureChunkStats {
     size_t sample_count = 0;
     uint64_t hash = 0;
 };
+
+#if !defined(OPENSTATION_RUST_AUDIO_RECOVERY) || defined(OPENSTATION_AUDIO_RECOVERY_PARITY)
+#ifdef OPENSTATION_AUDIO_RECOVERY_PARITY
+namespace legacy_audio {
+#endif
 
 inline CaptureChunkStats inspect_capture_chunk(const int16_t* samples, size_t sample_count) {
     CaptureChunkStats stats;
@@ -276,7 +282,9 @@ inline int64_t parse_proc_asound_owner_pid(const std::string& status_text) {
     bool any_digit = false;
     while (cur < status_text.size() && status_text[cur] >= '0' && status_text[cur] <= '9') {
         any_digit = true;
-        pid = pid * 10 + (status_text[cur] - '0');
+        const int digit = status_text[cur] - '0';
+        if (pid > ((std::numeric_limits<int64_t>::max)() - digit) / 10) return -1;
+        pid = pid * 10 + digit;
         ++cur;
     }
     return (any_digit && pid > 0) ? pid : -1;
@@ -293,7 +301,9 @@ inline bool is_pcm_capture_dev_path(const std::string& path, int hw_card_index) 
     if (d_pos == card_start || d_pos >= path.size() || path[d_pos] != 'D') return false;
     int card = 0;
     for (size_t i = card_start; i < d_pos; ++i) {
-        card = card * 10 + (path[i] - '0');
+        const int digit = path[i] - '0';
+        if (card > ((std::numeric_limits<int>::max)() - digit) / 10) return false;
+        card = card * 10 + digit;
     }
     if (hw_card_index >= 0 && card != hw_card_index) return false;
     size_t end = d_pos + 1;
@@ -337,5 +347,134 @@ inline std::string format_proc_holder_label(const std::string& comm,
     }
     return name;
 }
+
+#ifdef OPENSTATION_AUDIO_RECOVERY_PARITY
+} // namespace legacy_audio
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_AUDIO_RECOVERY
+// State stays in the caller, with the same layout as the Rust repr(C) types.
+static_assert(sizeof(int) == 4 && sizeof(bool) == 1 && sizeof(CaptureFailureKind) == 4);
+struct CaptureSignalMonitor;
+struct CaptureReadGuard;
+struct AudioRecoveryTracker;
+namespace audio_abi {
+struct Errnos {
+    int enoent, enodev, enxio, ebusy, eagain, eacces, eperm;
+};
+inline constexpr Errnos codes{ENOENT, ENODEV, ENXIO, EBUSY, EAGAIN, EACCES, EPERM};
+extern "C" {
+void os_capture_inspect(const int16_t*, size_t, CaptureChunkStats*);
+void os_capture_reset(CaptureSignalMonitor*);
+bool os_capture_feed(CaptureSignalMonitor*, const CaptureChunkStats*, bool);
+bool os_capture_stalled(const CaptureSignalMonitor*, int, bool);
+int os_capture_read(CaptureReadGuard*, int64_t, int, size_t, int);
+bool os_capture_can_restart(CaptureReadGuard*);
+const char* os_capture_error_code(int, const Errnos*);
+CaptureFailureKind os_capture_classify(int, const Errnos*);
+void os_recovery_reset(AudioRecoveryTracker*, bool);
+bool os_recovery_exhausted(const AudioRecoveryTracker*);
+bool os_recovery_gave_up(const AudioRecoveryTracker*);
+int64_t os_recovery_cooldown(const AudioRecoveryTracker*);
+bool os_recovery_record(AudioRecoveryTracker*, int32_t, bool, bool, bool, bool, int64_t);
+int64_t os_capture_owner_pid(const char*, size_t);
+bool os_capture_path(const char*, size_t, int);
+size_t os_capture_label(const char*, size_t, const char*, size_t, int64_t, char*, size_t);
+}
+} // namespace audio_abi
+
+inline CaptureChunkStats inspect_capture_chunk(const int16_t* samples, size_t sample_count) {
+    CaptureChunkStats stats;
+    audio_abi::os_capture_inspect(samples, sample_count, &stats);
+    return stats;
+}
+
+struct CaptureSignalMonitor {
+    static constexpr int kDefaultZeroOrFrozenLimit = 75;
+    static constexpr int kHealthyThreshold = 5;
+    int consecutive_zero_chunks = 0;
+    int consecutive_frozen_chunks = 0;
+    int consecutive_flat_chunks = 0;
+    int consecutive_live_chunks = 0;
+    uint64_t last_hash = 0;
+    size_t last_sample_count = 0;
+    bool has_prev = false;
+
+    void reset() { audio_abi::os_capture_reset(this); }
+    bool feed(const CaptureChunkStats& stats, bool mic_muted) {
+        return audio_abi::os_capture_feed(this, &stats, mic_muted);
+    }
+    bool stalled_aaudio(int limit = kDefaultZeroOrFrozenLimit) const {
+        return audio_abi::os_capture_stalled(this, limit, false);
+    }
+    bool dead_raw_alsa(int limit = 150) const {
+        return audio_abi::os_capture_stalled(this, limit, true);
+    }
+};
+
+struct CaptureReadGuard {
+    int empty_reads = 0;
+    int recoveries = 0;
+    int inspect(int64_t frames, int io_error, size_t capacity) {
+        return audio_abi::os_capture_read(this, frames, io_error, capacity, EIO);
+    }
+    bool can_restart() { return audio_abi::os_capture_can_restart(this); }
+};
+
+inline const char* capture_error_code(int err) {
+    return audio_abi::os_capture_error_code(err, &audio_abi::codes);
+}
+inline CaptureFailureKind classify_capture_errno(int err) {
+    return audio_abi::os_capture_classify(err, &audio_abi::codes);
+}
+
+struct AudioRecoveryTracker {
+    static constexpr int kFailureThreshold = 6;
+    static constexpr int kMaxConsecutiveRestarts = 3;
+    static constexpr int64_t kCooldownMs = 90000;
+    static constexpr int64_t kExtendedCooldownMs = 600000;
+    static constexpr int kMaxExtendedRestarts = 3;
+    int consecutive_busy_failures = 0;
+    int recovery_attempts = 0;
+    int64_t last_recovery_ms = 0;
+
+    void on_healthy_audio() { audio_abi::os_recovery_reset(this, false); }
+    void reset_backoff() { audio_abi::os_recovery_reset(this, true); }
+    bool recovery_exhausted() const { return audio_abi::os_recovery_exhausted(this); }
+    bool recovery_gave_up() const { return audio_abi::os_recovery_gave_up(this); }
+    int64_t active_cooldown_ms() const { return audio_abi::os_recovery_cooldown(this); }
+    bool record_failure(CaptureFailureKind kind,
+                        bool card_node_present,
+                        bool capture_enabled,
+                        bool mic_muted,
+                        bool boot_completed,
+                        int64_t now_ms) {
+        return audio_abi::os_recovery_record(this, static_cast<int32_t>(kind), card_node_present, capture_enabled,
+                                             mic_muted, boot_completed, now_ms);
+    }
+};
+
+inline int64_t parse_proc_asound_owner_pid(const std::string& status_text) {
+    return audio_abi::os_capture_owner_pid(status_text.data(), status_text.size());
+}
+
+inline bool is_pcm_capture_dev_path(const std::string& path, int hw_card_index) {
+    return audio_abi::os_capture_path(path.data(), path.size(), hw_card_index);
+}
+
+inline std::string format_proc_holder_label(const std::string& comm,
+                                            const std::string& cmdline,
+                                            int64_t pid) {
+    // Diagnostic path only. Rust borrows the strings and fills the final C++ storage.
+    const auto write = [&](char* out, size_t capacity) {
+        return audio_abi::os_capture_label(comm.data(), comm.size(), cmdline.data(), cmdline.size(),
+                                           pid, out, capacity);
+    };
+    std::string label(write(nullptr, 0), '\0');
+    write(label.data(), label.size());
+    return label;
+}
+#endif
 
 } // namespace openstation

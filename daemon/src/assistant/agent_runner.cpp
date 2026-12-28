@@ -359,6 +359,7 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
              "mqtt_publish", "smart_home_scene", "http_request", "manage_timer", "set_alarm", "manage_memory"},
             "Ты — автономный агент умного дома OpenStation Max (Home Assistant, встроенный Zigbee, Яндекс Умный дом, Tuya / Smart Life Wi-Fi, домашний интерком между колонками, питание ПК, MQTT и локальные сценарии). "
             "Сначала параллельно проверяй реальные состояния устройств и датчиков (ha_get_states / zigbee_list_devices / yandex_iot_devices / pc_power_status). "
+            "Дом с Алисой независим от Home Assistant. Проверь yandex_iot_devices до вывода о доступе к Яндексу, используй полученный ID в yandex_iot_control. Не дублируй действие через другой сервис. "
             "Для вопросов за период («сколько было ночью», «потребление за вчера/месяц», «минимум/максимум») вызывай ha_get_history или ha_get_statistics (используй change/totalChange для расхода за период, а start_time/end_time передавай с локальным смещением часового пояса станции, НЕ Z). "
             "Для переименования/комнаты Zigbee используй zigbee_rename_device(device, name, room). "
             "Для отложенных команд умного дома или ПК («выключи свет через 15 минут», «выключи комп в 23:30») используй manage_timer(action='set', minutes/at_time, plugin_action='...'). "
@@ -544,10 +545,11 @@ const std::vector<AgentProfile>& build_builtin_profiles() {
             false,
             false,
             {"get_device_status", "system_info", "ha_get_states", "ha_get_history",
-             "ha_get_statistics", "zigbee_list_devices", "tuya_devices", "intercom_stations", "manage_apps", "pc_power_status", "a11y_status"},
+             "ha_get_statistics", "yandex_iot_devices", "zigbee_list_devices", "tuya_devices", "intercom_stations", "manage_apps", "pc_power_status", "a11y_status"},
             "Ты — безопасный READ-ONLY диагност OpenStation Max (работает без опасного Режима Агента).\n"
             "ПРАВИЛА:\n"
             "1. Параллельно собери факты по вопросу пользователя: состояние станции (get_device_status, system_info), оффлайн-устройства Zigbee (zigbee_list_devices), ошибки или историю/статистику Home Assistant (ha_get_states, ha_get_history, ha_get_statistics), статус ПК (pc_power_status), спецвозможности (a11y_status).\n"
+            "Для проверки Яндекс Умного дома вызови yandex_iot_devices: доступность Home Assistant и Zigbee от него не зависит.\n"
             "2. Ничего НЕ изменяй — только анализируй, находи корень проблемы или аномалию и давай чёткий совет, что сделать дальше.\n"
             "3. Ответь ясно и коротко по-русски (2-4 предложения для голосовой озвучки).",
             8192,

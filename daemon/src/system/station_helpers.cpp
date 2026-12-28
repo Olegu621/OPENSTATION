@@ -1023,6 +1023,9 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                         break;
                     }
                     if (location_denied(last_err)) continue;
+                    res.obj_val.erase("locationRejected");
+                    if (const auto why = gemini_refusal(last_code, eo->dump(-1)); why != GeminiRefusal::None)
+                        last_err = gemini_refusal_message(why);
                     break;
                 }
             }
@@ -1049,7 +1052,13 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                 (fr.payload.size() > 2 ? fr.payload.substr(2) : rerr);
             last_err = reason.empty() ? ("WebSocket closed (" + std::to_string(last_code) + ")") : reason;
             if (gemini_free::classify(last_err) != gemini_free::Denial::none) break;
-            if (!location_denied(last_err)) break;
+            if (location_denied(last_err)) continue;
+            res.obj_val.erase("locationRejected");
+            if (const auto why = gemini_refusal(0, last_err); why != GeminiRefusal::None)
+                last_err = gemini_refusal_message(why);
+            else if (last_code == 1008)
+                last_err = gemini_policy_message();
+            break;
         } else {
             last_code = 0;
             last_err = rerr.empty() ? "Timeout waiting for Gemini setupComplete" : rerr;
@@ -1061,6 +1070,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     res["latencyMs"] = Value::make_int(last_ms);
     res["code"] = Value::make_int(last_code);
     const auto refusal = gemini_free::access.reject(key, last_err);
+    if (refusal != gemini_free::Denial::none) res.obj_val.erase("locationRejected");
     res["kind"] = Value::make_str(gemini_free::kind(refusal));
     res["error"] = Value::make_str(refusal == gemini_free::Denial::none ? last_err : gemini_free::message(refusal));
     return res;

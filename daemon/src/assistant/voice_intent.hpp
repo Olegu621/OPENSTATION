@@ -1,6 +1,8 @@
 #pragma once
 #include "assistant/music_genre.hpp"
 #include "utils/json_min.hpp"
+#include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace openstation::voice_intent {
@@ -13,11 +15,17 @@ inline bool flag(const Value& object, const char* field) {
     const auto* v = object.get(field);
     return v && v->as_bool();
 }
+#if !defined(OPENSTATION_RUST_PLAYER) || defined(OPENSTATION_PLAYER_PARITY)
+#ifdef OPENSTATION_PLAYER_PARITY
+namespace legacy_player {
+#endif
 // Android sends the queue kind as sourceType, not the provider ID. In
 // particular, children's songs are a playlist, and My Wave is my_wave.
+// The same Android player handles the station's Music folder ("local").
+// A local track change cannot confirm a Yandex request.
 inline bool yandex_source(const std::string& source) {
     for (const char* kind : {"yandex", "my_wave", "search", "search_single", "likes",
-             "playlist", "track", "track_then_wave", "recent_then_wave", "local",
+             "playlist", "track", "track_then_wave", "recent_then_wave",
              "podcast_episode", "podcast", "audiobook", "album", "artist", "chart",
              "playlist_of_the_day"})
         if (source == kind) return true;
@@ -63,6 +71,67 @@ inline std::string player_to_open(const std::string& tool, const Value& args, co
     }
     return player;
 }
+
+#ifdef OPENSTATION_PLAYER_PARITY
+} // namespace legacy_player
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_PLAYER
+namespace player_ffi {
+struct Bytes {
+    const uint8_t* data;
+    size_t size;
+};
+inline Bytes view(const std::string& s) {
+    return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
+inline Bytes field(const Value* v) {
+    return v && v->is_str() ? view(v->str_val) : Bytes{};
+}
+
+// Keep JSON ownership here. player.rs borrows these views for just one call.
+struct Reply {
+    Bytes tool, request, action, service;
+    uint8_t ok, error, buffering, auth_required, confirmed, playing, has_playing,
+            pending, user_action, bad_state, opened, open_ui, has_action;
+};
+static_assert(offsetof(Reply, has_action) == 4 * sizeof(Bytes) + 12);
+extern "C" uint8_t os_player_yandex_source(Bytes source);
+extern "C" uint8_t os_player_choice(const Reply* reply, uint8_t for_ui);
+
+inline std::string choose(const std::string& tool, const Value& args, const Value& result, bool for_ui) {
+    const auto* action = result.get("action");
+    const auto* service = result.get("service");
+    const auto* state = result.get("state");
+    const Reply reply{
+        view(tool), field(args.get("action")), field(action), field(service),
+        flag(result,"ok"), field(result.get("error")).size != 0,
+        flag(result,"buffering"), flag(result,"authRequired"), flag(result,"confirmed"),
+        flag(result,"playing"), result.get("playing") != nullptr,
+        flag(result,"pending"), flag(result,"userActionRequired"),
+        state && (!state->is_str() || state->str_val != "playing"),
+        flag(result,"opened"), flag(args,"open_ui"), action != nullptr
+    };
+    switch (os_player_choice(&reply, for_ui)) {
+        case 1: return "radio";
+        case 2: return "yandex";
+        case 3: return service ? service->as_str() : std::string{};
+        default: return {};
+    }
+}
+} // namespace player_ffi
+
+inline bool yandex_source(const std::string& source) {
+    return player_ffi::os_player_yandex_source(player_ffi::view(source)) != 0;
+}
+inline std::string started_player(const std::string& tool, const Value& args, const Value& result) {
+    return player_ffi::choose(tool, args, result, false);
+}
+inline std::string player_to_open(const std::string& tool, const Value& args, const Value& result) {
+    return player_ffi::choose(tool, args, result, true);
+}
+#endif
 
 inline std::string words(const std::string& request) {
     std::string out = " ";

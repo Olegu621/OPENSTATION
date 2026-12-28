@@ -5,7 +5,16 @@
 #include <cstdint>
 #include <vector>
 
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/onset_ffi.hpp"
+#endif
+
 namespace openstation {
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_ONSET_PARITY)
+#ifdef OPENSTATION_ONSET_PARITY
+namespace legacy_onset {
+#endif
+
 
 // A bounded chronological window of the current gate evidence episode.
 // This type does not decide the speech threshold or the interruption mode.
@@ -74,5 +83,40 @@ private:
     bool trimmed_ = false;
     bool have_frame_ = false;
 };
+
+#ifdef OPENSTATION_ONSET_PARITY
+} // namespace legacy_onset
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+class BargeOnsetWindow {
+    onset_ffi::Owner state_;
+public:
+    static constexpr size_t kFrameSamples = 320;
+    static constexpr int64_t kMaxCallbackGapMs = 100;
+    explicit BargeOnsetWindow(size_t capacity_samples)
+        : state_(onset_ffi::os_onset_new(std::max(kFrameSamples, capacity_samples))) {}
+    bool begin_frame(uint64_t sid, uint64_t epoch, int64_t now_ms, size_t count) {
+        return onset_ffi::os_onset_begin(state_.get(), sid, epoch, now_ms, count);
+    }
+    void observe(const int16_t* samples, size_t count, bool candidate, bool echo_rejected, int score) {
+        onset_ffi::os_onset_interrupt(state_.get(), samples, count, candidate, echo_rejected, score);
+    }
+    std::vector<int16_t> take() {
+        std::vector<int16_t> out(size());
+        if (!onset_ffi::os_onset_take(state_.get(), out.data(), out.size(), false)) out.clear();
+        return out;
+    }
+    void clear_window() {
+        onset_ffi::os_onset_interrupt(state_.get(), nullptr, 0, false, false, 0);
+    }
+    void reset(uint64_t sid = 0, uint64_t epoch = 0) {
+        onset_ffi::os_onset_reset(state_.get(), sid, epoch);
+    }
+    bool trimmed() const { return onset_ffi::os_onset_trimmed(state_.get()); }
+    size_t size() const { return onset_ffi::os_onset_size(state_.get()); }
+};
+#endif
 
 } // namespace openstation

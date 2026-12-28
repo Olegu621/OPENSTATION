@@ -876,6 +876,7 @@
       });
     });
 
+    window.bindSettingSliders?.(card);
     const micOnlyRangeKeys = new Set(["clarityVxStrength", "clarityVxDereverb"]);
     const pushPartialDspRange = (el, delay = 0) => {
       const key = el.dataset.dspKey;
@@ -1171,14 +1172,17 @@
       .filter((v) => (v.provider || "gemini") === provider);
   }
 
-  function effectivePersonaVoice(name, pl) {
+  function effectivePersonaVoice(name, pl, personaId) {
     const ctx = personaVoiceContext;
     if (!ctx.ready) return name || "";
-    if (ctx.voices.some((v) => v.id === name)) return name;
     const profile = ctx.profile;
+    if (personaId && profile.active && profile.id === personaId &&
+        ctx.voices.some((v) => v.id === profile.effectiveVoiceName)) return profile.effectiveVoiceName;
+    if (ctx.voices.some((v) => v.id === name)) return name;
     if (profile.active && profile.voiceName === name && ctx.voices.some((v) => v.id === profile.effectiveVoiceName))
       return profile.effectiveVoiceName;
     const old = (pl.runtime?.voices || []).find((v) => v.name === name);
+    if (old?.alternateVoice && ctx.voices.some((v) => v.id === old.alternateVoice)) return old.alternateVoice;
     const gender = old?.male === true ? "male" : "female";
     const preferred = ctx.provider === "openai"
       ? (gender === "male" ? "cedar" : "marin")
@@ -1201,7 +1205,7 @@
     modal.className = "pl-persona-modal";
     const female = (voices || []).filter((v) => !v.male);
     const male = (voices || []).filter((v) => v.male);
-    const selectedVoice = effectivePersonaVoice(base.voiceName, pl);
+    const selectedVoice = effectivePersonaVoice(base.voiceName, pl, base.id);
     const opt = (v) => `<option value="${esc(v.name)}" ${v.name === selectedVoice ? "selected" : ""}>${esc(v.name)} — ${esc(v.description || "")}</option>`;
     modal.innerHTML = `
       <div class="pl-persona-sheet">
@@ -1240,6 +1244,7 @@
         <div class="hint js-pb-status"></div>
       </div>`;
     document.body.appendChild(modal);
+    window.bindSettingSliders?.(modal);
     guardTouchScrollControls(modal);
     const q = (cls) => modal.querySelector(cls);
     const status = q(".js-pb-status");
@@ -1333,7 +1338,7 @@
         <div class="persona-ico" style="box-shadow:0 0 0 2px ${esc(personaColor(p))} inset">${esc(p.icon || "🙂")}</div>
         <div class="persona-name">${esc(p.name)}${p.builtin ? "" : " · свой"}</div>
         <div class="persona-sub">${esc(p.tagline || p.speechStyle || "")}</div>
-        <div class="persona-meta"><span>${esc(p.voiceName)}${personaVoiceContext.ready && effectivePersonaVoice(p.voiceName, pl) !== p.voiceName ? " → " + esc(effectivePersonaVoice(p.voiceName, pl)) : ""}</span> · <span>${esc(p.faceStyle)}</span></div>
+        <div class="persona-meta"><span>${esc(p.voiceName)}${personaVoiceContext.ready && effectivePersonaVoice(p.voiceName, pl, p.id) !== p.voiceName ? " → " + esc(effectivePersonaVoice(p.voiceName, pl, p.id)) : ""}</span> · <span>${esc(p.faceStyle)}</span></div>
         <div class="persona-actions">
           <button type="button" class="btn btn-xs js-p-select">Включить</button>
           <button type="button" class="btn btn-xs js-p-preview" title="Прослушать">🔊</button>
@@ -1428,7 +1433,7 @@
       el.querySelector(".js-p-preview")?.addEventListener("click", async () => {
         try {
           await refreshPersonaVoiceContext();
-          const voice = effectivePersonaVoice(p?.voiceName, pl);
+          const voice = effectivePersonaVoice(p?.voiceName, pl, p?.id);
           await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice, text: p?.greeting } });
           toast("Запрошено прослушивание: " + voice + (voice !== p?.voiceName ? " (вместо " + p?.voiceName + ")" : ""));
         } catch (err) { toast(err.message, true); }
@@ -1465,6 +1470,7 @@
       } catch (err) { toast(err.message, true); }
     });
 
+    window.bindSettingSliders?.(card);
     return card;
   }
 
@@ -1675,7 +1681,20 @@
     setTxt(".js-sp-rx", String(rt.rxPackets ?? 0));
     setTxt(".js-sp-drop", String(rt.rxDropped ?? 0));
     setTxt(".js-sp-rtt", Number(rt.rttMs) >= 0 ? `${rt.rttMs} мс` : "—");
-    setTxt(".js-sp-local", (rt.captureMode === "loopback_all" ? "Весь звук (TDM 48 кГц) · " : "") +
+    let audioStatus = "";
+    if (state === "connected" && rt.effectiveRole === "master") {
+      if (rt.captureMode === "loopback_all") {
+        audioStatus = rt.hasOutputSignal === false ? "Ждём звук плеера" : "Звук станции";
+        if (rt.captureRate) audioStatus += ` · ${rt.captureRate / 1000} кГц`;
+        if (rt.hasOutputSignal && !rt.hwSplitActive && rt.effectiveChannel !== "stereo")
+          audioStatus += " · На ведущей звучат оба канала";
+      } else {
+        audioStatus = "Только звук службы. Сигнал плеера недоступен";
+      }
+    } else if (state === "connected" && rt.effectiveRole === "slave" && typeof rt.receivingAudio === "boolean") {
+      audioStatus = rt.receivingAudio ? "Получаем звук" : "Ждём звук от ведущей";
+    }
+    setTxt(".js-sp-local", (audioStatus ? audioStatus + " · " : "") +
       (rt.localIp ? `${rt.localIp} · UDP :${rt.port || 10710}` : `UDP :${rt.port || 10710}`));
 
     const peersWrap = card.querySelector(".js-sp-peers");
@@ -1825,6 +1844,7 @@
       } finally { e.target.disabled = false; }
     });
 
+    window.bindSettingSliders?.(card);
     card.querySelector('input[type="range"][data-sp-key="delayMs"]')?.addEventListener("input", (e) => {
       const out = card.querySelector(".js-sp-delay-out");
       if (out) out.textContent = `${Math.round(Number(e.target.value || 0))} мс`;
@@ -2800,12 +2820,21 @@
     document.body.classList.toggle("os-new-year", Boolean(webOn));
     document.documentElement.classList.toggle("os-new-year-garland", Boolean(webOn && garlandOn));
   }
+  // Early versions rendered 'boolean' as text and persisted the string "false".
+  function settingFlag(value, fallback = false) {
+    if (typeof value === "boolean") return value;
+    if (typeof value === "number") return value !== 0;
+    const text = String(value ?? "").trim().toLowerCase();
+    if (text === "false" || text === "0") return false;
+    if (text === "true" || text === "1") return true;
+    return fallback;
+  }
   let lastWebTheme, lastGarland;
   function updateNewYearTheme(plist) {
     const pl = (plist || []).find((p) => p.id === "new_year");
     const st = pl && pl.settings ? pl.settings : {};
-    const webOn = Boolean(pl && pl.enabled && st.webTheme !== false);
-    const garlandOn = st.garland !== false;
+    const webOn = Boolean(pl && pl.enabled && settingFlag(st.webTheme, true));
+    const garlandOn = settingFlag(st.garland, true);
     if (webOn === lastWebTheme && garlandOn === lastGarland) return;
     applyNewYearClasses(webOn, garlandOn);
     try {
@@ -2972,11 +3001,13 @@
 
   function bindDetailModal(pl) {
     currentModalPluginId = pl.id;
+    $("pluginDetailModal").dataset.module = pl.id;
     $("plModalTitle").textContent = (pl.icon && !pl.icon.startsWith("/") ? pl.icon + " " : "") + (pl.name || pl.id);
     $("plModalBadge").textContent = "v" + (pl.version || "1.0.0");
-    $("plModalSub").textContent = `ID: ${pl.id} · Автор: ${pl.author || "Local"}`;
+    $("plModalSub").textContent = pl.id === "new_year" ? pl.author || "" : `ID: ${pl.id} · Автор: ${pl.author || "Local"}`;
     $("plModalDesc").textContent = pl.description || "";
     $("plModalEnabledSwitch").checked = Boolean(pl.enabled);
+    $("plModalEnabledSwitch").setAttribute("aria-label", "Включить плагин «" + (pl.name || pl.id) + "»");
     $("btnPlUninstall").style.display = pl.builtin ? "none" : "inline-flex";
 
     const toolsRow = $("plModalToolsRow");
@@ -2994,18 +3025,20 @@
     const curSettings = pl.settings || {};
     $("btnPlSaveSettings").style.display = schema.length ? "inline-flex" : "none";
     if (schema.length) {
-      schema.forEach((f) => {
+      schema.forEach((f, index) => {
         const row = document.createElement("div");
-        row.className = (f.type === "bool" || f.type === "checkbox") ? "form-row toggle-row" : "form-row";
+        const toggle = f.type === "boolean" || f.type === "bool" || f.type === "checkbox";
+        row.className = toggle ? "form-row toggle-row" : "form-row";
         const lbl = document.createElement("label");
         lbl.textContent = f.label || f.key;
         row.appendChild(lbl);
         const val = curSettings[f.key] ?? f.default ?? "";
         let inp;
-        if (f.type === "bool" || f.type === "checkbox") {
+        if (toggle) {
           inp = document.createElement("input");
           inp.type = "checkbox";
-          inp.checked = Boolean(val);
+          inp.setAttribute("role", "switch");
+          inp.checked = settingFlag(val, settingFlag(f.default));
         } else if (f.type === "select" && Array.isArray(f.options)) {
           inp = document.createElement("select");
           f.options.forEach((optVal) => {
@@ -3044,7 +3077,17 @@
         inp.addEventListener("change", () => { modalDirty = true; });
         inp.dataset.plSettingKey = f.key;
         inp.dataset.plSettingType = f.type || "string";
-        row.appendChild(inp);
+        inp.id = "plSetting" + index;
+        lbl.htmlFor = inp.id;
+        if (toggle) {
+          const control = document.createElement("label");
+          control.className = "pl-switch";
+          const slider = document.createElement("span");
+          slider.className = "pl-slider";
+          control.append(inp, slider);
+          row.appendChild(control);
+        } else row.appendChild(inp);
+        if (inp.type === "range") window.bindVolumeSlider?.(inp);
         if (f.type === "secret" && val) {
           const clrLbl = document.createElement("label");
           clrLbl.style.cssText = "display:inline-flex;align-items:center;gap:6px;margin-top:4px;font-size:0.78rem;color:var(--muted);";
@@ -3078,6 +3121,8 @@
     const actBox = $("plModalActionsBox");
     actBox.replaceChildren();
     (pl.actions || []).forEach((a) => {
+      // Saving already applies all effects, whereas preview re-applies the old settings.
+      if (pl.id === "new_year" && a.id === "preview") return;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm btn-accent";
@@ -3226,10 +3271,18 @@
     if (!currentModalPluginId) return;
     const settings = {};
     const box = $("plModalSettingsBox");
+    if (currentModalPluginId === "new_year") {
+      const count = box.querySelector('[data-pl-setting-key="snowCount"]');
+      if (count && (!count.value || !count.reportValidity())) {
+        count.focus();
+        toast("Укажите от 20 до 140 снежинок с шагом 5", true);
+        return;
+      }
+    }
     box.querySelectorAll("[data-pl-setting-key]").forEach((el) => {
       const k = el.dataset.plSettingKey;
       const t = el.dataset.plSettingType;
-      if (t === "bool" || t === "checkbox") settings[k] = el.checked;
+      if (el.type === "checkbox") settings[k] = el.checked;
       else if (t === "number" || t === "range") settings[k] = Number(el.value || 0);
       else if (t === "secret") {
         const clr = box.querySelector(`[data-pl-secret-clear="${k}"]`);

@@ -3,6 +3,7 @@
 #include "assistant/sntp_packet.hpp"
 #include "utils/base64.hpp"
 #include "utils/logger.hpp"
+#include "net/bounded_resolver.hpp"
 #include "utils/text.hpp"
 
 #include "mbedtls/error.h"
@@ -76,16 +77,17 @@ int set_nonblock(int fd) {
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-int wait_fd_poll(int fd, short events, int timeout_ms, const std::atomic<bool>& abort_req) {
+int wait_fd_poll(int fd, short events, int timeout_ms, const std::atomic<bool>& abort_req,
+                 const std::atomic<bool>* probe_cancel = nullptr) {
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
-    while (!abort_req.load()) {
+    while (!abort_req.load() && !(probe_cancel && probe_cancel->load())) {
         int rem = 50;
         if (timeout_ms >= 0) {
             auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                             deadline - std::chrono::steady_clock::now())
                             .count();
             if (left <= 0) return 0;
-            rem = static_cast<int>(std::min<int64_t>(left, 100));
+            rem = static_cast<int>(std::min<int64_t>(left, probe_cancel ? 40 : 100));
         }
         struct pollfd pfd {};
         pfd.fd = fd;
@@ -101,17 +103,21 @@ int wait_fd_poll(int fd, short events, int timeout_ms, const std::atomic<bool>& 
     return -2; // aborted
 }
 
-bool sntp_query_host(const char* host, int timeout_ms) {
+bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point deadline) {
+    auto left_ms = [&] {
+        return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count());
+    };
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     struct addrinfo* res = nullptr;
-    if (getaddrinfo(host, "123", &hints, &res) != 0 || !res) {
+    if (resolver::resolve(host, "123", hints, &res, left_ms()) != 0 || !res) {
         return false;
     }
 
     bool ok = false;
-    for (struct addrinfo* p = res; p != nullptr && !ok; p = p->ai_next) {
+    for (struct addrinfo* p = res; p != nullptr && !ok && left_ms() > 0; p = p->ai_next) {
         int fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
         if (fd < 0) continue;
 
@@ -126,7 +132,7 @@ bool sntp_query_host(const char* host, int timeout_ms) {
             struct pollfd pfd {};
             pfd.fd = fd;
             pfd.events = POLLIN;
-            if (poll(&pfd, 1, timeout_ms) > 0 && (pfd.revents & POLLIN)) {
+            if (poll(&pfd, 1, std::max(0, left_ms())) > 0 && (pfd.revents & POLLIN)) {
                 uint8_t resp[64];
                 ssize_t n = recv(fd, resp, sizeof(resp), 0);
                 SntpTime time;
@@ -178,7 +184,9 @@ int connect_tcp_nonblock(const std::string& host,
                          int timeout_ms,
                          const std::atomic<bool>& abort_req,
                          std::string& connected_ip_out,
-                         std::string& err_out) {
+                         std::string& err_out,
+                         const std::atomic<bool>* probe_cancel) {
+    auto cancelled = [&] { return abort_req.load() || (probe_cancel && probe_cancel->load()); };
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -187,9 +195,12 @@ int connect_tcp_nonblock(const std::string& host,
     snprintf(port_str, sizeof(port_str), "%d", port);
 
     struct addrinfo* res = nullptr;
-    int gai = getaddrinfo(host.c_str(), port_str, &hints, &res);
+    auto connect_deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
+    int gai = resolver::resolve(host.c_str(), port_str, hints, &res, std::min(timeout_ms, 3000),
+                                &abort_req, ::getaddrinfo, resolver::Purpose::Normal, probe_cancel);
     if (gai != 0 || !res) {
-        err_out = std::string("DNS failed: ") + gai_strerror(gai);
+        err_out = cancelled() ? "aborted" : std::string("DNS failed: ") + gai_strerror(gai);
         return -1;
     }
 
@@ -203,10 +214,8 @@ int connect_tcp_nonblock(const std::string& host,
     }
 
     int last_err = ETIMEDOUT;
-    auto connect_deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
     for (struct addrinfo* p : order) {
-        if (abort_req.load()) {
+        if (cancelled()) {
             freeaddrinfo(res);
             err_out = "aborted";
             return -1;
@@ -240,7 +249,13 @@ int connect_tcp_nonblock(const std::string& host,
         }
 
         int per_addr_ms = std::min(left_ms, 3500);
-        int pr = wait_fd_poll(fd, POLLOUT, per_addr_ms, abort_req);
+        int pr = wait_fd_poll(fd, POLLOUT, per_addr_ms, abort_req, probe_cancel);
+        if (pr == -2 || cancelled()) {
+            ::close(fd);
+            freeaddrinfo(res);
+            err_out = "aborted";
+            return -1;
+        }
         if (pr > 0) {
             int so_err = 0;
             socklen_t sl = sizeof(so_err);
@@ -342,10 +357,13 @@ bool ensure_sntp_time(int timeout_ms, bool force_resync) {
     g_initial_sntp_attempted.store(true, std::memory_order_relaxed);
     LOGI("TlsWs", "Syncing system clock via SNTP (cur=%lld, force=%d)...",
          static_cast<long long>(now_sec), force_resync ? 1 : 0);
-    if (sntp_query_host("time.google.com", timeout_ms)) return true;
-    if (sntp_query_host("pool.ntp.org", timeout_ms)) return true;
-    if (sntp_query_host("time.cloudflare.com", timeout_ms)) return true;
-    if (sntp_query_host("ntp1.stratum2.ru", timeout_ms)) return true;
+    // A cold connection must not spend four full timeouts on clock sync.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (const char* host : {"time.google.com", "pool.ntp.org", "time.cloudflare.com", "ntp1.stratum2.ru"}) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        if (sntp_query_host(host, std::min(deadline, now + std::chrono::milliseconds(750)))) return true;
+    }
     return std::time(nullptr) >= kMinValidUnixSec;
 }
 
@@ -524,11 +542,14 @@ bool TlsWsClient::connect(const std::string& host,
                           bool tls_probe_only,
                           const std::vector<std::pair<std::string, std::string>>& extra_headers,
                           WsUpgradeInfo* upgrade_info,
-                          bool fetch_error_body) {
+                          bool fetch_error_body,
+                          const std::atomic<bool>* probe_cancel) {
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
     connected_ip_.clear();
+    const auto cancelled = [&] { return abort_req_.load() || (probe_cancel && probe_cancel->load()); };
+    if (cancelled()) { err_out = "aborted"; return false; }
 
     ping_count_.store(0);
     last_ping_ms_.store(0);
@@ -548,12 +569,12 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     // Ensure valid RTC time for X.509 certificate verification
-    ensure_sntp_time(1800);
+    if (!tls_probe_only || std::time(nullptr) < kMinValidUnixSec) ensure_sntp_time(1800);
 
     const int64_t t_connect0 = steady_now_ms();
     const std::string& tcp_target = connect_host_override.empty() ? host : connect_host_override;
     std::string connected_ip;
-    int fd = connect_tcp_nonblock(tcp_target, port, timeout_ms, abort_req_, connected_ip, err_out);
+    int fd = connect_tcp_nonblock(tcp_target, port, timeout_ms, abort_req_, connected_ip, err_out, probe_cancel);
     if (fd < 0) {
         return false;
     }
@@ -624,8 +645,9 @@ bool TlsWsClient::connect(const std::string& host,
 
     // TLS handshake
     const int64_t t_tls0 = steady_now_ms();
-    auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (!abort_req_.load()) {
+    const int64_t elapsed = tls_probe_only ? steady_now_ms() - t_connect0 : 0;
+    auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms-elapsed);
+    while (!cancelled()) {
         rc = mbedtls_ssl_handshake(&ssl_);
         if (rc == 0) break;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
@@ -638,7 +660,7 @@ bool TlsWsClient::connect(const std::string& host,
                 return false;
             }
             short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
-            int pr = wait_fd_poll(fd, ev, rem, abort_req_);
+            int pr = wait_fd_poll(fd, ev, rem, abort_req_, probe_cancel);
             if (pr <= 0) {
                 err_out = (pr == -2) ? "aborted" : "TLS handshake poll timeout/error";
                 cleanup_tls();
@@ -656,7 +678,7 @@ bool TlsWsClient::connect(const std::string& host,
         cleanup_tls();
         return false;
     }
-    if (abort_req_.load()) {
+    if (cancelled()) {
         err_out = "aborted";
         cleanup_tls();
         return false;
