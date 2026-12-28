@@ -355,6 +355,83 @@ bool decode_chunked(const std::string& raw, std::string& out, size_t max_bytes, 
     return false;
 }
 
+// Incremental HTTP chunked decoder for streaming sinks: never buffers whole chunks.
+class IncrementalChunkDecoder {
+public:
+    explicit IncrementalChunkDecoder(size_t max_payload) : cap_(max_payload) {}
+
+    bool feed(const char* data, size_t len, const std::function<bool(const char*, size_t)>& sink,
+              size_t& delivered) {
+        if (done_ || failed_) return false;
+        raw_.append(data, len);
+        if (raw_.size() > cap_ + 65536) { failed_ = true; return false; }
+        while (!done_ && !failed_) {
+            if (state_ == 0) { // size line
+                const size_t eol = raw_.find("\r\n");
+                if (eol == std::string::npos) {
+                    if (raw_.size() > 8192) failed_ = true;
+                    break;
+                }
+                std::string line = raw_.substr(0, eol);
+                const size_t semi = line.find(';');
+                if (semi != std::string::npos) line.resize(semi);
+                line = trim_ws(line);
+                if (line.empty()) { failed_ = true; break; }
+                char* endp = nullptr;
+                const unsigned long long csz = std::strtoull(line.c_str(), &endp, 16);
+                if (!endp || endp == line.c_str() || (endp && *endp != '\0')) { failed_ = true; break; }
+                raw_.erase(0, eol + 2);
+                if (csz == 0) { state_ = 3; continue; }
+                remaining_ = static_cast<size_t>(std::min<unsigned long long>(csz, cap_ + 1ULL));
+                if (static_cast<unsigned long long>(remaining_) != csz) { failed_ = true; break; }
+                state_ = 1;
+                continue;
+            }
+            if (state_ == 1) { // chunk payload
+                const size_t take = std::min(raw_.size(), remaining_);
+                if (take > 0) {
+                    if (delivered + take > cap_) { failed_ = true; break; }
+                    if (!sink(raw_.data(), take)) { failed_ = true; break; }
+                    delivered += take;
+                    raw_.erase(0, take);
+                    remaining_ -= take;
+                }
+                if (remaining_ > 0) break; // need more payload bytes
+                state_ = 2;
+                continue;
+            }
+            if (state_ == 2) { // chunk CRLF
+                if (raw_.size() < 2) break;
+                if (raw_[0] == '\r' && raw_[1] == '\n') raw_.erase(0, 2);
+                else if (raw_[0] == '\n') raw_.erase(0, 1);
+                else { failed_ = true; break; }
+                state_ = 0;
+                continue;
+            }
+            // state 3: trailers until empty line
+            if (raw_.rfind("\r\n", 0) == 0 || raw_.find("\r\n\r\n") != std::string::npos) {
+                done_ = true;
+                break;
+            }
+            if (raw_.size() > 16384) failed_ = true;
+            break;
+        }
+        return !failed_;
+    }
+
+    bool done() const { return done_; }
+    bool failed() const { return failed_; }
+
+private:
+    size_t cap_ = 0;
+    size_t remaining_ = 0;
+    size_t delivered_dummy_ = 0;
+    int state_ = 0;
+    bool done_ = false;
+    bool failed_ = false;
+    std::string raw_;
+};
+
 HttpClientResponse perform_single(const HttpClientRequest& req) {
     HttpClientResponse resp;
     resp.final_url = req.url;
@@ -367,10 +444,15 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
 
     const bool use_tls = (u.scheme == "https");
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::clamp(req.timeout_ms, 500, 180000));
+    auto last_io_tp = std::chrono::steady_clock::now();
     auto rem_ms = [&]() -> int {
-        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now())
-                        .count();
+        auto now = std::chrono::steady_clock::now();
+        auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        if (req.idle_timeout_ms > 0) {
+            const auto idle_left = static_cast<int64_t>(req.idle_timeout_ms) -
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_io_tp).count();
+            left = std::min<int64_t>(left, idle_left);
+        }
         return static_cast<int>(std::max<int64_t>(0, left));
     };
 
@@ -529,7 +611,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 }
                 try_tls_first = false;
                 int rc = mbedtls_ssl_read(&ssl, dst, cap);
-                if (rc > 0) return rc;
+                if (rc > 0) { last_io_tp = std::chrono::steady_clock::now(); return rc; }
                 if (rc == MBEDTLS_ERR_SSL_WANT_READ) { want_ev = POLLIN; continue; }
                 if (rc == MBEDTLS_ERR_SSL_WANT_WRITE) { want_ev = POLLOUT; continue; }
                 if (rc == MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY || rc == 0) return -2;
@@ -542,7 +624,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 if (pr == 0) return 0;
                 if (pr < 0) { err_code = -1; return -1; }
                 ssize_t n = ::recv(fd, dst, cap, 0);
-                if (n > 0) return static_cast<int>(n);
+                if (n > 0) { last_io_tp = std::chrono::steady_clock::now(); return static_cast<int>(n); }
                 if (n == 0) return -2;
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
                 err_code = errno;
@@ -699,12 +781,45 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         }
     }
 
+    if (req.on_headers && !req.on_headers(resp)) {
+        resp.headers_rejected = true;
+        resp.error = "response headers rejected";
+        resp.ok = false;
+        cleanup();
+        return resp;
+    }
+
     const size_t cap = std::max<size_t>(4096, req.max_body_bytes);
     const size_t raw_cap = cap + 65536; // room for chunk headers
 
     bool io_incomplete = false;
     bool body_timed_out = false;
     const bool stream_to_sink = (!no_body && !is_chunked && resp.status_code == 200 && static_cast<bool>(req.on_body_chunk));
+    const bool stream_chunked_body = (!no_body && is_chunked && resp.status_code == 200 &&
+                                      req.stream_chunked && static_cast<bool>(req.on_body_chunk));
+    IncrementalChunkDecoder chunk_decoder(cap);
+    size_t chunk_sink_bytes = 0;
+    bool chunk_sink_failed = false;
+    auto feed_chunks = [&](const char* data, size_t len) {
+        if (chunk_sink_failed || chunk_decoder.done()) return;
+        auto sink_fn = [&](const char* p, size_t n) -> bool {
+            if (!req.on_body_chunk(p, n)) return false;
+            if (req.on_body_progress) req.on_body_progress(chunk_sink_bytes + n);
+            return true;
+        };
+        size_t before = chunk_sink_bytes;
+        // IncrementalChunkDecoder tracks delivered bytes internally per feed; use cumulative counter.
+        if (!chunk_decoder.feed(data, len, sink_fn, chunk_sink_bytes)) chunk_sink_failed = true;
+        (void)before;
+    };
+    size_t wire_bytes = body_raw.size();
+    int last_io_rc = 0;
+    const auto body_t0 = std::chrono::steady_clock::now();
+    if (stream_chunked_body && !body_raw.empty()) {
+        std::string initial = std::move(body_raw);
+        body_raw.clear();
+        feed_chunks(initial.data(), initial.size());
+    }
     size_t streamed_bytes = 0;
     bool sink_aborted = false;
     if (stream_to_sink && !body_raw.empty()) {
@@ -755,7 +870,9 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     };
     if (!no_body && !sink_aborted) {
         while (true) {
-            if (stream_to_sink) {
+            if (stream_chunked_body) {
+                if (chunk_decoder.done() || chunk_sink_failed) break;
+            } else if (stream_to_sink) {
                 if ((content_len >= 0 && static_cast<int64_t>(streamed_bytes) >= content_len) ||
                     streamed_bytes >= cap) {
                     break;
@@ -780,7 +897,11 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             int rerr = 0;
             int n = read_some(buf, sizeof(buf), rerr);
             if (n > 0) {
-                if (stream_to_sink) {
+                wire_bytes += static_cast<size_t>(n);
+                if (stream_chunked_body) {
+                    feed_chunks(reinterpret_cast<const char*>(buf), static_cast<size_t>(n));
+                    if (chunk_sink_failed) { io_incomplete = true; break; }
+                } else if (stream_to_sink) {
                     size_t take = static_cast<size_t>(n);
                     if (content_len >= 0 && static_cast<int64_t>(streamed_bytes + take) > content_len) {
                         take = static_cast<size_t>(content_len - static_cast<int64_t>(streamed_bytes));
@@ -803,23 +924,40 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 }
                 continue;
             }
-            if (n == -2) break;
+            if (n == -2) { last_io_rc = -2; break; }
             if (n == 0) {
                 body_timed_out = true;
+                last_io_rc = 0;
                 break;
             }
+            last_io_rc = rerr;
+            // Clean EOF (close_notify / TLS rc==0 / TCP recv==0) already completed above via n == -2.
+            // Opt-in only additionally accepts an explicit transport EOF without close_notify; never
+            // resets, aborts, protocol errors or other general IO failures. Framed bodies stay strict.
+            if (req.allow_eof_terminated_body && rerr == MBEDTLS_ERR_SSL_CONN_EOF &&
+                content_len < 0 && !is_chunked) break;
             io_incomplete = true;
             break;
         }
     }
 
+    resp.raw_body_bytes = wire_bytes;
+    resp.last_io_rc = last_io_rc;
+    resp.body_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - body_t0).count();
     cleanup();
 
     if (no_body) {
         resp.body.clear();
-    } else if (stream_to_sink) {
+    } else if (stream_to_sink || stream_chunked_body) {
         resp.body.clear();
-        if (content_len >= 0 && static_cast<int64_t>(streamed_bytes) < content_len && streamed_bytes < cap) {
+        if (stream_chunked_body) {
+            streamed_bytes = chunk_sink_bytes;
+            if (!chunk_decoder.done() && !sink_aborted) {
+                io_incomplete = true;
+                resp.truncated = true;
+            }
+        } else if (content_len >= 0 && static_cast<int64_t>(streamed_bytes) < content_len && streamed_bytes < cap) {
             io_incomplete = true;
             resp.truncated = true;
         }
@@ -859,8 +997,9 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     } else if (io_incomplete && resp.error.empty()) {
         resp.error = "HTTP response truncated before completion";
     }
-    const size_t effective_bytes = stream_to_sink ? streamed_bytes : resp.body.size();
-    resp.ok = (resp.status_code > 0 && !body_timed_out && !sink_aborted && (!io_incomplete || effective_bytes >= cap));
+    const size_t effective_bytes = (stream_to_sink || stream_chunked_body) ? streamed_bytes : resp.body.size();
+    resp.ok = (resp.status_code > 0 && !body_timed_out && !sink_aborted && !chunk_sink_failed &&
+               (!io_incomplete || effective_bytes >= cap));
     return resp;
 }
 
