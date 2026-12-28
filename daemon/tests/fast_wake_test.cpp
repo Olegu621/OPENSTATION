@@ -106,8 +106,63 @@ static void check_wake_only_reply() {
     }
 }
 
+static void check_name_only_cloud_decision() {
+    using A = CloudWakeAction;
+    const std::string stock = "▁а ли са @алиса";
+    assert(is_wake_name_only("Алиса!", stock));                    // stock + punctuation
+    assert(is_wake_name_only("алиса, алиса.", stock));              // repeated + punctuation
+    assert(is_wake_name_only("Звёздочка…", "звёздочка"));          // accented
+    assert(is_wake_name_only("Джарвис", "джарвис;алиса"));         // custom in list
+    assert(is_wake_name_only("джарвис", "▁джар вис @джарвис"));    // tokenized custom
+    for (const auto* text : {"", "Алиса включи свет", "Алиса, стоп!", "Алиса 5", "5 Алиса",
+                             "Это Алиса", "Алиса алиса алиса"})
+        assert(!is_wake_name_only(text, stock));
+    assert(cloud_wake_transcript_decision(false, true, "Алиса!", stock) == A::RetryOnce);
+    assert(cloud_wake_transcript_decision(false, true, "Алиса включи свет", stock) == A::Proceed);
+    assert(cloud_wake_transcript_decision(false, false, "Алиса", stock) == A::Proceed);
+    assert(cloud_wake_transcript_decision(false, true, "", stock) == A::Proceed);
+    assert(cloud_wake_transcript_decision(true, true, "включи свет", stock) == A::Proceed);
+    assert(cloud_wake_transcript_decision(true, true, "Алиса, Алиса!", stock) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(true, true, "", stock) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(true, true, " … ", stock) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(true, false, "включи свет", stock) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(true, false, "", stock) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(false, true, "42", stock) == A::Proceed);
+    assert(cloud_wake_transcript_decision(true, true, "42", stock) == A::Proceed); // numeric command survives retry
+    for (const auto* command : {"Алиса 42", "Алиса, 5", "Алиса, стоп!", "включи свет"}) {
+        assert(cloud_wake_transcript_decision(false, true, command, stock) == A::Proceed);
+        assert(cloud_wake_transcript_decision(true, true, command, stock) == A::Proceed);
+    }
+}
+
+static void check_cloud_trigger_phrase_boundary() {
+    using A = CloudWakeAction;
+    const std::string alisa = "▁а ли са @алиса";
+    const std::string custom = "джарвис;" + alisa;
+    assert(cloud_wake_keywords_for("яндекс", alisa) == "яндекс");
+    assert(cloud_wake_keywords_for("алиса", alisa) == alisa);
+    assert(cloud_wake_keywords_for("джарвис", custom) == custom);
+    // Yandex stock trigger: only "яндекс" is wake-only; "Алиса" spoken after it is a command.
+    const auto yw = cloud_wake_keywords_for("яндекс", alisa);
+    assert(cloud_wake_transcript_decision(false, true, "Яндекс", yw) == A::RetryOnce);
+    assert(cloud_wake_transcript_decision(false, true, "Яндекс, включи свет", yw) == A::Proceed);
+    assert(cloud_wake_transcript_decision(false, true, "Алиса", yw) == A::Proceed);
+    assert(cloud_wake_transcript_decision(false, true, "Яндекс", alisa) == A::Proceed);
+    // Fallback Sherpa detector fired: match cfg.kws_keywords, not installed stock files.
+    const auto aw = cloud_wake_keywords_for("алиса", alisa);
+    assert(cloud_wake_transcript_decision(false, true, "Алиса", aw) == A::RetryOnce);
+    assert(cloud_wake_transcript_decision(false, true, "Алиса включи свет", aw) == A::Proceed);
+    const auto cw = cloud_wake_keywords_for("джарвис", custom);
+    assert(cloud_wake_transcript_decision(false, true, "Джарвис", cw) == A::RetryOnce);
+    assert(cloud_wake_transcript_decision(false, true, "Джарвис погода", cw) == A::Proceed);
+    assert(cloud_wake_transcript_decision(true, true, "!!!", aw) == A::ExitQuietly);
+    assert(cloud_wake_transcript_decision(true, true, "Netflix", aw) == A::Proceed);
+}
+
 int main() {
     check_wake_only_reply();
+    check_name_only_cloud_decision();
+    check_cloud_trigger_phrase_boundary();
     using namespace room_light;
     std::istringstream input(
         "0x0000000000000001\tA\tL\tсвет в зале|весь свет\n"

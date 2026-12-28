@@ -117,6 +117,54 @@ struct ChatInputWindow {
     }
 };
 
+enum class CloudCueMode { Off, Tagged, Untagged };
+
+// Initial cloud wake window: keep collecting PCM while the cue plays, never seed VAD from
+// pre-cue activity, and anchor no-speech wait to cue end plus a short echo guard. Retry admits
+// activity strictly after the first STT cutoff with a fresh no-voice anchor at retry entry.
+struct CloudWakeWindow {
+    static constexpr int64_t echo_guard_ms = 140;
+    static constexpr int64_t untagged_min_ms = 220; // let queued 180ms chime reach speaker FIFO
+    static constexpr int64_t max_cue_wait_ms = 3000;
+    CloudCueMode cue_mode = CloudCueMode::Off;
+    uint64_t chime_ticket = 0;
+    bool retry = false;
+    bool cue_done = false;
+    int64_t anchor_ms = -1;        // no-voice wait anchor
+    int64_t accept_after_ms = -1;  // activity must be strictly greater than this
+
+    void init_retry(int64_t stt_cutoff_ms) {
+        retry = true;
+        cue_done = true;
+        accept_after_ms = stt_cutoff_ms;
+    }
+
+    void poll_cue(int64_t now_ms, int64_t start_ms, bool cue_active, bool ticket_found = true) {
+        if (cue_done) return;
+        if (cue_mode == CloudCueMode::Off) {
+            cue_done = true;
+            anchor_ms = start_ms;
+            accept_after_ms = start_ms;
+            return;
+        }
+        const bool cap_hit = now_ms - start_ms >= max_cue_wait_ms;
+        const bool drained = !cue_active &&
+            ((cue_mode == CloudCueMode::Tagged && ticket_found) ||
+             now_ms - start_ms >= untagged_min_ms);
+        if (cap_hit || drained) {
+            cue_done = true;
+            anchor_ms = now_ms;
+            accept_after_ms = now_ms + echo_guard_ms;
+        }
+    }
+
+    bool done(ChatInputWindow& speech, int64_t now_ms, int64_t activity_ms, int silence_ms) {
+        if (!cue_done) return false;
+        if (activity_ms > accept_after_ms) speech.voice(activity_ms);
+        return speech.done(now_ms, anchor_ms, silence_ms, false, 0, -1);
+    }
+};
+
 // Extends idle deadline smoothly (+1500 ms, e.g. 4s -> 5.5s) while recent voice activity
 // falls within grace_ms, without changing base deadline behavior when quiet.
 inline bool listening_deadline_expired_with_speech_grace(

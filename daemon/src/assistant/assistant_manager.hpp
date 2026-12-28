@@ -30,6 +30,8 @@
 
 namespace openstation {
 
+struct CloudWakeWindow;
+
 enum class AssistantState {
     Idle,
     Connecting,
@@ -237,7 +239,8 @@ private:
     std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
                                                 bool is_followup = false,
                                                 int followup_wait_ms = 0,
-                                                int vad_silence_ms = 900);
+                                                int vad_silence_ms = 900,
+                                                CloudWakeWindow* cloud_win = nullptr);
     std::string chat_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
     void start_voice_stop_worker();
@@ -342,6 +345,12 @@ private:
     PlaybackDrainTracker drain_tracker_;
     std::atomic<uint64_t> drain_epoch_seq_{0};
     std::atomic<uint64_t> tts_ticket_seq_{1};
+    struct InitialCloudWakeState {
+        uint64_t chime_ticket = 0;
+        bool untagged_cue = false;
+        std::string wake_keywords;
+    };
+    InitialCloudWakeState initial_cloud_wake_; // set before spawn after old join, consumed by session
     std::string last_route_;
 
     // Transcript & telemetry state

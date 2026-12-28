@@ -4,6 +4,35 @@
 #include <deque>
 #include <string>
 namespace openstation {
+// Pure name-only check shared by Live gate and initial cloud STT retry.
+inline bool wake_name_only_words(const std::string& words, const std::string& keywords) {
+    const auto name = recovery_wake_prefix(words, keywords);
+    return !name.empty() && (words == name || words == name + " " + name);
+}
+inline bool is_wake_name_only(const std::string& text, const std::string& keywords) {
+    if (text.empty() || text.find_first_of("0123456789") != std::string::npos) return false;
+    return wake_name_only_words(SentencePieceTokenizer{}.normalize_spoken_phrase(text), keywords);
+}
+// Match the detector that actually fired: stock Yandex is "яндекс", otherwise KWS list.
+inline std::string cloud_wake_keywords_for(const std::string& wake_kw, const std::string& kws_keywords) {
+    return wake_kw == "яндекс" ? std::string("яндекс") : kws_keywords;
+}
+
+enum class CloudWakeAction { Proceed, RetryOnce, ExitQuietly };
+// One name-only retry on initial cloud wake; quiet/second name-only exits without a notice.
+inline CloudWakeAction cloud_wake_transcript_decision(bool retry, bool stt_ok,
+                                                     const std::string& text,
+                                                     const std::string& keywords) {
+    if (!retry) return (stt_ok && is_wake_name_only(text, keywords))
+        ? CloudWakeAction::RetryOnce : CloudWakeAction::Proceed;
+    if (stt_ok) {
+        if (text.find_first_of("0123456789") != std::string::npos) return CloudWakeAction::Proceed;
+        const auto words = SentencePieceTokenizer{}.normalize_spoken_phrase(text);
+        if (!words.empty() && !wake_name_only_words(words, keywords)) return CloudWakeAction::Proceed;
+    }
+    return CloudWakeAction::ExitQuietly;
+}
+
 // Hold speculative output and tools until the current input can be classified.
 // Gemini's older models omit finished: require a response boundary and a quiet
 // transcription interval. OpenAI always supplies a replacement final transcript.
@@ -50,11 +79,7 @@ public:
     // address may be ignored. Never guess from missing ASR or a changing prefix.
     bool ignore_initial_address(bool initial_wake, const std::string& keywords,
                                 bool openai, int64_t now) {
-        if (!initial_wake || !ready(openai, now) || text.empty() ||
-            text.find_first_of("0123456789") != std::string::npos) return false;
-        const auto words = SentencePieceTokenizer{}.normalize_spoken_phrase(text);
-        const auto name = recovery_wake_prefix(words, keywords);
-        if (name.empty() || (words != name && words != name + " " + name)) return false;
+        if (!initial_wake || !ready(openai, now) || !is_wake_name_only(text, keywords)) return false;
         ignored_wake_at_ = now;
         waiting_for_next_output_ = false;
         resolved = true;
