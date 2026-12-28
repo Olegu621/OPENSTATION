@@ -1324,6 +1324,7 @@ void AssistantManager::handle_voice_stop(bool bare_stop, uint64_t expected_epoch
 void AssistantManager::stop_session(const std::string& reason) {
     initial_wake_command_.store(false);
     session_abort_.store(true);
+    drain_tracker_.finish_where(DrainState::Cancelled);
     invalidate_full_barge();
     if (reason != "wake_word_interrupt") preserve_dialogue_on_exit_.store(false);
     interrupt_context();
@@ -2371,6 +2372,76 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     return "Готово.";
 }
 
+void AssistantManager::local_speech_done(uint64_t id, uint64_t epoch, const std::string& outcome) {
+    const bool has_outcome = !outcome.empty();
+    drain_tracker_.complete_launcher(id, epoch, has_outcome, outcome, steady_now_ms());
+    const auto info = drain_tracker_.info(id);
+    {
+        std::lock_guard<std::mutex> lk(tx_mu_);
+        // Untracked (legacy / upstream PC) replies complete via plain local_speech_done.
+        if (!info.found || info.state == DrainState::Drained) speech_done_.store(id);
+    }
+    tx_cv_.notify_all();
+}
+
+void AssistantManager::local_speech_progress(uint64_t id, uint64_t epoch) {
+    drain_tracker_.note_progress(id, epoch, steady_now_ms());
+    tx_cv_.notify_all();
+}
+
+bool AssistantManager::wait_drain_guard_ms(int ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    std::unique_lock<std::mutex> lk(tx_mu_);
+    while (true) {
+        if (!running_ || session_abort_ || mic_muted_ || state_ == AssistantState::Listening) return false;
+        if (std::chrono::steady_clock::now() >= deadline) return true;
+        tx_cv_.wait_until(lk, deadline, [&] {
+            return !running_ || session_abort_ || mic_muted_ || state_ == AssistantState::Listening;
+        });
+    }
+}
+
+AssistantManager::DrainWaitResult AssistantManager::wait_reply_drain(uint64_t ticket_id,
+                                                                    int64_t session_start_ms,
+                                                                    int max_session_sec, bool tagged_pcm) {
+    const int session_limit_ms = std::clamp(max_session_sec, 5, 3600) * 1000;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(tx_mu_);
+            tx_cv_.wait_for(lk, std::chrono::milliseconds(20), [&] {
+                return !running_ || session_abort_ || mic_muted_ || state_ == AssistantState::Listening;
+            });
+        }
+        const int64_t now = steady_now_ms();
+        if (state_.load() == AssistantState::Listening) {
+            drain_tracker_.cancel(ticket_id);
+            if (cb_.clear_playback) cb_.clear_playback();
+            return DrainWaitResult::Interrupted;
+        }
+        if (!running_.load() || session_abort_.load() || mic_muted_.load()) {
+            drain_tracker_.cancel(ticket_id);
+            if (cb_.clear_playback) cb_.clear_playback();
+            return DrainWaitResult::Cancelled;
+        }
+        const auto info = tagged_pcm ? cb_.audio_drain_info(ticket_id) : drain_tracker_.info(ticket_id);
+        if (info.state == DrainState::Drained) return DrainWaitResult::Drained;
+        if (info.unqualified_done) return DrainWaitResult::LegacyUnconfirmed;
+        if (info.state == DrainState::Cancelled) {
+            if (cb_.clear_playback) cb_.clear_playback();
+            return DrainWaitResult::Cancelled;
+        }
+        if (info.state == DrainState::Failed) {
+            if (cb_.clear_playback) cb_.clear_playback();
+            return DrainWaitResult::Failed;
+        }
+        if (drain_wait_timed_out(now, info.last_progress_ms, session_start_ms, session_limit_ms)) {
+            drain_tracker_.cancel(ticket_id);
+            if (cb_.clear_playback) cb_.clear_playback();
+            return DrainWaitResult::Timeout;
+        }
+    }
+}
+
 // Return false when the turn should proceed directly into the Gemini Live WebSocket.
 bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                                   AssistantConfig& cfg, bool announcement, SessionStyle style) {
@@ -2394,6 +2465,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
     }
     const bool started_with_voice = (src != TriggerSource::Text);
     bool auto_followup = false;
+    const int64_t route_start_ms = steady_now_ms();
     ArtistRequestContext cloud_artist;
     for (unsigned turn=0; turn<8 && running_ && !session_abort_; ++turn) {
         route(oauth_route ? "chatgpt_oauth_codex"
@@ -2559,31 +2631,95 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             utf8_truncate(line,100);
             cb_.show_screen_text(line,0,220,235,3500);
         }
+        if (cfg.routing == "pc") {
+            if (answer=="Готово" || !cb_.speak_local) return true;
+            initial_wake_command_.store(false);
+            set_state(AssistantState::Speaking);
+            const uint64_t id=sid*16+turn+1;
+            if (cb_.speak_local(id,answer,cfg.routing=="pc" || cfg.routing=="cloud")) {
+                std::unique_lock<std::mutex> lk(tx_mu_);
+                tx_cv_.wait_for(lk,std::chrono::seconds(45),[&] {
+                    return !running_ || session_abort_ || speech_done_==id || state_==AssistantState::Listening;
+                });
+            }
+            const bool interrupted_listen = (state_ == AssistantState::Listening);
+            if (speech_done_!=id && cb_.clear_playback) cb_.clear_playback();
+            if (service || session_abort_ || !running_) return true;
+            if (interrupted_listen) {
+                auto_followup = false;
+                src = TriggerSource::Manual;
+                text.clear();
+                continue;
+            }
+            return true;
+        }
         if (answer=="Готово" || !cb_.speak_local) return true;
         initial_wake_command_.store(false);
         set_state(AssistantState::Speaking);
+        DrainWaitResult drain_res = DrainWaitResult::Failed;
         const uint64_t id=sid*16+turn+1;
-        if (cb_.speak_local(id,answer,cfg.routing=="pc" || cfg.routing=="cloud" || oauth_route)) {
-            std::unique_lock<std::mutex> lk(tx_mu_);
-            tx_cv_.wait_for(lk,std::chrono::seconds(45),[&] {
-                return !running_ || session_abort_ || speech_done_==id || state_==AssistantState::Listening;
-            });
+        const uint64_t epoch=drain_epoch_seq_.fetch_add(1)+1;
+        const bool pc_like = cfg.routing=="cloud" || oauth_route;
+        drain_tracker_.open(id, {sid, static_cast<uint64_t>(turn), epoch}, steady_now_ms());
+        bool sent = false;
+        if (cb_.speak_local_tracked) sent = cb_.speak_local_tracked(id, epoch, answer, pc_like);
+        if (!sent) sent = cb_.speak_local(id, answer, pc_like);
+        if (sent) {
+            drain_res = wait_reply_drain(id, route_start_ms, cfg.max_session_sec);
+        } else {
+            drain_tracker_.fail(id);
+            if (cb_.clear_playback) cb_.clear_playback();
         }
         const bool interrupted_listen = (state_ == AssistantState::Listening);
-        if (speech_done_!=id && cb_.clear_playback) cb_.clear_playback();
         if (service || session_abort_ || !running_) return true;
-        if (interrupted_listen) {
+        if (drain_res == DrainWaitResult::Interrupted || interrupted_listen) {
             auto_followup = false;
             src = TriggerSource::Manual;
             text.clear();
             continue;
         }
-        if (!sleep_after_turn && oauth_route && started_with_voice && cfg.follow_up_sec > 0 && !mic_muted_.load()) {
-            // Brief acoustic tail guard before opening follow-up window
-            std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        if (drain_res != DrainWaitResult::Drained) return true;
+        if (!sleep_after_turn && oauth_route && started_with_voice &&
+            cfg.follow_up_sec > 0 && !mic_muted_.load() && running_.load() && !session_abort_.load() &&
+            state_.load() != AssistantState::Error && turn + 1 < 8) {
+            // Interruptible 180 ms monotonic acoustic tail guard before follow-up window.
+            if (!wait_drain_guard_ms(180)) {
+                if (oauth_route && state_ == AssistantState::Listening) {
+                    auto_followup = false;
+                    src = TriggerSource::Manual;
+                    text.clear();
+                    continue;
+                }
+                return true;
+            }
+            // Ticketed wake chime after guard; chime failure or uncertain drain ends session.
+            if (cfg.chime_enabled) {
+                if (!cb_.play_wake_chime_tagged || !cb_.audio_drain_info) return true;
+                const uint64_t chime_ticket = 0x5900000000000000ULL + (tts_ticket_seq_.fetch_add(1));
+                const int64_t chime_start = steady_now_ms();
+                cb_.play_wake_chime_tagged(chime_ticket);
+                bool chime_drained = false;
+                while (running_.load() && !session_abort_.load() && !mic_muted_.load()) {
+                    const auto info = cb_.audio_drain_info ? cb_.audio_drain_info(chime_ticket) : DrainTicketInfo{};
+                    if (info.found && info.state == DrainState::Drained) { chime_drained = true; break; }
+                    if (info.found && (info.state == DrainState::Cancelled || info.state == DrainState::Failed)) break;
+                    const int64_t last_p = (info.found && info.last_progress_ms > 0) ? info.last_progress_ms : chime_start;
+                    if (drain_wait_timed_out(steady_now_ms(), last_p, chime_start, 15000)) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                if (!chime_drained) {
+                    if (cb_.clear_playback) cb_.clear_playback();
+                    return true;
+                }
+            }
             {
+                // Discard stale PCM, follow-up onset buffer and VAD timestamps under capture sync.
                 std::lock_guard<std::mutex> lk(tx_mu_);
                 tx_pcm_.clear();
+                tx_pcm_epoch_.fetch_add(1);
+                followup_onset_.clear();
+                last_speech_ms_.store(0);
+                last_voice_ms_.store(0);
             }
             auto_followup = true;
             src = TriggerSource::Manual;

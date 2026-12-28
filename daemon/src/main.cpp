@@ -4539,6 +4539,7 @@ int main(int argc, char** argv) {
     };
 
     std::atomic<int64_t> speech_ready_until{0};
+    std::atomic<int64_t> launcher_drain_capable_until{0};
     AssistantCallbacks acb;
 
     acb.stop_remote_capture = [&]() {
@@ -4551,6 +4552,10 @@ int main(int argc, char** argv) {
         // hold=true: a streamed reply keeps the stream open through short underruns
         audio.play_pcm(samples, frames, rate, ch, /*hold=*/true, hold_id);
     };
+    acb.play_pcm_tagged = [&](const int16_t* samples, size_t frames, int rate, int ch, uint64_t ticket, bool seal) {
+        audio.play_pcm_tagged(samples, frames, rate, ch, ticket, seal, /*hold=*/true);
+    };
+    acb.playback_queue_depth = [&]() { return audio.playback_queue_depth(); };
     acb.clear_playback = [&]() {
         if (!is_midi) send_udp_json(8086, R"({"cmd":"local_silence"})");
         audio.clear_playback_queue();
@@ -4572,6 +4577,9 @@ int main(int argc, char** argv) {
     acb.played_hold_frames_48k = [&](uint32_t hold_id) -> uint64_t {
         return audio.played_hold_frames_48k(hold_id);
     };
+    acb.audio_drain_info = [&](uint64_t ticket_id) -> DrainTicketInfo {
+        return audio.playback_drain_info(ticket_id);
+    };
     acb.total_hold_written_48k = [&]() -> uint64_t {
         return audio.total_hold_written_48k();
     };
@@ -4590,6 +4598,9 @@ int main(int argc, char** argv) {
         }
         if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
+    };
+    acb.play_wake_chime_tagged = [&](uint64_t ticket_id) {
+        audio.play_wake_chime(ticket_id);
     };
     if (!room_light::mapping().lines.empty()) acb.switch_room_lights = [&](unsigned mask,bool on) {
         int sent=0;
@@ -6174,6 +6185,19 @@ int main(int argc, char** argv) {
         msg["cmd"]=json::Value::make_str("local_say");
         msg["pc"]=json::Value::make_bool(pc);
         msg["id"]=json::Value::make_int(id);
+        auto short_text=answer;
+        utf8_truncate(short_text,1300);
+        msg["text"]=json::Value::make_str(short_text);
+        return send_udp_json(8086,msg.dump(-1));
+    };
+    acb.speak_local_tracked = [&](uint64_t id, uint64_t epoch, const std::string& answer, bool pc) -> bool {
+        if (steady_ms_now() >= launcher_drain_capable_until.load() || !is_udp_port_bound(8086)) return false;
+        json::Value msg=json::Value::make_obj();
+        msg["cmd"]=json::Value::make_str("local_say");
+        msg["pc"]=json::Value::make_bool(pc);
+        msg["id"]=json::Value::make_int(static_cast<int64_t>(id));
+        msg["epoch"]=json::Value::make_int(static_cast<int64_t>(epoch));
+        msg["drain"]=json::Value::make_bool(true);
         auto short_text=answer;
         utf8_truncate(short_text,1300);
         msg["text"]=json::Value::make_str(short_text);
@@ -16392,9 +16416,21 @@ fi
                     json::Value v;
                     if (json::Parser::parse(std::string(ubuf, static_cast<size_t>(n)), v)) {
                         const json::Value* cmd_v = v.get("cmd");
-                        if (cmd_v && cmd_v->as_str()=="local_speech_done" && v.get("id"))
-                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()));
+                        if (cmd_v && cmd_v->as_str()=="local_speech_done" && v.get("id")) {
+                            const auto* ep = v.get("epoch");
+                            const auto* oc = v.get("outcome");
+                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()),
+                                                        ep ? static_cast<uint64_t>(ep->as_i64()) : 0,
+                                                        (oc && oc->is_str()) ? oc->as_str() : "");
+                        }
+                        if (cmd_v && cmd_v->as_str()=="local_speech_progress" && v.get("id")) {
+                            const auto* ep = v.get("epoch");
+                            assistant.local_speech_progress(static_cast<uint64_t>(v.get("id")->as_i64()),
+                                                            ep ? static_cast<uint64_t>(ep->as_i64()) : 0);
+                        }
                         if (cmd_v && cmd_v->as_str() == "mix_active") {
+                            if (v.get("drain") && v.get("drain")->as_bool(false))
+                                launcher_drain_capable_until.store(steady_ms_now() + 3000);
                             if (v.get("say") && v.get("say")->as_bool(false))
                                 speech_ready_until.store(steady_ms_now() + 3500);
                             const bool playing = v.get("playing") && v.get("playing")->as_bool(false);

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -118,6 +119,9 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             in_flight_ = 0;
             write_slot_ = 0;
+            order_head_ = 0;
+            order_tail_ = 0;
+            consumed_frames_.store(0);
         }
         if ((*bq_)->RegisterCallback(bq_, &OpenSlEsOutput::bq_callback, this) != SL_RESULT_SUCCESS ||
             (*play_)->SetPlayState(play_, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS) {
@@ -151,6 +155,9 @@ public:
             if (!ready || (keep_going && !keep_going())) return 0;
             slot = write_slot_;
             write_slot_ = (write_slot_ + 1) % kNumBuffers;
+            slot_frames_[slot] = take;
+            order_ring_[order_tail_ % (2 * kNumBuffers)] = slot;
+            ++order_tail_;
             ++in_flight_;
         }
         auto& dst = buffers_[slot];
@@ -163,11 +170,14 @@ public:
         if (r != SL_RESULT_SUCCESS) {
             std::lock_guard<std::mutex> lk(mu_);
             if (in_flight_ > 0) --in_flight_;
+            if (order_tail_ > order_head_) --order_tail_;
             return 0;
         }
         return take;
 #endif
     }
+
+    uint64_t consumed_frames() const { return consumed_frames_.load(std::memory_order_relaxed); }
 
     void drain(int max_wait_ms = 240) {
 #if defined(__ANDROID__)
@@ -211,6 +221,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             in_flight_ = 0;
             write_slot_ = 0;
+            order_head_ = 0;
+            order_tail_ = 0;
         }
         cv_.notify_all();
 #endif
@@ -223,7 +235,12 @@ private:
         if (!self) return;
         {
             std::lock_guard<std::mutex> lk(self->mu_);
-            if (self->in_flight_ > 0) --self->in_flight_;
+            if (self->in_flight_ > 0 && self->order_head_ < self->order_tail_) {
+                const size_t slot = self->order_ring_[self->order_head_ % (2 * kNumBuffers)];
+                ++self->order_head_;
+                --self->in_flight_;
+                self->consumed_frames_.fetch_add(self->slot_frames_[slot], std::memory_order_relaxed);
+            }
         }
         self->cv_.notify_all();
     }
@@ -241,6 +258,10 @@ private:
     std::condition_variable cv_;
     size_t in_flight_ = 0;
     size_t write_slot_ = 0;
+    size_t order_head_ = 0, order_tail_ = 0;
+    std::array<size_t, kNumBuffers> slot_frames_{};
+    std::array<size_t, 2 * kNumBuffers> order_ring_{};
+    std::atomic<uint64_t> consumed_frames_{0};
     std::array<std::array<int16_t, kBufferFrames * 2>, kNumBuffers> buffers_{};
 };
 

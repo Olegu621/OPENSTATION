@@ -14,6 +14,7 @@
 #include "hw/audio_recovery_policy.hpp"
 #include "hw/pcm1_fallback.hpp"
 #include "hw/playback_gap_policy.hpp"
+#include "hw/playback_drain.hpp"
 #include "utils/json_min.hpp"
 
 #include <array>
@@ -195,9 +196,15 @@ public:
     }
     void start_wyoming_tts();
     void play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
+    // Ticketed real PCM: tracked by output stream frame position, never by hold ledger.
+    void play_pcm_tagged(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+                         uint64_t drain_ticket_id, bool end_of_input, bool hold = true);
+    DrainTicketInfo playback_drain_info(uint64_t ticket_id) const {
+        return drain_tracker_.info(ticket_id);
+    }
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
-    void play_wake_chime();
+    void play_wake_chime(uint64_t drain_ticket_id = 0);
     void play_error_chime();
     void play_quick_command_chime();
     void play_timer_alarm();
@@ -238,15 +245,17 @@ private:
         std::vector<int16_t> samples_48k_stereo;
         bool hold = false;
         uint32_t hold_id = 0;
+        uint64_t drain_ticket = 0;
+        bool ticket_seal = false;
         int64_t room_session = -1;
     };
+    void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+                       bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
+                       uint64_t drain_ticket, bool ticket_seal, WyomingTtsResampler* wyoming);
 
     // Records frames of a held chunk as written; remembers where each hold id started
     // in the global written-frames counter so per-id playback can be derived.
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
-    void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
-                       bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                       WyomingTtsResampler* wyoming);
 
     void capture_loop();
     void start_room_tone();
@@ -434,6 +443,8 @@ private:
 
     mutable std::mutex hold_mu_;
     PlaybackResponseLedger hold_ledger_;
+    PlaybackDrainTracker drain_tracker_;
+    std::atomic<uint64_t> drain_stream_seq_{0};
     std::atomic<uint64_t> total_hold_written_48k_{0};
     std::atomic<double> tts_gain_{1.0};
     std::mutex stereo_tap_mu_;

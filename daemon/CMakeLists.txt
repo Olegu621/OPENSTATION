@@ -349,6 +349,7 @@ if(OPENSTATION_BUILD_TESTS)
         wyoming_tts_resampler_test
         music_account_test
         playback_gap_policy_test
+        playback_drain_test
         quick_media_commands_test
         remote_keys_test
         rtw_sdio_heal_test

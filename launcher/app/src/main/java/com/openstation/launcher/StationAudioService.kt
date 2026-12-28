@@ -995,7 +995,10 @@ class StationAudioService : Service() {
                 }
                 "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
                 "local_say" -> handler.post {
-                    if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
+                    if (running) localSpeech.say(
+                        obj.optLong("id"), obj.optString("text"), obj.optBoolean("pc"),
+                        obj.optBoolean("drain", false), obj.optLong("epoch", 0L)
+                    )
                 }
                 "local_silence" -> handler.post { if (running) localSpeech.stop() }
                 "remote_voice_start" -> remoteVoiceCapture?.start()
@@ -2846,6 +2849,7 @@ class StationAudioService : Service() {
                         lastMixReport = nowMs
                         try {
                             val msg = JSONObject().put("cmd", "mix_active").put("say", true)
+                                .put("drain", true)
                                 .put("playing", mixPlaying)
                                 .put("dp", if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
                                 .put("cut", meterReductionQuarterDb).toString().toByteArray(Charsets.UTF_8)

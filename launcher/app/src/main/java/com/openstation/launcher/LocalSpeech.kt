@@ -2,10 +2,17 @@ package com.openstation.launcher
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
@@ -41,6 +48,15 @@ internal class LocalSpeech(private val context: Context) {
     private var isPc = false
     private var onlineStartedGen = -1L
     private val generation = AtomicLong(0L)
+    private val trackLock = Object()
+    private val synthMonitor = Object()
+    private val synthResults = mutableMapOf<String, Boolean>()
+    private var terminalTrackedGen = -1L
+    private var trackedEpoch = 0L
+    private var trackedActive = false
+    private var activeTrack: AudioTrack? = null
+
+    private data class TrackedPcm(val sampleRate: Int, val channels: Int, val pcm: ByteArray)
     private val tempFiles = mutableListOf<File>()
     private val timeout = Runnable { fallbackOrOnline(current) }
 
@@ -49,13 +65,22 @@ internal class LocalSpeech(private val context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
 
-    fun say(id: Long, text: String, pc: Boolean) {
+    fun say(id: Long, text: String, pc: Boolean, tracked: Boolean = false, epoch: Long = 0) {
         if (closed || id <= 0) return
         stop()
         current = id
         phrase = text
         isPc = pc
         val gen = generation.incrementAndGet()
+        if (tracked) {
+            trackedActive = true
+            trackedEpoch = epoch
+            ensureEngineForTracked()
+            thread(isDaemon = true, name = "LocalSpeechDrain-$id") {
+                runTracked(id, gen, epoch, text, pc)
+            }
+            return
+        }
 
         // Short local system confirmations play instantaneously from bundled raw clips.
         if (!pc) {
@@ -68,13 +93,25 @@ internal class LocalSpeech(private val context: Context) {
 
         if (ready) return speakOfflineTts(id)
         if (ttsCheckedUnavailable) return startOnlineTts(id, gen, text)
+        handler.postDelayed(timeout, 1600)
+        startEngineInit()
+        if (!ready && !initializing && ttsCheckedUnavailable) startOnlineTts(id, gen, text)
+    }
+
+    private fun ensureEngineForTracked() {
+        if (ready || ttsCheckedUnavailable || initializing) return
+        handler.post {
+            if (!closed && !ready && !ttsCheckedUnavailable && !initializing) startEngineInit()
+        }
+    }
+
+    private fun startEngineInit() {
+        if (ready || ttsCheckedUnavailable || initializing) return
         val service = android.content.Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
         if (context.packageManager.queryIntentServices(service, 0).isEmpty()) {
             ttsCheckedUnavailable = true
-            return startOnlineTts(id, gen, text)
+            return
         }
-        handler.postDelayed(timeout, 1600)
-        if (initializing) return
         initializing = true
         try {
             engine = TextToSpeech(context) { status ->
@@ -92,10 +129,25 @@ internal class LocalSpeech(private val context: Context) {
                     if (ready) {
                         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                             override fun onStart(utteranceId: String?) {}
-                            override fun onDone(utteranceId: String?) { handler.post { finish(utteranceId?.toLongOrNull() ?: 0) } }
+                            override fun onDone(utteranceId: String?) {
+                                if (utteranceId?.startsWith("tr_") == true) {
+                                    synchronized(synthMonitor) {
+                                        synthResults[utteranceId] = true
+                                        synthMonitor.notifyAll()
+                                    }
+                                } else handler.post { finish(utteranceId?.toLongOrNull() ?: 0) }
+                            }
+                            private fun reportError(utteranceId: String?) {
+                                if (utteranceId?.startsWith("tr_") == true) {
+                                    synchronized(synthMonitor) {
+                                        synthResults[utteranceId] = false
+                                        synthMonitor.notifyAll()
+                                    }
+                                } else handler.post { fallbackOrOnline(utteranceId?.toLongOrNull() ?: 0) }
+                            }
                             @Deprecated("Deprecated in Java")
-                            override fun onError(utteranceId: String?) { handler.post { fallbackOrOnline(utteranceId?.toLongOrNull() ?: 0) } }
-                            override fun onError(utteranceId: String?, errorCode: Int) { handler.post { fallbackOrOnline(utteranceId?.toLongOrNull() ?: 0) } }
+                            override fun onError(utteranceId: String?) = reportError(utteranceId)
+                            override fun onError(utteranceId: String?, errorCode: Int) = reportError(utteranceId)
                         })
                     } else {
                         ttsCheckedUnavailable = true
@@ -104,7 +156,7 @@ internal class LocalSpeech(private val context: Context) {
                     }
                     // Do not interrupt or duplicate if online TTS already started for this utterance
                     val curGen = generation.get()
-                    if (current != 0L && player == null && onlineStartedGen != curGen) {
+                    if (!trackedActive && current != 0L && player == null && onlineStartedGen != curGen) {
                         if (ready) speakOfflineTts(current) else startOnlineTts(current, curGen, phrase)
                     }
                 }
@@ -112,7 +164,6 @@ internal class LocalSpeech(private val context: Context) {
         } catch (_: Exception) {
             initializing = false
             ttsCheckedUnavailable = true
-            startOnlineTts(id, gen, text)
         }
     }
 
@@ -126,7 +177,7 @@ internal class LocalSpeech(private val context: Context) {
     }
 
     private fun fallbackOrOnline(id: Long) {
-        if (id == 0L || id != current || player != null || closed) return
+        if (id == 0L || id != current || player != null || closed || trackedActive) return
         startOnlineTts(id, generation.get(), phrase)
     }
 
@@ -420,6 +471,307 @@ internal class LocalSpeech(private val context: Context) {
         }
     }
 
+    private fun isTrackedAlive(id: Long, gen: Long): Boolean =
+        !closed && generation.get() == gen && current == id && trackedActive
+
+    private fun sendUdpDone(payload: String) {
+        thread(isDaemon = true, name = "LocalSpeechDone") {
+            try {
+                val data = payload.toByteArray(Charsets.UTF_8)
+                DatagramSocket().use {
+                    it.send(DatagramPacket(data, data.size, InetAddress.getByName("127.0.0.1"), 8087))
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun reportTrackedTerminal(gen: Long, id: Long, epoch: Long, outcome: String) {
+        synchronized(trackLock) {
+            if (terminalTrackedGen == gen) return
+            terminalTrackedGen = gen
+        }
+        sendUdpDone("{\"cmd\":\"local_speech_done\",\"id\":$id,\"epoch\":$epoch,\"outcome\":\"$outcome\"}")
+    }
+
+    private fun releaseActiveTrack() {
+        val t: AudioTrack = synchronized(trackLock) {
+            val cur = activeTrack
+            activeTrack = null
+            cur
+        } ?: return
+        runCatching { t.pause() }
+        runCatching { t.flush() }
+        runCatching { t.stop() }
+        runCatching { t.release() }
+    }
+
+    private fun synthesizeWavBlocking(tts: TextToSpeech, text: String, id: Long, gen: Long): File? {
+        val file = File(context.cacheDir, "os_tts_tr_${id}_${gen}.wav")
+        runCatching { file.delete() }
+        val key = "tr_${id}_${gen}"
+        val rc = try {
+            tts.synthesizeToFile(text, Bundle(), file, key)
+        } catch (_: Exception) {
+            TextToSpeech.ERROR
+        }
+        if (rc != TextToSpeech.SUCCESS) return null
+        val deadline = SystemClock.elapsedRealtime() + 10_000L
+        synchronized(synthMonitor) {
+            while (!synthResults.containsKey(key)) {
+                val rem = deadline - SystemClock.elapsedRealtime()
+                if (rem <= 0) break
+                try { synthMonitor.wait(minOf(rem, 200L)) } catch (_: InterruptedException) { break }
+            }
+        }
+        val ok = synchronized(synthMonitor) { synthResults.remove(key) == true }
+        if (!ok || !isSynthFileValid(file)) {
+            runCatching { file.delete() }
+            return null
+        }
+        return file
+    }
+
+    private fun isSynthFileValid(f: File): Boolean = f.exists() && f.length() in 45L..(64L * 1024 * 1024)
+
+    private fun decodeMp3ToPcm(file: File): TrackedPcm? {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            decodeExtractorPcm(extractor)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun decodeExtractorPcm(extractor: MediaExtractor): TrackedPcm? {
+        var trackIdx = -1
+        for (i in 0 until extractor.trackCount) {
+            val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+            if (mime.startsWith("audio/")) { trackIdx = i; break }
+        }
+        if (trackIdx < 0) return null
+        extractor.selectTrack(trackIdx)
+        val srcFormat = extractor.getTrackFormat(trackIdx)
+        val mime = srcFormat.getString(MediaFormat.KEY_MIME) ?: return null
+        var codec: MediaCodec? = null
+        try {
+            val c = MediaCodec.createDecoderByType(mime)
+            codec = c
+            c.configure(srcFormat, null, null, 0)
+            c.start()
+            var sampleRate = srcFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var channels = srcFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val out = ByteArrayOutputStream(256 * 1024)
+            val info = MediaCodec.BufferInfo()
+            var inputDone = false
+            val deadline = SystemClock.elapsedRealtime() + 20_000L
+            while (SystemClock.elapsedRealtime() < deadline && out.size() <= MAX_TRACKED_PCM_BYTES) {
+                if (!inputDone) {
+                    val inIdx = c.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val buf = c.getInputBuffer(inIdx) ?: return null
+                        val n = extractor.readSampleData(buf, 0)
+                        if (n < 0) {
+                            c.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputDone = true
+                        } else {
+                            c.queueInputBuffer(inIdx, 0, n, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
+                    }
+                }
+                val outIdx = c.dequeueOutputBuffer(info, 10_000L)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val nf = c.outputFormat
+                    sampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    channels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                } else if (outIdx >= 0) {
+                    val ob = c.getOutputBuffer(outIdx)
+                    if (ob != null && info.size > 0) {
+                        val bytes = ByteArray(info.size)
+                        ob.position(info.offset)
+                        ob.limit(info.offset + info.size)
+                        ob.get(bytes)
+                        out.write(bytes, 0, bytes.size)
+                    }
+                    c.releaseOutputBuffer(outIdx, false)
+                    if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
+                }
+            }
+            val pcm = out.toByteArray()
+            if (pcm.size < 4 || sampleRate <= 0 || channels <= 0) return null
+            return TrackedPcm(sampleRate, channels, pcm)
+        } catch (_: Exception) {
+            return null
+        } finally {
+            codec?.let {
+                runCatching { it.stop() }
+                runCatching { it.release() }
+            }
+        }
+    }
+
+    // Streams PCM blocks into one AudioTrack, then waits for playback head >= written frames.
+    private fun runTracked(id: Long, gen: Long, epoch: Long, text: String, pc: Boolean) {
+        var track: AudioTrack? = null
+        var trackRate = 0
+        var trackChannels = 0
+        var writtenBytes = 0L
+        try {
+            fun writeBlock(data: TrackedPcm): Boolean {
+                if (!isTrackedAlive(id, gen)) return false
+                val frameBytes = data.channels * 2
+                if (frameBytes <= 0 || data.pcm.isEmpty()) return false
+                if (track == null) {
+                    val mask = if (data.channels == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+                    val minBuf = AudioTrack.getMinBufferSize(data.sampleRate, mask, AudioFormat.ENCODING_PCM_16BIT)
+                    val t = AudioTrack.Builder()
+                        .setAudioAttributes(assistantAudioAttrs)
+                        .setAudioFormat(
+                            AudioFormat.Builder().setSampleRate(data.sampleRate)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(mask).build()
+                        )
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                        .setBufferSizeInBytes(maxOf(minBuf * 2, 65_536))
+                        .build()
+                    if (t.state != AudioTrack.STATE_INITIALIZED) {
+                        runCatching { t.release() }
+                        return false
+                    }
+                    synchronized(trackLock) {
+                        if (!isTrackedAlive(id, gen)) { runCatching { t.release() }; return false }
+                        activeTrack = t
+                    }
+                    track = t
+                    trackRate = data.sampleRate
+                    trackChannels = data.channels
+                    t.play()
+                }
+                if (data.sampleRate != trackRate || data.channels != trackChannels) return false
+                var off = 0
+                val buf = data.pcm
+                while (off < buf.size) {
+                    if (!isTrackedAlive(id, gen)) return false
+                    val size = minOf(4096, buf.size - off)
+                    val n: Int = synchronized(trackLock) {
+                        if (!isTrackedAlive(id, gen)) return false
+                        runCatching { track!!.write(buf, off, size, AudioTrack.WRITE_NON_BLOCKING) }.getOrDefault(-1)
+                    }
+                    when {
+                        n < 0 -> return false
+                        n == 0 -> Thread.sleep(5L)
+                        else -> {
+                            off += n
+                            writtenBytes += n
+                        }
+                    }
+                }
+                return true
+            }
+
+            var cannedData: TrackedPcm? = null
+            if (!pc) {
+                val clip = matchCannedClip(text)
+                if (clip != null && clip != 0) {
+                    cannedData = try {
+                        context.resources.openRawResource(clip).use { inp ->
+                            parseWavPcm(inp.readBytes())?.let { TrackedPcm(it.sampleRate, it.channels, it.pcm) }
+                        }
+                    } catch (_: Exception) { null }
+                }
+            }
+            if (cannedData != null) {
+                if (!writeBlock(cannedData)) {
+                    if (isTrackedAlive(id, gen)) reportTrackedTerminal(gen, id, epoch, "failed")
+                    return
+                }
+            } else {
+                // Give Android TTS service up to 1.5 s to become ready for synthesis-to-file.
+                val readyDeadline = SystemClock.elapsedRealtime() + 1_500L
+                while (!ready && !ttsCheckedUnavailable && SystemClock.elapsedRealtime() < readyDeadline) {
+                    if (!isTrackedAlive(id, gen)) return
+                    Thread.sleep(40L)
+                }
+                var offlinePcm: TrackedPcm? = null
+                if (ready) {
+                    val tts = engine
+                    val wav = if (tts != null) synthesizeWavBlocking(tts, text, id, gen) else null
+                    if (wav != null) {
+                        offlinePcm = try {
+                            if (isSynthFileValid(wav)) {
+                                parseWavPcm(wav.readBytes())?.let { TrackedPcm(it.sampleRate, it.channels, it.pcm) }
+                            } else null
+                        } catch (_: Exception) { null } finally {
+                            runCatching { wav.delete() }
+                        }
+                    }
+                }
+                if (offlinePcm != null) {
+                    if (!writeBlock(offlinePcm)) {
+                        if (isTrackedAlive(id, gen)) reportTrackedTerminal(gen, id, epoch, "failed")
+                        return
+                    }
+                } else {
+                    val chunks = splitTtsChunks(text)
+                    if (chunks.isEmpty()) {
+                        reportTrackedTerminal(gen, id, epoch, "missing")
+                        return
+                    }
+                    for (i in chunks.indices) {
+                        if (!isTrackedAlive(id, gen)) return
+                        val f = downloadTtsChunk(id, i, chunks[i], gen)
+                        if (f == null) {
+                            if (isTrackedAlive(id, gen)) reportTrackedTerminal(gen, id, epoch, "missing")
+                            return
+                        }
+                        val decoded = try { decodeMp3ToPcm(f) } finally { runCatching { f.delete() } }
+                        if (decoded == null || !writeBlock(decoded)) {
+                            if (isTrackedAlive(id, gen)) reportTrackedTerminal(gen, id, epoch, "failed")
+                            return
+                        }
+                    }
+                }
+            }
+
+            val totalFrames = writtenBytes / (trackChannels.coerceAtLeast(1) * 2)
+            if (track == null || totalFrames <= 0L) {
+                reportTrackedTerminal(gen, id, epoch, "missing")
+                return
+            }
+            val durationMs = (totalFrames * 1000L) / trackRate.coerceAtLeast(1)
+            val deadline = SystemClock.elapsedRealtime() + minOf(45_000L, durationMs + 12_000L).coerceAtLeast(2_000L)
+            var lastReportedHead = -1L
+            var lastProgressSentMs = 0L
+            while (isTrackedAlive(id, gen)) {
+                val t = synchronized(trackLock) { if (isTrackedAlive(id, gen)) track else null } ?: return
+                val head = t.playbackHeadPosition.toLong() and 0xffffffffL
+                if (playbackHeadReached(head, totalFrames)) {
+                    releaseActiveTrack()
+                    reportTrackedTerminal(gen, id, epoch, "drained")
+                    return
+                }
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs >= deadline) {
+                    releaseActiveTrack()
+                    reportTrackedTerminal(gen, id, epoch, "failed")
+                    return
+                }
+                if (head > lastReportedHead && nowMs - lastProgressSentMs >= 1000L) {
+                    lastReportedHead = head
+                    lastProgressSentMs = nowMs
+                    sendUdpDone("{\"cmd\":\"local_speech_progress\",\"id\":$id,\"epoch\":$epoch,\"head\":$head}")
+                }
+                Thread.sleep(15L)
+            }
+        } catch (_: Exception) {
+            if (isTrackedAlive(id, gen)) reportTrackedTerminal(gen, id, epoch, "failed")
+        } finally {
+            if (!isTrackedAlive(id, gen)) releaseActiveTrack()
+        }
+    }
+
     private fun cleanupTempFiles() {
         val snap: List<File>
         synchronized(tempFiles) {
@@ -432,7 +784,7 @@ internal class LocalSpeech(private val context: Context) {
     }
 
     private fun finish(id: Long) {
-        if (id <= 0 || current != id) return
+        if (id <= 0 || current != id || trackedActive) return
         current = 0L
         phrase = ""
         generation.incrementAndGet()
@@ -440,16 +792,26 @@ internal class LocalSpeech(private val context: Context) {
         runCatching { engine?.stop() }
         releaseCurrentPlayer()
         cleanupTempFiles()
-        thread(isDaemon = true, name = "LocalSpeechDone") {
-            try {
-                val data = "{\"cmd\":\"local_speech_done\",\"id\":$id}".toByteArray()
-                DatagramSocket().use { it.send(DatagramPacket(data, data.size, InetAddress.getByName("127.0.0.1"), 8087)) }
-            } catch (_: Exception) {}
-        }
+        sendUdpDone("{\"cmd\":\"local_speech_done\",\"id\":$id}")
     }
 
     fun stop() {
+        releaseActiveTrack()
+        val wasTracked = trackedActive
+        val oldId = current
+        val oldEpoch = trackedEpoch
+        val oldGen = generation.get()
+        trackedActive = false
         generation.incrementAndGet()
+        if (wasTracked) {
+            current = 0L
+            phrase = ""
+            handler.removeCallbacks(timeout)
+            runCatching { engine?.stop() }
+            cleanupTempFiles()
+            reportTrackedTerminal(oldGen, oldId, oldEpoch, "cancelled")
+            return
+        }
         if (current == 0L) {
             cleanupTempFiles()
             return
@@ -470,6 +832,59 @@ internal class LocalSpeech(private val context: Context) {
         private const val TAG = "LocalSpeech"
         private const val MAX_CHUNKS = 12
         private const val MAX_MP3_BYTES = 512 * 1024
+        private const val MAX_TRACKED_PCM_BYTES = 32 * 1024 * 1024
+        private const val MAX_WAV_BYTES = 64 * 1024 * 1024
+
+        internal data class WavPcm(val sampleRate: Int, val channels: Int, val pcm: ByteArray)
+
+        internal fun playbackHeadReached(head: Long, writtenFrames: Long): Boolean =
+            writtenFrames > 0L && head >= writtenFrames
+
+        private fun u16le(b: ByteArray, off: Int): Int =
+            (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+
+        private fun u32le(b: ByteArray, off: Int): Long =
+            (b[off].toLong() and 0xFFL) or ((b[off + 1].toLong() and 0xFFL) shl 8) or
+                ((b[off + 2].toLong() and 0xFFL) shl 16) or ((b[off + 3].toLong() and 0xFFL) shl 24)
+
+        // Parse RIFF/WAVE PCM16 (mono/stereo), tolerating fmt extensions and odd-sized chunks.
+        internal fun parseWavPcm(bytes: ByteArray): WavPcm? {
+            if (bytes.size < 44 || bytes.size > MAX_WAV_BYTES) return null
+            fun tag(off: Int, s: String) = (0 until 4).all { bytes[off + it] == s[it].code.toByte() }
+            if (!tag(0, "RIFF") || !tag(8, "WAVE")) return null
+            var pos = 12
+            var channels = 0
+            var sampleRate = 0
+            var pcm: ByteArray? = null
+            while (pos + 8 <= bytes.size) {
+                val size = u32le(bytes, pos + 4)
+                if (size > Int.MAX_VALUE || size < 0) return null
+                val dataStart = pos + 8
+                val end = dataStart.toLong() + size
+                if (end > bytes.size.toLong()) return null
+                when {
+                    tag(pos, "fmt ") -> {
+                        if (size < 16) return null
+                        val audioFormat = u16le(bytes, dataStart)
+                        channels = u16le(bytes, dataStart + 2)
+                        sampleRate = u32le(bytes, dataStart + 4).toInt()
+                        val bits = u16le(bytes, dataStart + 14)
+                        if (audioFormat != 1 || bits != 16 || (channels != 1 && channels != 2) || sampleRate !in 8000..192000)
+                            return null
+                    }
+                    tag(pos, "data") -> {
+                        if (size == 0L || size % (channels.coerceAtLeast(1) * 2) != 0L || channels == 0) return null
+                        val out = ByteArray(size.toInt())
+                        System.arraycopy(bytes, dataStart, out, 0, out.size)
+                        pcm = out
+                    }
+                }
+                pos = (dataStart + size.toInt() + 1) and 1.inv()
+            }
+            val p = pcm ?: return null
+            if (channels == 0 || sampleRate == 0 || p.isEmpty()) return null
+            return WavPcm(sampleRate, channels, p)
+        }
         private val MD_LINK_RE = Regex("\\[([^\\]]+)]\\([^)]+\\)")
         private val MD_NOISE_RE = Regex("[*_`~#]+")
         private val SPACE_RE = Regex("\\s+")
