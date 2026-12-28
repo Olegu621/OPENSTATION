@@ -102,9 +102,12 @@ def check(browser, width):
     p.clock.fast_forward(6000)
     assert ui.polls == 1
     p.clock.fast_forward(4300)
-    p.locator("#yiotConnection").wait_for()
-    assert ui.polls == 2 and p.locator("#yiotEnabled").is_checked()
+    p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+    assert ui.polls == 2 and p.locator("#yiotSettings").is_hidden()
     assert p.locator("#yiotQrBox").is_hidden()
+    p.locator("#btnYiotSettings").click()
+    p.locator("#yiotConnection").wait_for()
+    assert p.locator("#yiotEnabled").is_checked() and p.locator("#yiotToken").is_hidden()
     ui.close()
     print("PASS", width, "validation, stale start, cancel, expiry, denial, slow_down, success")
 

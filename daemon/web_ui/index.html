@@ -1905,13 +1905,84 @@
         </div>
 
         <details class="card house-service midi-hide" id="yandexIotCard">
-          <summary><strong>Дом с Алисой</strong><span id="yiotBadge" class="hint">Яндекс</span></summary>
-          <div id="yiotConnection" class="form-row toggle-row" hidden>
-            <label for="yiotEnabled">Подключить к станции</label>
-            <input type="checkbox" id="yiotEnabled" />
+          <summary><strong>Дом с Алисой</strong><span id="yiotState" role="status">Не проверено</span></summary>
+          <template id="yiotPowerIcon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v9m-5.5-6a8.5 8.5 0 1 0 11 0"/></svg></template>
+          <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+            <defs>
+              <linearGradient id="yiot-white" x2=".8" y2="1"><stop stop-color="#fff"/><stop offset=".6" stop-color="#e4e6ed"/><stop offset="1" stop-color="#9297a7"/></linearGradient>
+              <linearGradient id="yiot-metal"><stop stop-color="#838997"/><stop offset=".38" stop-color="#fbfcff"/><stop offset=".8" stop-color="#adb1bc"/><stop offset="1" stop-color="#7d8390"/></linearGradient>
+              <linearGradient id="yiot-glass" x2="1" y2="1"><stop stop-color="#535b72"/><stop offset=".52" stop-color="#292e40"/><stop offset="1" stop-color="#141824"/></linearGradient>
+              <radialGradient id="yiot-glow" cx=".36" cy=".24" r=".77"><stop stop-color="white"/><stop offset=".6" stop-color="white" stop-opacity=".36"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+            </defs>
+            <symbol id="yiot-bulb" viewBox="0 0 48 56">
+              <rect x="19" y="46" width="10" height="8" rx="4" fill="#717887"/>
+              <rect x="16" y="37" width="16" height="14" rx="5" fill="url(#yiot-metal)"/>
+              <path d="m16 43 16-2m-16 5 16-2m-15 5 14-2" stroke="#707787" stroke-width="1.6"/>
+              <path d="M7 21h34c-1 6-7 12-8 17s-17 5-18 0S8 27 7 21" fill="url(#yiot-white)"/>
+              <path d="M7 21C5 12 13 3 24 3s19 9 17 18c-9 4-25 4-34 0" fill="currentColor"/>
+              <path d="M7 21C5 12 13 3 24 3s19 9 17 18c-9 4-25 4-34 0" fill="url(#yiot-glow)"/>
+            </symbol>
+            <symbol id="yiot-thermostat" viewBox="0 0 48 56">
+              <rect x="3" y="8" width="42" height="42" rx="8" fill="#959ca7"/><rect x="3" y="6" width="40" height="41" rx="7" fill="url(#yiot-white)"/>
+              <rect x="8" y="12" width="30" height="22" rx="3" fill="#9daba8" stroke="#889395"/>
+              <path d="M19 18v6a4 4 0 1 0 4 0v-6a2 2 0 0 0-4 0Zm9 1h5m-5 4h3m-3 4h5" fill="none" stroke="#495357" stroke-width="1.6"/>
+              <path d="M13 40h5m9 0h5m-2.5-2.5v5" stroke="#757a87" stroke-linecap="round"/>
+            </symbol>
+            <symbol id="yiot-tv" viewBox="0 0 48 56">
+              <path d="M15 45h18m-9-9v9" stroke="#a1a7b3" stroke-width="3" stroke-linecap="round"/>
+              <rect x="1" y="10" width="46" height="29" rx="3" fill="url(#yiot-glass)" stroke="#8993a5" stroke-width="1.5"/><path d="M3 32 19 12h10L10 32Z" fill="#fff" opacity=".1"/>
+            </symbol>
+            <symbol id="yiot-speaker" viewBox="0 0 48 56">
+              <rect x="7" y="7" width="34" height="43" rx="10" fill="url(#yiot-glass)" stroke="#77798f"/>
+              <rect x="8" y="6" width="32" height="12" rx="7" fill="#46445f" stroke="#b49aff" stroke-width="2"/>
+              <path d="M20 12h8m-4-3v6" stroke="#fff" stroke-width="1.4"/><path d="M14 26h20m-20 5h20m-20 5h20m-20 5h20" stroke="#898aa2" stroke-dasharray="1 3"/>
+            </symbol>
+            <symbol id="yiot-kettle" viewBox="0 0 48 56">
+              <path d="M29 15h8q10 0 5 16l-9 9" fill="none" stroke="#a0a5b1" stroke-width="5"/>
+              <path d="M11 12h22l4 31q0 5-5 5H10q-5 0-4-6l4-19-9-11Z" fill="url(#yiot-white)"/>
+              <path d="M10 12q1-8 12-8t12 8ZM6 46h31v4H6z" fill="#737989"/><rect x="24" y="18" width="4" height="19" rx="2" fill="#7796b9"/>
+            </symbol>
+            <symbol id="yiot-vacuum" viewBox="0 0 48 56">
+              <rect x="2" y="13" width="44" height="34" rx="17" fill="#858b9a"/><ellipse cx="24" cy="26" rx="22" ry="17" fill="url(#yiot-white)"/>
+              <ellipse cx="24" cy="20" rx="8" ry="6" fill="#939baa"/><ellipse cx="24" cy="18" rx="8" ry="5" fill="#fff"/><rect x="19" y="31" width="10" height="3" rx="1.5" fill="#60697c"/>
+            </symbol>
+            <symbol id="yiot-switch" viewBox="0 0 48 56">
+              <rect x="3" y="7" width="42" height="42" rx="7" fill="url(#yiot-white)"/><rect x="9" y="13" width="30" height="30" rx="4" fill="url(#yiot-white)" stroke="#9ca3af"/><path d="M20 37h8" stroke="#7886ff" stroke-width="2" stroke-linecap="round"/>
+            </symbol>
+            <symbol id="yiot-socket" viewBox="0 0 48 56">
+              <rect x="3" y="7" width="42" height="42" rx="8" fill="url(#yiot-white)"/><circle cx="24" cy="28" r="14" fill="#c4c9d1" stroke="#969ead"/><path d="M18 28h.1m11.9 0h.1" stroke="#414552" stroke-width="4" stroke-linecap="round"/>
+            </symbol>
+            <symbol id="yiot-ac" viewBox="0 0 48 56">
+              <rect x="1" y="12" width="46" height="23" rx="5" fill="url(#yiot-white)"/><path d="M5 30h38" stroke="#484d58" stroke-width="3"/><path d="M17 38q0 5-5 7m12-7v9m7-9q0 5 5 7" fill="none" stroke="#83bcfa" stroke-width="2" stroke-linecap="round"/>
+            </symbol>
+            <symbol id="yiot-dishwasher" viewBox="0 0 48 56">
+              <rect x="6" y="5" width="36" height="46" rx="4" fill="url(#yiot-white)"/><rect x="6" y="10" width="36" height="8" fill="url(#yiot-metal)"/><path d="M13 14h2m2 0h2m8 0h10M17 24h14" stroke="#596173" stroke-width="2"/>
+            </symbol>
+            <symbol id="yiot-device" viewBox="0 0 48 56">
+              <rect x="5" y="9" width="38" height="38" rx="12" fill="url(#yiot-white)"/><circle cx="24" cy="28" r="9" fill="#9ca7b8"/><circle cx="24" cy="28" r="5" fill="#eef1ff"/>
+            </symbol>
+          </svg>
+          <div class="yiot-toolbar">
+            <div class="yiot-info" aria-live="polite">
+              <strong id="yiotBadge"></strong>
+              <span id="yiotDetail" class="hint">Проверьте связь с Яндексом.</span>
+            </div>
+            <button type="button" id="btnYiotRefresh" aria-label="Обновить список устройств" title="Обновить список устройств">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5M4 18v-5h5M20 11a8 8 0 0 0-14-4m-2 6a8 8 0 0 0 14 4"/></svg>
+              <span>Повторить</span>
+            </button>
+            <button type="button" id="btnYiotSettings" aria-label="Настройки подключения и доступа" title="Настройки подключения и доступа" aria-expanded="false" aria-controls="yiotSettings yiotDevicesGrid">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 4 10 2h4l.5 2 2 1.2 2.2-.5 2 3.5-1.6 1.6v4.4l1.6 1.6-2 3.5-2.2-.5-2 1.2-.5 2h-4l-.5-2-2-1.2-2.2.5-2-3.5 1.6-1.6V9.8L3.3 8.2l2-3.5 2.2.5Z"/><circle cx="12" cy="12" r="3.5"/></svg>
+            </button>
           </div>
-          <details class="yiot-credentials" id="yiotCredentials" open>
-            <summary>Подключение Яндекса</summary>
+          <div id="yiotError" role="alert"></div>
+          <div id="yiotSettings" hidden>
+          <label id="yiotConnection" hidden>
+            Использовать «Дом с Алисой» на станции
+            <input type="checkbox" id="yiotEnabled" />
+          </label>
+          <details id="yiotCredentials">
+            <summary id="yiotLoginLabel">Войти в Яндекс</summary>
             <details id="yiotPair">
               <summary>Войти по QR-коду</summary>
               <p class="hint" id="yiotUnsafe" hidden>Откройте панель по HTTPS или по локальному адресу станции в доверенной сети.</p>
@@ -1919,11 +1990,11 @@
                 <p class="hint">В <a href="https://oauth.yandex.ru/" target="_blank" rel="noopener noreferrer">Яндекс OAuth</a> создайте приложение с правами <code>iot:view</code> и <code>iot:control</code>. Скопируйте оба значения из его настроек.</p>
                 <div class="form-row">
                   <label for="yiotClientId">ClientID</label>
-                  <input id="yiotClientId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 символа" />
+                  <input id="yiotClientId" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 символа" aria-describedby="yiotPairStatus" />
                 </div>
                 <div class="form-row">
                   <label for="yiotSecret">Client secret</label>
-                  <input id="yiotSecret" type="password" autocomplete="off" maxlength="256" aria-describedby="yiotPrivacy" />
+                  <input id="yiotSecret" type="password" autocomplete="off" maxlength="256" aria-describedby="yiotPrivacy yiotPairStatus" />
                   <span class="hint" id="yiotPrivacy">Вводите секрет только в доверенной сети. Станция использует его для входа и сохраняет только токен.</span>
                 </div>
                 <div class="btn-row">
@@ -1945,23 +2016,23 @@
             </details>
             <div class="form-row">
               <label for="yiotToken">OAuth-токен Умного дома Яндекса</label>
-              <input type="password" id="yiotToken" placeholder="Вставьте токен" autocomplete="off" />
-              <span class="hint">Токен хранится на станции.</span>
+              <input type="password" id="yiotToken" placeholder="Вставьте токен" autocomplete="off" aria-describedby="yiotTokenHint yiotError" />
+              <span class="hint" id="yiotTokenHint">Токен хранится на станции и не отображается в этом поле.</span>
             </div>
             <div class="btn-row">
               <button class="btn btn-sm btn-accent" id="btnYiotSave" type="button">Сохранить токен</button>
-              <button class="btn btn-sm btn-danger" id="btnYiotClear" type="button" hidden>Удалить токен</button>
             </div>
           </details>
+          <button class="btn btn-sm btn-danger" id="btnYiotClear" type="button" hidden>Удалить токен</button>
+          <p class="hint" id="yiotAccessHint" hidden>Отметьте на плитках устройства для голосового управления и меню на ТВ. Снятие отметки не выключает прибор.</p>
+          </div>
           <p class="hint" id="yiotStatusMsg" role="status" aria-live="polite"></p>
-          <p class="hint" id="yiotAccessHint" hidden>Выключите доступ, чтобы убрать прибор из голосового управления и меню на ТВ. Сам прибор продолжит работать.</p>
           <div id="yiotDevicesGrid"></div>
           <div id="yiotScenesGroup" hidden>
             <h3>Сценарии Яндекса</h3>
             <p class="hint">Сценарии выполняет Яндекс. Они могут затронуть и устройства, скрытые на этой станции.</p>
             <div class="chips" id="yiotScenarios"></div>
           </div>
-          <button class="btn btn-sm" id="btnYiotRefresh" type="button">Обновить список</button>
         </details>
         <details class="card house-service midi-hide" id="houseAssistant">
           <summary><strong>Home Assistant</strong><span class="hint">Сервер и подключение</span></summary>

@@ -9758,20 +9758,42 @@
   }
   // This settings view also lists excluded devices. The TV and voice tools
   // request the default, filtered list. Access never sends a power command.
-  let yiotVersion = 0;
   let yiotBusy = false;
+  let yiotRequest = null;
+
+  // Настройки входа и доступа не мешают повседневному управлению приборами.
+  function showYiotSettings(open) {
+    if (!open) $("yiotSecret").value = "";
+    $("yiotSettings").hidden = !open;
+    $("btnYiotSettings").setAttribute("aria-expanded", String(open));
+  }
+
+  // Число доступных приборов и результат проверки Яндекса — разные показатели.
+  function showYiotState(kind, label, detail) {
+    $("yiotState").dataset.state = kind;
+    $("yiotState").textContent = label;
+    $("yiotDetail").textContent = detail;
+    const refresh = $("btnYiotRefresh");
+    refresh.title = kind === "error" ? "Повторить проверку подключения" : "Обновить список устройств";
+    refresh.setAttribute("aria-label", refresh.title);
+    refresh.classList.toggle("retry", kind === "error");
+  }
+
+  // Пока станция не подтвердила состояние, не отправляем вторую команду по старой плитке.
   function yiotPending(pending) {
     yiotBusy = pending;
     $("yandexIotCard").setAttribute("aria-busy", String(pending));
     $("yandexIotCard").querySelectorAll("button,input").forEach(el => { el.disabled = pending; });
   }
+  // Доступ на станции не зависит от того, включено ли питание прибора.
   function showYiotCount(devices) {
     const used = devices.filter(d => d.enabledForStation !== false).length;
     $("yiotBadge").textContent = "Доступно " + used + " из " + devices.length;
   }
+  // Меняем интерфейс только после подтверждения записи от станции.
   async function yiotWrite(path, body, accept) {
     if (yiotBusy) return false;
-    ++yiotVersion;
+    $("yiotStatusMsg").textContent = "";
     yiotPending(true);
     try {
       const result = await api("/api/yandex-iot/" + path, "POST", body);
@@ -9785,33 +9807,88 @@
       return false;
     } finally { yiotPending(false); }
   }
-  function renderYiotDevice(device, devices) {
+  // Выбираем только локальные иллюстрации по типу из API, а не по пользовательскому имени.
+  function yiotIcon(type) {
+    const kind = String(type || "").replace(/^devices\.types\./, "");
+    if (kind === "cooking.kettle") return "kettle";
+    if (kind === "thermostat.ac") return "ac";
+    switch (kind.split(".")[0]) {
+      case "light": return "bulb";
+      case "thermostat": return "thermostat";
+      case "smart_speaker": return "speaker";
+      case "media_device": return "tv";
+      case "vacuum_cleaner": return "vacuum";
+      case "dishwasher": return "dishwasher";
+      case "switch": return "switch";
+      case "socket": return "socket";
+      default: return "device";
+    }
+  }
+
+  // Комнаты с одинаковыми именами различаем по ID; после обновления сохраняем свёрнутые группы.
+  function renderYiotRooms(devices, rooms) {
+    const grid = $("yiotDevicesGrid");
+    const closed = new Set(Array.from(grid.querySelectorAll(".yiot-room:not([open])"), el => el.dataset.key));
+    const names = new Map(rooms.map(room => [room.id, room.name]));
+    const groups = new Map();
+    for (const device of devices) {
+      const room = device.room || names.get(device.roomId) || "";
+      const key = room && (device.roomId ? "id:" + device.roomId : "name:" + room);
+      if (!groups.has(key)) groups.set(key, {room, items:[]});
+      groups.get(key).items.push(device);
+    }
+    const content = document.createDocumentFragment();
+    for (const [key, {room, items}] of [...groups].sort(([a], [b]) => Number(!a) - Number(!b))) {
+      const group = document.createElement("details");
+      group.className = "yiot-room";
+      group.dataset.key = key;
+      group.open = !closed.has(key);
+      const heading = document.createElement("summary");
+      heading.textContent = room || "Без комнаты";
+      const tiles = document.createElement("div");
+      tiles.className = "yiot-tiles";
+      for (const device of items) tiles.append(renderYiotDevice(device, devices, heading.textContent));
+      group.append(heading, tiles);
+      content.append(group);
+    }
+    grid.replaceChildren(content);
+  }
+
+  // Питание и доступ станции — разные действия. Нажатие на саму плитку не меняет состояние прибора.
+  function renderYiotDevice(device, devices, room) {
     const row = document.createElement("section");
     row.className = "yiot-device";
+    const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icon.setAttribute("aria-hidden", "true");
+    icon.setAttribute("class", "yiot-icon");
+    const use = document.createElementNS(icon.namespaceURI, "use");
+    use.setAttribute("href", "#yiot-" + yiotIcon(device.type));
+    icon.append(use);
     const title = document.createElement("h3");
     title.textContent = device.name || device.id;
-    const name = [title.textContent, device.room].filter(Boolean).join(", ");
+    const name = title.textContent + ", " + room;
     const summary = document.createElement("div");
     summary.className = "hint";
-    const controls = document.createElement("div");
-    controls.className = "yiot-controls";
     const access = document.createElement("label");
     access.className = "yiot-access";
     const allow = document.createElement("input");
     allow.type = "checkbox";
     allow.setAttribute("aria-label", "Доступ на станции · " + name);
-    access.append("Доступ на станции", allow);
+    access.append("Доступ", allow);
+    row.append(icon, title, summary);
+    // Скрываем управление исключённым прибором, оставляя возможность вернуть доступ.
     function syncAccess() {
       const enabled = device.enabledForStation !== false;
       allow.checked = enabled;
-      controls.hidden = !enabled || !controls.childElementCount;
+      row.querySelectorAll(".yiot-power, input[type=range]").forEach(control => { control.hidden = !enabled; });
       row.classList.toggle("excluded", !enabled);
-      const parts = [device.room];
-      if (!enabled) parts.push("Скрыто на станции");
+      row.classList.toggle("is-on", enabled && device.hasOn !== false && !!device.on);
+      const parts = [];
+      if (!enabled) parts.push("Нет доступа");
       else {
-        if (device.supportsOnOff && device.hasOn !== false) parts.push(device.on ? "Включено" : "Выключено");
-        if (device.supportsBrightness) parts.push("Яркость " + device.brightness + "%");
-        if (device.supportsTemp) parts.push(device.targetTemp + " °C");
+        if (device.supportsOnOff && device.hasOn !== false) parts.push(device.on ? "Вкл" : "Выкл");
+        if (device.supportsBrightness && Number.isFinite(device.brightness)) parts.push(device.brightness + " %");
+        if (device.supportsTemp && Number.isFinite(device.targetTemp)) parts.push(device.targetTemp + " °C");
       }
       summary.textContent = parts.filter(Boolean).join(" · ");
       summary.hidden = !summary.textContent;
@@ -9833,14 +9910,16 @@
     if (device.supportsOnOff) {
       const power = document.createElement("button");
       power.type = "button";
-      power.className = "btn btn-sm";
-      power.textContent = device.on ? "Выключить" : "Включить";
-      power.setAttribute("aria-label", power.textContent + " · " + name);
+      power.className = "yiot-power";
+      power.title = (device.on ? "Выключить" : "Включить") + " · " + name;
+      power.setAttribute("aria-label", "Питание · " + name);
+      if (device.hasOn !== false) power.setAttribute("aria-pressed", String(!!device.on));
+      power.append($("yiotPowerIcon").content.cloneNode(true));
       power.onclick = async () => {
         if (await yiotWrite("action", {deviceId: device.id, type:"devices.capabilities.on_off",
           instance:"on", value:!device.on})) loadYandexIot();
       };
-      controls.append(power);
+      row.append(power);
     }
     if (device.supportsBrightness) {
       const level = document.createElement("input");
@@ -9854,48 +9933,60 @@
           instance:"brightness", value:Number(level.value)})) loadYandexIot();
         else level.value = String(device.brightness ?? 50);
       };
-      controls.append(level);
+      row.append(level);
     }
-    row.append(title, summary, controls);
     if (typeof device.enabledForStation === "boolean") row.append(access);
     syncAccess();
     return row;
   }
 
+  // Вход считается подтверждённым только после успешного чтения Яндекс IoT, даже при пустом списке.
   async function loadYandexIot() {
-    if (isMidi || yiotBusy || !$("yandexIotCard")) return;
-    const version = ++yiotVersion;
+    if (isMidi || (yiotBusy && !yiotRequest) || !$("yandexIotCard")) return;
+    yiotRequest?.abort();
+    const request = yiotRequest = new AbortController();
+    const timeout = setTimeout(() => request.abort(), 15000);
     const badge = $("yiotBadge");
     const msg = $("yiotStatusMsg");
     const grid = $("yiotDevicesGrid");
     const scenes = $("yiotScenarios");
-    $("btnYiotRefresh").disabled = true;
-    msg.textContent = "Обновляем список…";
+    const error = $("yiotError");
+    const credentials = $("yiotCredentials");
+    const recovering = $("yiotState").dataset.state === "error";
+    yiotPending(true);
+    error.textContent = msg.textContent = "";
+    showYiotState("loading", "Проверяем…", "Проверяем связь с Яндексом…");
     try {
-      const r = await api("/api/yandex-iot/status?manage=1");
-      if (version !== yiotVersion) return;
-      if (r.ok === false) throw new Error(r.error || "Не удалось загрузить устройства");
-      const connected = !!(r.tokenSet && r.enabled);
+      const r = await api("/api/yandex-iot/status?manage=1", "GET", null, request.signal);
+      if (request !== yiotRequest) return;
+      if (r.ok !== true || typeof r.tokenSet !== "boolean" || typeof r.enabled !== "boolean")
+        throw new Error("Станция не подтвердила состояние подключения.");
+      const connected = r.tokenSet && r.enabled;
       $("yiotConnection").hidden = !r.tokenSet;
-      $("yiotEnabled").checked = !!r.enabled;
+      $("yiotEnabled").checked = r.enabled;
       $("btnYiotClear").hidden = !r.tokenSet;
-      if (!$("yiotPair").open && !$("yiotToken").value && document.activeElement !== $("yiotToken"))
-        $("yiotCredentials").open = !r.tokenSet;
+      $("yiotLoginLabel").textContent = r.tokenSet ? "Войти заново или заменить токен" : "Войти в Яндекс";
       const devices = connected && Array.isArray(r.devices) ? r.devices : [];
       const scripts = connected && Array.isArray(r.scenarios) ? r.scenarios : [];
       $("yiotAccessHint").hidden = !devices.some(d => typeof d.enabledForStation === "boolean");
       $("yiotScenesGroup").hidden = !scripts.length;
-      grid.replaceChildren();
+      renderYiotRooms(devices, Array.isArray(r.rooms) ? r.rooms : []);
       scenes.replaceChildren();
-      msg.textContent = "";
       if (!connected) {
-        badge.textContent = r.tokenSet ? "Отключено" : "Нет подключения";
-        if (r.tokenSet) msg.textContent = "Доступ к отдельным приборам сохранён.";
+        badge.textContent = "";
+        showYiotSettings(true);
+        if (r.tokenSet) showYiotState("off", "Отключено", "Токен сохранён. Включите доступ на станции без повторного входа.");
+        else {
+          showYiotState("off", "Нет входа", "Войдите в Яндекс, чтобы увидеть комнаты и устройства.");
+          credentials.open = true;
+        }
         return;
       }
+      if (recovering && !$("yiotToken").value && !$("yiotPair").open) credentials.open = false;
+      const time = new Date().toLocaleTimeString("ru-RU", {hour:"2-digit", minute:"2-digit"});
+      showYiotState("ok", "Подключено", "Проверено в " + time);
       showYiotCount(devices);
       if (!devices.length) msg.textContent = "В аккаунте Яндекса нет устройств.";
-      devices.forEach(device => grid.append(renderYiotDevice(device, devices)));
       scripts.forEach(sc => {
         const button = document.createElement("button");
         button.className = "btn btn-sm";
@@ -9907,12 +9998,26 @@
         scenes.append(button);
       });
     } catch (e) {
-      if (version !== yiotVersion) return;
-      badge.textContent = "Ошибка";
-      msg.textContent = e.message || "Не удалось обновить список";
-      if (!grid.childElementCount) $("yiotCredentials").open = true;
+      if (request !== yiotRequest) return;
+      grid.replaceChildren();
+      scenes.replaceChildren();
+      $("yiotScenesGroup").hidden = $("yiotAccessHint").hidden = true;
+      badge.textContent = "";
+      const auth = e.status === 401 || e.status === 403;
+      showYiotState("error", auth ? "Нужен вход" : "Нет связи", auth ? "Яндекс не подтвердил доступ." : "Не удалось проверить подключение.");
+      error.textContent = auth ? "Войдите в Яндекс заново и проверьте права приложения." : "Проверьте сеть и нажмите «Повторить».";
+      if (auth) {
+        showYiotSettings(true);
+        credentials.open = true;
+        $("yiotLoginLabel").textContent = "Войти заново или заменить токен";
+        $("btnYiotClear").hidden = false;
+      }
     } finally {
-      if (version === yiotVersion) $("btnYiotRefresh").disabled = false;
+      clearTimeout(timeout);
+      if (request === yiotRequest) {
+        yiotRequest = null;
+        yiotPending(false);
+      }
     }
   }
 
@@ -9951,7 +10056,8 @@
         $("yiotPair").open = $("yiotCredentials").open = false;
         $("yiotDevicesGrid").replaceChildren();
         $("yiotScenesGroup").hidden = true;
-        showToast("Дом с Алисой подключён");
+        showToast("Вход выполнен. Проверяем доступ к устройствам…");
+        showYiotSettings(false);
         loadYandexIot();
       }
     }
@@ -9986,15 +10092,16 @@
       if (yiotBusy) return;
       const clientId = client.value.trim();
       if (!/^[\da-f]{32}$/i.test(clientId)) {
+        client.setAttribute("aria-invalid", "true");
         msg.textContent = "В ClientID должно быть 32 символа от 0 до 9 и от a до f.";
         return client.focus();
       }
       if (!secret.value.trim()) {
+        secret.setAttribute("aria-invalid", "true");
         msg.textContent = "Введите Client secret из настроек приложения.";
         return secret.focus();
       }
       const job = active = {};
-      ++yiotVersion;
       yiotPending(true);
       setup.hidden = true;
       $("yiotCancelRow").hidden = $("btnYiotCancel").disabled = false;
@@ -10034,14 +10141,25 @@
   function initYandexIot() {
     if (isMidi || !$("yandexIotCard")) return;
     initYiotPairing();
+    $("btnYiotSettings").onclick = () => showYiotSettings($("yiotSettings").hidden);
+    for (const id of ["yiotClientId", "yiotSecret", "yiotToken"]) {
+      $(id).oninput = () => {
+        if (id === "yiotToken" && $(id).hasAttribute("aria-invalid")) $("yiotError").textContent = "";
+        $(id).removeAttribute("aria-invalid");
+      };
+    }
     $("btnYiotSave").onclick = async () => {
       const token = $("yiotToken").value.trim();
       if (!token) {
+        $("yiotToken").setAttribute("aria-invalid", "true");
+        $("yiotError").textContent = "Вставьте токен Яндекса.";
         $("yiotToken").focus();
-        return showToast("Вставьте токен Яндекса", true);
+        return;
       }
       if (await yiotWrite("config", {token,enabled:true}, r => r.tokenSet && r.enabled)) {
         $("yiotToken").value = "";
+        $("yiotCredentials").open = false;
+        showYiotSettings(false);
         $("yiotDevicesGrid").replaceChildren();
         $("yiotScenesGroup").hidden = true;
         showToast("Токен сохранён");
@@ -11106,4 +11224,3 @@
 
   init();
 })();
-

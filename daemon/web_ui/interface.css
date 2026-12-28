@@ -768,28 +768,68 @@ body.no-track #musicMain .player { gap:16px; }
   #followUpChoices .seg { min-height:44px; }
 }
 
-#yandexIotCard { margin:14px 0; }
-#yandexIotCard .row-between { flex-wrap:wrap; gap:4px 14px; align-items:baseline; }
+#yandexIotCard { margin:14px 0; --yiot-tile:#343741; --yiot-button:#454853; --yiot-active:#c4adff; --yiot-active-bg:#514478; }
+html[data-osm-theme="light"] #yandexIotCard { --yiot-tile:#edf0f6; --yiot-button:#dce1ea; --yiot-active:#6035c9; --yiot-active-bg:#e1d7ff; }
+#tab-home #yandexIotCard > summary strong { color:var(--text); font-size:1.16rem; font-weight:700; letter-spacing:-.02em; }
+#tab-home #yiotState { display:inline-flex; gap:7px; align-items:center; font-size:.84rem; font-weight:600; color:var(--muted); }
+#yiotState::before { content:""; flex:none; width:8px; height:8px; border-radius:50%; background:currentColor; }
+#tab-home #yiotState[data-state=ok] { color:var(--success); }
+#tab-home #yiotState[data-state=error], #yiotError { color:var(--negative); }
+#tab-home #yiotState[data-state=loading] { color:var(--accent); }
+.yiot-toolbar { display:flex; align-items:center; gap:8px; min-height:50px; }
+.yiot-info { flex:1; min-width:0; display:grid; gap:1px; }
+#yiotBadge { font-size:1rem; }
+.yiot-toolbar button, .yiot-power { display:grid; place-items:center; flex:none; width:44px; height:44px; padding:0; border:0; border-radius:15px; color:var(--text); background:var(--yiot-tile); }
+.yiot-toolbar svg, .yiot-power svg { width:22px; height:22px; fill:none; stroke:currentColor; stroke-width:2; stroke-linejoin:round; stroke-linecap:round; }
+#btnYiotRefresh span { display:none; }
+#btnYiotRefresh.retry { width:auto; padding-inline:10px; font-size:.86rem; }
+#btnYiotRefresh.retry svg { display:none; }
+#btnYiotRefresh.retry span { display:inline; }
+.yiot-toolbar button[aria-expanded=true], .yiot-power[aria-pressed=true] { color:var(--yiot-active); background:var(--yiot-active-bg); }
+.yiot-toolbar button:disabled, .yiot-power:disabled { opacity:.62; cursor:progress; }
+.yiot-toolbar button:hover:not(:disabled), .yiot-power:hover:not(:disabled) { box-shadow:inset 0 0 0 1px currentColor; }
 #yandexIotCard h2, #yandexIotCard h3 { margin:0; }
 #yandexIotCard p { margin:8px 0; }
-#yiotStatusMsg:empty { display:none; }
-#yiotAccessHint { line-height:1.5; }
-#yiotConnection { margin:12px 0 0; }
-#yiotCredentials { border-bottom:1px solid var(--border); margin:4px 0 14px; padding:0; }
-#yiotCredentials summary { padding:14px 0; cursor:pointer; font-weight:550; }
-#yiotCredentials .btn-row { margin-bottom:16px; }
-#yiotDevicesGrid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:0 28px; }
-.yiot-device { padding:18px 0 6px; border-top:1px solid var(--border); min-width:0; overflow-wrap:anywhere; display:flex; flex-direction:column; gap:6px; }
-.yiot-device h3 { font-size:16px; line-height:1.3; }
-.yiot-device.excluded h3 { color:var(--muted); }
-.yiot-access,.yiot-controls { display:flex; gap:12px; align-items:center; min-height:46px; }
-.yiot-access { font-weight:500; cursor:pointer; color:var(--text); justify-content:space-between; }
-.yiot-access input { width:22px; height:22px; margin:0 3px; flex:none; }
-.yiot-controls { margin-top:auto; }
-.yiot-controls .btn { flex:none; }
-.yiot-controls input { flex:1; min-width:0; }
-#yiotScenesGroup { border-top:1px solid var(--border); padding-top:14px; }
-#btnYiotRefresh { margin-top:12px; }
+#yiotStatusMsg:empty, #yiotError:empty, #yiotBadge:empty, #yiotSettings[hidden] ~ #yiotDevicesGrid .yiot-access { display:none; }
+#yiotError { margin-top:10px; font-size:.92rem; }
+#yiotSettings { margin-top:12px; padding:12px 16px; border-radius:16px; background:var(--field); }
+#yiotConnection, .yiot-access { display:flex; align-items:center; justify-content:space-between; gap:8px; min-height:44px; font-weight:500; cursor:pointer; }
+#yiotCredentials summary { padding:11px 0; color:var(--accent); cursor:pointer; font-weight:550; }
+#yiotCredentials .btn-row { margin-bottom:14px; }
+#yiotAccessHint { border-top:1px solid var(--border); padding-top:12px; }
+#yiotDevicesGrid { container-type:inline-size; }
+.yiot-room { margin-top:18px; }
+.yiot-room > summary { display:flex; align-items:center; gap:10px; min-height:44px; width:fit-content; max-width:100%; list-style:none; color:var(--text); font-size:1.22rem; font-weight:700; letter-spacing:-.015em; }
+.yiot-room > summary::-webkit-details-marker { display:none; }
+.yiot-room > summary::after { content:""; width:8px; height:8px; flex:none; border:solid var(--muted); border-width:0 2px 2px 0; transform:rotate(-45deg); }
+.yiot-room[open] > summary::after { transform:rotate(45deg); margin-bottom:4px; }
+.yiot-tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,148px),1fr)); gap:12px; margin-top:6px; }
+.yiot-device { position:relative; display:flex; flex-direction:column; min-width:0; padding:14px; border-radius:20px; background:var(--yiot-tile); overflow-wrap:anywhere; color:var(--text); }
+.yiot-icon { display:block; width:48px; height:56px; margin-bottom:10px; color:#c8ced9; filter:drop-shadow(0 3px 4px #0002); }
+.yiot-device.is-on .yiot-icon { color:#ffcd6c; }
+.yiot-device h3 { font-size:1rem; line-height:1.25; font-weight:600; letter-spacing:-.01em; text-wrap:balance; }
+.yiot-device .hint { margin-top:3px; font-size:.82rem; }
+.yiot-device.excluded .yiot-icon { opacity:.55; }
+.yiot-power { position:absolute; top:10px; right:10px; color:var(--muted); background:var(--yiot-button); }
+.yiot-device input[type=range] { display:block; width:100%; margin:8px 0 0; }
+.yiot-access { margin-top:auto; padding-top:8px; font-size:.86rem; }
+.yiot-access input { width:22px; height:22px; flex:none; }
+#yiotScenesGroup { border-top:1px solid var(--border); margin-top:22px; padding-top:16px; }
+@container (max-width:460px) {
+  .yiot-tiles { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; }
+  .yiot-device { padding:12px; border-radius:17px; }
+  .yiot-icon { width:42px; height:49px; }
+  .yiot-power { top:7px; right:7px; }
+}
+@container (min-width:330px) and (max-width:460px) {
+  .yiot-tiles { grid-template-columns:repeat(3,minmax(0,1fr)); gap:9px; }
+  .yiot-device { padding:10px 7px 10px 8px; }
+  .yiot-device h3 { font-size:.875rem; letter-spacing:-.025em; }
+  .yiot-icon { width:35px; height:44px; margin-bottom:8px; }
+  .yiot-power { top:4px; right:4px; border:5px solid transparent; background-clip:padding-box; border-radius:17px; }
+  .yiot-power[aria-pressed=true] { background-clip:padding-box; }
+  .yiot-power svg { width:19px; height:19px; }
+}
 
 /* Agent teams share the character palette of the TV launcher. */
 #agentOrchestratorBox, #agentOrchestratorBox .toggle-row > div, #agentLiveText { min-width:0; overflow-wrap:anywhere; }

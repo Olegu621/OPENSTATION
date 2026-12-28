@@ -21,6 +21,7 @@ class Panel:
         self.fail_config = False
         self.ignore_config = False
         self.yiot = None
+        self.yiot_error = None
         self.reject_device = False
         self.hdmi = {"ok": True, "current": "1080p50hz", "modes": ["480i60hz", "1080p50hz", "1080p60hz"]}
         self.status = {
@@ -76,6 +77,8 @@ class Panel:
             if path.startswith("/api/yandex-iot/") and self.yiot is not None:
                 if path.endswith("/status"):
                     assert url.query == "manage=1"
+                    if self.yiot_error:
+                        return route.fulfill(status=self.yiot_error, json={"ok": False, "error": "Ошибка проверки"})
                     return route.fulfill(json=self.yiot)
                 if path.endswith("/config"):
                     self.yiot["enabled"] = body["enabled"]
@@ -86,6 +89,10 @@ class Panel:
                     item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
                     item["enabledForStation"] = body["enabledForStation"]
                     return route.fulfill(json={"ok": True, **body})
+                if path.endswith("/action") and "deviceId" in body:
+                    item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
+                    item[body["instance"]] = body["value"]
+                    return route.fulfill(json={"ok": True})
             if path == "/api/music/provider":
                 names = ["yandex", "radio", "spotify", "soundcloud", "tidal"]
                 return route.fulfill(json={"provider": body.get("provider", "yandex"),
@@ -615,11 +622,13 @@ def yandex_devices(browser):
         ui.yiot = {
             "ok": True, "enabled": True, "tokenSet": True,
             "devices": [
-                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "on":True,
+                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "type":"devices.types.light", "on":True,
                  "supportsOnOff":True, "supportsBrightness":True, "brightness":49, "enabledForStation":True},
                 {"id":"fan", "name":"Вентилятор", "room":"Спальня", "on":False,
                  "supportsOnOff":True, "enabledForStation":True},
-                {"id":"temp", "name":"Датчик температуры", "room":"Кухня", "enabledForStation":False}
+                {"id":"temp", "name":"Датчик температуры", "enabledForStation":False},
+                {"id":"ac", "name":"Кондиционер", "room":"Спальня", "type":"devices.types.thermostat.ac",
+                 "supportsTemp":True, "targetTemp":22, "enabledForStation":False}
             ],
             "scenarios":[{"id":"evening", "name":"Вечер"}]
         }
@@ -629,10 +638,19 @@ def yandex_devices(browser):
         p.locator('[aria-controls="yandexIotCard"]').first.click()
         rows = p.locator(".yiot-device")
         rows.first.wait_for()
-        assert rows.count() == 3 and p.locator("#yiotScenesGroup").is_visible()
+        assert rows.count() == 4 and p.locator("#yiotScenesGroup").is_visible()
+        assert p.locator("#yiotState").inner_text() == "Подключено"
+        assert p.locator("#yiotCredentials").is_hidden() and p.locator("#yiotToken").is_hidden()
+        assert p.locator(".yiot-room > summary").all_text_contents() == ["Гостиная", "Спальня", "Без комнаты"]
+        assert p.locator(".yiot-room").nth(1).locator("h3").all_text_contents() == ["Вентилятор", "Кондиционер"]
+        assert rows.first.locator(".yiot-power").get_attribute("aria-pressed") == "true"
+        assert rows.last.locator(".yiot-power").count() == 0
         assert rows.first.locator('input[type="range"]').is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 4"
         lamp = rows.first.locator('input[type="checkbox"]')
+        assert lamp.is_hidden()
+        p.locator("#btnYiotSettings").click()
+        assert lamp.is_visible() and p.locator("#yiotToken").is_hidden()
         ui.reject_device = True
         lamp.click()
         p.wait_for_function("() => yiotStatusMsg.textContent.includes('Ошибка записи')")
@@ -642,11 +660,14 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for(state="hidden")
         assert not lamp.is_checked() and rows.first.locator("input[type=range]").is_hidden()
         assert rows.nth(1).locator("button").is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 4"
+        assert p.locator("#yiotState").inner_text() == "Подключено"
         assert not ui.writes("yandex-iot/action") and not ui.writes("yandex-iot/config")
         assert ui.writes("yandex-iot/device") == [{"deviceId":"lamp","enabledForStation":False}] * 2
         p.locator("#yiotEnabled").click()
         rows.first.wait_for(state="hidden")
+        assert p.locator("#yiotState").inner_text() == "Отключено"
+        assert "сохранён" in p.locator("#yiotDetail").inner_text()
         p.locator("#yiotEnabled").click()
         rows.first.wait_for()
         assert not lamp.is_checked()
@@ -654,6 +675,25 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for()
         assert ui.writes("yandex-iot/device")[-1] == {"deviceId":"lamp","enabledForStation":True}
         assert not ui.writes("yandex-iot/action")
+        p.locator("#btnYiotSettings").click()
+        p.locator(".yiot-room > summary").nth(1).click()
+        rows.first.locator(".yiot-power").evaluate("el => { el.click(); el.click(); }")
+        p.wait_for_function("() => document.querySelector('.yiot-power')?.getAttribute('aria-pressed') === 'false'")
+        assert ui.writes("yandex-iot/action") == [{"deviceId":"lamp", "type":"devices.capabilities.on_off", "instance":"on", "value":False}]
+        assert not p.locator(".yiot-room").nth(1).evaluate("el => el.open")
+        for code, text in [(502, "Нет связи"), (401, "Нужен вход")]:
+            ui.yiot_error = code
+            p.locator("#btnYiotRefresh").click()
+            p.wait_for_function("s => yiotState.textContent === s", arg=text)
+            assert p.locator("#yiotError").is_visible() and not rows.count()
+            assert p.locator("#btnYiotRefresh span").is_visible()
+            assert p.locator("#yiotToken").is_visible() == (code == 401)
+        ui.yiot_error = None
+        ui.yiot["devices"] = []
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+        assert p.locator("#yiotToken").is_hidden() and p.locator("#yiotError").is_hidden()
+        assert "нет устройств" in p.locator("#yiotStatusMsg").inner_text()
         assert p.locator("#yandexIotCard").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
         ui.close()
         print("OK Yandex device access, retry and restore", w, h)
