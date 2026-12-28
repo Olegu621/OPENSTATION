@@ -80,14 +80,27 @@ class FirmwarePackageTest(unittest.TestCase):
                          "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb")
         self.assertEqual(legacy["files"]["launcher"]["url"],
                          "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk")
-        self.assertEqual(active["version"], self.manifest["version"])
+        # A Max-only radio hotfix must leave the Android 6 channel pinned
+        # to its tested bridge and second-stage launcher.
+        self.assertIn(active["version"], {"2.0.47", self.manifest["version"]})
         if active["version"] == legacy["version"]:
             self.assertGreaterEqual(active["buildTimeUtc"], legacy["buildTimeUtc"])
             different = {key for key, entry in active["files"].items()
                          if entry["sha256"] != legacy["files"][key]["sha256"]}
             self.assertEqual(different, {"launcher"})
-        self.assertEqual(active["files"]["launcher"], self.manifest["files"]["launcher"])
+        separate = active["version"] != self.manifest["version"]
+        if separate:
+            self.assertEqual(active["files"]["launcher"], {
+                "fileName": "OpenStationLauncher.apk",
+                "size": 33204688,
+                "sha256": "4aae48137409e91ca6c6f6a7e29ee965741bd75e737f8728ec3c74745c94e7e0",
+                "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationLauncher.apk",
+            })
+        else:
+            self.assertEqual(active["files"]["launcher"], self.manifest["files"]["launcher"])
         for key, entry in active["files"].items():
+            if separate and key == "launcher":
+                continue  # verified against the signed v2.0.47 artifact above
             folder = FIRMWARE if key in ("launcher", "ime") else one
             path = folder / entry["fileName"]
             self.assertEqual(path.stat().st_size, entry["size"])

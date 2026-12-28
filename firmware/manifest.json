@@ -4,46 +4,46 @@
   "channel": "max",
   "device": "yandexstation_2",
   "isBeta": false,
-  "version": "2.0.47",
+  "version": "2.0.48",
   "autonomous": true,
-  "changelog": "Новый док избранных приложений и заставка с большими часами. Вверх открывает заставку, вниз выбирает избранное. Улучшили распознавание коротких команд, выбор плеера, поиск настроек и восстановление связи. В «Доме с Алисой» появились комнаты и статус подключения. Пульт можно подключить из веб-панели.",
-  "buildTimeUtc": "2026-12-28T17:20:29Z",
+  "changelog": "Исправление Wi-Fi на Станции Макс с Intel 7265. Убрали принудительное выключение Wi-Fi при восстановлении адаптера. Добавили повторные попытки, если Wi-Fi включён, а адаптер не запустился. На ТВ откройте «Настройки станции» → «Подключить Wi-Fi».",
+  "buildTimeUtc": "2026-12-28T17:59:25Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 18613152,
-      "sha256": "498a362205749e8aa39b9ef56265c31416e8e47917f06228cc0c2e7734a3efa6",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/openstationd"
+      "size": 18617520,
+      "sha256": "68e9dc97fb329487a8cacad7468e95b7b4c4b40a79c1d77cd223dc5d9a3b979b",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672128,
       "sha256": "2980e1e014cd84619ca8b07c97e14bf8852e2f7272d6bbe230fde2cdb49db4e0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 33204688,
-      "sha256": "4aae48137409e91ca6c6f6a7e29ee965741bd75e737f8728ec3c74745c94e7e0",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationLauncher.apk"
+      "size": 33204690,
+      "sha256": "44e5777199fa6f6f126aa9908c5dade7803203dc78adb510f6ff5e9d4e330c24",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 685999,
       "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/OpenStationIME.apk"
     },
     "bootanimation": {
       "fileName": "bootanimation.zip",
       "size": 6709382,
       "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/bootanimation.zip"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/bootanimation.zip"
     },
     "bootlogo": {
       "fileName": "logo.img",
       "size": 2252608,
       "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/logo.img"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.48/logo.img"
     }
   }
 }

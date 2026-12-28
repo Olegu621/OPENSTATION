@@ -2703,6 +2703,9 @@ class MainActivity : Activity() {
                 "headphones" to "Наушники", "both" to "Динамики и наушники", "hdmi" to "Телевизор по HDMI")
             stationChoice("Выход звука", routes, labels, outputRoute) { applyOutputRoute(it) }
         }
+        entry(R.drawable.ic_hw_wifi, "Подключить Wi-Fi", "Выбрать сеть или изменить подключение") {
+            openSettingsIntent(Settings.ACTION_WIFI_SETTINGS, "com.android.tv.settings")
+        }
         tileEq = entry(R.drawable.ic_hw_eq, "Эквалайзер", "Звучание музыки, фильмов и голоса") {
             val labels = mapOf("balanced" to "Баланс", "flat" to "Без обработки", "bass_boost" to "Больше баса",
                 "vocal" to "Вокал", "night" to "Ночь", "rock" to "Рок", "electronic" to "Электронная музыка")

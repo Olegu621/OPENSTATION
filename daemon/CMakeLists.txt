@@ -354,6 +354,7 @@ if(OPENSTATION_BUILD_TESTS)
         playback_gap_policy_test
         quick_media_commands_test
         remote_keys_test
+        intel_wifi_recovery_test
         rtw_sdio_heal_test
         safe_mode_keys_test
         screen_animation_policy_test
