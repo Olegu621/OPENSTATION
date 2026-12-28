@@ -362,6 +362,18 @@ void test_pure_helpers() {
         assert(openstation::json::Parser::parse(R"({"name":"solo","parameters":{"type":"OBJECT","properties":{"x":{"type":"NUMBER"}}}})", one));
         const Value t2 = convert_tool_decls(one);
         assert(t2.arr_val.size() == 1 && t2.arr_val[0].get("parameters")->get("properties")->get("x")->get("type")->as_str() == "number");
+        // MCP-style declaration converts like other plugin declarations
+        Value mcp_decl;
+        assert(openstation::json::Parser::parse(
+            R"({"name":"ha_mcp_HassTurnOn","description":"Turn on","behavior":"BLOCKING","parameters":{"type":"OBJECT","properties":{"name":{"type":"STRING"}},"required":["name"]}})",
+            mcp_decl));
+        const Value mcp_tools = convert_tool_decls(mcp_decl);
+        assert(mcp_tools.arr_val.size() == 1);
+        assert(mcp_tools.arr_val[0].get("type")->as_str() == "function");
+        assert(mcp_tools.arr_val[0].get("name")->as_str() == "ha_mcp_HassTurnOn");
+        assert(!mcp_tools.arr_val[0].get("behavior"));
+        assert(mcp_tools.arr_val[0].get("parameters")->get("type")->as_str() == "object");
+        assert(mcp_tools.arr_val[0].get("parameters")->get("required")->arr_val[0].as_str() == "name");
     }
 
     // user_text_for returns the stored text or a default per kind

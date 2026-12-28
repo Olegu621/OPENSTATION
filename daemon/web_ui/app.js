@@ -3232,6 +3232,12 @@
             ? "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова"
             : "eyJ…";
         }
+        if ($("haMcpMode") && document.activeElement !== $("haMcpMode")) {
+          $("haMcpMode").value = cfg.homeAssistant.mcpMode || "rest";
+        }
+        if ($("haMcpUrl") && document.activeElement !== $("haMcpUrl")) {
+          $("haMcpUrl").value = cfg.homeAssistant.mcpUrl || "";
+        }
       }
 
       if ($("mqttEn")) $("mqttEn").checked = !!cfg.mqtt?.enabled;
@@ -8020,6 +8026,12 @@
       if ($("haUrl")) $("haUrl").value = ha.url || "";
       if ($("haToken")) $("haToken").placeholder = ha.tokenSet
         ? "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова" : "eyJ…";
+      if ($("haMcpMode") && document.activeElement !== $("haMcpMode")) {
+        $("haMcpMode").value = ha.mcpMode || "rest";
+      }
+      if ($("haMcpUrl") && document.activeElement !== $("haMcpUrl")) {
+        $("haMcpUrl").value = ha.mcpUrl || "";
+      }
     }
     if ($("haConnectionStatus")) {
       $("haConnectionStatus").textContent = show && reason && reason !== "not_configured" ? reason : "";
@@ -8358,7 +8370,11 @@
   }
 
   if ($("btnHaSave")) {
-    for (const id of ["haUrl", "haToken"]) $(id).addEventListener("input", () => {
+    for (const id of ["haUrl", "haToken", "haMcpUrl"]) $(id).addEventListener("input", () => {
+      haDraft = true;
+      if ($("btnHaCancel")) $("btnHaCancel").hidden = false;
+    });
+    if ($("haMcpMode")) $("haMcpMode").addEventListener("change", () => {
       haDraft = true;
       if ($("btnHaCancel")) $("btnHaCancel").hidden = false;
     });
@@ -8381,22 +8397,84 @@
         showToast("Введите долгоживущий токен Home Assistant.", true);
         return;
       }
-      if (!token && url !== saved.url &&
-          !confirm("Использовать сохранённый токен Home Assistant для нового адреса " + url + "?")) return;
-      const patch = { homeAssistant: { url } };
+      const sameOrigin = (a, b) => {
+        try { return !a.includes("\\") && new URL(a).origin === new URL(b).origin; }
+        catch { return false; }
+      };
+      if (!token && !sameOrigin(saved.url, url)) {
+        showToast("При смене сервера Home Assistant введите токен заново.", true);
+        return;
+      }
+      // Raw value (no trim): leading/trailing whitespace must be rejected, matching config.cpp.
+      const mcpUrl = $("haMcpUrl").value;
+      const mcpMode = $("haMcpMode").value || "rest";
+      // Must match DaemonConfig::sanitize_and_validate in config.cpp.
+      const isValidMcpUrl = (u) => {
+        if (!u) return true;
+        if (u.length > 512 || !/^[\x21-\x7E]+$/.test(u) || /[@?#]/.test(u)) return false;
+        const scheme = /^https?:\/\//i.exec(u);
+        if (!scheme) return false;
+        const rest = u.slice(scheme[0].length);
+        const slash = rest.indexOf("/");
+        const authority = slash === -1 ? rest : rest.slice(0, slash);
+        if (!authority) return false;
+        let host = "", port = null;
+        if (authority[0] === "[") {
+          const rb = authority.indexOf("]");
+          if (rb <= 1) return false;
+          host = authority.slice(0, rb + 1);
+          const tail = authority.slice(rb + 1);
+          if (tail) {
+            if (tail[0] !== ":") return false;
+            port = tail.slice(1);
+          }
+        } else {
+          if (/[\[\]]/.test(authority)) return false;
+          const colon = authority.indexOf(":");
+          if (colon === -1) host = authority;
+          else { host = authority.slice(0, colon); port = authority.slice(colon + 1); }
+        }
+        if (!host) return false;
+        if (port !== null) {
+          if (!/^[0-9]+$/.test(port)) return false;
+          const p = Number(port);
+          if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+        }
+        return true;
+      };
+      if (!isValidMcpUrl(mcpUrl) || (mcpUrl && !sameOrigin(mcpUrl, url))) {
+        const msg = "MCP должен использовать тот же протокол, сервер и порт, что и Home Assistant. Проверьте адрес MCP: http(s):// без логина/пароля, параметров (?/#) и пробелов, до 512 символов.";
+        if ($("haConnectionStatus")) $("haConnectionStatus").textContent = msg;
+        showToast(msg, true);
+        return;
+      }
+      if (!["rest", "mcp", "both"].includes(mcpMode)) {
+        if ($("haConnectionStatus")) $("haConnectionStatus").textContent = "Неизвестный режим Home Assistant.";
+        return;
+      }
+      const patch = { homeAssistant: { url, mcpMode, mcpUrl } };
       if (token) patch.homeAssistant.token = token;
-      const fields = [$("btnHaSave"), $("haUrl"), $("haToken"), $("btnHaCancel")].filter(Boolean);
+      const fields = [$("btnHaSave"), $("haUrl"), $("haToken"), $("haMcpMode"), $("haMcpUrl"), $("btnHaCancel")].filter(Boolean);
       fields.forEach(el => { el.disabled = true; });
       try {
         const r = await pushPartialConfig(patch);
         if (!r) return;
-        if (!r.config?.homeAssistant?.tokenSet || r.config.homeAssistant.url !== url) {
-          showToast("Проверьте адрес и токен. Настройки не подтверждены станцией.", true);
-          return;
+        const savedHa = r.config && r.config.homeAssistant;
+        if (!savedHa || !savedHa.tokenSet || savedHa.url !== url ||
+            (savedHa.mcpMode || "rest") !== mcpMode || (savedHa.mcpUrl || "") !== mcpUrl) {
+          const msg = savedHa && savedHa.mcpMode !== undefined &&
+              ((savedHa.mcpMode || "rest") !== mcpMode || (savedHa.mcpUrl || "") !== mcpUrl)
+            ? "Станция не применила настройки MCP: проверьте адрес MCP и режим."
+            : "Проверьте адрес и токен. Настройки не подтверждены станцией.";
+          if ($("haConnectionStatus")) $("haConnectionStatus").textContent = msg;
+          showToast(msg, true);
+          return; // keep draft (haDraft stays true, fields keep submitted values)
         }
         haDraft = false;
         if ($("btnHaCancel")) $("btnHaCancel").hidden = true;
         $("haUrl").value = url;
+        if ($("haMcpMode")) $("haMcpMode").value = savedHa.mcpMode || "rest";
+        if ($("haMcpUrl")) $("haMcpUrl").value = savedHa.mcpUrl || "";
         $("haToken").value = "";
         $("haToken").placeholder = "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова";
         if ($("haConnectionStatus")) $("haConnectionStatus").textContent = "Проверяем подключение…";

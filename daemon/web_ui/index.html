@@ -1993,6 +1993,10 @@
                 <div class="form-row"><label for="haUrl">Адрес Home Assistant</label><input type="text" id="haUrl" placeholder="http://192.168.1.10:8123" /></div>
                 <div class="form-row"><label for="haToken">Долгоживущий токен</label><input type="password" id="haToken" placeholder="eyJ…" autocomplete="off" /></div>
               </div>
+              <div class="grid-2-tight">
+                <div class="form-row"><label for="haMcpMode">Режим Home Assistant</label><select id="haMcpMode"><option value="rest">Только REST</option><option value="mcp">MCP + fallback</option><option value="both">REST + MCP</option></select></div>
+                <div class="form-row"><label for="haMcpUrl">Адрес MCP</label><input type="text" id="haMcpUrl" placeholder="по умолчанию <URL>/api/mcp" /></div>
+              </div>
               <div class="btn-row">
                 <button class="btn btn-accent" id="btnHaSave" type="button">Подключить</button>
                 <button class="btn btn-sm" id="btnHaCancel" type="button" hidden>Отменить изменения</button>

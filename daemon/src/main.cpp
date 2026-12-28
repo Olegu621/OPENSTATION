@@ -45,6 +45,7 @@
 #include "hw/yst1_dsp_shm.hpp"
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
+#include "net/ha_mcp_client.hpp"
 #include "net/yandex_iot.hpp"
 #include "net/yandex_iot_oauth.hpp"
 #include "net/tuya_client.hpp"
@@ -6252,7 +6253,15 @@ int main(int argc, char** argv) {
         }
         ctx += ")\n";
         if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
-            ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
+            if (c.home_assistant.mcp_mode == "mcp" || c.home_assistant.mcp_mode == "both") {
+                ctx += "- Home Assistant подключён через MCP (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен, их состояний и управления сначала вызывай инструменты ha_mcp_* и передавай параметры строго по JSON-схеме конкретного инструмента (цель может задаваться именем/комнатой/alias, а не только entity_id). REST (ha_get_states / ha_call_service) используй только как fallback, когда нужный MCP-инструмент отсутствует или вернул обычную ошибку (не mcp_outcome_unknown). ";
+                if (c.home_assistant.mcp_mode == "both") {
+                    ctx += "Для точного управления по известному entity_id и паре domain/service используй ha_call_service. ";
+                }
+                ctx += "Историю и статистику получай через ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени). Если инструмент вернул ошибку mcp_outcome_unknown, исход действия неизвестен: перед ЛЮБЫМ повтором или REST fallback (ha_call_service) обязательно сначала проверь текущее состояние — прочитай состояния (read states) через инструмент состояния ha_mcp_* или ha_get_states — и НЕ повторяй действие и НЕ вызывай REST-сервис вслепую.\n";
+            } else {
+                ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
+            }
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
         }
@@ -6473,6 +6482,21 @@ int main(int argc, char** argv) {
         }
         return parsed;
     };
+    auto ha_mcp = std::make_shared<HaMcpClient<>>();
+    auto ha_merged_plugin_tools = [&, ha_mcp]() -> json::Value {
+        HomeAssistantConfig ha;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            ha = cfg.home_assistant;
+        }
+        json::Value merged = plugins.get_assistant_tool_decls();
+        if (!merged.is_arr()) merged = json::Value::make_arr();
+        const json::Value mcp_decls = ha_mcp->tool_decls(ha, merged);
+        if (mcp_decls.is_arr()) {
+            for (const auto& td : mcp_decls.arr_val) merged.push(td);
+        }
+        return merged;
+    };
     auto build_agent_exec_cfg = [&]() -> openstation::AgentExecConfig {
         openstation::AgentExecConfig ac;
         ac.display_action = display_action;
@@ -6488,7 +6512,7 @@ int main(int argc, char** argv) {
                 ac.google_connect_host = host;
             }
         }
-        ac.plugin_tools = plugins.get_assistant_tool_decls();
+        ac.plugin_tools = ha_merged_plugin_tools();
         {
             const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
                                 (!is_one || hw::read_yst1_hdmi_plugged());
@@ -6497,7 +6521,7 @@ int main(int argc, char** argv) {
         }
         return ac;
     };
-    auto perform_tool = [&](const std::string& name, const json::Value& args,
+    auto perform_tool = [&, ha_mcp](const std::string& name, const json::Value& args,
                           const std::atomic<bool>* abort_req) -> json::Value {
         // Session-level cancellation (OpenAI tool budget) falls back to the daemon stop flag.
         const std::atomic<bool>* abort = abort_req ? abort_req : &g_stop;
@@ -9414,6 +9438,7 @@ int main(int argc, char** argv) {
             return res;
         }
 
+        // Plugin registry owns its declared names first (a plugin may use ha_mcp_*).
         if (plugins.has_tool(name)) {
             auto route=plugins.music_route_for_tool(name);
             if (route.is_obj()) {
@@ -9430,6 +9455,16 @@ int main(int argc, char** argv) {
                 leds.trigger_task_icon("settings", 0, 212, 255, 3200);
             }
             return plugins.execute_tool(name, args, abort);
+        }
+
+        if (name.rfind("ha_mcp_", 0) == 0) {
+            HomeAssistantConfig ha;
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                ha = cfg.home_assistant;
+            }
+            // call_tool also enforces the mode gate (ha_mcp_disabled, zero HTTP).
+            return ha_mcp->call_tool(ha, name, args.is_obj() ? args : Value::make_obj(), abort);
         }
 
         res["ok"] = Value::make_bool(false);
@@ -9523,7 +9558,7 @@ int main(int argc, char** argv) {
         }
     });
     acb.get_plugin_tools = [&]() -> json::Value {
-        return plugins.get_assistant_tool_decls();
+        return ha_merged_plugin_tools();
     };
     acb.get_plugin_instructions = [&]() -> std::string {
         return plugins.get_assistant_prompt_suffix();
@@ -12029,7 +12064,14 @@ fi
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
                 if (const auto* iot = v.get("yandexIot"); iot && iot->is_obj() &&
-                    (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) yiot_pairing.invalidate();
+                    (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) {
+                    if (const auto* ha = v.get("homeAssistant"); ha && ha->is_obj()) {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        if (!openstation::ha_mcp_patch_allowed(cfg.home_assistant, *ha))
+                            return HttpResponse::json(R"({"error":"Проверьте адрес MCP и токен Home Assistant."})", 400);
+                    }
+                    yiot_pairing.invalidate();
+                }
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
                 DaemonConfig c;
                 bool assistant_name_changed = false;
@@ -12049,6 +12091,10 @@ fi
                     if (mute && mute->is_bool()) {
                         if (!mute->as_bool() && inputs.mic_hardware_muted())
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
+                    }
+                    if (const auto* ha = v.get("homeAssistant"); ha && ha->is_obj() &&
+                        !openstation::ha_mcp_patch_allowed(c.home_assistant, *ha)) {
+                        return HttpResponse::json(R"({"error":"Адрес MCP должен совпадать с сервером Home Assistant. При смене сервера введите токен заново."})", 400);
                     }
                     c.from_json(v);
                     if (loc_v && loc_v->is_obj()) {

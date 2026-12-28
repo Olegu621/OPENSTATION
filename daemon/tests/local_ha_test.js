@@ -75,10 +75,10 @@ test("HA offline contacts and motion sensors never imply a closed door or no mov
   assert.equal(device.children[0].children[1].textContent, "Недоступно");
 });
 
-test("HA checks the address and asks before reusing a token on another server", async () => {
-  const field = () => ({value:"", addEventListener(event, fn) { this[event]=fn; }});
-  const ui={haUrl:field(), haToken:field(), btnHaSave:field()};
-  const saved={url:"http://old-host:8123", tokenSet:false};
+test("HA requires a fresh token on server change and rejects cross-origin MCP", async () => {
+  const field = (value="") => ({value, addEventListener(event, fn) { this[event]=fn; }});
+  const ui={haUrl:field(), haToken:field(), haMcpMode:field("rest"), haMcpUrl:field(), btnHaSave:field()};
+  const saved={url:"http://old-host:8123", mcpMode:"rest", mcpUrl:"", tokenSet:false};
   const sent=[], notices=[], prompts=[];
   let approved=false;
   const save = app.slice(app.indexOf('if ($("btnHaSave"))'), app.indexOf('if ($("btnHaReconfig"))'));
@@ -87,7 +87,9 @@ test("HA checks the address and asks before reusing a token on another server", 
     confirm:text=>{prompts.push(text);return approved;}, showToast:text=>notices.push(text), loadHome(){},
     pushPartialConfig:async patch=>{
       sent.push({...patch.homeAssistant});
-      return {config:{homeAssistant:{url:patch.homeAssistant.url,tokenSet:true}}};
+      const {url, mcpMode, mcpUrl} = patch.homeAssistant;
+      Object.assign(saved, {url, mcpMode, mcpUrl, tokenSet:true});
+      return {config:{homeAssistant:{url:saved.url, mcpMode:saved.mcpMode, mcpUrl:saved.mcpUrl, tokenSet:saved.tokenSet}}};
     }
   });
   ui.haUrl.value="http://new-host:8123/";
@@ -95,20 +97,50 @@ test("HA checks the address and asks before reusing a token on another server", 
   assert.match(notices[0],/токен/);
   saved.tokenSet=true;
   await ui.btnHaSave.click();
-  assert.match(prompts[0],/new-host/);
+  assert.equal(prompts.length,0);
   assert.equal(sent.length,0);
-  approved=true;
+  ui.haUrl.value="http://old-host:8123/";
+  ui.haMcpUrl.value="https://other/mcp";
   await ui.btnHaSave.click();
-  assert.deepEqual(sent,[{url:"http://new-host:8123"}]);
+  assert.equal(sent.length,0);
+  ui.haMcpUrl.value="";
+  await ui.btnHaSave.click();
+  assert.deepEqual(sent,[{url:"http://old-host:8123",mcpMode:"rest",mcpUrl:""}]);
   ui.haUrl.value="https://domain?wrong";
   ui.haToken.value="new-token";
   await ui.btnHaSave.click();
   assert.equal(sent.length,1);
   ui.haUrl.value="https://дом.рф/";
   await ui.btnHaSave.click();
-  assert.equal(prompts.length,2);
-  assert.deepEqual(sent[1],{url:"https://xn--d1aqf.xn--p1ai", token:"new-token"});
+  assert.equal(prompts.length,0);
+  assert.deepEqual(sent[1],{url:"https://xn--d1aqf.xn--p1ai", mcpMode:"rest", mcpUrl:"", token:"new-token"});
   assert.equal(ui.haToken.value,"");
+});
+
+test("HA saves MCP mode and URL for the same host without resending the token", async () => {
+  const field = (value="") => ({value, hidden:false, addEventListener(event, fn) { this[event]=fn; }});
+  const ui={haUrl:field("http://same-host:8123"), haToken:field(), haMcpMode:field("rest"),
+    haMcpUrl:field(), btnHaSave:field(), btnHaCancel:field(), haConnectionStatus:{}};
+  const saved={url:"http://same-host:8123", mcpMode:"rest", mcpUrl:"", tokenSet:true};
+  const sent=[];
+  const save = app.slice(app.indexOf('if ($("btnHaSave"))'), app.indexOf('if ($("btnHaReconfig"))'));
+  vm.runInNewContext(save, {
+    URL, $:id=>ui[id], state:{config:{homeAssistant:saved}}, haDraft:false,
+    confirm:assert.fail, showToast:assert.fail, loadHome:async()=>{},
+    pushPartialConfig:async patch=>{
+      sent.push({...patch.homeAssistant});
+      const {url, mcpMode, mcpUrl} = patch.homeAssistant;
+      Object.assign(saved, {url, mcpMode, mcpUrl});
+      return {config:{homeAssistant:{url:saved.url, mcpMode:saved.mcpMode, mcpUrl:saved.mcpUrl, tokenSet:saved.tokenSet}}};
+    }
+  });
+  ui.haMcpMode.value="both";
+  ui.haMcpUrl.value="http://same-host:8123/custom/mcp";
+  await ui.btnHaSave.click();
+  assert.deepEqual(sent, [{url:"http://same-host:8123", mcpMode:"both", mcpUrl:"http://same-host:8123/custom/mcp"}]);
+  assert.equal(ui.haMcpMode.value, saved.mcpMode);
+  assert.equal(ui.haMcpUrl.value, saved.mcpUrl);
+  assert.equal(ui.btnHaCancel.hidden, true);
 });
 
 test("HA keeps a connection draft when an older device refresh completes", async () => {

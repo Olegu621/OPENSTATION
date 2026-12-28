@@ -303,6 +303,8 @@ struct AlarmEntry {
 struct HomeAssistantConfig {
     std::string url;   // e.g. http://192.168.1.10:8123 (no trailing slash)
     std::string token; // long-lived access token; never exposed via status JSON
+    std::string mcp_mode = "rest"; // "rest", "mcp", or "both"
+    std::string mcp_url;           // optional MCP endpoint override; empty = <ha url>/api/mcp
 };
 
 struct YandexIotConfig {

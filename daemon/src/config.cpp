@@ -588,6 +588,75 @@ void DaemonConfig::sanitize_and_validate() {
         home_assistant.url = strip_ascii(home_assistant.url, 256);
         while (!home_assistant.url.empty() && home_assistant.url.back() == '/') home_assistant.url.pop_back();
         home_assistant.token = strip_ascii(home_assistant.token, 2048);
+        if (home_assistant.mcp_mode != "rest" && home_assistant.mcp_mode != "mcp" &&
+            home_assistant.mcp_mode != "both") {
+            home_assistant.mcp_mode = "rest";
+        }
+        // Must match the web UI validation rules exactly: printable non-space ASCII,
+        // <=512 bytes (never truncated), case-insensitive http(s):// scheme, no @/?/#,
+        // non-empty authority host, and optional numeric port 1-65535.
+        if (!home_assistant.mcp_url.empty()) {
+            const std::string& u = home_assistant.mcp_url;
+            auto has_scheme = [&](const char* pfx, size_t n) {
+                if (u.size() < n) return false;
+                for (size_t i = 0; i < n; ++i) {
+                    char c = u[i];
+                    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                    if (c != pfx[i]) return false;
+                }
+                return true;
+            };
+            size_t scheme_len = 0;
+            if (has_scheme("http://", 7)) scheme_len = 7;
+            else if (has_scheme("https://", 8)) scheme_len = 8;
+
+            bool valid = scheme_len > 0 && u.size() <= 512 &&
+                         u.find('@') == std::string::npos &&
+                         u.find('?') == std::string::npos &&
+                         u.find('#') == std::string::npos;
+            for (unsigned char uc : u) {
+                if (uc < 0x21 || uc > 0x7E) { valid = false; break; }
+            }
+            if (valid) {
+                const size_t slash = u.find('/', scheme_len);
+                const std::string authority = (slash == std::string::npos)
+                    ? u.substr(scheme_len) : u.substr(scheme_len, slash - scheme_len);
+                std::string host, port;
+                bool has_port = false;
+                if (authority.empty()) {
+                    valid = false;
+                } else if (authority.front() == '[') {
+                    const size_t rb = authority.find(']');
+                    if (rb == std::string::npos || rb <= 1) {
+                        valid = false;
+                    } else {
+                        host = authority.substr(0, rb + 1);
+                        if (rb + 1 < authority.size()) {
+                            if (authority[rb + 1] != ':') valid = false;
+                            else { has_port = true; port = authority.substr(rb + 2); }
+                        }
+                    }
+                } else if (authority.find('[') != std::string::npos || authority.find(']') != std::string::npos) {
+                    valid = false;
+                } else {
+                    const size_t colon = authority.find(':');
+                    if (colon == std::string::npos) host = authority;
+                    else { host = authority.substr(0, colon); has_port = true; port = authority.substr(colon + 1); }
+                }
+                if (host.empty()) valid = false;
+                if (valid && has_port) {
+                    long p = 0;
+                    if (port.empty()) valid = false;
+                    for (char pc : port) {
+                        if (pc < '0' || pc > '9') { valid = false; break; }
+                        p = p * 10 + (pc - '0');
+                        if (p > 65535) { valid = false; break; }
+                    }
+                    if (p < 1 || p > 65535) valid = false;
+                }
+            }
+            if (!valid) home_assistant.mcp_url.clear();
+        }
         yandex_iot.token = strip_ascii(yandex_iot.token, 2048);
         tuya.user_code = strip_ascii(tuya.user_code, 64);
         tuya.endpoint = strip_ascii(tuya.endpoint, 256);
@@ -952,6 +1021,8 @@ json::Value DaemonConfig::to_json() const {
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
+    ha["mcpMode"] = Value::make_str(home_assistant.mcp_mode);
+    ha["mcpUrl"] = Value::make_str(home_assistant.mcp_url);
     root["homeAssistant"] = std::move(ha);
 
     Value yiot = Value::make_obj();
@@ -1423,6 +1494,8 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* ha = v.get("homeAssistant"); ha && ha->is_obj()) {
         if (auto* x = ha->get("url"); x && x->is_str()) home_assistant.url = x->as_str();
+        if (auto* x = ha->get("mcpMode"); x && x->is_str()) home_assistant.mcp_mode = x->as_str();
+        if (auto* x = ha->get("mcpUrl"); x && x->is_str()) home_assistant.mcp_url = x->as_str();
         if (auto* clr = ha->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
             home_assistant.token.clear();
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {

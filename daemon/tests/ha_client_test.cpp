@@ -1,4 +1,5 @@
 #include "net/ha_client.hpp"
+#include "net/ha_mcp_client.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -449,5 +450,43 @@ int main() {
         assert(hist.body.get("end_time")->as_str() == "2026-07-15T16:00:00+05:30");
     }
 #endif
+
+    // HA MCP unreachability never breaks REST state fetch or service calls in any mode.
+    for (const char* mode : {"rest", "mcp", "both"}) {
+        HomeAssistantConfig cfg{"http://ha.local:8123", "tok_xyz"};
+        cfg.mcp_mode = mode;
+        cfg.mcp_url = "http://ha.local:8123/mcp";
+        int mcp_hits = 0;
+        auto failing_mcp = [&](const HttpClientRequest& req) -> HttpClientResponse {
+            if (req.url.find("/mcp") != std::string::npos) {
+                ++mcp_hits;
+                HttpClientResponse r;
+                r.ok = false;
+                r.status_code = 0;
+                r.error = "connection refused";
+                return r;
+            }
+            return ha_response(R"([{"entity_id":"light.gostinaya_main","state":"on","attributes":{"friendly_name":"Lamp"}}])");
+        };
+        HaMcpClient mcp_client(failing_mcp);
+        const json::Value decls = mcp_client.tool_decls(cfg);
+        if (std::string(mode) == "rest") {
+            assert(mcp_hits == 0 && decls.arr_val.empty());
+        } else {
+            assert(decls.arr_val.empty()); // MCP down -> no decls, no crash
+        }
+        const json::Value call_res = mcp_client.call_tool(cfg, "ha_mcp_test", json::Value::make_obj());
+        assert(call_res.get("ok") && !call_res.get("ok")->as_bool(true));
+
+        auto rest_transport = [](const HttpClientRequest& req) -> HttpClientResponse {
+            assert(req.url.find("/mcp") == std::string::npos);
+            if (req.method == "POST") return ha_response("[]");
+            return ha_response(R"([{"entity_id":"light.gostinaya_main","state":"on","attributes":{"friendly_name":"Lamp"}}])");
+        };
+        auto states = ha_fetch_states_with(cfg, rest_transport, "", "", true, 10);
+        assert(states.body.get("ok") && states.body.get("ok")->as_bool(false));
+        auto svc = ha_call_service_with(cfg, rest_transport, "light", "turn_on", "light.gostinaya_main", nullptr, true);
+        assert(svc.body.get("ok") && svc.body.get("ok")->as_bool(false));
+    }
     return 0;
 }

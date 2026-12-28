@@ -36,6 +36,7 @@ CXXFLAGS=("${BASEFLAGS[@]}" ${EXTRA[@]+"${EXTRA[@]}"})
 TESTS=(
   "intercom_routing_test|daemon/tests/intercom_routing_test.cpp"
   "ha_client_test|daemon/tests/ha_client_test.cpp"
+  "ha_mcp_client_test|daemon/tests/ha_mcp_client_test.cpp daemon/src/config.cpp"
   "tuya_runtime_test|daemon/tests/tuya_runtime_test.cpp daemon/src/config.cpp"
   "volume_command_test|daemon/tests/volume_command_test.cpp"
   "grounded_search_test|daemon/tests/grounded_search_test.cpp daemon/src/net/grounded_search.cpp"
