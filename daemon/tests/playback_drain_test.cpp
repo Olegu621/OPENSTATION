@@ -76,6 +76,31 @@ int main() {
     assert(!readiness_allows_followup(DrainState::Cancelled, false, true));
     assert(!readiness_allows_followup(DrainState::Drained, false, false)); // mute/stop/timeout
 
+    // Non-PC mute guard is independent of reply entry and still stops muted OAuth/cloud turns.
+    assert(non_pc_chat_mic_muted("chatgpt_oauth", true));
+    assert(!non_pc_chat_mic_muted("chatgpt_oauth", false));
+    assert(non_pc_chat_mic_muted("cloud", true));
+    assert(!non_pc_chat_mic_muted("cloud", false));
+
+    // OAuth/cloud empty initial capture leaves Listening without entering a reply: speak notice.
+    assert(!non_pc_chat_interrupted_listen("chatgpt_oauth", false, false, true));
+    assert(!non_pc_chat_interrupted_listen("cloud", false, false, true));
+
+    // A genuinely interrupted reply (state back to Listening after entering reply) restarts capture.
+    assert(non_pc_chat_interrupted_listen("chatgpt_oauth", false, true, true));
+    assert(non_pc_chat_interrupted_listen("cloud", false, true, true));
+
+    // Active replies (Thinking/Speaking, not Listening) are never pre-empted by this guard.
+    assert(!non_pc_chat_interrupted_listen("chatgpt_oauth", false, true, false));
+    assert(!non_pc_chat_interrupted_listen("cloud", false, true, false));
+
+    // Service announcements/greetings and PC upstream policy bypass the interrupted-listen guard.
+    assert(!non_pc_chat_interrupted_listen("chatgpt_oauth", true, true, true));
+    assert(!non_pc_chat_interrupted_listen("cloud", true, true, true));
+    assert(!non_pc_chat_interrupted_listen("pc", false, true, true));
+    assert(!non_pc_chat_interrupted_listen("pc", false, false, true));
+    assert(!non_pc_chat_mic_muted("pc", true));
+
     std::cout << "playback_drain_test OK\n";
     return 0;
 }

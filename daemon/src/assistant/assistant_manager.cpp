@@ -4,6 +4,7 @@
 #include "assistant/listening_deadline.hpp"
 #include "net/http_client.hpp"
 #include "assistant/assistant_manager.hpp"
+#include "hw/playback_drain.hpp"
 #include "assistant/agent_runner.hpp"
 #include "assistant/deepseek_voice.hpp"
 #include "assistant/giga_am_asr.hpp"
@@ -2204,6 +2205,10 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
 
 std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
     using json::Value;
+    const auto chat_interrupted = [&]() {
+        return session_abort_.load() || !running_.load() || mic_muted_.load() ||
+               state_.load() == AssistantState::Listening;
+    };
     const bool hosted = cfg.routing == "cloud";
     HttpClientRequest base_req;
     if (!local_voice::make_chat_request(cfg, text, base_req))
@@ -2215,6 +2220,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     if (!use_tools) {
         base_req.abort_req = &session_abort_;
         auto response = http_perform(base_req);
+        if (hosted && chat_interrupted()) return "";
         if (hosted) {
             if (response.status_code == 401 || response.status_code == 403)
                 return "Провайдер отклонил запрос. Проверьте ключ и доступ к модели.";
@@ -2275,7 +2281,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     std::map<std::string, int> seen_calls;
     constexpr int kMaxCloudToolRounds = 6;
     for (int round = 0; round < kMaxCloudToolRounds; ++round) {
-        if (session_abort_.load() || !running_.load()) return "";
+        if (chat_interrupted()) return "";
         const bool final_round = (round == kMaxCloudToolRounds - 1);
         Value req_body = body;
         req_body["messages"] = messages;
@@ -2292,6 +2298,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         req.max_body_bytes = 256 * 1024;
         req.abort_req = &session_abort_;
         auto response = http_perform(req);
+        if (chat_interrupted()) return "";
 
         // If a custom/older cloud model rejects `tools`, retry transparently without tools once.
         if (response.status_code == 400 && tools_supported && round == 0 &&
@@ -2329,7 +2336,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
 
         messages.push(*msg);
         for (const auto& tc : tcs->arr_val) {
-            if (session_abort_.load() || !running_.load()) return "";
+            if (chat_interrupted()) return "";
             const std::string call_id = tc.get("id") ? tc.get("id")->as_str() : "call_0";
             const auto* fn = tc.get("function");
             const std::string tool_name = (fn && fn->get("name")) ? fn->get("name")->as_str() : "";
@@ -2472,6 +2479,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                           : (cfg.routing == "pc" || cfg.routing == "cloud" ? cfg.routing : "local"));
         std::string answer;
         bool sleep_after_turn = false;
+        bool entered_reply = false; // false for pre-reply input failures that leave state Listening
         if (service) {
             answer=text;
             if (style==SessionStyle::Greet) {
@@ -2545,6 +2553,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 }
             }
             if (answer.empty()) {
+                entered_reply = true;
                 if (short_voice_stop(text,cfg.kws_keywords) && steady_now_ms() < named_reply_stop_until_ms_.load()) {
                     stop_session("local_stop_reply");
                     return true;
@@ -2620,7 +2629,15 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 }
             }
         }
-        if (!running_ || session_abort_) return true;
+        if (!running_ || session_abort_ || non_pc_chat_mic_muted(cfg.routing, mic_muted_.load())) return true;
+        if (non_pc_chat_interrupted_listen(cfg.routing, service, entered_reply, state_.load() == AssistantState::Listening)) {
+            // Interrupted chat must not record error/partial history or fall back to replaying it.
+            // Preserve interrupted-listen flow exactly like an interrupted reply drain.
+            auto_followup = false;
+            src = TriggerSource::Manual;
+            text.clear();
+            continue;
+        }
         if (!service) {
             { std::lock_guard<std::mutex> lk(hist_mu_); last_model_text_=answer; }
             append_history("model", answer, oauth_route);

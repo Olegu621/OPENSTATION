@@ -44,6 +44,18 @@ inline bool readiness_allows_followup(DrainState state, bool interrupted_guard, 
     return state == DrainState::Drained && !interrupted_guard && eligible;
 }
 
+// Non-PC chat routes retain fork mute/interrupted-listen handling; PC uses upstream playback.
+inline bool non_pc_chat_mic_muted(const std::string& routing, bool mic_muted) {
+    return routing != "pc" && mic_muted;
+}
+
+// Only a reply that was actually entered can be an interrupted reply. Initial input
+// failures (e.g. empty capture) also leave state Listening and must still speak their notice.
+inline bool non_pc_chat_interrupted_listen(const std::string& routing, bool service,
+                                           bool entered_reply, bool listening) {
+    return routing != "pc" && !service && entered_reply && listening;
+}
+
 // Pure playback-ticket ledger shared by AudioEngine and AssistantManager.
 // A ticket becomes Drained only after input is sealed and the backend's presented
 // position reaches the last real sample. Queue-empty, silence keepalive and gaps
