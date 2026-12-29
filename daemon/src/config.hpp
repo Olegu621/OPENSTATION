@@ -263,6 +263,7 @@ struct WyomingConfig {
     std::string device_name = platform::current_profile().short_model;
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     bool use_local_kws = false;       // trigger Wyoming turn via local Sherpa KWS wake word
+    bool quick_music_commands = false; // with use_local_kws: also run assistant.quickMusicCommands locally
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
     bool pulsar_nearest = false;

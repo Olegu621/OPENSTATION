@@ -962,6 +962,7 @@ json::Value DaemonConfig::to_json() const {
     wy["deviceName"] = Value::make_str(wyoming.device_name);
     wy["alwaysStream"] = Value::make_bool(wyoming.always_stream);
     wy["useLocalKws"] = Value::make_bool(wyoming.use_local_kws);
+    wy["quickMusicCommands"] = Value::make_bool(wyoming.quick_music_commands);
     wy["vadThreshold"] = Value::make_int(wyoming.vad_threshold);
     wy["pulsarNearest"] = Value::make_bool(wyoming.pulsar_nearest);
     wy["pulsarName"] = Value::make_str(wyoming.pulsar_name);
@@ -1416,6 +1417,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = wy->get("deviceName"); x && x->is_str()) wyoming.device_name = x->as_str();
         if (auto* x = wy->get("alwaysStream"); x && x->is_bool()) wyoming.always_stream = x->as_bool();
         if (auto* x = wy->get("useLocalKws"); x && x->is_bool()) wyoming.use_local_kws = x->as_bool();
+        if (auto* x = wy->get("quickMusicCommands"); x && x->is_bool()) wyoming.quick_music_commands = x->as_bool();
         if (auto* x = wy->get("vadThreshold"); x && x->is_num()) wyoming.vad_threshold = x->as_int();
         if (auto* x = wy->get("pulsarNearest"); x && x->is_bool()) wyoming.pulsar_nearest = x->as_bool();
         if (auto* x = wy->get("pulsarName"); x && x->is_str()) wyoming.pulsar_name = x->as_str();

@@ -15,7 +15,10 @@ int main() {
     assert(original.same_source(cfg.ota));
     apply(cfg, R"({"ota":{"releaseTrack":"beta"}})");
     assert(!original.same_source(cfg.ota));
+    assert(!cfg.wyoming.quick_music_commands); // satellites opt in explicitly
+    apply(cfg, R"({"wyoming":{"quickMusicCommands":true}})");
     apply(cfg, R"({"wyoming":{"alwaysStream":true,"vadThreshold":400}})");
+    assert(cfg.wyoming.quick_music_commands);
     assert(!cfg.wyoming.pulsar_nearest && cfg.wyoming.always_stream && cfg.wyoming.vad_threshold == 400);
     apply(cfg, R"({"wyoming":{"pulsarNearest":true,"pulsarName":"max-2_kitchen","pulsarOffsetDb":-30}})");
     DaemonConfig restored;

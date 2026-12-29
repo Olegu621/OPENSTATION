@@ -318,7 +318,8 @@ const char* AssistantManager::state_str(AssistantState st) {
 WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
                                                   int mic_sensitivity,
                                                   bool stock_active,
-                                                  bool wyoming_local_kws) {
+                                                  bool wyoming_local_kws,
+                                                  bool wyoming_quick_music) {
     WakeWordSettings ww;
     const bool voice_enabled = c.enabled && is_voice_mode(c.mode);
     const bool wyo_kws = (c.mode == "wyoming" && wyoming_local_kws && c.wake_word_enabled);
@@ -327,10 +328,11 @@ WakeWordSettings AssistantManager::to_ww_settings(const AssistantConfig& c,
         wr::when(voice_enabled, wr::Voice) | wr::when(wyo_kws, wr::Wyoming) |
         wr::when(c.wake_word_enabled, wr::Name) | wr::when(stock_active, wr::Stock) |
         wr::when(c.voice_commands_enabled(), wr::Barge) |
-        wr::when(c.quick_music_commands, wr::Media) | wr::when(c.giga_ezh_enabled, wr::Second));
+        wr::when(c.quick_music_commands && (!wyo_kws || wyoming_quick_music), wr::Media) |
+        wr::when(c.giga_ezh_enabled, wr::Second));
     ww.quick_music_commands = streams & wr::Music;
 #ifdef OPENSTATION_RUST_WAKE
-    ww.phrase_revision = wake_ffi::os_instant_revision(voice_enabled && c.wake_word_enabled && (streams & wr::Stop));
+    ww.phrase_revision = wake_ffi::os_instant_revision((voice_enabled || wyo_kws) && c.wake_word_enabled && (streams & wr::Stop));
 #endif
     ww.kws_enabled = streams & wr::Kws;
     // No PCM quick callback is registered here. The old quickCommands
@@ -369,7 +371,7 @@ void AssistantManager::set_native_spotter_ready(bool ready) {
         sens = mic_sensitivity_;
     }
     if (running_.load()) {
-        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load()));
+        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load(), wyoming_quick_music_.load()));
     }
 }
 
@@ -427,7 +429,7 @@ bool AssistantManager::start(const AssistantConfig& source, AssistantCallbacks c
             LOGI("RoomLight","Offline recognizer ready=%d",ok);
         }).detach();
     }
-    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load()), [this](const std::string& kw, uint64_t detected_end) {
+    wake_word_.start(to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load(), wyoming_quick_music_.load()), [this](const std::string& kw, uint64_t detected_end) {
         if (!running_.load() || mic_muted_.load()) return;
 
         AssistantConfig c;
@@ -437,6 +439,8 @@ bool AssistantManager::start(const AssistantConfig& source, AssistantCallbacks c
         }
         if (c.mode == "wyoming" && wyoming_local_kws_.load() && c.wake_word_enabled) {
             if (steady_now_ms() < wake_suppress_until_ms_.load()) return;
+            // The music graph also knows "stop". It must not open a turn in HA.
+            if (is_voice_stop_keyword(kw)) return;
             if (cb_.on_wyoming_wake && cb_.on_wyoming_wake(detected_end)) {
                 LOGI("Assistant", "Local KWS triggered Wyoming turn: %s", kw.c_str());
             }
@@ -499,7 +503,7 @@ bool AssistantManager::start(const AssistantConfig& source, AssistantCallbacks c
         quick_pcm_cv_.notify_one();
     });
 
-    if (cfg.enabled && is_voice_mode(cfg.mode)) start_voice_stop_worker();
+    if ((cfg.enabled && is_voice_mode(cfg.mode)) || wyoming_quick_active(cfg)) start_voice_stop_worker();
     announce_stop_.store(false);
     start_announcement_worker();
     start_warm_worker();
@@ -610,7 +614,7 @@ void AssistantManager::start_voice_stop_worker() {
             // lock here, and recheck the epoch after reading player status.
             std::shared_ptr<const AssistantConfig> snapshot;
             { std::lock_guard<std::mutex> lock(cfg_mu_); snapshot = capture_cfg_; }
-            if (!snapshot || !snapshot->enabled || !is_voice_mode(snapshot->mode) ||
+            if (!snapshot || !((snapshot->enabled && is_voice_mode(snapshot->mode)) || wyoming_quick_active(*snapshot)) ||
                 !running_ || mic_muted_ || remote_turn_ || epoch != quick_epoch_.load()) continue;
             const auto& c = *snapshot;
             const bool check_player = trigger != MusicTrigger::Legacy;
@@ -795,11 +799,11 @@ void AssistantManager::commit_config(const AssistantConfig* next) {
         stock_ready_.store(false);
         stock_fallback_to_kws_.store(false);
     }
-    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load());
+    const WakeWordSettings ww = to_ww_settings(cfg, sens, is_stock_wake_active(cfg), wyoming_local_kws_.load(), wyoming_quick_music_.load());
     // Always apply asynchronously via update_settings() rather than blocking worker_.join()
     // inside restart(), preventing AB-BA deadlock when update_config() runs on session_thread_.
     wake_word_.update_settings(ww);
-    if (cfg.enabled && is_voice_mode(cfg.mode)) start_voice_stop_worker();
+    if ((cfg.enabled && is_voice_mode(cfg.mode)) || wyoming_quick_active(cfg)) start_voice_stop_worker();
     if (stop_cur) {
         stop_session("mode_changed");
     }
@@ -814,11 +818,18 @@ void AssistantManager::set_mic_sensitivity(int sensitivity) {
         mic_sensitivity_ = clamped;
         cfg_copy = cfg_;
     }
-    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load()));
+    wake_word_.update_settings(to_ww_settings(cfg_copy, clamped, is_stock_wake_active(cfg_copy), wyoming_local_kws_.load(), wyoming_quick_music_.load()));
 }
 
-void AssistantManager::set_wyoming_local_kws(bool enabled) {
-    if (wyoming_local_kws_.exchange(enabled) == enabled) return;
+bool AssistantManager::wyoming_quick_active(const AssistantConfig& c) const {
+    return c.mode == "wyoming" && c.wake_word_enabled && c.quick_music_commands &&
+           wyoming_local_kws_.load() && wyoming_quick_music_.load();
+}
+
+void AssistantManager::set_wyoming_local_kws(bool enabled, bool quick_music) {
+    const bool quick_changed = wyoming_quick_music_.exchange(quick_music) != quick_music;
+    if (wyoming_local_kws_.exchange(enabled) == enabled && !quick_changed) return;
+    quick_epoch_.fetch_add(1); // drop a command heard under the old settings
     AssistantConfig cfg_copy;
     int sens = 85;
     {
@@ -827,7 +838,8 @@ void AssistantManager::set_wyoming_local_kws(bool enabled) {
         sens = mic_sensitivity_;
     }
     if (running_.load()) {
-        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), enabled));
+        wake_word_.update_settings(to_ww_settings(cfg_copy, sens, is_stock_wake_active(cfg_copy), enabled, quick_music));
+        if (enabled && quick_music) start_voice_stop_worker();
     }
 }
 
@@ -865,13 +877,19 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
     // Wyoming only borrows the local detector. Do not copy the full voice
     // configuration every 20 ms or pass satellite audio to a cloud session.
     if (wyoming_local_kws_.load()) {
+        bool quick;
         {
             std::lock_guard<std::mutex> lk(cfg_mu_);
             if (cfg_.mode != "wyoming" || !cfg_.wake_word_enabled) return;
+            quick = wyoming_quick_active(cfg_);
         }
         // HA accepts wakeups only for frames in its current idle capture window.
         wake_word_.set_paused(!wyoming_end);
-        if (wyoming_end) wake_word_.feed_audio_16k(samples, count, noise_rms, false, wyoming_end);
+        if (wyoming_end) {
+            const bool music = quick && !(cb_.is_alarm_ringing && cb_.is_alarm_ringing()) &&
+                cb_.is_music_playing && cb_.is_music_playing();
+            wake_word_.feed_audio_16k(samples, count, noise_rms, false, wyoming_end, music);
+        }
         return;
     }
 
@@ -6218,7 +6236,7 @@ json::Value AssistantManager::get_status_json() {
         }
     }
     // Do not infer Sherpa readiness from the stock wake word status above.
-    const bool local_ready = c.enabled && is_voice_mode(c.mode) && !mic_muted_.load() &&
+    const bool local_ready = ((c.enabled && is_voice_mode(c.mode)) || wyoming_quick_active(c)) && !mic_muted_.load() &&
         ww["localReady"].as_bool();
     const bool music_ready = local_ready && c.wake_word_enabled && c.quick_music_commands &&
         ww["musicKeywords"].as_bool() && ww["kwsGraph"].as_str() != "fallback";

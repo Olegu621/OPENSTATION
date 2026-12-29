@@ -25,7 +25,12 @@ const EXTRA: u32 = 8;
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_streams(flags: u32) -> u32 {
     if flags & WYOMING != 0 {
-        return if flags & NAME != 0 { KWS } else { 0 };
+        // The caller sets MEDIA for a satellite only after an explicit opt-in.
+        return match (flags & NAME != 0, flags & MEDIA != 0) {
+            (false, _) => 0,
+            (true, false) => KWS,
+            (true, true) => KWS | MUSIC | STOP,
+        };
     }
     if flags & VOICE == 0 {
         return 0;
@@ -131,7 +136,11 @@ mod tests {
             os_wake_feed(IDLE | REPLY | NAME | TRACK | MEDIA),
             FEED | CHECK_ECHO
         );
-        assert_eq!(os_wake_streams(WYOMING | NAME | MEDIA | BARGE), KWS);
+        assert_eq!(os_wake_streams(WYOMING | NAME | BARGE | SECOND), KWS);
+        assert_eq!(
+            os_wake_streams(WYOMING | NAME | MEDIA | BARGE),
+            KWS | MUSIC | STOP
+        );
         assert_eq!(os_wake_streams(WYOMING | MEDIA), 0);
     }
 }

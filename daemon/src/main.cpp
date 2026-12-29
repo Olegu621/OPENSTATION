@@ -2722,7 +2722,7 @@ int main(int argc, char** argv) {
         assistant.set_mic_muted(c.audio.mic_muted);
         assistant.set_mic_sensitivity(c.audio.mic_sensitivity);
         wyoming.update_config(c.wyoming);
-        assistant.set_wyoming_local_kws(wyoming_local_wake(c));
+        assistant.set_wyoming_local_kws(wyoming_local_wake(c), c.wyoming.quick_music_commands);
         pulsar_wake.configure(c);
         mdns.update_hostname(c.device_hostname);
         adb_mgr.update_config(c.network, c.device_hostname);
@@ -10249,7 +10249,7 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(cfg_mu);
             start_cfg = cfg;
         }
-        assistant.set_wyoming_local_kws(wyoming_local_wake(start_cfg));
+        assistant.set_wyoming_local_kws(wyoming_local_wake(start_cfg), start_cfg.wyoming.quick_music_commands);
         acb.on_wyoming_wake = [&](uint64_t detected_end) -> bool {
             if (!wyoming.satellite_running() || wyoming.is_turn_active() || dictation.capturing() ||
                 audio.is_playback_or_tail_active()) return false;

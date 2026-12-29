@@ -161,6 +161,7 @@ int main() {
     assert(wr::feed(wr::Idle | wr::Stock | wr::Name | wr::Track) == 0);
     assert(wr::streams(wr::Wyoming | wr::Name) == wr::Kws);
     assert(wr::streams(wr::Wyoming | wr::Media) == 0);
+    assert(wr::streams(wr::Wyoming | wr::Name | wr::Media) == (wr::Kws | wr::Music | wr::Stop));
 
     std::mt19937 rng(170438);
     std::vector<int16_t> pcm(78001);
