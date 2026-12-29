@@ -112,6 +112,24 @@ void boundaries() {
     std::puts("PASS studio bypass, empty downsampling packets and invalid spans");
 }
 
+// Replies are scaled, chimes and room audio are not.
+template<class Dsp>
+void speech() {
+    std::vector<int16_t> src(960), dst;
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<int16_t>(i * 8);
+    StudioDspTelemetry levels;
+    for (const auto& [ctx, scaled] : {
+             std::pair{PlaybackContext{1, 0, false, false, false, true, 2.}, true},   // Wyoming
+             std::pair{PlaybackContext{1, 7, false, false, false, false, 2.}, true},  // direct mode
+             std::pair{PlaybackContext{1, 0, false, false, false, false, 2.}, false}, // chime
+             std::pair{PlaybackContext{1, 7, false, true, false, false, 2.}, false},  // room audio
+             std::pair{PlaybackContext{1, 0, false, false, true, false, 2.}, false}}) {
+        auto dsp = std::make_unique<Dsp>();
+        assert(dsp->render(src.data(), 480, 48000, 2, {}, ctx, dst, levels) && dst.size() == src.size());
+        for (size_t i = 0; i < src.size(); ++i) assert(std::abs(dst[i] - src[i] * (scaled ? 2 : 1)) <= 1);
+    }
+}
+
 template<class Dsp>
 long long bench(int rate, unsigned mode) {
     auto dsp = std::make_unique<Dsp>();
@@ -139,6 +157,8 @@ long long bench(int rate, unsigned mode) {
 int main() {
     pipeline();
     boundaries();
+    speech<PlaybackReference>();
+    speech<PlaybackDsp>();
     for (unsigned mode : {0U, 15U}) {
         for (int rate : {48000, 44100}) {
             const auto cpp=bench<PlaybackReference>(rate, mode);

@@ -47,6 +47,7 @@ extern "C" void os_hdmi_release(char*);
 #include "utils/base64.hpp"
 #include "hw/hardvol_policy.hpp"
 #include "hw/hardvol_curves.hpp"
+#include "hw/speech_gain.hpp"
 #include "hw/input_monitor.hpp"
 #include "hw/hw_bus_probe.hpp"
 #include "hw/uinput_keys.hpp"
@@ -4808,6 +4809,22 @@ int main(int argc, char** argv) {
     acb.play_error_chime = [&]() {
         audio.play_error_chime();
     };
+    auto current_speech_gain = [&]() {
+        openstation::SpeechVolume v;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            v = {cfg.audio.assistant_volume, cfg.audio.assistant_min_volume, cfg.audio.assistant_volume_offset};
+        }
+        return openstation::speech_gain(v, volume_osd_pct.load(), night_cap.load());
+    };
+    auto apply_speech_gain = [&](const openstation::SpeechGain& g) {
+        audio.set_tts_gain(g.gain);
+        if (g.target > 0) {
+            LOGI("Assistant", "Applied per-TTS gain: %.2fx (%.1f dB, target=%d%%, sys=%d%%, offset=%+d%%, mode=%s)",
+                 g.gain, g.delta_db, g.target, g.system, g.offset, g.mode);
+        }
+    };
+    std::atomic<bool> wyo_gain_applied{false};
     std::atomic<bool> saw_speaking_in_turn{false};
     std::atomic<bool> spotify_tv_before_duck{false};
     acb.set_visual_state = [&](VoiceVisualState vst) {
@@ -4831,48 +4848,7 @@ int main(int argc, char** argv) {
         // Scale assistant TTS PCM gain directly instead of boosting system hardware volume
         // (prevents ducked music from screaming louder and stops volume spikes after dialog ends).
         if (vst == VoiceVisualState::Speaking) {
-            int fixed_target = 0;
-            int min_floor = 0;
-            int rel_offset = 0;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu);
-                fixed_target = std::clamp(cfg.audio.assistant_volume, 0, 100);
-                min_floor = std::clamp(cfg.audio.assistant_min_volume, 0, 100);
-                rel_offset = std::clamp(cfg.audio.assistant_volume_offset, -20, 30);
-            }
-            const int sys_pct = std::max(1, volume_osd_pct.load());
-            int effective_target = 0;
-            const char* mode_lbl = "none";
-            if (fixed_target > 0) {
-                effective_target = fixed_target;
-                mode_lbl = "fixed";
-            } else {
-                const int cap = std::max(sys_pct, night_cap.load());
-                int candidate = sys_pct;
-                if (rel_offset != 0) {
-                    candidate = std::clamp(sys_pct + rel_offset, 1, 100);
-                    if (rel_offset > 0) candidate = std::min(candidate, cap);
-                    mode_lbl = "offset";
-                }
-                if (min_floor > 0 && candidate < min_floor) {
-                    candidate = std::min(min_floor, std::max(candidate, cap));
-                    mode_lbl = (rel_offset != 0) ? "offset+floor" : "floor";
-                }
-                if (candidate != sys_pct) {
-                    effective_target = candidate;
-                }
-            }
-            if (effective_target > 0) {
-                const openstation::QuietLowEnd no_curve{};
-                const double delta_db = openstation::speaker_level_db(effective_target, no_curve) -
-                                        openstation::speaker_level_db(sys_pct, no_curve);
-                const double gain = std::clamp(std::pow(10.0, delta_db / 20.0), 0.15, 4.0);
-                audio.set_tts_gain(gain);
-                LOGI("Assistant", "Applied per-TTS gain: %.2fx (%.1f dB, target=%d%%, sys=%d%%, offset=%+d%%, mode=%s)",
-                     gain, delta_db, effective_target, sys_pct, rel_offset, mode_lbl);
-            } else {
-                audio.set_tts_gain(1.0);
-            }
+            apply_speech_gain(current_speech_gain());
         } else {
             audio.set_tts_gain(1.0);
         }
@@ -10638,6 +10614,16 @@ int main(int argc, char** argv) {
             audio.play_wyoming_pcm(samples, frames, rate, ch);
         },
         [&](const std::string& st) {
+            // "tts" arrives before the first chunk. The gain is fixed when a chunk is
+            // queued, so it is no longer needed once the transfer has ended.
+            if (st == "tts" && !assistant.is_active()) {
+                openstation::SpeechGain gain;
+                if (!alarm_vol_override_active.load()) gain = current_speech_gain();
+                apply_speech_gain(gain);
+                wyo_gain_applied.store(true);
+            } else if (st != "tts" && wyo_gain_applied.exchange(false) && !assistant.is_active()) {
+                audio.set_tts_gain(1.0); // an active direct session sets its own gain
+            }
             if (st == "tts") audio.start_wyoming_tts();
             if (!assistant.is_active()) {
                 const bool passive_stream = (st == "streaming" && wyoming.always_stream_enabled());
