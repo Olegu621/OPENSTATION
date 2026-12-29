@@ -26,6 +26,12 @@
 - **Компактный пакет в установщике:** 4-байтовый `LIBC_N` ELF-патч `libonnxruntime.so` (`0x18C6`, `0x18EA`, `0x1A22`, `0x1A5C`) применяется на лету прямо во время установки (экономит ~22 МБ в APK), а `silence.wav` (2 с, 48 кГц стерео) генерируется локально.
 - **Изолированный OTA:** проверяет `device == "tulip-d1"` / `"yandexstation"` и `channel == "one"`, обновляет `one-openstationd`, `one-bootlogod`, `yst1_ampd`, `libyst1route.so`, `OpenStationLauncher.apk` и `OpenStationIME.apk` из `firmware/one/manifest.json`.
 
+## Откат OTA с сообщением `OpenStation instance lock: Try again`
+
+На некоторых сборках Android 6 для One нет `killall`, а `pidof` возвращает посторонние PID. Если в `/data/local/openstation/ota.log` после проверки версии есть эта ошибка и `ready marker: none`, предыдущая служба могла удерживать блокировку до отката. Не удаляйте `openstationd.lock` и не передавайте вывод `pidof` команде `kill`.
+
+Скрипт обновления проверяет путь процесса через `/proc/<pid>/exe`, ждёт остановки и сверяет PID и версию с `openstationd.ready`. На One рабочий файл находится в `bin/openstationd`. Проверка после перезагрузки и откат используют тот же путь, сохраняя ссылку `openstationd`. Скрипт создаёт установленная версия службы, поэтому для первого перехода со старой сборки может потребоваться обновление через установщик в режиме «Уже есть ADB».
+
 ## Установка через единый установщик `OpenStationInstaller-2.0.46.apk`
 
 1. **С нуля без ПК, без AliceBridge и без «Дома с Алисой» (по умолчанию — как на Станции Макс):** нужен телефон с root (Android 11+) или Shizuku (Android 13+ arm64). Скачайте [**`OpenStationInstaller-2.0.46.apk`**](https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationInstaller-2.0.46.apk), выберите вкладку **«Станция 1 · БЕТА»** → **«С нуля (без ПК)»**.

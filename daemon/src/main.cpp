@@ -657,7 +657,8 @@ int main(int argc, char** argv) {
         const auto sep = trial.find(' ');
         if (!trial_boot_id.empty() && sep != std::string::npos && trial.substr(0, sep) != trial_boot_id) {
             trial_boot = trial.substr(sep + 1) == kFirmwareVersion;
-            spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion});
+            spawn_detached({"/system/bin/sh", "-c", std::string(kOtaDaemonControl) + kTrialGuard,
+                            "ota-check", kFirmwareVersion, is_one ? "one" : "max"});
         }
     }
     Logger::instance().init((std::string(dev_prof.data_dir) + "/openstationd.log").c_str());

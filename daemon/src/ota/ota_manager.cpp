@@ -2808,18 +2808,9 @@ fi
     script += "BIN_TARGET=" + escape_sh_single(bin_target) + "\n";
     script += "echo " + escape_sh_single("=== " + std::string(prof.edition_name) + " OTA Apply v" + norm_target_ver + " ===") + "\n";
     script += "touch /data/local/openstation/pause_usb_guard 2>/dev/null || true\n";
+    script += kOtaDaemonControl;
     script += kTrialPrepare;
-    script += "sleep 1\n";
-    script += "killall openstationd 2>/dev/null || true\n";
-    script += "i=0\n";
-    script += "while [ $i -lt 10 ]; do\n";
-    script += "  pidof openstationd >/dev/null 2>&1 || break\n";
-    script += "  i=$((i+1))\n";
-    script += "  sleep 1\n";
-    script += "done\n";
-    script += "killall -9 openstationd 2>/dev/null || true\n";
-    script += "sleep 1\n";
-    script += "rm -f /data/local/openstation/openstationd.ready /data/local/openstation/ota_last_error.txt\n";
+    script += kTrialStop;
     script += R"SH(
 if ! mv -f "$D/ota_trial.tmp" "$D/ota_trial" || ! sync ||
    ! mv -f "$D/ota_tmp/openstationd" "$BIN_TARGET"; then
@@ -2833,19 +2824,18 @@ if ! mv -f "$D/ota_trial.tmp" "$D/ota_trial" || ! sync ||
   exit 1
 fi
 [ "$BIN_TARGET" != "$D/openstationd" ] && ln -sf "$BIN_TARGET" "$D/openstationd" 2>/dev/null || true
-if pidof openstationd >/dev/null 2>&1; then
-  killall openstationd 2>/dev/null || true
-  sleep 1
-  killall -9 openstationd 2>/dev/null || true
-  rm -f /data/local/openstation/openstationd.ready
-fi
+# Catch a watchdog restart during the swap. Do not stop a healthy new binary.
+ota_stop 1 deleted || echo 'Previous openstationd still running after swap'
 )SH";
     script += "sync\n";
     script += "export LD_LIBRARY_PATH=/data/local/openstation/lib:/vendor/lib64:/system/lib64\n";
     // Kept in ota.log so a user's report shows why the new daemon was not usable (crash, kill...).
     script += "dump_daemon_diagnostics() {\n";
     script += "  echo '--- openstationd diagnostics ---'\n";
-    script += "  pidof openstationd >/dev/null 2>&1 && echo \"running pid $(pidof openstationd)\" || echo 'openstationd is not running'\n";
+    script += R"SH(
+  pids=$(ota_pids) || pids=unknown
+  echo "openstationd pids: ${pids:-none}"
+)SH";
     script += "  echo \"ready marker: $(cat /data/local/openstation/openstationd.ready 2>/dev/null || echo none)\"\n";
     script += "  echo 'boot.log tail:'; tail -n 15 /data/local/openstation/boot.log 2>/dev/null || true\n";
     script += "  echo 'openstationd.log tail:'; tail -n 40 /data/local/openstation/openstationd.log 2>/dev/null || true\n";
@@ -2858,15 +2848,7 @@ fi
     script += "  dump_daemon_diagnostics\n";
     script += "  printf '%s\\n' \"$reason\" > /data/local/openstation/ota_last_error.txt\n";
     script += "  chmod 644 /data/local/openstation/ota_last_error.txt 2>/dev/null || true\n";
-    script += "  killall openstationd 2>/dev/null || true\n";
-    script += "  k=0\n";
-    script += "  while [ $k -lt 8 ]; do\n";
-    script += "    pidof openstationd >/dev/null 2>&1 || break\n";
-    script += "    k=$((k+1))\n";
-    script += "    sleep 1\n";
-    script += "  done\n";
-    script += "  killall -9 openstationd 2>/dev/null || true\n";
-    script += "  sleep 1\n";
+    script += "  ota_stop 8 || echo 'Failed to stop candidate for rollback'\n";
     script += "  rm -f /data/local/openstation/openstationd.ready\n";
     script += "  if [ \"$HAS_PREV\" = 1 ] && [ -x /data/local/openstation/openstationd.prev ] && [ -s /data/local/openstation/openstationd.prev ]; then\n";
     script += R"SH(
@@ -2887,14 +2869,12 @@ fi
     script += "    echo 'No valid openstationd.prev available for rollback'\n";
     script += "  fi\n";
     script += "}\n";
-    script += "ready_ver_matches() {\n";
-    script += "  READY_TXT=$(cat /data/local/openstation/openstationd.ready 2>/dev/null || true)\n";
-    script += "  [ -n \"$READY_TXT\" ] || return 1\n";
-    script += "  set -- $READY_TXT\n";
     script += R"SH(
-  [ "$2" = "$TARGET_VER" ] && [ -n "$1" ] && { [ "$(readlink "/proc/$1/exe")" = "$BIN_TARGET" ] || [ "$(readlink "/proc/$1/exe")" = "$D/openstationd" ]; }
+ready_ver_matches() {
+  read -r ready_pid ready_version 2>/dev/null < "$D/openstationd.ready" &&
+    [ "$ready_version" = "$TARGET_VER" ] && ota_matches "$ready_pid" current
+}
 )SH";
-    script += "}\n";
     script += "LAUNCH_OK=1\n";
     script += "NEW_VER_OUT=$(\"$BIN_TARGET\" --version 2>&1 || true)\n";
     script += "echo \"New openstationd --version: $NEW_VER_OUT\"\n";
@@ -2911,14 +2891,14 @@ fi
     script += "  i=0\n";
     script += "  echo 'Waiting up to 90s for openstationd readiness...'\n";
     script += "  while [ $i -lt 90 ]; do\n";
-    script += "    if pidof openstationd >/dev/null 2>&1 && ready_ver_matches; then LAUNCH_OK=1; break; fi\n";
+    script += "    if ready_ver_matches; then LAUNCH_OK=1; break; fi\n";
     script += "    i=$((i+1))\n";
     script += "    sleep 1\n";
     script += "  done\n";
     script += "  if [ \"$LAUNCH_OK\" = 1 ]; then\n";
     script += "    echo \"openstationd v${TARGET_VER} ready in ${i}s\"\n";
     script += "    sleep 2\n";
-    script += "    if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then LAUNCH_OK=0; fi\n";
+    script += "    if ! ready_ver_matches; then LAUNCH_OK=0; fi\n";
     script += "  fi\n";
     script += "  if [ \"$LAUNCH_OK\" = 0 ]; then\n";
     script += "    tail -n 20 /data/local/openstation/boot.log 2>/dev/null || true\n";
@@ -2956,7 +2936,7 @@ fi
     script += "wait_daemon_ready() {\n";
     script += "  w=0\n";
     script += "  while [ $w -lt \"$1\" ]; do\n";
-    script += "    if pidof openstationd >/dev/null 2>&1 && ready_ver_matches; then return 0; fi\n";
+    script += "    if ready_ver_matches; then return 0; fi\n";
     script += "    w=$((w+1))\n";
     script += "    sleep 1\n";
     script += "  done\n";
@@ -2966,7 +2946,7 @@ fi
     script += "  if ! wait_daemon_ready 30; then\n";
     script += "    echo \"openstationd v${TARGET_VER} lost readiness before completion\"\n";
     script += "    dump_daemon_diagnostics\n";
-    script += "    if ! pidof openstationd >/dev/null 2>&1; then\n";
+    script += "    if pids=$(ota_pids) && [ -z \"$pids\" ]; then\n";
     script += "      echo 'Relaunching openstationd once'\n";
     script += "      \"$BIN_TARGET\" --daemon </dev/null >>/data/local/openstation/boot.log 2>&1\n";
     script += "      if wait_daemon_ready 90; then\n";
@@ -2974,7 +2954,7 @@ fi
     script += "        wait_daemon_ready 5 || true\n";
     script += "      fi\n";
     script += "    fi\n";
-    script += "    if ! pidof openstationd >/dev/null 2>&1 || ! ready_ver_matches; then\n";
+    script += "    if ! ready_ver_matches; then\n";
     script += "      LAUNCH_OK=0\n";
     script += "      rollback_daemon \"Потеряна связь с openstationd v${TARGET_VER} перед завершением; выполнен откат\"\n";
     script += "    else\n";
