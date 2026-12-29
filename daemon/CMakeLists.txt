@@ -316,6 +316,7 @@ if(OPENSTATION_BUILD_TESTS)
         alarm_schedule_test
         alsa_mixer_policy_test
         apk_path_test
+        one_apk_install_test
         app_permission_policy_test
         apps_catalog_policy_test
         assistant_intents_test

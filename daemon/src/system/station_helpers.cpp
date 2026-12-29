@@ -9,6 +9,7 @@
 #include "net/http_client.hpp"
 #include "ota/apk_path.hpp"
 #include "system/app_permission_policy.hpp"
+#include "system/one_apk_install.hpp"
 #include "utils/base64.hpp"
 #include "utils/logger.hpp"
 #include "utils/tiny_jpeg.hpp"
@@ -1082,6 +1083,29 @@ ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::strin
         return {false, false, "APK file not found or invalid"};
     }
     const int eff_timeout = std::clamp(timeout_sec, 30, 300);
+    if (platform::current_profile().kind == platform::DeviceKind::One) {
+        const int fd = open(apk_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return {false, false, std::string("open() failed: ") + strerror(errno)};
+        struct stat opened {};
+        if (fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) || opened.st_size != st.st_size ||
+            opened.st_dev != st.st_dev || opened.st_ino != st.st_ino) {
+            ::close(fd);
+            return {false, false, "APK file changed before installation"};
+        }
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + seconds(eff_timeout);
+        auto run = [&](const std::vector<std::string>& args, int input) -> ShellResult {
+            if (args[1] == "install-abandon") return run_argv_with_timeout(args, 5);
+            const auto left = ceil<seconds>(deadline - steady_clock::now()).count();
+            if (left <= 0) return {-1, true, "APK install timed out"};
+            const int limit = args[1] == "path" ? 8 : eff_timeout;
+            return run_argv_with_timeout(args, std::min(limit, static_cast<int>(left)), 8192, input);
+        };
+        auto result = one_apk::install(fd, std::to_string(opened.st_size), expected_pkg, run);
+        ::close(fd);
+        if (result.ok && !expected_pkg.empty()) grant_post_install_app_permissions(expected_pkg, false);
+        return result;
+    }
     const std::string size_str = std::to_string(static_cast<long long>(st.st_size));
 
     auto run_stream_attempt = [&](const std::vector<std::string>& args) -> ShellResult {
