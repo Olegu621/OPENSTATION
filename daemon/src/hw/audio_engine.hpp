@@ -146,6 +146,8 @@ public:
     // Pending decoded chunks in the playback queue (used by the local radio stream
     // decoder for backpressure so a network burst cannot build multi-second latency).
     size_t playback_queue_depth() const;
+    // The same queue as sound that is still to be played, in milliseconds.
+    int64_t playback_queue_ms() const;
     bool echo_reference_aligned() const { return aec_aligned_.load(); }
     int aec_source() const { return aec_source_.load(); }
     float playback_level() const { return playback_rms_.load(); }

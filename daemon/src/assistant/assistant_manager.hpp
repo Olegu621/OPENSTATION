@@ -7,6 +7,7 @@
 #include "assistant/recording.hpp"
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
+#include "wyoming/turn.hpp"
 #include "assistant/voice_stop_policy.hpp"
 #include "assistant/conversation_context.hpp"
 #include "assistant/live_turn_policy.hpp"
@@ -137,6 +138,8 @@ public:
     void update_config(const AssistantConfig& cfg);
     void set_gemini_key_pool(std::shared_ptr<GeminiKeyPool> pool);
     json::Value gemini_key_pool_status_json() const;
+    // Show a Home Assistant turn in the launcher in the format of a direct one.
+    void publish_wyoming_event(const wyoming::TurnEvent& event);
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
     void set_wyoming_local_kws(bool enabled);
@@ -374,6 +377,7 @@ private:
     std::atomic<bool> wyoming_local_kws_{false};
     std::mutex stock_mu_;
     StockSpotterHealth stock_health_;
+    int64_t wyoming_delta_log_ms_ = 0; // main loop only
     std::mutex barge_mu_;
     BargeInGate barge_in_;
     BargeOnsetWindow barge_onset_{320U * static_cast<size_t>(std::max(11, BargeInGate::kTriggerFrames))};

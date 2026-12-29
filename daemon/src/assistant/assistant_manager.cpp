@@ -2063,6 +2063,39 @@ void AssistantManager::emit_event(const std::string& kind, const std::string& ro
     cb_.broadcast_event(msg);
 }
 
+void AssistantManager::publish_wyoming_event(const wyoming::TurnEvent& event) {
+    if (!cb_.broadcast_event || is_active()) return;
+    using json::Value;
+    const bool live = event.state != "idle";
+    // The same kinds as in a direct turn: plugins take only whole messages.
+    const char* const kind = event.role.empty() ? "state" : event.delta ? "transcript_delta" : "message";
+    Value msg = Value::make_obj();
+    msg["type"] = Value::make_str("assistant_event");
+    msg["kind"] = Value::make_str(kind);
+    msg["state"] = Value::make_str(event.state);
+    if (!event.role.empty()) {
+        msg["role"] = Value::make_str(event.role);
+        msg["text"] = Value::make_str(event.text);
+    }
+    msg["liveUser"] = Value::make_str(live ? event.user : "");
+    msg["liveModel"] = Value::make_str(live ? event.model : "");
+    msg["lastUser"] = Value::make_str(event.user);
+    msg["lastModel"] = Value::make_str(event.model);
+    msg["lastError"] = Value::make_str("");
+    // Lengths in characters, never the text: the log can be shared.
+    const auto chars = [](const std::string& s) {
+        return static_cast<int>(std::count_if(s.begin(), s.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+    };
+    // /api/logs keeps 150 lines. One caption update in two seconds is enough there.
+    const auto now = steady_now_ms();
+    if (!event.delta || now - wyoming_delta_log_ms_ >= 2000) {
+        if (event.delta) wyoming_delta_log_ms_ = now;
+        LOGI("Wyoming", "Launcher event: state=%s, kind=%s, user=%d, model=%d", event.state.c_str(),
+             kind, chars(event.user), chars(event.model));
+    }
+    cb_.broadcast_event(msg);
+}
+
 void AssistantManager::set_error(const std::string& msg, bool play_chime) {
     LOGE("Assistant", "%s", msg.c_str());
     {

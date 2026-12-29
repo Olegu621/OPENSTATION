@@ -10674,9 +10674,10 @@ int main(int argc, char** argv) {
             show_wyoming_turn();
         },
         [&](const std::string& type, const std::string& text) {
+            const int64_t queued_ms = audio.playback_queue_ms();
             std::lock_guard<std::mutex> lk(wyo_turn_mu);
             const bool was_active = wyo_turn.active();
-            wyo_turn.on_text(type, text, steady_ms_now());
+            wyo_turn.on_text(type, text, steady_ms_now(), queued_ms);
             if (was_active || wyo_turn.active()) show_wyoming_turn();
         });
 
@@ -17024,13 +17025,22 @@ fi
             last_fast_reconcile_tp = now;
             reconcile_volume_if_drifted();
         }
+        // Finish a Wyoming turn when its reply falls silent, and send its events from
+        // here: the capture and network threads must not wait for plugins or sockets.
+        std::string wyo_state;
         {
-            // Finish a Wyoming turn when its reply falls silent.
+            const int64_t queued_ms = audio.playback_queue_ms();
             const bool playing = audio.playback_queue_depth() > 0 || audio.is_playback_or_tail_active(250);
-            std::lock_guard<std::mutex> lk(wyo_turn_mu);
-            if (wyo_turn.tick(steady_ms_now(), playing)) show_wyoming_turn();
+            std::vector<wyoming::TurnEvent> events;
+            {
+                std::lock_guard<std::mutex> lk(wyo_turn_mu);
+                if (wyo_turn.tick(steady_ms_now(), playing, queued_ms)) show_wyoming_turn();
+                events = wyo_turn.take_events();
+                if (wyo_turn.active() && !assistant.is_active()) wyo_state = wyo_turn.shown(steady_ms_now());
+            }
+            for (const auto& event : events) assistant.publish_wyoming_event(event);
         }
-        bool v_act = assistant.is_active() || audio.is_playback_or_tail_active(250);
+        bool v_act = assistant.is_active() || !wyo_state.empty() || audio.is_playback_or_tail_active(250);
         // Renew fallback ducking for dictation and Wyoming even without voice_level events.
         // A lost stop packet or daemon exit then releases the players after four seconds.
         static auto last_duck_refresh = now;
@@ -17046,7 +17056,8 @@ fi
             float mic = std::clamp(assistant.last_mic_rms() / 4200.0f, 0.0f, 1.0f);
             json::Value vmsg = json::Value::make_obj();
             vmsg["cmd"] = json::Value::make_str("voice_level");
-            vmsg["state"] = json::Value::make_str(AssistantManager::state_str(assistant.state()));
+            // The launcher takes its state from here too. Do not report a satellite reply as idle.
+            vmsg["state"] = json::Value::make_str(wyo_state.empty() ? AssistantManager::state_str(assistant.state()) : wyo_state);
             vmsg["musicDuck"] = json::Value::make_bool(music_duck_active.load());
             vmsg["ttsRms"] = json::Value::make_num(v_act ? tts : 0.0f);
             vmsg["micRms"] = json::Value::make_num(v_act ? mic : 0.0f);

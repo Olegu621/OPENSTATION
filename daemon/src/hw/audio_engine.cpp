@@ -2644,6 +2644,13 @@ size_t AudioEngine::playback_queue_depth() const {
     return play_q_.size();
 }
 
+int64_t AudioEngine::playback_queue_ms() const {
+    std::lock_guard<std::mutex> lk(play_mu_);
+    size_t frames = 0;
+    for (const auto& chunk : play_q_) frames += chunk.samples_48k_stereo.size() / 2;
+    return static_cast<int64_t>(frames / 48);
+}
+
 bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {
     if (playing_active_.load()) return true;
     int64_t end_ms = last_playback_end_ms_.load();
