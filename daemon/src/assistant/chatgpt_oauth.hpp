@@ -56,7 +56,10 @@ struct CodexTurnResult {
 bool model_allowed(const std::string& model);
 bool is_retired_codex_model(const std::string& model);
 std::string canonical_model(const std::string& model);
-std::vector<std::string> parse_codex_models_catalog(const std::string& body);
+// The internal retry order also includes hidden fallbacks. Only expose the
+// explicitly selectable models to the web panel.
+std::vector<std::string> parse_codex_models_catalog(const std::string& body,
+                                                    std::vector<std::string>* selectable = nullptr);
 std::string extract_codex_http_error(const std::string& body);
 bool realtime_model_allowed(const std::string& model);
 std::string canonical_realtime_model(const std::string& model);
@@ -95,6 +98,7 @@ public:
 
     bool is_logged_in() const;
     json::Value status_json() const;
+    std::vector<std::string> selectable_models(const std::string& proxy_mode);
 
     bool start_device_login(const std::string& proxy_mode, json::Value& out_info, std::string& out_err);
     void cancel_device_login();
@@ -190,7 +194,8 @@ private:
                      std::string& out_body,
                      std::string& out_err);
     std::vector<std::string> fetch_available_models(const std::string& proxy_mode,
-                                                    const std::atomic<bool>* abort_req);
+                                                    const std::atomic<bool>* abort_req,
+                                                    bool selectable_only = false);
     void remember_good_proxy(const std::string& target_host, const std::string& ip);
     bool apply_token_response(const json::Value& tok_json, uint64_t expected_epoch, std::string& out_err);
 
@@ -223,6 +228,7 @@ private:
     int64_t realtime_unavail_until_ = 0;
     std::string learned_codex_model_;
     std::vector<std::string> cached_catalog_models_;
+    std::vector<std::string> cached_selectable_models_;
     int64_t cached_catalog_until_ = 0;
 };
 

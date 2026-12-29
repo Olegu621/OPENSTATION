@@ -3,6 +3,7 @@
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/openai_catalog.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
@@ -470,11 +471,11 @@ void DaemonConfig::sanitize_and_validate() {
         if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
             assistant.voice_barge_in_mode = "commands";
         }
-        if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+        if (!openai_catalog::realtime_model(assistant.openai_model)) {
             LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
             assistant.openai_model = "gpt-realtime-2.1-mini";
         }
-        if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_voice)) {
             assistant.openai_voice = "marin";
         }
         if (!is_one_of(assistant.openai_delivery, {"natural", "calm", "expressive", "custom"})) {
@@ -494,25 +495,15 @@ void DaemonConfig::sanitize_and_validate() {
         }
         assistant.openai_proxy_host = std::move(clean_oa_proxy);
         if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
-        if (!is_one_of(assistant.openai_oauth_realtime_model,
-                       {"gpt-realtime-1.5", "gpt-live-1.1-codex",
-                        "gpt-realtime-2.1-mini", "gpt-realtime-2.1",
-                        "gpt-realtime-mini", "gpt-realtime"})) {
+        if (!openai_catalog::oauth_realtime_model(assistant.openai_oauth_realtime_model)) {
             assistant.openai_oauth_realtime_model = "gpt-realtime-1.5";
         }
-        if (!is_one_of(assistant.openai_oauth_voice,
-                       {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_oauth_voice)) {
             assistant.openai_oauth_voice = "marin";
         }
         if (assistant.openai_oauth_model == "gpt-5.4" || assistant.openai_oauth_model == "gpt-5.2") {
             assistant.openai_oauth_model = "gpt-6.3-astra";
-        } else if (assistant.openai_oauth_model == "gpt-5.4-mini" ||
-                   assistant.openai_oauth_model == "gpt-5.3-codex" ||
-                   assistant.openai_oauth_model == "gpt-5.1-codex-mini" ||
-                   !is_one_of(assistant.openai_oauth_model,
-                              {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna",
-                               "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
-                               "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna", "gpt-reserve"})) {
+        } else if (!openai_catalog::codex_model(assistant.openai_oauth_model)) {
             assistant.openai_oauth_model = "gpt-6.2-sol";
         }
         std::string clean_oauth_proxy;

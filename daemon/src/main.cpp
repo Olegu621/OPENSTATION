@@ -13053,6 +13053,19 @@ fi
             if (req.method == "GET" && req.path == "/api/assistant/chatgpt_oauth/status") {
                 return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
             }
+            if (req.method == "GET" && req.path == "/api/assistant/chatgpt_oauth/models") {
+                std::string proxy;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    proxy = cfg.assistant.openai_oauth_proxy;
+                }
+                json::Value out = json::Value::make_obj();
+                out["models"] = json::Value::make_arr();
+                for (const auto& model : chatgpt_oauth.selectable_models(proxy)) {
+                    out["models"].push(json::Value::make_str(model));
+                }
+                return HttpResponse::json(out.dump(-1));
+            }
             if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/start") {
                 std::string proxy;
                 {

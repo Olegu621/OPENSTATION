@@ -397,6 +397,13 @@
     if (patch.openaiDelivery && saved?.openaiDelivery !== patch.openaiDelivery) {
       throw new Error("Станция не подтвердила интонацию");
     }
+    if (patch.routing === "chatgpt_oauth") {
+      for (const key of ["openaiOauthRealtimeModel", "openaiOauthModel", "openaiOauthVoice"]) {
+        if (patch[key] && saved?.[key] !== patch[key]) {
+          throw new Error("Станция не подтвердила выбор модели или голоса ChatGPT");
+        }
+      }
+    }
   }
   async function refreshStatus(populateInputs = false) {
     const s = await api("/api/status");
@@ -427,11 +434,11 @@
     } else if (logged) {
       const who = [info.email, info.plan ? String(info.plan).toUpperCase() : ""].filter(Boolean).join(" · ");
       const rtSuffix = info.realtimeState === "ready"
-        ? " · Голос: Realtime"
+        ? " · Realtime" + (info.realtimeHint ? " · " + info.realtimeHint : "")
         : (info.realtimeState === "fallback" ? " · Режим: Codex + TTS" : "");
       const errSuffix = info.error ? ` · Ошибка: ${info.error}` : "";
       st.textContent = `Вход выполнен${who ? ": " + who : ""}${rtSuffix}${errSuffix}`;
-      st.className = info.error ? "status-banner warn" : "status-banner ok";
+      st.className = info.error || info.realtimeHint ? "status-banner warn" : "status-banner ok";
     } else if (info.error) {
       st.textContent = `Ошибка входа: ${info.error}`;
       st.className = "status-banner err";
@@ -959,6 +966,9 @@
     }
     [...document.body.classList].filter((c) => c.startsWith("tab-")).forEach((c) => document.body.classList.remove(c));
     document.body.classList.add("tab-" + tabName);
+    if (tabName === "alice" && state?.config?.assistant && !saveTimer && !configPushInFlight && !dirtySections.size) {
+      syncChatGptOptions(state.assistant?.chatgptOAuth, effectiveAssistantConfig(state));
+    }
     try { localStorage.setItem("os_tab", tabName); } catch {}
     panel.tab(tabName);
     window.scrollTo(0,0);
@@ -2393,7 +2403,7 @@
     },
     openai: {
       id: "openai", label: "ChatGPT (OpenAI Realtime)",
-      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
+      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1", "gpt-realtime-1.5", "gpt-realtime-2"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
       keyLabel: "OpenAI API Key", keyPlaceholder: "sk-proj-...", keySet: false,
       routeLabel: "Соединение с OpenAI (свой SNI-прокси)", routeSupported: false, routeHint: "",
       warning: "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск.",
@@ -2503,24 +2513,91 @@
   function setBlockVisible(el, show) {
     if (el) el.style.display = show ? "" : "none";
   }
-  function fillModelSelect(sel, models, current) {
+  function fillModelSelect(sel, models, current, labels = null) {
     if (!sel) return;
     const list = Array.isArray(models) ? models.filter((m) => typeof m === "string" && m) : [];
     const cur = (current || "").trim();
     const opts = list.slice();
-    if (cur && !opts.includes(cur)) opts.unshift(cur);
-    const sig = opts.join("\n");
+    const extra = cur && !opts.includes(cur);
+    if (extra) opts.unshift(cur);
+    const sig = (extra ? "extra:" : "list:") + opts.join("\n");
     if (sel.dataset.sig !== sig) {
       sel.innerHTML = "";
       opts.forEach((m) => {
         const o = document.createElement("option");
         o.value = m;
-        o.textContent = list.includes(m) ? m : `${m} (своя)`;
+        o.textContent = list.includes(m) ? (labels?.get(m) || m) : `${m} (сохранено)`;
         sel.appendChild(o);
       });
       sel.dataset.sig = sig;
     }
     if (cur && sel.value !== cur) sel.value = cur;
+  }
+  // Codex exposes the account's text models. Realtime models and voices
+  // come from the daemon's protocol adapter, never from that text catalog.
+  let cgCatalog = null;
+  let cgBuiltinModels = null;
+  function syncChatGptOptions(info, config) {
+    const rt = $("astOauthRealtimeModel");
+    const voice = $("astOauthVoice");
+    const text = $("astOauthModel");
+    const options = Array.isArray(info?.realtimeModels) && info.realtimeModels.length
+      ? info.realtimeModels : FALLBACK_PROVIDERS.openai.models;
+    const voices = voicesForProvider("openai");
+    const rtHint = $("cgRealtimeHint");
+    if (rtHint) {
+      rtHint.textContent = `Моделей в пульте — ${options.length}, голосов — ${voices.length}. Доступность зависит от аккаунта.`;
+    }
+    if (rt && document.activeElement !== rt) {
+      fillModelSelect(rt, options, config.openaiOauthRealtimeModel || "gpt-realtime-1.5");
+    }
+    if (voice && document.activeElement !== voice) {
+      const signature = voices.map((v) => v.id).join(",");
+      if (voice.dataset.sig !== signature) {
+        rebuildVoiceSelect(voice, voices, config.openaiOauthVoice || "marin");
+        voice.dataset.sig = signature;
+      } else if (voices.some((v) => v.id === config.openaiOauthVoice)) {
+        voice.value = config.openaiOauthVoice;
+      }
+    }
+    if (!text) return;
+    if (!cgBuiltinModels) cgBuiltinModels = new Map(Array.from(text.options, (o) => [o.value, o.textContent]));
+    const account = info?.loggedIn ? (info.accountId || info.email || "connected") : "";
+    const changed = !cgCatalog || cgCatalog.account !== account;
+    if (changed) {
+      cgCatalog = {account, models: null, request: null, retryAt: 0};
+    }
+    const catalog = cgCatalog;
+    const hint = $("cgModelsHint");
+    if (changed || document.activeElement !== text) {
+      fillModelSelect(text, catalog.models || Array.from(cgBuiltinModels.keys()),
+                      config.openaiOauthModel || "gpt-6.2-sol", cgBuiltinModels);
+    }
+    function updateHint() {
+      if (!hint) return;
+      hint.textContent = catalog.models ? "Модели из аккаунта ChatGPT · " + catalog.models.length
+        : catalog.request ? "Получаем список из аккаунта…"
+        : catalog.retryAt ? "Каталог аккаунта недоступен. Используется встроенный список."
+        : "Встроенный список моделей";
+    }
+    updateHint();
+    if (!account || info.pending || !isChatGptOAuthActive() || document.hidden ||
+        !document.body.classList.contains("tab-alice") ||
+        catalog.request || Date.now() < catalog.retryAt) return;
+    catalog.request = api("/api/assistant/chatgpt_oauth/models").then((data) => {
+      if (catalog !== cgCatalog || !Array.isArray(data?.models)) return;
+      const models = data.models.filter((id) => typeof id === "string" && /^[a-z0-9._-]{3,64}$/.test(id));
+      if (!models.length) return;
+      catalog.models = models;
+      // An in-flight response must not undo an edit or trigger an autosave.
+      if (document.activeElement !== text) fillModelSelect(text, models, text.value, cgBuiltinModels);
+    }).catch(() => { /* Keep the last known list, including on older firmware. */ }).finally(() => {
+      if (catalog !== cgCatalog) return;
+      catalog.request = null;
+      catalog.retryAt = Date.now() + (catalog.models ? 1800000 : 60000);
+      updateHint();
+    });
+    updateHint();
   }
   function rebuildVoiceSelect(sel, voices, preferred) {
     if (!sel) return;
@@ -3075,19 +3152,7 @@
           if (canSyncAssistantChoice()) syncAssistantChoice(c);
           $("astPcAddress").value = c.pcAddress || "";
           $("astPcModel").value = c.pcModel || "";
-          if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-1.5";
-          if ($("astOauthVoice") && document.activeElement !== $("astOauthVoice"))
-            $("astOauthVoice").value = c.openaiOauthVoice || "marin";
-          if ($("astOauthModel")) {
-            const m = c.openaiOauthModel || "gpt-6.2-sol";
-            if (!Array.from($("astOauthModel").options || []).some((o) => o.value === m)) {
-              const opt = document.createElement("option");
-              opt.value = m;
-              opt.textContent = m;
-              $("astOauthModel").appendChild(opt);
-            }
-            $("astOauthModel").value = m;
-          }
+          syncChatGptOptions(ast.chatgptOAuth, c);
           if ($("astOauthProxy")) $("astOauthProxy").value = c.openaiOauthProxy || "smart-auto";
           showRouting();
           // A persona can change without changing the provider's list of voices.

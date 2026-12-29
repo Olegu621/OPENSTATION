@@ -954,28 +954,15 @@
               <div class="form-row">
                 <label for="astOauthVoice">Голос OpenAI Realtime</label>
                 <select id="astOauthVoice">
-                  <option value="marin">Marin — Женский, естественный (рекомендуется)</option>
-                  <option value="coral">Coral — Женский, тёплый</option>
-                  <option value="shimmer">Shimmer — Женский, лёгкий</option>
-                  <option value="sage">Sage — Женский, спокойный</option>
-                  <option value="alloy">Alloy — Мужской, нейтральный</option>
-                  <option value="cedar">Cedar — Мужской, мягкий</option>
-                  <option value="ash">Ash — Мужской, уверенный</option>
-                  <option value="ballad">Ballad — Мужской, выразительный</option>
-                  <option value="echo">Echo — Мужской, глубокий</option>
-                  <option value="verse">Verse — Мужской, живой</option>
+                  <option value="marin">Marin</option>
                 </select>
               </div>
               <div class="form-row">
                 <label for="astOauthRealtimeModel">Голосовая модель Realtime</label>
                 <select id="astOauthRealtimeModel">
-                  <option value="gpt-realtime-1.5">gpt-realtime-1.5 (Codex Realtime 1.5 · рекомендуется)</option>
-                  <option value="gpt-live-1.1-codex">gpt-live-1.1-codex (Codex Live 1.1)</option>
-                  <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini (быстрая)</option>
-                  <option value="gpt-realtime-2.1">gpt-realtime-2.1 (полная)</option>
-                  <option value="gpt-realtime-mini">gpt-realtime-mini</option>
-                  <option value="gpt-realtime">gpt-realtime</option>
+                  <option value="gpt-realtime-1.5">gpt-realtime-1.5</option>
                 </select>
+                <div class="hint" id="cgRealtimeHint"></div>
               </div>
               <div class="form-row">
                 <label for="astOauthModel">Резервная модель Codex (если Realtime недоступен)</label>
@@ -990,6 +977,7 @@
                   <option value="gpt-6-sol">gpt-6-sol</option>
                   <option value="gpt-5.6-luna">gpt-5.6-luna</option>
                 </select>
+                <div class="hint" id="cgModelsHint" role="status"></div>
               </div>
               <div class="form-row">
                 <label for="astOauthProxy">Маршрут / Smart DNS (для РФ без VPN)</label>
@@ -1350,6 +1338,8 @@
                     <select id="astOpenAiModel">
                       <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini</option>
                       <option value="gpt-realtime-2.1">gpt-realtime-2.1</option>
+                      <option value="gpt-realtime-1.5">gpt-realtime-1.5</option>
+                      <option value="gpt-realtime-2">gpt-realtime-2</option>
                     </select>
                     <div class="hint">Подставляет имя модели в поле «Модель OpenAI Realtime» выше; свою модель можно ввести вручную. Список моделей приходит от станции.</div>
                   </div>

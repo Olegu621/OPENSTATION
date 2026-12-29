@@ -1,4 +1,5 @@
 #include "assistant/chatgpt_oauth.hpp"
+#include "assistant/assistant_voices.hpp"
 #include "assistant/openai_realtime.hpp"
 #include "utils/json_min.hpp"
 
@@ -49,6 +50,19 @@ void test_canonical_helpers() {
     assert(catalog[1] == "gpt-6.3-astra");
     assert(catalog[2] == "gpt-reserve");
 
+    std::vector<std::string> listed;
+    parse_codex_models_catalog(R"({"data":[
+        {"id":"gpt-6.3-astra","visibility":"list"},
+        {"slug":"gpt-6.3-astra"},{"slug":"gpt-7.1-sol"},
+        {"slug":"gpt-reserve","visibility":"hide"},{"slug":"codex-auto-review"},
+        {"slug":"gpt-6-private","visibility":"internal"},{"slug":"gpt-6-other","visibility":false},
+        {"slug":"gpt-5.4-mini"},{"id":"gpt-7\nunsafe"},{"id":"gpt-live-1.2"},
+        {"id":"gpt-realtime-2.1"},{"id":"codex-next"}
+    ]})", &listed);
+    assert(listed == std::vector<std::string>({"gpt-6.3-astra", "gpt-7.1-sol", "codex-next"}));
+    for (const auto& model : listed) assert(canonical_model(model) == model);
+    assert(parse_codex_models_catalog("invalid", &listed).empty() && listed.empty());
+
     assert(extract_codex_http_error(R"({"detail":"The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account."})") ==
            "The 'gpt-5.4-mini' model is not supported when using Codex with a ChatGPT account.");
     assert(extract_codex_http_error(R"({"error":{"message":"Model not in accessible catalog"}})") ==
@@ -64,6 +78,24 @@ void test_canonical_helpers() {
 
     assert(canonical_realtime_voice("coral") == "coral");
     assert(canonical_realtime_voice("unknown") == "marin");
+
+    ChatGptOAuthManager mgr;
+    assert(mgr.selectable_models("direct").empty()); // signed out, no network
+    const auto status = mgr.status_json();
+    const auto* rt = status.get("realtimeModels");
+    assert(rt && rt->is_arr() && rt->arr_val.size() == 8);
+    for (const auto& entry : rt->arr_val) {
+        const auto id = entry.as_str();
+        assert(id.rfind("gpt-realtime", 0) == 0 && canonical_realtime_model(id) == id);
+        for (const auto& voice : voices_for("openai")) {
+            auto body = build_realtime_client_secret_body(id, voice.id);
+            assert(body["session"]["model"].as_str() == id);
+            assert(body["session"]["audio"]["output"]["voice"].as_str() == voice.id);
+        }
+    }
+    assert(!realtime_model_allowed("gpt-live-1.2"));
+    assert(!realtime_model_allowed("gpt-realtime-mini-2025-10-06"));
+    assert(!realtime_model_allowed("gpt-6.2-sol"));
 
     assert(sanitize_proxy("") == "smart-auto");
     assert(sanitize_proxy(" direct\r\n") == "direct");

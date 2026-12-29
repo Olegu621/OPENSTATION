@@ -29,6 +29,7 @@
 #include "assistant/assistant_voices.hpp"
 #include "plugins/live_personas_voice.hpp"
 #include "assistant/gemini_live_parser.hpp"
+#include "assistant/openai_catalog.hpp"
 #include "assistant/openai_realtime.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "hw/voice_gain_policy.hpp"
@@ -6105,8 +6106,7 @@ json::Value AssistantManager::get_status_json() {
             o["id"] = Value::make_str("openai");
             o["label"] = Value::make_str("ChatGPT (OpenAI Realtime)");
             Value om = Value::make_arr();
-            om.push(Value::make_str(openai_rt::kDefaultModel));
-            om.push(Value::make_str("gpt-realtime-2.1"));
+            for (const auto* id : openai_catalog::kRealtimeModels) om.push(Value::make_str(id));
             o["models"] = std::move(om);
             o["defaultModel"] = Value::make_str(openai_rt::kDefaultModel);
             o["defaultVoice"] = Value::make_str(default_voice("openai"));

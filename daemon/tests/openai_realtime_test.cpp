@@ -246,6 +246,9 @@ void test_pure_helpers() {
 
     assert(model_allowed("gpt-realtime-2.1-mini"));
     assert(model_allowed("gpt-realtime-2.1"));
+    assert(model_allowed("gpt-realtime-2"));
+    assert(model_allowed("gpt-realtime-1.5"));
+    assert(!model_allowed("gpt-live-1.1-codex"));
     assert(!model_allowed("gpt-realtime"));
     assert(!model_allowed("gpt-4o-realtime-preview"));
     assert(!model_allowed(""));

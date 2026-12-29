@@ -465,6 +465,29 @@ int main() {
         gv.sanitize_and_validate();
         assert(gv.assistant.voice_name == "Puck");
 
+        // A newly listed Codex model, a Realtime snapshot and a voice must
+        // survive both saving and loading, without changing the direct route.
+        DaemonConfig oauth;
+        oauth.assistant.openai_oauth_model = "gpt-7.1-sol";
+        oauth.assistant.openai_oauth_realtime_model = "gpt-realtime-mini-2025-12-15";
+        oauth.assistant.openai_oauth_voice = "echo";
+        oauth.assistant.openai_model = "gpt-realtime-2";
+        oauth.sanitize_and_validate();
+        DaemonConfig reopened;
+        reopened.from_json(oauth.to_json());
+        reopened.sanitize_and_validate();
+        assert(reopened.assistant.openai_oauth_model == "gpt-7.1-sol");
+        assert(reopened.assistant.openai_oauth_realtime_model == "gpt-realtime-mini-2025-12-15");
+        assert(reopened.assistant.openai_oauth_voice == "echo");
+        assert(reopened.assistant.openai_model == "gpt-realtime-2");
+        reopened.assistant.openai_oauth_model = "codex-auto-review";
+        reopened.assistant.openai_oauth_realtime_model = "gpt-6.2-sol";
+        reopened.assistant.openai_oauth_voice = "Aoede";
+        reopened.sanitize_and_validate();
+        assert(reopened.assistant.openai_oauth_model == "gpt-6.2-sol");
+        assert(reopened.assistant.openai_oauth_realtime_model == "gpt-realtime-1.5");
+        assert(reopened.assistant.openai_oauth_voice == "marin");
+
         // JSON roundtrip + secret preservation + empty-value preservation.
         DaemonConfig rt;
         json::Value patch = json::Value::make_obj();

@@ -1,5 +1,7 @@
 #include "assistant/chatgpt_oauth.hpp"
 
+#include "assistant/assistant_voices.hpp"
+#include "assistant/openai_catalog.hpp"
 #include "assistant/proxy_selector.hpp"
 #include "assistant/smart_dns.hpp"
 #include "net/http_client.hpp"
@@ -105,29 +107,11 @@ std::string query_pereval_doh_ipv4(const std::string& domain, const std::atomic<
 } // namespace
 
 bool is_retired_codex_model(const std::string& model) {
-    return model == "gpt-5.4-mini" || model == "gpt-5.4" || model == "gpt-5.3-codex" ||
-           model == "gpt-5.2" || model == "gpt-5.1-codex-mini" || model == "gpt-5" ||
-           model == "gpt-5-mini" || model == "codex-mini-latest";
+    return openai_catalog::retired_codex_model(model);
 }
 
 bool model_allowed(const std::string& model) {
-    if (model.size() < 3 || model.size() > 64 || is_retired_codex_model(model)) return false;
-    if (model == "gpt-6.2-sol" || model == "gpt-6.3-astra" || model == "gpt-6-luna" ||
-        model == "gpt-6.2-astra" || model == "gpt-6.1-terra" || model == "gpt-6.1-sol" ||
-        model == "gpt-6-astra" || model == "gpt-6-sol" || model == "gpt-5.6-luna" ||
-        model == "gpt-5.6-sol" || model == "gpt-5.6-terra" || model == "gpt-reserve") {
-        return true;
-    }
-    // Accept newer future gpt-* / codex-* slugs from the live catalog without requiring an OTA first.
-    if (model.rfind("gpt-6", 0) != 0 && model.rfind("gpt-7", 0) != 0 && model.rfind("codex-", 0) != 0) {
-        return false;
-    }
-    for (unsigned char uc : model) {
-        const bool ok = (uc >= 'a' && uc <= 'z') || (uc >= '0' && uc <= '9') ||
-                        uc == '-' || uc == '.' || uc == '_';
-        if (!ok) return false;
-    }
-    return true;
+    return openai_catalog::codex_model(model);
 }
 
 std::string canonical_model(const std::string& model) {
@@ -138,7 +122,9 @@ std::string canonical_model(const std::string& model) {
     return kDefaultModel;
 }
 
-std::vector<std::string> parse_codex_models_catalog(const std::string& body) {
+std::vector<std::string> parse_codex_models_catalog(const std::string& body,
+                                                    std::vector<std::string>* selectable) {
+    if (selectable) selectable->clear();
     std::vector<std::string> visible_fast;
     std::vector<std::string> visible_other;
     std::vector<std::string> hidden;
@@ -168,8 +154,9 @@ std::vector<std::string> parse_codex_models_catalog(const std::string& body) {
             }
         }
         if (!safe || !seen.insert(slug).second) continue;
-        const std::string vis = item.get("visibility") && item.get("visibility")->is_str()
-            ? item.get("visibility")->as_str() : "list";
+        const auto* visibility = item.get("visibility");
+        const std::string vis = visibility ? visibility->as_str() : "list";
+        if (selectable && vis == "list" && model_allowed(slug)) selectable->push_back(slug);
         if (vis == "hide") {
             hidden.push_back(std::move(slug));
         } else if (slug.find("-sol") != std::string::npos || slug.find("-luna") != std::string::npos) {
@@ -216,9 +203,7 @@ std::string extract_codex_http_error(const std::string& body) {
 }
 
 bool realtime_model_allowed(const std::string& model) {
-    return model == "gpt-realtime-1.5" || model == "gpt-live-1.1-codex" ||
-           model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1" ||
-           model == "gpt-realtime-mini" || model == "gpt-realtime";
+    return openai_catalog::oauth_realtime_model(model);
 }
 
 std::string canonical_realtime_model(const std::string& model) {
@@ -229,11 +214,7 @@ std::string canonical_realtime_model(const std::string& model) {
 
 std::string canonical_realtime_voice(const std::string& voice) {
     const std::string v = trim_copy(voice);
-    if (v == "alloy" || v == "ash" || v == "ballad" || v == "coral" || v == "echo" ||
-        v == "sage" || v == "shimmer" || v == "verse" || v == "marin" || v == "cedar") {
-        return v;
-    }
-    return kDefaultRealtimeVoice;
+    return voice_known("openai", v) ? v : kDefaultRealtimeVoice;
 }
 
 std::string sanitize_proxy(const std::string& raw) {
@@ -545,6 +526,9 @@ void ChatGptOAuthManager::init(const std::string& token_path) {
     std::lock_guard<std::mutex> lk(mu_);
     ++auth_epoch_;
     token_path_ = token_path.empty() ? kDefaultTokenPath : token_path;
+    cached_catalog_models_.clear();
+    cached_selectable_models_.clear();
+    cached_catalog_until_ = 0;
     load_locked();
 }
 
@@ -664,6 +648,10 @@ json::Value ChatGptOAuthManager::status_json() const {
     o["verificationUrl"] = Value::make_str(kDeviceVerificationUrl);
     o["pollExpiresAt"] = Value::make_int(poll_pending_ ? poll_expires_at_ : 0);
     o["error"] = Value::make_str(poll_error_);
+    Value rt = Value::make_arr();
+    for (const auto* id : openai_catalog::kRealtimeModels) rt.push(Value::make_str(id));
+    for (const auto* id : openai_catalog::kOAuthLegacyModels) rt.push(Value::make_str(id));
+    o["realtimeModels"] = std::move(rt);
     o["realtimeState"] = Value::make_str(realtime_state_);
     o["realtimeHint"] = Value::make_str(realtime_hint_);
     return o;
@@ -862,14 +850,22 @@ bool ChatGptOAuthManager::perform_get(const std::string& url,
     return false;
 }
 
+std::vector<std::string> ChatGptOAuthManager::selectable_models(const std::string& proxy_mode) {
+    if (!is_logged_in()) return {};
+    return fetch_available_models(proxy_mode, &stopping_, true);
+}
+
 std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::string& proxy_mode,
-                                                                     const std::atomic<bool>* abort_req) {
+                                                                    const std::atomic<bool>* abort_req,
+                                                                    bool selectable_only) {
     const int64_t now = steady_now_s();
+    uint64_t epoch;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (!cached_catalog_models_.empty() && now < cached_catalog_until_) {
-            return cached_catalog_models_;
+            return selectable_only ? cached_selectable_models_ : cached_catalog_models_;
         }
+        epoch = auth_epoch_;
     }
     std::string tok, acc, err, body;
     if (!ensure_valid_access_token(proxy_mode, tok, acc, err, false, abort_req)) {
@@ -882,15 +878,19 @@ std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::
         LOGW("ChatGptOAuth", "codex/models probe failed (status=%d): %s", status, err.c_str());
         return {};
     }
-    auto models = parse_codex_models_catalog(body);
+    std::vector<std::string> selectable;
+    auto models = parse_codex_models_catalog(body, &selectable);
     if (!models.empty()) {
         std::lock_guard<std::mutex> lk(mu_);
+        // A logout or a new login must not repopulate another account's cache.
+        if (epoch != auth_epoch_ || tokens_.access_token != tok || stopping_.load()) return {};
         cached_catalog_models_ = models;
+        cached_selectable_models_ = selectable;
         cached_catalog_until_ = steady_now_s() + 1800;
         LOGI("ChatGptOAuth", "Loaded %zu active Codex models from live catalog (primary=%s)",
              models.size(), models.front().c_str());
     }
-    return models;
+    return selectable_only ? selectable : models;
 }
 
 bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
@@ -962,6 +962,7 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         realtime_unavail_until_ = 0;
         learned_codex_model_.clear();
         cached_catalog_models_.clear();
+        cached_selectable_models_.clear();
         cached_catalog_until_ = 0;
         saved = save_locked();
     }
@@ -1163,6 +1164,7 @@ void ChatGptOAuthManager::logout() {
     realtime_unavail_until_ = 0;
     learned_codex_model_.clear();
     cached_catalog_models_.clear();
+    cached_selectable_models_.clear();
     cached_catalog_until_ = 0;
     ::unlink(token_path_.c_str());
     LOGI("ChatGptOAuth", "Logged out and cleared OAuth tokens");
@@ -1306,6 +1308,12 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                         std::lock_guard<std::mutex> lk(mu_);
                         realtime_state_ = "ready";
                         realtime_hint_.clear();
+                        if (p_idx == 2 && server_model.empty()) {
+                            realtime_hint_ = "Сервер выбрал модель по умолчанию";
+                        } else if (out_effective_model != requested_model) {
+                            realtime_hint_ = "Сервер выбрал другую модель Realtime";
+                            if (realtime_model_allowed(out_effective_model)) realtime_hint_ += " — " + out_effective_model;
+                        }
                         realtime_unavail_until_ = 0;
                     }
                     LOGI("ChatGptOAuth", "Minted Realtime ephemeral key (model=%s, hosts=%zu)",
@@ -1313,16 +1321,15 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                     return true;
                 }
                 out_err = "ChatGPT вернул client_secrets без ключа ek_";
-                LOGW("ChatGptOAuth", "Unexpected client_secrets payload: %.200s", resp_body.c_str());
+                LOGW("ChatGptOAuth", "Unexpected client_secrets payload (HTTP %d)", status);
                 break;
             }
             if ((status == 400 || status == 404 || status == 422) && p_idx + 1 < payload_attempts.size()) {
-                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d: %.180s",
-                     p_idx, status, resp_body.c_str());
+                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d", p_idx, status);
                 break; // try next fallback payload shape
             }
             out_err = "ChatGPT Realtime client_secrets HTTP " + std::to_string(status);
-            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d): %.200s", status, resp_body.c_str());
+            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d)", status);
             if (status == 403 || status == 404 || status == 400 || status == 422) {
                 mark_realtime_unavailable(out_err);
             }

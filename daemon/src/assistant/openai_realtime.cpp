@@ -1,4 +1,5 @@
 #include "assistant/openai_realtime.hpp"
+#include "assistant/openai_catalog.hpp"
 
 #include "utils/base64.hpp"
 
@@ -335,7 +336,7 @@ bool is_echo_transcript(const std::string& transcript, const std::string& output
 // ---------------------------------------------------------------------------
 
 bool model_allowed(const std::string& model) {
-    return model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1";
+    return openai_catalog::realtime_model(model);
 }
 
 std::string sanitize_api_key(const std::string& raw) {
