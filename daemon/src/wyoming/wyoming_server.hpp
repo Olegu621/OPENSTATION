@@ -26,11 +26,13 @@ class WyomingServer {
 public:
     using TtsAudioCallback = std::function<void(const int16_t* samples, size_t frames, int rate, int channels)>;
     using StateCallback = std::function<void(const std::string& state)>; // idle, streaming, tts
+    using TextCallback = std::function<void(const std::string& type, const std::string& text)>; // transcript, synthesize, error
 
     WyomingServer() = default;
     ~WyomingServer();
 
-    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb);
+    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb,
+               TextCallback text_cb = {});
     void stop();
     void update_config(const WyomingConfig& cfg);
 
@@ -105,6 +107,7 @@ private:
 
     TtsAudioCallback tts_cb_;
     StateCallback state_cb_;
+    TextCallback text_cb_;
 
     int listen_fd_ = -1;
     std::shared_ptr<ClientConn> client_conn_;

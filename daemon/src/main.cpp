@@ -146,6 +146,7 @@ extern "C" Report os_mixer_repair(void*, int32_t(*)(void*, const char*),
 #include "utils/logger.hpp"
 #include "utils/daemon_instance_lock.hpp"
 #include "web/http_ws_server.hpp"
+#include "wyoming/turn.hpp"
 #include "wyoming/wyoming_server.hpp"
 #include "pulsar/pulsar_wake.hpp"
 #include "zigbee/zigbee_manager.hpp"
@@ -1348,6 +1349,10 @@ int main(int argc, char** argv) {
     AssistantManager assistant;
     DictationManager dictation;
     TimerManager timers;
+    // A turn lasts until its reply has been played, not just received. The
+    // lock also orders duck and LED changes between the callback threads.
+    std::mutex wyo_turn_mu;
+    wyoming::Turn wyo_turn;
     WyomingServer wyoming;
     const auto wyoming_local_wake = [](const DaemonConfig& c) {
         return c.assistant.mode == "wyoming" && c.assistant.wake_word_enabled &&
@@ -10632,36 +10637,47 @@ int main(int argc, char** argv) {
     };
     dictation.start(std::move(dcb));
 
+    // Call with wyo_turn_mu held.
+    auto show_wyoming_turn = [&]() {
+        if (assistant.is_active()) return;
+        using Phase = wyoming::Turn::Phase;
+        const auto phase = wyo_turn.phase();
+        leds.set_voice_state(phase == Phase::Listening ? VoiceVisualState::Listening
+            : phase == Phase::Thinking ? VoiceVisualState::Thinking
+            : phase == Phase::Speaking ? VoiceVisualState::Speaking : VoiceVisualState::Idle);
+        set_music_duck(wyo_turn.active());
+    };
     wyoming.start(
         start_cfg.wyoming,
         [&](const int16_t* samples, size_t frames, int rate, int ch) {
+            {
+                std::lock_guard<std::mutex> lk(wyo_turn_mu);
+                wyo_turn.on_audio((static_cast<int64_t>(frames) * 1000 + rate - 1) / rate, steady_ms_now());
+            }
             audio.play_wyoming_pcm(samples, frames, rate, ch);
         },
         [&](const std::string& st) {
             if (st == "tts") audio.start_wyoming_tts();
-            if (!assistant.is_active()) {
-                const bool passive_stream = (st == "streaming" && wyoming.always_stream_enabled());
-                if (passive_stream) {
-                    // Never duck music or hold Listening LEDs during continuous HA openWakeWord streaming!
-                    leds.set_voice_state(VoiceVisualState::Idle);
-                    set_music_duck(false);
-                } else {
-                    // Wyoming/Pulsar sessions bypass AssistantManager's wake-chime hook.
-                    if (st == "streaming") {
-                        bool chime_enabled = false;
-                        {
-                            std::lock_guard<std::mutex> lk(cfg_mu);
-                            chime_enabled = cfg.assistant.chime_enabled;
-                        }
-                        if (chime_enabled) audio.play_wake_chime();
-                        leds.set_voice_state(VoiceVisualState::Listening);
-                    }
-                    else if (st == "thinking") leds.set_voice_state(VoiceVisualState::Thinking);
-                    else if (st == "tts") leds.set_voice_state(VoiceVisualState::Speaking);
-                    else leds.set_voice_state(VoiceVisualState::Idle);
-                    set_music_duck(st == "streaming" || st == "thinking" || st == "tts");
+            // Never duck music or hold Listening LEDs during continuous HA openWakeWord streaming!
+            const bool passive_stream = (st == "streaming" && wyoming.always_stream_enabled());
+            // Wyoming/Pulsar sessions bypass AssistantManager's wake-chime hook.
+            if (st == "streaming" && !passive_stream && !assistant.is_active()) {
+                bool chime_enabled = false;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    chime_enabled = cfg.assistant.chime_enabled;
                 }
+                if (chime_enabled) audio.play_wake_chime();
             }
+            std::lock_guard<std::mutex> lk(wyo_turn_mu);
+            if (!passive_stream) wyo_turn.on_state(st, steady_ms_now());
+            show_wyoming_turn();
+        },
+        [&](const std::string& type, const std::string& text) {
+            std::lock_guard<std::mutex> lk(wyo_turn_mu);
+            const bool was_active = wyo_turn.active();
+            wyo_turn.on_text(type, text, steady_ms_now());
+            if (was_active || wyo_turn.active()) show_wyoming_turn();
         });
 
     audio.set_spectrum_needed_cb([&]() {
@@ -17007,6 +17023,12 @@ fi
             (now - last_fast_reconcile_tp) >= reconcile_interval) {
             last_fast_reconcile_tp = now;
             reconcile_volume_if_drifted();
+        }
+        {
+            // Finish a Wyoming turn when its reply falls silent.
+            const bool playing = audio.playback_queue_depth() > 0 || audio.is_playback_or_tail_active(250);
+            std::lock_guard<std::mutex> lk(wyo_turn_mu);
+            if (wyo_turn.tick(steady_ms_now(), playing)) show_wyoming_turn();
         }
         bool v_act = assistant.is_active() || audio.is_playback_or_tail_active(250);
         // Renew fallback ducking for dictation and Wyoming even without voice_level events.

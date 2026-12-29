@@ -350,6 +350,7 @@ if(OPENSTATION_BUILD_TESTS)
         gemini_free_tier_test
         gemini_location_test
         wyoming_tts_resampler_test
+        wyoming_turn_test
         music_account_test
         playback_gap_policy_test
         quick_media_commands_test

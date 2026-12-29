@@ -49,12 +49,15 @@ int main() {
     WyomingServer server;
     std::atomic<int> tts_frames{0};
     std::atomic<int> tts_starts{0};
+    std::string texts; // written by the client thread, read after a ping
     assert(server.start(cfg, [&](const int16_t*, size_t frames, int rate, int channels) {
         assert(rate == 22050 && channels == 1);
         assert(tts_starts.load() == 1);
         tts_frames.fetch_add(static_cast<int>(frames));
     }, [&](const std::string& state) {
         if (state == "tts") ++tts_starts;
+    }, [&](const std::string& type, const std::string& text) {
+        texts += type + "=" + text + ";";
     }));
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in addr{};
@@ -77,6 +80,11 @@ int main() {
     assert(event(fd).find("\"start_stage\":\"wake\"") != std::string::npos);
     assert(event(fd).find("audio-start:") == 0);
     assert(event(fd).find("audio-chunk:") == 0);
+    const std::string said = "{\"type\":\"transcript\",\"data\":{\"text\":\"тише\"}}\n"
+        "{\"type\":\"synthesize\",\"data\":{\"text\":\".\"}}\n{\"type\":\"error\"}\n";
+    assert(send(fd, said.data(), said.size(), 0) == static_cast<ssize_t>(said.size()));
+    sync_client(fd);
+    assert(texts == "transcript=тише;synthesize=.;error=;");
     send_type(fd, "audio-start");
     std::string tts = "{\"type\":\"audio-chunk\",\"data\":{\"rate\":22050,\"channels\":1},\"payload_length\":4}\n";
     tts.append(4, '\0');

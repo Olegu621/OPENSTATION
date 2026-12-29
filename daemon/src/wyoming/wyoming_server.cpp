@@ -38,13 +38,15 @@ WyomingServer::~WyomingServer() {
     stop();
 }
 
-bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb) {
+bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb,
+                          TextCallback text_cb) {
     if (running_.load()) stop();
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_ = cfg;
         tts_cb_ = std::move(tts_cb);
         state_cb_ = std::move(state_cb);
+        text_cb_ = std::move(text_cb);
         started_ = true;
     }
 
@@ -158,6 +160,7 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
     bool stopped_capture = false;
     TtsAudioCallback tts;
     StateCallback st;
+    TextCallback text;
     {
         std::scoped_lock lk(client_mu_, cfg_mu_);
         // Boot applies hardware settings before start() installs the callbacks.
@@ -166,6 +169,7 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
         if (restart_needed) {
             tts = tts_cb_;
             st = state_cb_;
+            text = text_cb_;
         } else {
             // Continuous capture runs HA wake detection, while local and
             // threshold-triggered turns start with ASR. Never mix stages.
@@ -181,7 +185,7 @@ void WyomingServer::update_config(const WyomingConfig& cfg) {
     if (restart_needed) {
         // Never apply a new wake mode to an old connection or its capture window.
         stop();
-        start(cfg, std::move(tts), std::move(st));
+        start(cfg, std::move(tts), std::move(st), std::move(text));
     }
 }
 
@@ -712,9 +716,11 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             report_state("streaming");
         } else if (type == "transcript" || type == "synthesize" || type == "error") {
             const char* notify_state = nullptr;
+            TextCallback text_cb;
             {
                 std::scoped_lock lk(client_mu_, cfg_mu_);
                 if (client_conn_ != conn) break;
+                text_cb = text_cb_;
                 if (type == "transcript" && data_obj.get("text")) {
                     last_stt_text_ = data_obj.get("text")->as_str();
                 }
@@ -730,6 +736,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
                     }
                 }
             }
+            if (text_cb) text_cb(type, data_obj.get("text") ? data_obj.get("text")->as_str() : "");
             if (notify_state) report_state(notify_state);
         } else if (type == "audio-start") {
             {
