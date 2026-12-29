@@ -155,7 +155,8 @@ class StationAudioService : Service() {
     private var dynProc: Any? = null
     @Volatile
     private var dynHasFullDsp: Boolean = false
-    private var dynPostEqBandCount: Int = DspEffectMapper.DEFAULT_POST_EQ_FREQS.size
+    @Volatile private var dspInitialized = false
+    @Volatile private var dynPostEqBandCount: Int = DspEffectMapper.DEFAULT_POST_EQ_FREQS.size
     private var lastCustomBands: FloatArray? = null
     private var lastBassBoostPct: Int = 20
     @Volatile
@@ -242,6 +243,7 @@ class StationAudioService : Service() {
     private var a2dpModeEnabled = false
     @Volatile
     private var a2dpDeviceName = ""
+    private val a2dpPlayback = A2dpPlayback<BluetoothDevice> { SystemClock.elapsedRealtime() }
     @Volatile
     private var zeroSpectrumSent = false
     @Volatile
@@ -399,6 +401,7 @@ class StationAudioService : Service() {
                 if (action == BluetoothAdapter.ACTION_STATE_CHANGED) {
                     val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
                     bluetoothRemoteServer?.onBluetoothStateChanged(state)
+                    if (state != BluetoothAdapter.STATE_ON) a2dpPlayback.disconnected(null)
                     if (state == BluetoothAdapter.STATE_ON) {
                         val ad = BluetoothAdapter.getDefaultAdapter()
                         if (ad != null) ensureA2dpSinkProxy(ad)
@@ -418,6 +421,18 @@ class StationAudioService : Service() {
                 return
             }
             val dev = intent.getParcelableExtra<BluetoothDevice>(BluetoothDevice.EXTRA_DEVICE)
+            if (action == A2dpPlayback.ACTION_PLAYING) {
+                val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
+                if (!a2dpPlayback.event(dev, state) && dev != null && isAudioClassicDevice(dev)) {
+                    // Playback can start before the connection broadcast. Validate
+                    // the peer against the sink profile before accepting an event.
+                    thread(isDaemon = true) { syncBluetoothAdapterState() }
+                }
+                return
+            }
+            if (action == BluetoothDevice.ACTION_ACL_DISCONNECTED && dev != null) {
+                a2dpPlayback.disconnected(dev)
+            }
             val devName = try { dev?.name ?: "Устройство" } catch (_: Throwable) { "Устройство" }
             val devType = try { dev?.type ?: BluetoothDevice.DEVICE_TYPE_UNKNOWN } catch (_: Throwable) { BluetoothDevice.DEVICE_TYPE_UNKNOWN }
             val devMajor = try { dev?.bluetoothClass?.majorDeviceClass ?: 0 } catch (_: Throwable) { 0 }
@@ -437,12 +452,14 @@ class StationAudioService : Service() {
                         BluetoothProfile.STATE_CONNECTED -> {
                             a2dpModeEnabled = true
                             a2dpDeviceName = devName
+                            thread(isDaemon = true) { syncBluetoothAdapterState() }
                             getSharedPreferences("openstation_bt", Context.MODE_PRIVATE)
                                 .edit().putBoolean("a2dp_enabled", true).apply()
                             syncCurrentMusicToSystemStream()
                             "connected"
                         }
                         BluetoothProfile.STATE_DISCONNECTED -> {
+                            a2dpPlayback.disconnected(dev)
                             a2dpDeviceName = ""
                             thread(isDaemon = true) { syncBluetoothAdapterState() }
                             "disconnected"
@@ -633,6 +650,7 @@ class StationAudioService : Service() {
                 addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
                 addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
                 addAction("android.bluetooth.a2dp-sink.profile.action.CONNECTION_STATE_CHANGED")
+                addAction(A2dpPlayback.ACTION_PLAYING)
                 addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
                 addAction(BluetoothAdapter.ACTION_SCAN_MODE_CHANGED)
             }
@@ -658,16 +676,16 @@ class StationAudioService : Service() {
         } catch (t: Throwable) {
             Log.w(TAG, "register screenStateReceiver failed: ${t.message}")
         }
-        startUdpCommandLoop()
         dspHandler.post {
             if (!running) return@post
             synchronized(dspGuard) {
                 initEqualizer()
-                // The UDP receiver is already listening. Keep a newer preset
-                // from being overwritten by a stale startup snapshot.
                 applyEq(currentPreset, lastCustomBands, lastBassBoostPct)
+                dspInitialized = true
             }
         }
+        // Queue init first. Profile decoding on StationDSP needs the actual PostEQ layout.
+        startUdpCommandLoop()
         startVisualizerLoop()
         startVolumeSyncLoop()
         handler.postDelayed({ thread(isDaemon = true) { pushAccessibilityServicesToDaemon() } }, 4000L)
@@ -978,6 +996,7 @@ class StationAudioService : Service() {
         try {
             val obj = JSONObject(raw)
             when (obj.optString("cmd")) {
+                "render_changed" -> MainActivity.refreshRenderFromService()
                 "panel" -> panel.request(obj,socket,packet.address,packet.port)
                 "ym_rpc" -> handleYmRpc(obj, socket, packet.address, packet.port)
                 "music_state_sync" -> if (packet.address.isLoopbackAddress) {
@@ -1141,8 +1160,8 @@ class StationAudioService : Service() {
                     }
                 }
                 // Поиском управляет только экран мастера, а не второй сканер в службе.
-                "pair_remote" -> openRemoteSetup(forceScan = obj.optBoolean("force", true))
-                "setup_remote" -> openRemoteSetup(forceScan = false)
+                "pair_remote" -> if (!wizardVisible) openRemoteSetup(forceScan = obj.optBoolean("force", true))
+                "setup_remote" -> if (!wizardVisible) openRemoteSetup(forceScan = false)
                 "forget_remote" -> {
                     bleRemoteManager?.forgetBondedRemotes { _, _ ->
                         openRemoteSetup(forceScan = true, afterForget = true)
@@ -1155,7 +1174,7 @@ class StationAudioService : Service() {
                     thread(isDaemon = true) { pushAccessibilityServicesToDaemon() }
                 }
                 "startup_show" -> {
-                    handler.post { MainActivity.triggerStartupShow() }
+                    handler.post { if (!wizardVisible) MainActivity.triggerStartupShow() }
                 }
                 "bluetooth" -> {
                     val act = obj.optString("action", "discoverable")
@@ -1497,6 +1516,7 @@ class StationAudioService : Service() {
 
                 override fun onServiceDisconnected(profile: Int) {
                     a2dpSinkProxy = null
+                    a2dpPlayback.disconnected(null)
                     a2dpSinkRequested = false
                 }
             }, 11 /* BluetoothProfile.A2DP_SINK */)
@@ -1605,6 +1625,7 @@ class StationAudioService : Service() {
                     // Disable ONLY A2DP Sink audio streaming + discoverability; keep BT/BLE adapter up so BLE remote never disconnects
                     pendingBtDiscoverableSec = 0
                     a2dpModeEnabled = false
+                    a2dpPlayback.disconnected(null)
                     a2dpDeviceName = ""
                     btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
                     if (adapter.isEnabled) {
@@ -1637,6 +1658,7 @@ class StationAudioService : Service() {
                 "disable_adapter" -> {
                     pendingBtDiscoverableSec = 0
                     a2dpModeEnabled = false
+                    a2dpPlayback.disconnected(null)
                     a2dpDeviceName = ""
                     btPrefs.edit().putBoolean("a2dp_enabled", false).apply()
                     bluetoothRemoteServer?.setExplicitAdapterDisabled(true)
@@ -2227,8 +2249,27 @@ class StationAudioService : Service() {
         }
     }
 
+    private fun sampleSinkPlayback() {
+        val proxy = a2dpSinkProxy ?: return
+        a2dpPlayback.refresh { dev ->
+            // The sink method is hidden on some builds. The event receiver and
+            // the daemon's exact-package MediaSession poll still work there.
+            try {
+                proxy.javaClass.getMethod("isA2dpPlaying", BluetoothDevice::class.java)
+                    .invoke(proxy, dev) as? Boolean
+            } catch (_: ReflectiveOperationException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            }
+        }
+    }
+
     private fun syncBluetoothAdapterState() {
-        if (!checkBluetoothPermission(scan = true)) return
+        if (!running || !checkBluetoothPermission(scan = true)) {
+            a2dpPlayback.disconnected(null)
+            return
+        }
         try {
             val adapter = BluetoothAdapter.getDefaultAdapter() ?: return
             val state = adapter.state
@@ -2240,6 +2281,8 @@ class StationAudioService : Service() {
                 try { a2dpSinkProxy?.connectedDevices?.firstOrNull { isAudioClassicDevice(it) } } catch (_: Throwable) { null }
             } else null
             val a2dpConn = connectedAudio != null
+            a2dpPlayback.connected(connectedAudio)
+            if (a2dpConn) sampleSinkPlayback()
             if (a2dpConn) {
                 a2dpModeEnabled = true
                 a2dpDeviceName = try { connectedAudio?.name.orEmpty() } catch (_: Throwable) { "" }
@@ -2351,6 +2394,7 @@ class StationAudioService : Service() {
     private val dspHandler = Handler(dspThread.looper)
     private val dspGuard = Any()
     private val adaptive = AdaptiveDsp()
+    private val dspReceipt = DspReceipt()
     private var dspBase: DspCommand? = null
     private var dspSent: DspCommand? = null
     @Volatile private var meterReductionQuarterDb = -1
@@ -2372,7 +2416,25 @@ class StationAudioService : Service() {
         }
     } catch (_: Throwable) { null }
 
-    private val rampFrame = object : Runnable {
+    private fun profileFailed(reason: String?) {
+        dspReceipt.failed()
+        DspEffectMapper.invalidate(dynProc)
+        rampTarget = null
+        dspHandler.removeCallbacks(refreshDsp)
+        dspHandler.removeCallbacks(rampFrame)
+        Log.w(TAG, "DSP profile not confirmed: " + reason)
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun confirmProfile(dp: DynamicsProcessing, cmd: DspCommand) {
+        if (!dspReceipt.needsCheck) return
+        // Read back only at the end of a new user profile, never per ramp frame.
+        if (DspEffectMapper.verifyEffect(dp, cmd, dynHasFullDsp, currentPreEqHeadroomDb))
+            dspReceipt.applied()
+        else profileFailed("effect readback")
+    }
+
+    private val rampFrame: Runnable = object : Runnable {
         @TargetApi(Build.VERSION_CODES.P)
         override fun run() {
             if (!running || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
@@ -2384,21 +2446,23 @@ class StationAudioService : Service() {
                     if (!running) return
                     val dp = dynProc as? DynamicsProcessing
                     if (dp == null) {
+                        dspReceipt.failed()
                         rampTarget = null
+                        dspHandler.removeCallbacks(refreshDsp)
                         return
                     }
                     DspEffectMapper.applyToDynamicsProcessing(dp, next, dynHasFullDsp, currentPreEqHeadroomDb)
                     dspSent = next
+                    if (rampStep == 10) confirmProfile(dp, next)
                 }
                 if (rampStep < 10) dspHandler.postDelayed(this, 24)
             } catch (e: Throwable) {
-                rampTarget = null
-                Log.w(TAG, "DSP transition: " + e.message)
+                profileFailed(e.message)
             }
         }
     }
 
-    private val refreshDsp = object : Runnable {
+    private val refreshDsp: Runnable = object : Runnable {
         override fun run() {
             if (!running) return
             val base = dspBase ?: return
@@ -2425,16 +2489,29 @@ class StationAudioService : Service() {
 
     private fun applyDspCommand(obj: JSONObject) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !running) return
-        val cmd = DspEffectMapper.parseDspCommand(obj, dynPostEqBandCount)
-        val bass = obj.optBoolean("autoBass", false)
-        val normalize = obj.optBoolean("normalizeMix", false)
         dspHandler.post {
-            if (cmd == dspBase && autoBass == bass && normalizeMix == normalize && rampTarget != null) return@post
-            dspBase = cmd
-            autoBass = bass
-            normalizeMix = normalize
-            dspHandler.removeCallbacks(refreshDsp)
-            refreshDsp.run()
+            if (!running || !dspReceipt.begin(obj.optLong("dspRevision", 0L))) return@post
+            try {
+                val cmd = DspEffectMapper.parseDspCommand(obj, dynPostEqBandCount)
+                val bass = obj.optBoolean("autoBass", false)
+                val normalize = obj.optBoolean("normalizeMix", false)
+                if (cmd != dspBase || autoBass != bass || normalizeMix != normalize || rampTarget == null) {
+                    dspBase = cmd
+                    autoBass = bass
+                    normalizeMix = normalize
+                    dspHandler.removeCallbacks(refreshDsp)
+                    refreshDsp.run()
+                }
+                // A new revision may have the same effective curve (e.g. a
+                // hardware-only change), in which case there is no new ramp.
+                if (rampStep == 10 && dspReceipt.needsCheck) synchronized(dspGuard) {
+                    val dp = dynProc as? DynamicsProcessing ?: return@synchronized
+                    val last = dspSent ?: return@synchronized
+                    if (last == rampTarget) confirmProfile(dp, last)
+                }
+            } catch (e: Throwable) {
+                profileFailed(e.message)
+            }
         }
     }
 
@@ -2552,6 +2629,7 @@ class StationAudioService : Service() {
 
             var lastMixReport = -1000L
             var lastReportedPlaying: Boolean? = null
+            var lastSink: A2dpPlayback.Snapshot<BluetoothDevice>? = null
             var lastMusicReportMs = 0L
             fun getSpecSocket(): DatagramSocket? = synchronized(specUdpLock) {
                 if (!running) return null
@@ -2559,13 +2637,21 @@ class StationAudioService : Service() {
             }
 
             fun sendUdpMusicState(playing: Boolean, nowMs: Long) {
-                if (lastReportedPlaying == playing && nowMs - lastMusicReportMs < 1500L) return
+                val sink = a2dpPlayback.snapshot
+                if (lastReportedPlaying == playing && sink === lastSink && nowMs - lastMusicReportMs < 1500L) return
+                if (sink.peer != null && nowMs - lastMusicReportMs >= 1500L) {
+                    // Keep the system-service query off the spectrum thread.
+                    volPushHandler?.post { if (running) sampleSinkPlayback() }
+                }
                 try {
                     val sock = getSpecSocket() ?: return
-                    val payload = JSONObject().put("cmd", "music_active").put("playing", playing).toString().toByteArray(Charsets.UTF_8)
+                    val payload = JSONObject().put("cmd", "music_active").put("playing", playing)
+                        .put("btAudio", sink.mode).put("btStream", sink.stream)
+                        .toString().toByteArray(Charsets.UTF_8)
                     val pkt = DatagramPacket(payload, payload.size, specAddr, 8087)
                     sock.send(pkt)
                     lastReportedPlaying = playing
+                    lastSink = sink
                     lastMusicReportMs = nowMs
                 } catch (_: Throwable) {}
             }
@@ -2614,7 +2700,9 @@ class StationAudioService : Service() {
                         try {
                             val msg = JSONObject().put("cmd", "mix_active").put("say", true)
                                 .put("playing", mixPlaying)
-                                .put("dp", if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
+                                .put("dp", if (!dspInitialized) -1 else if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
+                                .put("dspBands", if (dynHasFullDsp) dynPostEqBandCount else 0)
+                                .put("dspAck", dspReceipt.result)
                                 .put("cut", meterReductionQuarterDb).toString().toByteArray(Charsets.UTF_8)
                             getSpecSocket()?.send(DatagramPacket(msg, msg.size, specAddr, 8087))
                         } catch (_: Throwable) {}

@@ -903,7 +903,8 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     std::string key = trim_ws_copy(api_key_in);
     std::string model = trim_ws_copy(model_in);
     model = "models/" + gemini_free::live(model);
-    std::string proxy_host = trim_ws_copy(proxy_host_in);
+    const auto tunnel = os_assistant_tunnel();
+    std::string proxy_host = tunnel ? std::string() : trim_ws_copy(proxy_host_in);
 
     Value res = Value::make_obj();
     auto has_ctl = [](const std::string& s) {
@@ -956,7 +957,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                 retry_ip = cached_gemini_alternative_ip();
             if (retry_ip.empty()) break;
         }
-        last_via = !retry_ip.empty() ? proxy_host : host_override.empty() ? "direct" : host_override;
+        last_via = tunnel ? "local-proxy" : !retry_ip.empty() ? proxy_host : host_override.empty() ? "direct" : host_override;
         auto t0 = std::chrono::steady_clock::now();
 
         TlsWsClient ws;
@@ -1082,6 +1083,26 @@ ApkInstallOutcome install_apk_file(const std::string& apk_path, const std::strin
         return {false, false, "APK file not found or invalid"};
     }
     const int eff_timeout = std::clamp(timeout_sec, 30, 300);
+#if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
+    if (platform::current_profile().kind == platform::DeviceKind::One) {
+        const ota_rust::InstallRequest req{apk_path.c_str(), expected_pkg.c_str(),
+            static_cast<uint64_t>(st.st_size), static_cast<uint64_t>(st.st_dev),
+            static_cast<uint64_t>(st.st_ino), eff_timeout};
+        ota_rust::InstallReply out{};
+        auto pm = [](const char* const* args, uint32_t n, int32_t fd, uint32_t timeout,
+                     ota_rust::InstallReply* dest) {
+            std::vector<std::string> argv{"/system/bin/pm"};
+            argv.insert(argv.end(), args, args+n);
+            const auto response = run_argv_with_timeout(argv, timeout, sizeof(dest->data), fd);
+            dest->code = response.exit_code;
+            dest->timed_out = response.timed_out;
+            dest->len = response.output.copy(dest->data, sizeof(dest->data));
+        };
+        bool ok = ota_rust::os_one_install(&req, pm, &out) != 0;
+        if (ok && !expected_pkg.empty()) grant_post_install_app_permissions(expected_pkg, false);
+        return {ok, out.timed_out != 0, std::string(out.data, out.len)};
+    }
+#endif
     const std::string size_str = std::to_string(static_cast<long long>(st.st_size));
 
     auto run_stream_attempt = [&](const std::vector<std::string>& args) -> ShellResult {
@@ -1735,7 +1756,7 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
     };
 
     std::string chosen_ip;
-    if (!proxy_host.empty() && is_proxy_route_preferred()) {
+    if (!os_assistant_tunnel() && !proxy_host.empty() && is_proxy_route_preferred()) {
         chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", false);
     }
     HttpClientResponse resp;
@@ -1744,7 +1765,7 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
                                 model + ":generateContent?key=" + key;
         resp = try_post(url, chosen_ip);
         if (resp.status_code != 200 && gemini_free::access.reject(key, resp.body) != gemini_free::Denial::none) break;
-        if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !proxy_host.empty() && chosen_ip.empty()) {
+        if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !os_assistant_tunnel() && !proxy_host.empty() && chosen_ip.empty()) {
             chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
             if (!chosen_ip.empty()) resp = try_post(url, chosen_ip);
         }

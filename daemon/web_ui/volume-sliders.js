@@ -42,6 +42,7 @@ window.bindVolumeSlider = function (slider) {
     if (Math.abs(axis - center) > pad || Math.abs(cross - middle) > (vertical ? box.width / 2 : pad)) return;
     drag = { id:e.pointerId, axis, cross, start, scale:(max - min) / length, moving:false };
     row.setPointerCapture(e.pointerId);
+    if (eq && slider.classList.contains("dsp-eq16-slider")) slider.dataset.eq16Dragging = "1";
     if (e.pointerType === "mouse") {
       e.preventDefault();
       slider.focus({preventScroll:true});
@@ -56,6 +57,7 @@ window.bindVolumeSlider = function (slider) {
       if (Math.max(Math.abs(delta), across) < (e.pointerType === "mouse" ? 1 : 10)) return;
       if (Math.abs(delta) <= across * (e.pointerType === "mouse" ? 1.2 : 1.6)) {
         drag = null;
+        if (eq) delete slider.dataset.eq16Dragging;
         return;
       }
       drag.moving = true;
@@ -70,6 +72,7 @@ window.bindVolumeSlider = function (slider) {
     if (!drag || drag.id !== e.pointerId) return;
     const done = drag;
     drag = null;
+    if (eq) delete slider.dataset.eq16Dragging;
     if (done.moving && slider.valueAsNumber !== done.start) {
       slider.dispatchEvent(new Event("change", {bubbles:true}));
     }

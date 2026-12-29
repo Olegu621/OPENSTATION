@@ -24,8 +24,10 @@ Rust владеет словарём, очередями и кольцевыми
 
 Нужны Cargo, Rust 1.85 или новее и установленная цель `aarch64-linux-android` для Max. Для проверки использовались Rust 1.101.0 и NDK 26.3.11579264. Команды рассчитаны на PowerShell в корне проекта. `$BuildDir` задаёт уже настроенный каталог сборки Android с CMake и Ninja.
 
+В 32-битной сборке демона CMake проверяет поддержку NEON у компилятора NDK. Если она включена и установлен `thumbv7neon-linux-androideabi`, демон использует эту цель. В остальных случаях остаётся совместимая `armv7-linux-androideabi`. После установки новой цели повторите конфигурацию CMake.
+
 ```powershell
-rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+rustup target add aarch64-linux-android armv7-linux-androideabi thumbv7neon-linux-androideabi x86_64-linux-android
 cargo fetch --manifest-path daemon/rust/Cargo.toml --locked
 cargo fmt --manifest-path daemon/rust/Cargo.toml -- --check
 cargo test --manifest-path daemon/rust/Cargo.toml --locked --offline

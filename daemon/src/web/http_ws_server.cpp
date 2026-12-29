@@ -1,4 +1,7 @@
 #include "web/http_ws_server.hpp"
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+extern "C" void os_host_stream(int,const char*,size_t);
+#endif
 #include "web/http_chunked.hpp"
 #include "web/ws_audio_frame.hpp"
 #include "web/http_origin_policy.hpp"
@@ -564,7 +567,12 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
     // An explicitly opened audio receiver accepts a paired controller on another
     // station or a local PC. Never register its socket for normal WS traffic.
     const bool room = req.path == "/connect-stream" && connect_room && connect_room->enabled();
-    if (is_ws && (req.path == "/ws" || room) && !ws_key.empty()) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    const bool plugin_stream = req.path == "/api/plugins/host/stream" && req.method == "GET";
+#else
+    constexpr bool plugin_stream = false;
+#endif
+    if (is_ws && (req.path == "/ws" || room || plugin_stream) && !ws_key.empty()) {
         if (!room && !is_allowed_same_origin(req.origin, req.host)) {
             write_http_response(HttpResponse::json("{\"error\":\"forbidden origin\"}", 403));
             return;
@@ -583,6 +591,12 @@ void HttpWsServer::handle_connection(std::shared_ptr<ConnSlot> slot) {
         }
         resp += "\r\n";
         if (!send_all(cfd, resp.data(), resp.size())) return;
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        if (plugin_stream) {
+            os_host_stream(cfd, leftover.data(), leftover.size());
+            return;
+        }
+#endif
         struct timeval notv {0, 0};
         setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &notv, sizeof(notv));
 

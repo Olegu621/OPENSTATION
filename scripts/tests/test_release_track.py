@@ -40,7 +40,7 @@ def packaging_steps(model):
         return next(s for s in src.splitlines() if s.startswith(prefix)) + "\n"
 
     if model == "midi":
-        # No toolchain or Zig. Exercise the packaged wake helper fallback.
+        # CMake provides the Rust wake helper in the selected build directory.
         return (src[:src.index("$ZigExe = $null")] + "$Strip = $null\n$ZigExe = $null\n"
                 + line("New-Item -ItemType Directory -Force -Path $OutDir")
                 + src[src.index("$BuiltBin = "):])
@@ -80,13 +80,13 @@ class ReleaseTrackTests(unittest.TestCase):
         for model, (_, name, *_) in MODELS.items():
             base = Path("firmware") / name
             support = {"max": ("bootanimation.zip", "logo.img"), "one": ONE_HELPERS,
-                       "midi": ("install_midi.sh", "midi_alice_wake")}[model]
+                       "midi": ("install_midi.sh",)}[model]
             for filename in support:
                 self.write(base / filename, f"{model} {filename}")
             suffix = "" if model == "max" else "-" + name
             for extra in ("", "-beta"):
                 build = Path("daemon") / ("build" + suffix + extra)
-                for filename in ("openstationd", "bootlogod"):
+                for filename in ("openstationd", "bootlogod", "midi_alice_wake"):
                     self.write(build / filename, f"{model}{extra} {filename}")
 
     def write(self, name, data):

@@ -3,8 +3,7 @@
 #include "config.hpp"
 #include "hw/webrtc_apm_filter.hpp"
 #include "hw/clarity_vx_f64.hpp"
-#include "hw/pro_dynamics_f64.hpp"
-#include "hw/wyoming_tts_resampler.hpp"
+#include "hw/playback_dsp.hpp"
 #include "hw/room_calibration_f64.hpp"
 #include "hw/room_measurement.hpp"
 #include "hw/render_reference.hpp"
@@ -52,39 +51,6 @@ public:
     }
 private:
     std::vector<std::pair<uint32_t, uint64_t>> entries_;
-};
-
-struct StudioDspConfig {
-    bool clarity_vx_enabled = false; // Enabled by DspPlugin in production; false by default for standalone capture tests
-    double clarity_vx_strength = 0.55;
-    double clarity_vx_dereverb = 0.30;
-    bool pro_c2_enabled = false;
-    dsp_f64::ProC2Style pro_c2_style = dsp_f64::ProC2Style::Clean;
-    double pro_c2_amount = 0.25; // 0..1
-    bool pro_l2_enabled = false;
-    dsp_f64::ProL2Style pro_l2_style = dsp_f64::ProL2Style::Transparent;
-    double pro_l2_ceiling_dbtp = -0.5;
-    int pro_l2_oversampling = 4;
-    bool pro_l2_true_peak = true;
-    double pre_gain_db = 0.0;
-    bool eq16_enabled = false;
-    std::array<double, 16> eq16_bands{};
-};
-
-struct StudioDspTelemetry {
-    bool clarity_vx_active = false;
-    double clarity_spp = 0.0;
-    double clarity_gain_db = 0.0;
-    double clarity_snr_db = 0.0;
-    double clarity_pitch_hz = 0.0;
-    bool eq16_active = false;
-    bool pro_c2_active = false;
-    double pro_c2_gr_db = 0.0;
-    bool pro_l2_active = false;
-    double pro_l2_gr_db = 0.0;
-    double pro_l2_true_peak_dbtp = -120.0;
-    double pro_l2_momentary_lufs = -70.0;
-    double pro_l2_short_term_lufs = -70.0;
 };
 
 class AudioEngine {
@@ -218,7 +184,7 @@ private:
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
     void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                        bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                       WyomingTtsResampler* wyoming);
+                       bool wyoming);
 
     void capture_loop();
     void start_room_tone();
@@ -324,19 +290,7 @@ private:
     StudioDspTelemetry studio_dsp_tele_{};
 
     std::mutex dsp_play_mu_;
-    dsp_f64::PolyphaseSincResamplerF64 play_resampler_;
-    dsp_f64::PolyphaseSincResamplerF64 play_resampler_oneshot_;
-    WyomingTtsResampler wyoming_resampler_;
-    dsp_f64::Eq16F64Bank eq16_;
-    dsp_f64::ProC2CompressorF64 pro_c2_;
-    dsp_f64::ProL2LimiterF64 pro_l2_;
-    dsp_f64::TpdfDitherF64 tpdf_dither_;
-    std::vector<double> play_dsp_l_;
-    std::vector<double> play_dsp_r_;
-    uint64_t play_dsp_epoch_ = UINT64_MAX;
-    bool play_dsp_eq16_was_on_ = false;
-    bool play_dsp_c2_was_on_ = false;
-    bool play_dsp_l2_was_on_ = false;
+    PlaybackDsp playback_dsp_;
 
     RenderReference render_reference_;
     RenderAlignment render_alignment_;

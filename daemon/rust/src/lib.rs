@@ -3,25 +3,55 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod audio_recovery;
+mod catalog;
+mod compressor;
 #[cfg(any(test, target_os = "android"))]
 mod display;
 mod dns;
+mod dsp_delivery;
+mod dynamics;
+mod eq16;
+mod faces;
 mod gate;
 mod gemini;
+mod ha;
+#[cfg(any(test, target_os = "android"))]
+mod hdmi;
 mod iot;
+mod limiter;
 mod live;
+mod media;
+#[cfg(any(
+    test,
+    all(feature = "midi-wake", target_os = "linux", target_arch = "aarch64")
+))]
+mod midi;
+mod mixer_repair;
 mod network;
+#[cfg(any(test, target_os = "android"))]
+mod one_install;
 mod onset;
 mod ota;
+#[cfg(any(test, target_os = "android"))]
+mod ota_process;
+mod outputs;
+mod pcm;
+mod persona;
 mod player;
+mod plugin_host;
+mod proxy;
 mod recording;
 mod resampler;
+mod setup;
 mod startup_volume;
+mod studio;
 mod timing;
 mod wake;
 mod wifi;
+mod ws;
 mod wyoming;
 mod youtube;
+mod zigbee;
 
 /// One result in the borrowed input buffer. No Rust pointers escape the call.
 /// Zero consumed means the iterator is exhausted.

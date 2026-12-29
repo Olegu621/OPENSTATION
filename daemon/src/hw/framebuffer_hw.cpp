@@ -2,6 +2,9 @@
 #include "utils/thread_label.hpp"
 #include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
+#ifdef OPENSTATION_RUST_SETUP
+extern "C" bool os_setup_frame(double, void*, void*, size_t, size_t);
+#endif
 #include "hw/led_ring_policy.hpp"
 #include "hw/face_styles.hpp"
 #include "hw/screen_animation_policy.hpp"
@@ -1169,6 +1172,10 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
                 logical[i] = scale_rgb(lerp_rgb(Rgb{40, 60, 170}, Rgb{110, 200, 255}, w), breath);
             }
         }
+#ifdef OPENSTATION_RUST_SETUP
+    } else if (startup_active && os_setup_frame(startup_elapsed, logical.data(), nullptr, 0, 0)) {
+        static_assert(sizeof(Rgb) == 3);
+#endif
     } else if (startup_active) {
         double p = startup_elapsed;
         if (p < 1.6) {
@@ -1609,6 +1616,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
     }
     const bool asleep = sleep_mode_.load();
+#ifdef OPENSTATION_RUST_FACE
+    const auto scene = os_face_scene(face_style_name.c_str(), static_cast<int>(vstate),
+                                    led_alert_active, led_alert_kind.c_str());
+    vstate = static_cast<VoiceVisualState>(scene.voice);
+    led_alert_active = scene.alert;
+#endif
     const bool sleep_clock = sleep_shows_clock(asleep, cfg.sleep_show_clock, cfg.mode);
     const int timer_sec = timer_remaining_sec_.load(std::memory_order_relaxed);
     const bool timer_active_scr =
@@ -2424,7 +2437,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             face_rig_, face_mode_id, t_sec, static_cast<float>(dt_sec),
             spk_energy, static_cast<float>(cur_lux));
 
-        std::vector<MatrixRgb> rendered(static_cast<size_t>(W * H));
+        auto& rendered = scr_face_frame_;
+        rendered.resize(npix);
         render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data(),
                            {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects});
         for (uint32_t y = 0; y < H; ++y) {
@@ -3052,6 +3066,10 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
         }
         } // percentage OSD
+#ifdef OPENSTATION_RUST_SETUP
+    } else if (startup_active && os_setup_frame(startup_elapsed, nullptr, target.data(), W, H)) {
+        static_assert(sizeof(FloatRgb) == 3 * sizeof(float));
+#endif
     } else if (startup_active) {
         double cx = static_cast<double>(W - 1) * 0.5;
         double cy = static_cast<double>(H - 1) * 0.5;
@@ -4277,6 +4295,10 @@ void FramebufferHw::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             rcfg = ring_cfg_;
             scfg = screen_cfg_;
+#ifdef OPENSTATION_RUST_FACE
+            if (os_face_clock(scfg.mode == "face", scfg.face_style.c_str(), face_style_.c_str()))
+                scfg.mode = "clock";
+#endif
             // Decay stale spectrum smoothly to zero when playback/visualizer stops sending frames.
             if (last_spectrum_tp_.time_since_epoch().count() > 0 &&
                 (now - last_spectrum_tp_) > std::chrono::milliseconds(220)) {
@@ -4335,7 +4357,8 @@ void FramebufferHw::worker_loop() {
             }
             // Fixed cadence: frames are paced from deadlines, not "render time + sleep", so motion
             // does not stutter when one frame takes longer. Resync after stalls or wake-ups.
-            const auto period = std::chrono::milliseconds(sleep_ms);
+            const auto period = startup_active_lk ? std::chrono::microseconds(16667)
+                                                  : std::chrono::milliseconds(sleep_ms);
             next_frame_tp += period;
             const auto after = clock::now();
             if (next_frame_tp <= after || next_frame_tp - after > period) next_frame_tp = after + period;

@@ -82,6 +82,15 @@ json::Value LivePersonasPlugin::manifest_json() const {
     schema.push(opt("sessionMemory", "Память беседы", "bool", Value::make_bool(true)));
     schema.push(opt("keepWakeWordOnSwitch", "Не менять слово активации", "bool", Value::make_bool(true)));
     schema.push(opt("followUpSec", "Пауза после ответа, сек", "number", Value::make_int(8)));
+#ifdef OPENSTATION_RUST_PERSONA
+    for (std::size_t i = 0; i < std::size(tone_.values); ++i) {
+        const auto dial = personas::ffi::os_persona_dial(i);
+        auto o = opt(dial.key.str().c_str(), dial.label.str().c_str(), "number", Value::make_int(0));
+        o["min"] = Value::make_int(0);
+        o["max"] = Value::make_int(100);
+        schema.push(std::move(o));
+    }
+#endif
     m["settingsSchema"] = std::move(schema);
 
     auto action = [](const char* id, const char* label) {
@@ -249,6 +258,10 @@ void LivePersonasPlugin::build_profile_locked(const personas::Persona& p, Assist
     ap.follow_up_sec = std::clamp(follow_up_, 0, 30);
     ap.human_speech = human_speech_;
     ap.affective_dialog = affective_;
+#ifdef OPENSTATION_RUST_PERSONA
+    ap.keep_wake_word = keep_wake_;
+    ap.conversation_style = personas::ffi::text(personas::ffi::os_persona_conversation, personas::ffi::view(p.id), tone_);
+#endif
     ap.vocabulary = {"смени персонажа", "позови", "следующий персонаж"};
     for (const auto& item : all_locked()) ap.vocabulary.push_back(item.name);
 }
@@ -331,6 +344,15 @@ bool LivePersonasPlugin::on_init(const std::map<std::string, json::Value>& setti
         affective_ = setting_bool(settings, "affectiveDialog", true);
         session_memory_ = setting_bool(settings, "sessionMemory", true);
         keep_wake_ = setting_bool(settings, "keepWakeWordOnSwitch", true);
+#ifdef OPENSTATION_RUST_PERSONA
+        for (std::size_t i = 0; i < std::size(tone_.values); ++i) {
+            const auto dial = personas::ffi::os_persona_dial(i);
+            const auto key = dial.key.str();
+            const auto it = settings.find(key);
+            tone_.values[i] = personas::ffi::os_persona_percent(it == settings.end() ?
+                0 : it->second.as_double(0));
+        }
+#endif
         follow_up_ = std::clamp(setting_int(settings, "followUpSec", 8), 0, 30);
         name_override_ = setting_str(settings, "nameOverride", "");
         voice_override_ = setting_str(settings, "voiceOverride", "");
@@ -386,6 +408,16 @@ bool LivePersonasPlugin::on_settings_changed(std::map<std::string, json::Value>&
         affective_ = setting_bool(io_settings, "affectiveDialog", affective_);
         session_memory_ = setting_bool(io_settings, "sessionMemory", session_memory_);
         keep_wake_ = setting_bool(io_settings, "keepWakeWordOnSwitch", keep_wake_);
+#ifdef OPENSTATION_RUST_PERSONA
+        for (std::size_t i = 0; i < std::size(tone_.values); ++i) {
+            const auto dial = personas::ffi::os_persona_dial(i);
+            const auto key = dial.key.str();
+            const auto it = io_settings.find(key);
+            tone_.values[i] = personas::ffi::os_persona_percent(it == io_settings.end() ?
+                tone_.values[i] : it->second.as_double(tone_.values[i]));
+            io_settings[key] = Value::make_int(tone_.values[i]);
+        }
+#endif
         follow_up_ = std::clamp(setting_int(io_settings, "followUpSec", follow_up_), 0, 30);
         name_override_ = setting_str(io_settings, "nameOverride", "");
         voice_override_ = setting_str(io_settings, "voiceOverride", "");
@@ -628,6 +660,15 @@ json::Value LivePersonasPlugin::on_action(const std::string& action_id, const js
             if (args.get("affectiveDialog")) affective_ = args.get("affectiveDialog")->as_bool(true);
             if (args.get("sessionMemory")) session_memory_ = args.get("sessionMemory")->as_bool(true);
             if (args.get("keepWakeWordOnSwitch")) keep_wake_ = args.get("keepWakeWordOnSwitch")->as_bool(true);
+#ifdef OPENSTATION_RUST_PERSONA
+            for (std::size_t i = 0; i < std::size(tone_.values); ++i) {
+                const auto dial = personas::ffi::os_persona_dial(i);
+                const auto key = dial.key.str();
+                if (const auto* v = args.get(key))
+                    tone_.values[i] = personas::ffi::os_persona_percent(v->as_double(tone_.values[i]));
+                settings[key] = Value::make_int(tone_.values[i]);
+            }
+#endif
             if (args.get("followUpSec")) follow_up_ = std::clamp(args.get("followUpSec")->as_int(8), 0, 30);
             settings["humanSpeech"] = Value::make_bool(human_speech_);
             settings["affectiveDialog"] = Value::make_bool(affective_);
@@ -709,6 +750,12 @@ json::Value LivePersonasPlugin::get_runtime_json() const {
     rt["affectiveDialog"] = Value::make_bool(affective_);
     rt["sessionMemory"] = Value::make_bool(session_memory_);
     rt["keepWakeWordOnSwitch"] = Value::make_bool(keep_wake_);
+#ifdef OPENSTATION_RUST_PERSONA
+    for (std::size_t i = 0; i < std::size(tone_.values); ++i) {
+        const auto dial = personas::ffi::os_persona_dial(i);
+        rt[dial.key.str()] = Value::make_int(tone_.values[i]);
+    }
+#endif
     rt["followUpSec"] = Value::make_int(follow_up_);
     const auto* active = find_active_locked();
     if (active) {

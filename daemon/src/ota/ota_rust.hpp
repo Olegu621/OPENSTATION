@@ -28,6 +28,22 @@ struct Message { Span text; uint32_t clipped; };
 struct Progress { int32_t percent; int64_t megabytes; int64_t total_megabytes; };
 
 extern "C" {
+#if defined(__ANDROID__)
+int32_t os_ota_control(const char* operation, const char* version, uint8_t one);
+struct InstallRequest {
+    const char* path;
+    const char* package;
+    uint64_t bytes, dev, ino;
+    int32_t timeout;
+};
+struct InstallReply {
+    int32_t code;
+    uint32_t timed_out, len;
+    char data[8192];
+};
+using PackageManager = void(*)(const char* const*, uint32_t, int32_t, uint32_t, InstallReply*);
+int32_t os_one_install(const InstallRequest*, PackageManager, InstallReply*);
+#endif
 int32_t os_ota_compare(View a, View b);
 Span os_ota_version(View input);
 Marker os_ota_marker(View input);

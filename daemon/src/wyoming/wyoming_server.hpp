@@ -74,6 +74,7 @@ private:
         ~ClientConn();
     };
 
+    json::Value describe_info() const;
     void accept_loop();
     void handle_client(const std::shared_ptr<ClientConn>& conn);
     static void shutdown_conn(const std::shared_ptr<ClientConn>& conn);

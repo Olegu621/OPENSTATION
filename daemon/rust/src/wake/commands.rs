@@ -94,6 +94,7 @@ fn music(raw: &str, names: &str, interrupt: bool) -> Music {
         | "следующая композиция"
         | "пропусти трек"
         | "дальше"
+        | "далее"
         | "следующая"
         | "следующее"
         | "следующий"
@@ -248,6 +249,8 @@ mod tests {
         assert_eq!(music("Серёга, пауза", "серега", false), Music::Pause);
         assert_eq!(music("Серёга, пауза", "сер", false), Music::None);
         assert_eq!(music("дальше и тише", "", false), Music::None);
+        assert_eq!(music("Алиса, далее", "алиса", false), Music::Next);
+        assert_eq!(music("далее по списку", "", false), Music::None);
         assert_eq!(music("Пауза»", "", false), Music::None);
         assert_eq!(music("Алиса стоп", "алиса", true), Music::Stop);
         assert_eq!(music("Алиса стоп 2", "алиса", true), Music::None);

@@ -1,9 +1,11 @@
 #include "assistant/tls_ws_client.hpp"
+#include "assistant/ws_handshake.hpp"
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/sntp_packet.hpp"
 #include "utils/base64.hpp"
 #include "utils/logger.hpp"
 #include "net/bounded_resolver.hpp"
+#include "net/interruptible_poll.hpp"
 #include "utils/text.hpp"
 
 #include "mbedtls/error.h"
@@ -36,7 +38,6 @@ namespace {
 
 constexpr int64_t kMinValidUnixSec = 1735689600LL; // 2025-01-01 UTC
 constexpr size_t kMaxWsPayloadBytes = 16U * 1024U * 1024U;
-constexpr size_t kMaxCloseReasonBytes = 200;
 constexpr size_t kMaxUpgradeBodyPrefixBytes = 1024;
 constexpr size_t kMaxUpgradeBodyFetchBytes = 2048;
 constexpr int kUpgradeBodyFetchBudgetMs = 500;
@@ -71,39 +72,17 @@ std::string mbed_err_str(int code) {
     return std::string(buf) + " (" + std::to_string(code) + ")";
 }
 
+#ifndef OPENSTATION_TCP_RUST_ABI
 int set_nonblock(int fd) {
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags < 0) return -1;
     return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
+#endif
 
-int wait_fd_poll(int fd, short events, int timeout_ms, const std::atomic<bool>& abort_req,
-                 const std::atomic<bool>* probe_cancel = nullptr) {
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
-    while (!abort_req.load() && !(probe_cancel && probe_cancel->load())) {
-        int rem = 50;
-        if (timeout_ms >= 0) {
-            auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            deadline - std::chrono::steady_clock::now())
-                            .count();
-            if (left <= 0) return 0;
-            rem = static_cast<int>(std::min<int64_t>(left, probe_cancel ? 40 : 100));
-        }
-        struct pollfd pfd {};
-        pfd.fd = fd;
-        pfd.events = events;
-        int rc = poll(&pfd, 1, rem);
-        if (rc < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (rc > 0) return 1;
-        if (timeout_ms == 0) return 0;
-    }
-    return -2; // aborted
-}
-
-bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point deadline) {
+bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point deadline,
+                     const std::atomic<bool>& abort_req, const std::atomic<bool>* probe_cancel) {
+    auto cancelled = [&] { return abort_req.load() || (probe_cancel && probe_cancel->load()); };
     auto left_ms = [&] {
         return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count());
@@ -112,12 +91,13 @@ bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point dea
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_DGRAM;
     struct addrinfo* res = nullptr;
-    if (resolver::resolve(host, "123", hints, &res, left_ms()) != 0 || !res) {
+    if (resolver::resolve(host, "123", hints, &res, left_ms(), &abort_req,
+                          ::getaddrinfo, resolver::Purpose::Normal, probe_cancel) != 0 || !res) {
         return false;
     }
 
     bool ok = false;
-    for (struct addrinfo* p = res; p != nullptr && !ok && left_ms() > 0; p = p->ai_next) {
+    for (struct addrinfo* p = res; p != nullptr && !ok && !cancelled() && left_ms() > 0; p = p->ai_next) {
         int fd = socket(p->ai_family, p->ai_socktype | SOCK_CLOEXEC, p->ai_protocol);
         if (fd < 0) continue;
 
@@ -129,12 +109,9 @@ bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point dea
                          ((static_cast<uint64_t>(now.tv_nsec) << 32) / 1000000000ULL);
         for (int i = 0; i < 8; ++i) req[40 + i] = static_cast<uint8_t>(stamp >> (56 - 8 * i));
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0 && send(fd, req, sizeof(req), 0) == sizeof(req)) {
-            struct pollfd pfd {};
-            pfd.fd = fd;
-            pfd.events = POLLIN;
-            if (poll(&pfd, 1, std::max(0, left_ms())) > 0 && (pfd.revents & POLLIN)) {
+            if (wait_fd_poll(fd, POLLIN, std::max(0, left_ms()), abort_req, probe_cancel) > 0 && !cancelled()) {
                 uint8_t resp[64];
-                ssize_t n = recv(fd, resp, sizeof(resp), 0);
+                ssize_t n = recv(fd, resp, sizeof(resp), MSG_DONTWAIT);
                 SntpTime time;
                 if (n >= 0 && parse_sntp_reply(resp, static_cast<size_t>(n), req + 40,
                                                kMinValidUnixSec, 2524608000LL, time)) {
@@ -166,6 +143,7 @@ bool sntp_query_host(const char* host, std::chrono::steady_clock::time_point dea
     return ok;
 }
 
+#ifndef OPENSTATION_TCP_RUST_ABI
 std::string sockaddr_to_str(const struct sockaddr* sa) {
     char buf[INET6_ADDRSTRLEN] = {};
     if (!sa) return "?";
@@ -178,14 +156,24 @@ std::string sockaddr_to_str(const struct sockaddr* sa) {
     }
     return buf[0] ? std::string(buf) : std::string("?");
 }
+#endif
 
 int connect_tcp_nonblock(const std::string& host,
+                         [[maybe_unused]] const std::string& authority,
                          int port,
                          int timeout_ms,
                          const std::atomic<bool>& abort_req,
                          std::string& connected_ip_out,
                          std::string& err_out,
                          const std::atomic<bool>* probe_cancel) {
+#ifdef OPENSTATION_TCP_RUST_ABI
+    const auto result = resolver::os_tls_connect(host.c_str(), authority.c_str(), port, timeout_ms,
+            resolver::TcpProfile::Voice, true,
+            {&abort_req, probe_cancel, nullptr, resolver::openstation_read_stop});
+    connected_ip_out = result.peer;
+    err_out = result.error;
+    return result.fd;
+#else
     auto cancelled = [&] { return abort_req.load() || (probe_cancel && probe_cancel->load()); };
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
@@ -196,7 +184,7 @@ int connect_tcp_nonblock(const std::string& host,
 
     struct addrinfo* res = nullptr;
     auto connect_deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(std::clamp(timeout_ms, 500, 30000));
+                            std::chrono::milliseconds(std::clamp(timeout_ms, 0, 30000));
     int gai = resolver::resolve(host.c_str(), port_str, hints, &res, std::min(timeout_ms, 3000),
                                 &abort_req, ::getaddrinfo, resolver::Purpose::Normal, probe_cancel);
     if (gai != 0 || !res) {
@@ -232,7 +220,11 @@ int connect_tcp_nonblock(const std::string& host,
         }
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-        set_nonblock(fd);
+        if (set_nonblock(fd) != 0) {
+            last_err = errno;
+            ::close(fd);
+            continue;
+        }
 
         int rc = ::connect(fd, p->ai_addr, p->ai_addrlen);
         if (rc == 0) {
@@ -276,74 +268,14 @@ int connect_tcp_nonblock(const std::string& host,
     freeaddrinfo(res);
     err_out = std::string("TCP connect failed: ") + strerror(last_err);
     return -1;
-}
-
-std::string to_lower_ascii(std::string s) {
-    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s;
-}
-
-// Close-frame reason (payload[2:]) reduced to printable characters and at most 200 bytes.
-// Control bytes and DEL are dropped; UTF-8 sequences are never cut in half by the truncation.
-std::string printable_close_reason(const std::string& raw) {
-    std::string out;
-    out.reserve(std::min(raw.size(), kMaxCloseReasonBytes));
-    for (char c : raw) {
-        if (out.size() >= kMaxCloseReasonBytes) break;
-        const unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) continue;
-        out.push_back(c);
-    }
-    if (out.size() >= kMaxCloseReasonBytes) {
-        // Truncated: drop the tail of an unfinished multi-byte sequence
-        while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
-        if (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0xC0) out.pop_back();
-    }
-    return out;
-}
-
-// 3-digit status code after "HTTP/1.1 " or "HTTP/1.0 " (or after the first space of any other
-// version token); 0 when the line does not carry one.
-int parse_http_status_code(const std::string& status_line) {
-    size_t pos = 0;
-    if (status_line.compare(0, 9, "HTTP/1.1 ") == 0 || status_line.compare(0, 9, "HTTP/1.0 ") == 0) {
-        pos = 9;
-    } else {
-        pos = status_line.find(' ');
-        if (pos == std::string::npos) return 0;
-        ++pos;
-    }
-    if (status_line.size() < pos + 3) return 0;
-    int code = 0;
-    for (size_t i = 0; i < 3; ++i) {
-        const char c = status_line[pos + i];
-        if (c < '0' || c > '9') return 0;
-        code = code * 10 + (c - '0');
-    }
-    return code;
-}
-
-// Content-Length of a header block (lines separated by CRLF), or -1 when absent or malformed.
-int64_t parse_content_length(const std::string& header_block) {
-    const std::string lower = to_lower_ascii(header_block);
-    static const char* kName = "\ncontent-length:";
-    size_t pos = lower.find(kName);
-    if (pos == std::string::npos) return -1;
-    pos += strlen(kName);
-    while (pos < lower.size() && (lower[pos] == ' ' || lower[pos] == '\t')) pos++;
-    int64_t value = 0;
-    const size_t digits_start = pos;
-    while (pos < lower.size() && lower[pos] >= '0' && lower[pos] <= '9') {
-        value = value * 10 + (lower[pos] - '0');
-        if (value > 1024LL * 1024LL * 1024LL) return -1; // absurd, treat as unknown
-        pos++;
-    }
-    return (pos == digits_start) ? -1 : value;
+#endif
 }
 
 } // namespace
 
-bool ensure_sntp_time(int timeout_ms, bool force_resync) {
+static bool sync_clock(int timeout_ms, bool force_resync,
+                       const std::atomic<bool>& abort_req, const std::atomic<bool>* probe_cancel) {
+    if (timeout_ms <= 0 || abort_req.load() || (probe_cancel && probe_cancel->load())) return false;
     const time_t now_sec = std::time(nullptr);
     const int64_t last_ms = g_last_sntp_ok_steady_ms.load(std::memory_order_relaxed);
     const int64_t st_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -361,10 +293,16 @@ bool ensure_sntp_time(int timeout_ms, bool force_resync) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     for (const char* host : {"time.google.com", "pool.ntp.org", "time.cloudflare.com", "ntp1.stratum2.ru"}) {
         const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) break;
-        if (sntp_query_host(host, std::min(deadline, now + std::chrono::milliseconds(750)))) return true;
+        if (now >= deadline || abort_req.load() || (probe_cancel && probe_cancel->load())) break;
+        if (sntp_query_host(host, std::min(deadline, now + std::chrono::milliseconds(750)),
+                            abort_req, probe_cancel)) return true;
     }
     return std::time(nullptr) >= kMinValidUnixSec;
+}
+
+bool ensure_sntp_time(int timeout_ms, bool force_resync) {
+    const std::atomic<bool> never_abort{false};
+    return sync_clock(timeout_ms, force_resync, never_abort, nullptr);
 }
 
 int64_t last_sntp_sync_epoch() {
@@ -544,6 +482,8 @@ bool TlsWsClient::connect(const std::string& host,
                           WsUpgradeInfo* upgrade_info,
                           bool fetch_error_body,
                           const std::atomic<bool>* probe_cancel) {
+    const ws_handshake::Window budget(steady_now_ms(), timeout_ms);
+    const auto left = [&] { return budget.remaining(steady_now_ms()); };
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
@@ -569,12 +509,18 @@ bool TlsWsClient::connect(const std::string& host,
     }
 
     // Ensure valid RTC time for X.509 certificate verification
-    if (!tls_probe_only || std::time(nullptr) < kMinValidUnixSec) ensure_sntp_time(1800);
+    if (!tls_probe_only || std::time(nullptr) < kMinValidUnixSec)
+        sync_clock(std::min(left(), 1800), false, abort_req_, probe_cancel);
+    if (cancelled() || left() == 0) {
+        err_out = cancelled() ? "aborted" : "Timed out before TCP connect";
+        return false;
+    }
 
     const int64_t t_connect0 = steady_now_ms();
     const std::string& tcp_target = connect_host_override.empty() ? host : connect_host_override;
     std::string connected_ip;
-    int fd = connect_tcp_nonblock(tcp_target, port, timeout_ms, abort_req_, connected_ip, err_out, probe_cancel);
+    int fd = connect_tcp_nonblock(tcp_target, tls_probe_only ? std::string() : host, port,
+                                  left(), abort_req_, connected_ip, err_out, probe_cancel);
     if (fd < 0) {
         return false;
     }
@@ -645,15 +591,11 @@ bool TlsWsClient::connect(const std::string& host,
 
     // TLS handshake
     const int64_t t_tls0 = steady_now_ms();
-    const int64_t elapsed = tls_probe_only ? steady_now_ms() - t_connect0 : 0;
-    auto hs_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms-elapsed);
-    while (!cancelled()) {
+    while (!cancelled() && left() > 0) {
         rc = mbedtls_ssl_handshake(&ssl_);
         if (rc == 0) break;
         if (rc == MBEDTLS_ERR_SSL_WANT_READ || rc == MBEDTLS_ERR_SSL_WANT_WRITE) {
-            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           hs_deadline - std::chrono::steady_clock::now())
-                                           .count());
+            const int rem = left();
             if (rem <= 0) {
                 err_out = "TLS handshake timed out";
                 cleanup_tls();
@@ -678,8 +620,8 @@ bool TlsWsClient::connect(const std::string& host,
         cleanup_tls();
         return false;
     }
-    if (cancelled()) {
-        err_out = "aborted";
+    if (cancelled() || left() == 0) {
+        err_out = cancelled() ? "aborted" : "TLS handshake timed out";
         cleanup_tls();
         return false;
     }
@@ -702,13 +644,18 @@ bool TlsWsClient::connect(const std::string& host,
 
     // Generate Sec-WebSocket-Key (16 random bytes base64-encoded)
     uint8_t key_raw[16];
-    mbedtls_ctr_drbg_random(&ctr_drbg_, key_raw, sizeof(key_raw));
+    if (mbedtls_ctr_drbg_random(&ctr_drbg_, key_raw, sizeof(key_raw)) != 0) {
+        err_out = "WebSocket key generation failed";
+        cleanup_tls();
+        return false;
+    }
     std::string ws_key = b64::encode(key_raw, sizeof(key_raw));
 
     std::string req = build_upgrade_request(host, port, path_with_query, ws_key, extra_headers);
 
-    if (!tls_write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), timeout_ms)) {
-        err_out = "Failed to send WebSocket upgrade request";
+    if (!tls_write_all(reinterpret_cast<const uint8_t*>(req.data()), req.size(), left(), probe_cancel)) {
+        err_out = cancelled() ? "aborted" : left() == 0 ? "WebSocket upgrade request timeout"
+                                                       : "Failed to send WebSocket upgrade request";
         cleanup_tls();
         return false;
     }
@@ -717,75 +664,67 @@ bool TlsWsClient::connect(const std::string& host,
     std::string hdrs;
     hdrs.reserve(2048);
     size_t hdr_end = std::string::npos;
-    auto ws_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (hdrs.size() < 16384 && !abort_req_.load()) {
-        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                       ws_deadline - std::chrono::steady_clock::now())
-                                       .count());
-        if (rem <= 0) {
+    while (hdrs.size() < ws_handshake::kMaxHead && !cancelled()) {
+        const int rem = left();
+        if (rem == 0) {
             err_out = "WebSocket upgrade response timeout";
             cleanup_tls();
             return false;
         }
         uint8_t tmp[1024];
         int rerr = 0;
-        int n = tls_read_some(tmp, sizeof(tmp), rem, rerr);
+        const size_t prev = hdrs.size();
+        const int n = tls_read_some(tmp, std::min(sizeof(tmp), ws_handshake::kMaxHead - prev),
+                                    rem, rerr, probe_cancel);
         if (n <= 0) {
-            err_out = "WebSocket upgrade connection closed (" + mbed_err_str(rerr) + ")";
+            err_out = cancelled() ? "aborted" : n == 0 ? "WebSocket upgrade response timeout"
+                : "WebSocket upgrade connection closed (" + mbed_err_str(rerr) + ")";
             cleanup_tls();
             return false;
         }
         hdrs.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
-        hdr_end = hdrs.find("\r\n\r\n");
+        // A delimiter can overlap the last three bytes of the previous chunk.
+        hdr_end = hdrs.find("\r\n\r\n", prev > 3 ? prev - 3 : 0);
         if (hdr_end != std::string::npos) break;
     }
 
-    if (hdr_end == std::string::npos) {
-        err_out = "Malformed HTTP upgrade response";
+    if (cancelled() || hdr_end == std::string::npos) {
+        err_out = cancelled() ? "aborted" : "Malformed HTTP upgrade response";
         cleanup_tls();
         return false;
     }
 
-    std::string header_block = hdrs.substr(0, hdr_end);
-    if (hdr_end + 4 < hdrs.size()) {
-        const uint8_t* rest = reinterpret_cast<const uint8_t*>(hdrs.data() + hdr_end + 4);
-        rx_buf_.assign(rest, rest + (hdrs.size() - hdr_end - 4));
-    }
-
-    size_t first_nl = header_block.find("\r\n");
-    std::string status_line = (first_nl == std::string::npos) ? header_block : header_block.substr(0, first_nl);
-    if (status_line.find(" 101 ") == std::string::npos) {
-        const size_t body_have = hdrs.size() - hdr_end - 4;
-        std::string extra = hdrs.substr(hdr_end + 4, std::min<size_t>(256, body_have));
-        err_out = "HTTP upgrade rejected: " + status_line + (extra.empty() ? "" : (" | " + extra));
-        if (upgrade_info != nullptr) {
-            upgrade_info->status = parse_http_status_code(status_line);
-            upgrade_info->status_line = status_line;
-            // Body bytes that arrived together with the headers; the drain below may extend it up to 2048
-            const size_t prefix_cap = fetch_error_body ? kMaxUpgradeBodyFetchBytes : kMaxUpgradeBodyPrefixBytes;
-            upgrade_info->body_prefix = hdrs.substr(hdr_end + 4, std::min(prefix_cap, body_have));
-            if (fetch_error_body) {
-                // Bounded drain of the error body (the server explains the rejection here, e.g. as JSON).
-                // Stops at Content-Length, 2048 bytes, 500 ms, peer close or a read error.
-                // Must run before cleanup_tls() tears the session down.
-                const int64_t content_length = parse_content_length(header_block);
-                size_t body_total = body_have;
-                const int64_t body_deadline = steady_now_ms() + kUpgradeBodyFetchBudgetMs;
+    const std::string_view header_block(hdrs.data(), hdr_end);
+    const auto reply = ws_handshake::parse(header_block);
+    const size_t body_start = hdr_end + 4;
+    if (reply.status != 101) {
+        // Only pass the status code to general transport logs. The caller
+        // classifies the structured response, which may contain secrets.
+        err_out = reply.status == 0 ? "Malformed HTTP upgrade response" :
+                  "HTTP upgrade rejected: " + std::to_string(reply.status);
+        if (upgrade_info != nullptr && reply.status != 0) {
+            upgrade_info->status = reply.status;
+            upgrade_info->status_line.assign(hdrs, 0, reply.line_len);
+            const size_t cap = fetch_error_body ? kMaxUpgradeBodyFetchBytes : kMaxUpgradeBodyPrefixBytes;
+            const size_t target = reply.length < 0 ? cap :
+                static_cast<size_t>(std::min<int64_t>(reply.length, cap));
+            auto& body = upgrade_info->body_prefix;
+            body.assign(hdrs, body_start, target);
+            if (fetch_error_body && body.size() < target) {
+                const ws_handshake::Window drain(steady_now_ms(), std::min(left(), kUpgradeBodyFetchBudgetMs));
                 uint8_t tmp[1024];
-                while (!abort_req_.load() && body_total < kMaxUpgradeBodyFetchBytes &&
-                       (content_length < 0 || static_cast<int64_t>(body_total) < content_length)) {
-                    const int rem = static_cast<int>(body_deadline - steady_now_ms());
-                    if (rem <= 0) break;
+                while (!cancelled() && body.size() < target) {
+                    const int rem = drain.remaining(steady_now_ms());
+                    if (rem == 0) break;
                     int rerr = 0;
-                    const int n = tls_read_some(tmp, sizeof(tmp), rem, rerr);
-                    if (n <= 0) break; // timeout, peer close or read error: keep what we have
-                    body_total += static_cast<size_t>(n);
-                    const size_t room = kMaxUpgradeBodyFetchBytes - upgrade_info->body_prefix.size();
-                    upgrade_info->body_prefix.append(reinterpret_cast<const char*>(tmp),
-                                                     std::min(room, static_cast<size_t>(n)));
+                    const int n = tls_read_some(tmp, std::min(sizeof(tmp), target - body.size()),
+                                                rem, rerr, probe_cancel);
+                    if (n <= 0) break;
+                    body.append(reinterpret_cast<const char*>(tmp), static_cast<size_t>(n));
                 }
             }
         }
+        if (cancelled()) err_out = "aborted";
         cleanup_tls();
         return false;
     }
@@ -794,28 +733,25 @@ bool TlsWsClient::connect(const std::string& host,
     static const char* kWsGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     std::string accept_src = ws_key + kWsGuid;
     uint8_t sha1_out[20];
-    mbedtls_sha1(reinterpret_cast<const unsigned char*>(accept_src.data()), accept_src.size(), sha1_out);
-    std::string expected_accept = b64::encode(sha1_out, sizeof(sha1_out));
-
-    std::string actual_accept;
-    std::string lower_blk = to_lower_ascii(header_block);
-    size_t ak_pos = lower_blk.find("sec-websocket-accept:");
-    if (ak_pos != std::string::npos) {
-        size_t val_start = ak_pos + strlen("sec-websocket-accept:");
-        size_t val_end = header_block.find("\r\n", val_start);
-        if (val_end == std::string::npos) val_end = header_block.size();
-        actual_accept = header_block.substr(val_start, val_end - val_start);
-        while (!actual_accept.empty() && (actual_accept.front() == ' ' || actual_accept.front() == '\t')) {
-            actual_accept.erase(actual_accept.begin());
-        }
-        while (!actual_accept.empty() && (actual_accept.back() == ' ' || actual_accept.back() == '\t')) {
-            actual_accept.pop_back();
-        }
-    }
-    if (actual_accept != expected_accept) {
-        err_out = "Invalid Sec-WebSocket-Accept header";
+    if (mbedtls_sha1(reinterpret_cast<const unsigned char*>(accept_src.data()), accept_src.size(), sha1_out) != 0) {
+        err_out = "WebSocket upgrade verification failed";
         cleanup_tls();
         return false;
+    }
+    const std::string expected_accept = b64::encode(sha1_out, sizeof(sha1_out));
+    if (!reply.accepts(header_block, expected_accept)) {
+        err_out = "Invalid WebSocket upgrade headers";
+        cleanup_tls();
+        return false;
+    }
+    if (cancelled() || left() == 0) {
+        err_out = cancelled() ? "aborted" : "WebSocket upgrade response timeout";
+        cleanup_tls();
+        return false;
+    }
+    if (body_start < hdrs.size()) {
+        const auto* rest = reinterpret_cast<const uint8_t*>(hdrs.data() + body_start);
+        rx_buf_.assign(rest, rest + (hdrs.size() - body_start));
     }
 
     connected_.store(true);
@@ -827,10 +763,12 @@ bool TlsWsClient::connect(const std::string& host,
     return true;
 }
 
-bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms) {
+bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms,
+                                const std::atomic<bool>* probe_cancel) {
     size_t off = 0;
-    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    while (off < len && !abort_req_.load()) {
+    const ws_handshake::Window budget(steady_now_ms(), timeout_ms);
+    while (off < len && !abort_req_.load() && !(probe_cancel && probe_cancel->load())) {
+        if (budget.remaining(steady_now_ms()) == 0) return false;
         int rc = 0;
         {
             std::lock_guard<std::mutex> ilk(io_mu_);
@@ -842,9 +780,7 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
             continue;
         }
         if (rc == MBEDTLS_ERR_SSL_WANT_WRITE || rc == MBEDTLS_ERR_SSL_WANT_READ) {
-            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                           deadline - std::chrono::steady_clock::now())
-                                           .count());
+            const int rem = budget.remaining(steady_now_ms());
             if (rem <= 0) {
                 if (!abort_req_.load()) LOGW("TlsWs", "TLS write timed out after %zu/%zu bytes", off, len);
                 return false;
@@ -852,7 +788,7 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
             int fd = sock_fd_.load();
             if (fd < 0) return false;
             short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
-            int pr = wait_fd_poll(fd, ev, rem, abort_req_);
+            int pr = wait_fd_poll(fd, ev, rem, abort_req_, probe_cancel);
             if (pr <= 0) {
                 if (!abort_req_.load()) LOGW("TlsWs", "TLS write poll failed (%d, want %s), %zu/%zu bytes",
                                               pr, ev == POLLOUT ? "write" : "read", off, len);
@@ -866,35 +802,39 @@ bool TlsWsClient::tls_write_all(const uint8_t* data, size_t len, int timeout_ms)
     return off == len;
 }
 
-int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err) {
+int TlsWsClient::tls_read_some(uint8_t* dst, size_t cap, int timeout_ms, int& out_err,
+                               const std::atomic<bool>* probe_cancel) {
     out_err = 0;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
     short wait_ev = POLLIN;
-    while (!abort_req_.load()) {
-        // Check if MbedTLS already has decrypted application bytes ready without touching the socket
-        size_t avail = 0;
-        if (wait_ev == POLLIN) {
+    bool initial = true;
+    while (!abort_req_.load() && !(probe_cancel && probe_cancel->load())) {
+        // A record can still be queued inside Mbed TLS when the socket
+        // is empty. After WANT_READ/WRITE the library needs the fd again.
+        bool pending = false;
+        if (initial) {
+            initial = false;
             std::lock_guard<std::mutex> ilk(io_mu_);
             if (!tls_inited_) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
                 return -1;
             }
-            avail = mbedtls_ssl_get_bytes_avail(&ssl_);
+            pending = mbedtls_ssl_check_pending(&ssl_) != 0;
         }
-        if (wait_ev != POLLIN || avail == 0) {
+        if (!pending) {
             int fd = sock_fd_.load();
             if (fd < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
                 return -1;
             }
-            int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            int rem = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(
                                            deadline - std::chrono::steady_clock::now())
                                            .count());
             if (timeout_ms == 0) rem = 0;
             else if (rem <= 0) {
                 return 0; // timeout
             }
-            int pr = wait_fd_poll(fd, wait_ev, rem, abort_req_);
+            int pr = wait_fd_poll(fd, wait_ev, rem, abort_req_, probe_cancel);
             if (pr == 0) return 0; // timeout
             if (pr < 0) {
                 out_err = MBEDTLS_ERR_NET_RECV_FAILED;
@@ -940,7 +880,7 @@ bool TlsWsClient::send_ws_frame(uint8_t opcode, const uint8_t* data, size_t len)
     {
         std::lock_guard<std::mutex> ilk(io_mu_);
         if (!tls_inited_) return false;
-        mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask));
+        if (mbedtls_ctr_drbg_random(&ctr_drbg_, mask, sizeof(mask)) != 0) return false;
     }
 
     std::vector<uint8_t> pkt;
@@ -1057,7 +997,7 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
             out.close_code = (static_cast<uint16_t>(static_cast<uint8_t>(out.payload[0])) << 8) |
                              static_cast<uint8_t>(out.payload[1]);
             // Reason text follows the 2-byte status code
-            out.close_reason = (out.payload.size() > 2) ? printable_close_reason(out.payload.substr(2)) : std::string();
+            out.close_reason = (out.payload.size() > 2) ? ws_handshake::reason(std::string_view(out.payload).substr(2)) : std::string();
         } else {
             out.close_code = 0;
             out.close_reason.clear();
@@ -1111,6 +1051,10 @@ bool TlsWsClient::try_pop_ws_frame(bool& complete_msg, WsFrame& out, bool& proto
 
 WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& err_out) {
     std::lock_guard<std::mutex> rlk(recv_mu_);
+    // Reusing a frame across a drain must not turn a previous text
+    // payload into the reason for an unrelated transport close.
+    out = WsFrame{};
+    err_out.clear();
     if (!connected_.load() || !tls_inited_) {
         err_out = "not connected";
         return WsRecvStatus::Closed;
@@ -1151,7 +1095,7 @@ WsRecvStatus TlsWsClient::recv_frame(WsFrame& out, int timeout_ms, std::string& 
             return WsRecvStatus::Error;
         }
 
-        int rem = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        int rem = static_cast<int>(std::chrono::ceil<std::chrono::milliseconds>(
                                        deadline - std::chrono::steady_clock::now())
                                        .count());
         if (timeout_ms == 0) rem = 0;

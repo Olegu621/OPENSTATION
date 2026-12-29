@@ -198,9 +198,11 @@ void WakeWordEngine::stop() {
 }
 
 bool WakeWordEngine::confirm_recovery(const std::vector<int16_t>& pcm, const std::string& keyword) {
+    const auto generation = queue_generation_.load();
     if (!running_ || !ready_ || paused_ || during_reply_ || keyword.empty() ||
         pcm.empty() || pcm.size() > 16000U * 8U) return false;
     auto request = std::make_shared<RecoveryCheck>();
+    request->generation = generation;
     request->keyword = keyword;
     request->deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
     request->pcm.reserve(pcm.size() + 8000);
@@ -208,13 +210,14 @@ bool WakeWordEngine::confirm_recovery(const std::vector<int16_t>& pcm, const std
     request->pcm.resize(request->pcm.size() + 8000, 0.0f); // final encoder context
     {
         std::lock_guard<std::mutex> lock(q_mu_);
-        if (!running_ || recovery_pending_) return false;
+        if (!running_ || !ready_ || paused_ || during_reply_ || recovery_pending_ ||
+            generation != queue_generation_.load()) return false;
         recovery_pending_ = request;
     }
     q_cv_.notify_one();
     std::unique_lock<std::mutex> lock(request->mutex);
     request->cv.wait_until(lock, request->deadline, [&] { return request->done; });
-    const bool accepted = request->done && request->accepted;
+    const bool accepted = request->done && request->accepted && generation == queue_generation_.load();
     request->cancelled.store(true);
     q_cv_.notify_one();
     return accepted;
@@ -230,18 +233,7 @@ void WakeWordEngine::update_settings(const WakeWordSettings& settings) {
     // Invalidate queued AND in-flight audio when switching names or settings.
     std::lock_guard<std::mutex> qlk(q_mu_);
     std::lock_guard<std::mutex> lk(cfg_mu_);
-    if (settings.enabled != settings_.enabled ||
-        settings.kws_enabled != settings_.kws_enabled ||
-        settings.idle_guard != settings_.idle_guard ||
-        settings.quick_music_commands != settings_.quick_music_commands ||
-        settings.keywords != settings_.keywords ||
-        settings.stop_keywords != settings_.stop_keywords ||
-        std::abs(settings.threshold - settings_.threshold) > 1e-4f ||
-        std::abs(settings.score - settings_.score) > 1e-4f ||
-        settings.giga_ezh_enabled != settings_.giga_ezh_enabled ||
-        std::abs(settings.giga_ezh_threshold - settings_.giga_ezh_threshold) > 1e-4f ||
-        settings.num_threads != settings_.num_threads ||
-        settings.mic_sensitivity != settings_.mic_sensitivity) {
+    if (wake_model::choose(settings_, settings) != wake_model::Plan::Unchanged) {
         settings_ = settings;
         settings_dirty_ = true;
         // Close both inputs before releasing the queue. Otherwise a final
@@ -332,15 +324,20 @@ json::Value WakeWordEngine::get_status_json() {
     Value obj = Value::make_obj();
     WakeGraphDiagnostics graph;
     bool ready;
+    uint64_t revision, loads;
     std::string status;
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
         ready = ready_.load();
         status = status_str_;
+        revision = graph_revision_;
+        loads = model_loads_;
         graph = graph_status_;
     }
     obj["ready"] = Value::make_bool(ready);
     obj["status"] = Value::make_str(std::move(status));
+    obj["graphRevision"] = Value::make_int(static_cast<int64_t>(revision));
+    obj["modelLoads"] = Value::make_int(static_cast<int64_t>(loads));
     graph.write(obj);
     const bool paused = paused_.load();
     obj["paused"] = Value::make_bool(paused);
@@ -414,7 +411,9 @@ void WakeWordEngine::worker_loop() {
     const SherpaOnnxKeywordSpotter* kws = nullptr;
     const SherpaOnnxOnlineStream* kws_stream = nullptr;
     const SherpaOnnxOnlineStream* playback_stream = nullptr;
+    const auto neutral_base = tokenizer.neutral_graph();
     bool has_stop_graph = false;
+    bool names_on_stream = false;
     const SherpaOnnxOnlineStream* stop_stream = nullptr;
     size_t stop_samples_left = 0;
     uint64_t processed_samples = 0, stop_last_sample = 0;
@@ -427,7 +426,7 @@ void WakeWordEngine::worker_loop() {
     WakeGraphDiagnostics graph;
     size_t submitted = 0;
     auto make_normal_stream = [&]() {
-        return has_stop_graph && !normal_keywords.empty()
+        return names_on_stream && !normal_keywords.empty()
             ? g_sherpa.createKwsStreamWithKeywords(kws, normal_keywords.c_str())
             : g_sherpa.createKwsStream(kws);
     };
@@ -465,14 +464,15 @@ void WakeWordEngine::worker_loop() {
         if (recovery_stream) { g_sherpa.destroyOnlineStream(recovery_stream); recovery_stream = nullptr; }
         if (recovery) {
             { std::lock_guard<std::mutex> lock(recovery->mutex);
-              recovery->accepted = accepted && !recovery->cancelled;
+              recovery->accepted = accepted && !recovery->cancelled &&
+                  recovery->generation == queue_generation_.load();
               recovery->done = true; }
             recovery->cv.notify_all();
             recovery.reset();
         }
         recovery_offset = 0;
     };
-    auto destroy_engines = [&]() {
+    auto clear_streams = [&]() {
         finish_recovery(false);
         if (stop_stream) { g_sherpa.destroyOnlineStream(stop_stream); stop_stream = nullptr; }
         if (kws_stream) { g_sherpa.destroyOnlineStream(kws_stream); kws_stream = nullptr; }
@@ -480,9 +480,6 @@ void WakeWordEngine::worker_loop() {
             g_sherpa.destroyOnlineStream(playback_stream);
             playback_stream = nullptr;
         }
-        if (kws) { g_sherpa.destroyKws(kws); kws = nullptr; }
-        if (vad) { g_sherpa.destroyVad(vad); vad = nullptr; }
-        giga_ezh_.unload();
         graph = {};
         {
             std::lock_guard<std::mutex> lk(stat_mu_);
@@ -492,8 +489,23 @@ void WakeWordEngine::worker_loop() {
         vad_speech_active_.store(false);
     };
 
-    auto create_engines = [&](const WakeWordSettings& cur) -> bool {
-        destroy_engines();
+    auto destroy_engines = [&]() {
+        clear_streams();
+        if (kws) { g_sherpa.destroyKws(kws); kws = nullptr; }
+        if (vad) { g_sherpa.destroyVad(vad); vad = nullptr; }
+        giga_ezh_.unload();
+    };
+
+    auto create_engines = [&](const WakeWordSettings& cur, bool reuse) -> bool {
+        if (reuse) {
+            // Keep only the immutable, name-free base. No audio,
+            // decoder, reference or speaker history may cross a name change.
+            clear_streams();
+            g_sherpa.vadReset(vad);
+            giga_ezh_.reset();
+        } else {
+            destroy_engines();
+        }
         const bool want_vad = cur.enabled && (cur.kws_enabled || cur.giga_ezh_enabled);
         if (!want_vad) {
             set_status("disabled");
@@ -520,7 +532,7 @@ void WakeWordEngine::worker_loop() {
         vad_cfg.provider = "cpu";
         vad_cfg.debug = 0;
 
-        vad = g_sherpa.createVad(&vad_cfg, wake_vad_buffer_seconds(false));
+        if (!reuse) vad = g_sherpa.createVad(&vad_cfg, wake_vad_buffer_seconds(false));
         if (!vad) {
             set_status("error: createVad failed");
             LOGE("WakeWord", "Failed to create Silero VAD");
@@ -529,17 +541,19 @@ void WakeWordEngine::worker_loop() {
 
         if (cur.kws_enabled) {
             has_stop_graph = !cur.stop_keywords.empty();
-            normal_keywords = cur.keywords.empty() ? "" : normalize_keywords_buf(cur.keywords, &tokenizer);
+            names_on_stream = has_stop_graph || !neutral_base.empty();
+            normal_keywords = has_stop_graph && cur.keywords.empty() ? "" : normalize_keywords_buf(cur.keywords, &tokenizer);
             const float name_score = idle_name_score(normal_keywords, cur.mic_sensitivity);
-            // The base graph is stop-only. Normal and reference streams merge in
-            // the selected name; the brief continuation reuses the same model.
-            std::string kw_buf = normalize_keywords_buf(has_stop_graph ? cur.stop_keywords : cur.keywords, &tokenizer);
+            // Sherpa merges the base into every stream. Rust supplies a
+            // blank-only base for verified name-only (Wyoming) dictionaries.
+            const auto kw_buf = has_stop_graph ? normalize_keywords_buf(cur.stop_keywords, &tokenizer)
+                : names_on_stream ? neutral_base : normal_keywords;
             continuation_keywords = has_stop_graph ? named_stop_continuations(normal_keywords, kw_buf) : "";
 
             // The stop-only base already has explicit per-keyword scores.
             // Keep the original reply and digital-reference graphs. Only the
             // idle graph receives the less biased name score.
-            idle_keywords = has_stop_graph && calibrated
+            idle_keywords = names_on_stream && calibrated
                 ? tokenizer.idle_graph(normal_keywords, cur.mic_sensitivity, name_score) : "";
             // Music triggers are never mixed into reply, alarm or echo streams.
             music_keywords.clear();
@@ -547,6 +561,11 @@ void WakeWordEngine::worker_loop() {
                 music_keywords = idle_keywords.empty() ? normal_keywords : idle_keywords;
                 music_keywords += tokenizer.music_graph(cur.mic_sensitivity);
             }
+#ifdef OPENSTATION_RUST_WAKE
+            tokenizer.extend_graph(music_keywords, idle_keywords.empty() ? normal_keywords : idle_keywords,
+                                   cur.phrase_revision, true);
+            tokenizer.extend_graph(idle_keywords, normal_keywords, cur.phrase_revision, false);
+#endif
             SherpaOnnxKeywordSpotterConfig kws_cfg {};
             memset(&kws_cfg, 0, sizeof(kws_cfg));
             kws_cfg.feat_config.sample_rate = 16000;
@@ -566,14 +585,20 @@ void WakeWordEngine::worker_loop() {
             kws_cfg.max_active_paths =
                 (platform::current_profile().kind == platform::DeviceKind::One) ? 2 : 4;
             kws_cfg.num_trailing_blanks = 1;
-            kws_cfg.keywords_score = calibrated && !has_stop_graph ? name_score : cur.score;
-            kws_cfg.keywords_threshold = has_stop_graph ?
+            kws_cfg.keywords_score = calibrated && !names_on_stream ? name_score : cur.score;
+            kws_cfg.keywords_threshold = names_on_stream ?
                 wake_threshold(cur.threshold, cur.mic_sensitivity) : eff_kws_thr;
             kws_cfg.keywords_file = nullptr;
             kws_cfg.keywords_buf = kw_buf.c_str();
             kws_cfg.keywords_buf_size = static_cast<int32_t>(kw_buf.size());
 
-            kws = g_sherpa.createKws(&kws_cfg);
+            if (!reuse) {
+                kws = g_sherpa.createKws(&kws_cfg);
+                if (kws) {
+                    std::lock_guard<std::mutex> lk(stat_mu_);
+                    ++model_loads_;
+                }
+            }
             if (!kws) {
                 destroy_engines();
                 set_status("error: createKws failed");
@@ -582,7 +607,7 @@ void WakeWordEngine::worker_loop() {
             }
             graph = WakeGraphDiagnostics::from_keywords(
                 {kws_cfg.keywords_threshold, kws_cfg.keywords_score}, cur.idle_guard,
-                has_stop_graph, kw_buf, normal_keywords, idle_keywords, music_keywords);
+                has_stop_graph, has_stop_graph ? kw_buf : normal_keywords, normal_keywords, idle_keywords, music_keywords);
             if (!fresh_mic_stream(during_reply_.load())) {
                 destroy_engines();
                 set_status("error: createKwsStream failed");
@@ -593,7 +618,7 @@ void WakeWordEngine::worker_loop() {
         if (cur.giga_ezh_enabled) {
             giga_ezh_.set_threshold(cur.giga_ezh_threshold);
             std::string gz_err;
-            if (!giga_ezh_.load(GigaEzhSpotter::kDefaultModelPath, GigaEzhSpotter::kDefaultLibPath, 1, &gz_err)) {
+            if (!reuse && !giga_ezh_.load(GigaEzhSpotter::kDefaultModelPath, GigaEzhSpotter::kDefaultLibPath, 1, &gz_err)) {
                 LOGW("WakeWord", "GigaEzh spotter unavailable: %s", gz_err.c_str());
             }
         } else {
@@ -603,9 +628,13 @@ void WakeWordEngine::worker_loop() {
         {
             // A second update during loading invalidates this engine too.
             std::lock_guard<std::mutex> config_lock(cfg_mu_);
-            if (settings_dirty_ || !running_) return false;
+            if (!running_) return false;
+            // Do not open the queue for a stale name. A newer change may
+            // still share this loaded model when the worker loops again.
+            if (settings_dirty_) return true;
             std::lock_guard<std::mutex> lk(stat_mu_);
             graph_status_ = graph;
+            ++graph_revision_;
             status_str_ = listening ? "listening" : "vad_only";
             ready_.store(true);
         }
@@ -623,7 +652,7 @@ void WakeWordEngine::worker_loop() {
         cur_cfg = settings_;
         settings_dirty_ = false;
     }
-    create_engines(cur_cfg);
+    bool loaded = create_engines(cur_cfg, false);
 
     namespace wf = wake_frames;
     constexpr size_t kVadWin = wf::samples; // 32 ms @ 16 kHz
@@ -641,7 +670,7 @@ void WakeWordEngine::worker_loop() {
     auto feed_lead_to_kws = [&](wf::Context which) {
         submitted += wf::replay(*frames, which, [&](const float* pcm, int32_t count) {
             g_sherpa.streamAccept(kws_stream, 16000, pcm, count);
-        });
+        }, mic_music_graph);
     };
 
     // The local recognizer and Pulsar fallback can run on separate workers.
@@ -765,7 +794,7 @@ void WakeWordEngine::worker_loop() {
         const auto now = Clock::now();
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
         if (!running_ || !ready_ || paused_ || during_reply_ || recovery->cancelled ||
-            now >= recovery->deadline || !kws ||
+            recovery->generation != queue_generation_.load() || now >= recovery->deadline || !kws ||
             recovery_wake_prefix(recovery->keyword, cur_cfg.keywords) != recovery->keyword ||
             playback_wakes.contains(recovery->keyword, now_ms)) {
             finish_recovery(false); return;
@@ -799,7 +828,7 @@ void WakeWordEngine::worker_loop() {
         batch.clear();
         reference_batch.clear();
         playback_batch.clear();
-        bool need_recreate = false;
+        bool need_recreate = false, reuse = false;
         bool do_reset = false;
         uint64_t batch_end_sample = 0;
         int64_t batch_received_ms = 0, reference_received_ms = 0;
@@ -832,6 +861,9 @@ void WakeWordEngine::worker_loop() {
         {
             std::lock_guard<std::mutex> clk(cfg_mu_);
             if (settings_dirty_) {
+                reuse = loaded && kws && vad && names_on_stream &&
+                        (!cur_cfg.giga_ezh_enabled || giga_ezh_.is_loaded()) &&
+                        wake_model::choose(cur_cfg, settings_, !has_stop_graph) != wake_model::Plan::Reload;
                 cur_cfg = settings_;
                 settings_dirty_ = false;
                 need_recreate = true;
@@ -858,7 +890,8 @@ void WakeWordEngine::worker_loop() {
                 // also creates its first mic stream, so don't replace it twice.
                 batch.clear();
                 reference_batch.clear();
-                create_engines(cur_cfg);
+                keyword_cooldown = {};
+                loaded = create_engines(cur_cfg, reuse);
             } else {
                 if (vad) g_sherpa.vadReset(vad);
                 giga_ezh_.reset();
@@ -979,6 +1012,9 @@ void WakeWordEngine::worker_loop() {
             const float mean_sq = (rms_i16 * kInvI16) * (rms_i16 * kInvI16);
             const float cur_noise_rms = noise_rms_.load(std::memory_order_relaxed);
             const bool need_voicing = music_active ||
+#ifdef OPENSTATION_RUST_WAKE
+                cur_cfg.phrase_revision ||
+#endif
                 (cur_cfg.idle_guard && cur_cfg.mic_sensitivity >= 80);
 
             // Adaptive idle energy gate: bypass Silero VAD ONNX on stationary room noise
@@ -993,7 +1029,7 @@ void WakeWordEngine::worker_loop() {
                 idle_gate.should_bypass_vad(rms_i16, peak_i16, cur_noise_rms,
                                             cur_cfg.mic_sensitivity,
                                             speaker_playing, kws_active,
-                                            hangover_wins, false)) {
+                                            hangover_wins, music_tracker.pending())) {
                 if (vad_had_speech) {
                     g_sherpa.vadReset(vad);
                     vad_had_speech = false;
@@ -1030,7 +1066,11 @@ void WakeWordEngine::worker_loop() {
                 vad_had_speech = voiced;
                 vad_speech_active_.store(voiced);
                 if (need_voicing) g_sherpa.vadClear(vad);
+#ifdef OPENSTATION_RUST_WAKE
+                speech = wake_ffi::os_wake_playback_signal(rms_i16, peak_i16, cur_noise_rms, voiced);
+#else
                 speech = true;
+#endif
                 continuous_audio = true;
             } else {
                 speech = voiced;
@@ -1061,21 +1101,29 @@ void WakeWordEngine::worker_loop() {
                     emit_wake("\xD1\x91\xD0\xB6", Clock::now(), window_end_sample, audio_ms, false);
                 }
             }
-            auto music_result = [&](const std::string& tag) {
+            auto music_result = [&](const std::string& tag, int age_ms = -1) {
                 // A stop while the assistant speaks belongs to the reply. A
                 // stale music tag is consumed even if playback has just ended.
                 const bool on_track = cur_cfg.quick_music_commands && music_active &&
                     !mic_reply_graph && !during_reply_ && !stop_stream;
                 uint32_t flags = cur_cfg.idle_guard ? uint32_t(MusicGuard) : 0U;
-                if (on_track && music_cb_ && lag < 1000 &&
-                    worker_generation == queue_generation_.load() && !paused_ && running_) flags |= MusicEligible;
+                if (music_cb_ && lag < 1000 && worker_generation == queue_generation_.load() && !paused_ && running_) {
+                    if (on_track) flags |= MusicEligible;
+#ifdef OPENSTATION_RUST_WAKE
+                    flags |= uint32_t(std::clamp(age_ms, 0, 0xFFFFFF)) << 8;
+                    if (cur_cfg.phrase_revision && !mic_reply_graph && !during_reply_ && !stop_stream)
+                        flags |= LocalEligible;
+#else
+                    (void)age_ms;
+#endif
+                }
                 if (on_track && !tag.empty() && is_voice_stop_keyword(tag)) flags |= MusicStopHit;
                 const auto action = recognize_music(music_tracker, address, tag, now_ms,
                                                     keyword_cooldown.name_ms, flags);
                 if (const char* command = music_action_name(action)) {
                     if (worker_generation == queue_generation_.load() && !paused_ && running_ && !during_reply_) {
                         LOGI("WakeWord", "Quick music command: %s", command);
-                        music_cb_(command);
+                        music_cb_(command, static_cast<uint32_t>(action));
                     }
                 }
                 return action != MusicAction::Pass;
@@ -1104,12 +1152,15 @@ void WakeWordEngine::worker_loop() {
                     g_sherpa.streamAccept(kws_stream, 16000, win, static_cast<int32_t>(kVadWin));
                     submitted += kVadWin;
                     if (continuous_audio) {
-                        // Refresh long continuous music streams ~every 30s at an energy dip
-                        // so transducer decoder state stays bounded without blind spots.
+#ifdef OPENSTATION_RUST_WAKE
+                        if (wake_ffi::os_wake_rollover(&address, ++music_cont_wins, mean_sq,
+                                                        avg_music_sq, music_tracker.pending())) {
+#else
                         if (++music_cont_wins >= 937 &&
                             (mean_sq <= avg_music_sq * 0.85f || music_cont_wins >= 1250)) {
-                            fresh_mic_stream(during_reply_.load());
-                            feed_lead_to_kws(wf::Context::Refresh);
+#endif
+                            if (fresh_mic_stream(during_reply_.load()))
+                                feed_lead_to_kws(wf::Context::Refresh);
                             music_cont_wins = 0;
                         }
                     }
@@ -1130,18 +1181,23 @@ void WakeWordEngine::worker_loop() {
                         std::string hit;
                         if (res && res->keyword && res->keyword[0] != '\0') {
                             hit = res->keyword;
-                            if (music_result(hit)) {
+#ifdef OPENSTATION_RUST_WAKE
+                            const int ago = wake_ffi::os_wake_result_age(submitted, wake_ffi::view(hit),
+                                res->start_time, res->timestamps, res->count);
+#else
+                            int ago = -1;
+                            if (res->timestamps && res->count > 0) {
+                                const float start = res->start_time + res->timestamps[0];
+                                if (std::isfinite(start) && start >= 0 && start <= submitted/16000.f)
+                                    ago = static_cast<int>(submitted/16) - int(start*1000.f);
+                            }
+#endif
+                            if (music_result(hit, ago)) {
                                 // This result must never open the assistant, even if filtered.
                                 hit.clear();
                                 g_sherpa.resetKwsStream(kws, kws_stream);
                             } else if (cur_cfg.idle_guard && !during_reply_ && !mic_reply_graph &&
                                 !is_voice_stop_keyword(hit)) {
-                                int ago = -1;
-                                if (res->timestamps && res->count > 0) {
-                                    const float start = res->start_time + res->timestamps[0];
-                                    if (std::isfinite(start) && start >= 0 && start <= submitted/16000.f)
-                                        ago = static_cast<int>(submitted/16) - int(start*1000.f);
-                                }
                                 const auto decision = address.check(ago, speaker_playing, cur_cfg.mic_sensitivity, music_active);
                                 if (decision != WakeAddressHistory::Decision::Accept) {
                                     if (decision == WakeAddressHistory::Decision::Mention) ++ignored_mentions_;

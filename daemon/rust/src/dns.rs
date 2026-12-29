@@ -1,5 +1,9 @@
 //! Resolver-independent work. Only an authenticated Live setup can promote
 //! a route after a location denial. No credentials enter parallel probes.
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+mod resolver;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub(crate) use resolver::lookup_addresses;
 mod wire;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

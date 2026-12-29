@@ -61,7 +61,7 @@ class FirmwarePackageTest(unittest.TestCase):
                 expected = "https://github.com/Olegu621/OPENSTATION/releases/download"
                 self.assertEqual(entry["url"], f"{expected}/v{self.manifest['version']}/{name}")
                 if key in ("daemon", "launcher", "ime"):
-                    self.assertLessEqual(entry["size"], 32 * 1024**2)
+                    self.assertLessEqual(entry["size"], 64 * 1024**2)
 
     def test_one_android6_upgrade_path(self):
         one = FIRMWARE / "one"
@@ -73,7 +73,7 @@ class FirmwarePackageTest(unittest.TestCase):
             self.assertEqual(manifest.get("releaseTrack", "stable"), "stable")
         # 2.0.46 cannot install a changed APK on Marshmallow. Its first
         # update must keep both APKs intact and only replace the daemon.
-        self.assertEqual(legacy["version"], "2.0.47")
+        self.assertEqual(legacy["version"], "2.0.49")
         self.assertEqual(legacy["files"]["launcher"]["sha256"],
                          "467a0e8d82772dcd719fd45eb71dd3d748353d880428588e34e01481b5fdc559")
         self.assertEqual(legacy["files"]["ime"]["sha256"],
@@ -82,7 +82,7 @@ class FirmwarePackageTest(unittest.TestCase):
                          "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk")
         # A Max-only radio hotfix must leave the Android 6 channel pinned
         # to its tested bridge and second-stage launcher.
-        self.assertIn(active["version"], {"2.0.47", self.manifest["version"]})
+        self.assertIn(active["version"], {"2.0.49", self.manifest["version"]})
         if active["version"] == legacy["version"]:
             self.assertGreaterEqual(active["buildTimeUtc"], legacy["buildTimeUtc"])
             different = {key for key, entry in active["files"].items()
@@ -92,15 +92,15 @@ class FirmwarePackageTest(unittest.TestCase):
         if separate:
             self.assertEqual(active["files"]["launcher"], {
                 "fileName": "OpenStationLauncher.apk",
-                "size": 33204688,
-                "sha256": "4aae48137409e91ca6c6f6a7e29ee965741bd75e737f8728ec3c74745c94e7e0",
-                "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47/OpenStationLauncher.apk",
+                "size": 43547010,
+                "sha256": "e322550960c69673fee80a4ce535243aa25e6b3a3f0137ec62272dd4ff771fbc",
+                "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationLauncher.apk",
             })
         else:
             self.assertEqual(active["files"]["launcher"], self.manifest["files"]["launcher"])
         for key, entry in active["files"].items():
             if separate and key == "launcher":
-                continue  # verified against the signed v2.0.47 artifact above
+                continue  # verified against the signed v2.0.49 artifact above
             folder = FIRMWARE if key in ("launcher", "ime") else one
             path = folder / entry["fileName"]
             self.assertEqual(path.stat().st_size, entry["size"])

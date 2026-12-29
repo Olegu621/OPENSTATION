@@ -3,6 +3,7 @@
 #include "assistant/giga_ezh_spotter.hpp"
 #include "assistant/wake_audio_buffer.hpp"
 #include "assistant/wake_word_diagnostics.hpp"
+#include "assistant/wake_model_policy.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -18,27 +19,10 @@
 
 namespace openstation {
 
-struct WakeWordSettings {
-    bool enabled = true;
-    bool kws_enabled = true;
-    bool idle_guard = true;
-    std::string keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
-    float threshold = 0.20f;
-    // Separate graph for the brief stop continuation after a name interruption.
-    // The model is shared; no additional inference engine is loaded.
-    std::string stop_keywords;
-    float score = 1.5f;
-    int num_threads = 1;
-    int mic_sensitivity = 85;
-    bool quick_music_commands = false;
-    bool giga_ezh_enabled = false;
-    float giga_ezh_threshold = 0.518f;
-};
-
 class WakeWordEngine {
 public:
     using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
-    using MusicCallback = std::function<void(const std::string& action)>;
+    using MusicCallback = std::function<void(const std::string& action, uint32_t ticket)>;
 
     WakeWordEngine() = default;
     ~WakeWordEngine();
@@ -66,6 +50,7 @@ private:
     void start_locked(const WakeWordSettings& settings, WakeCallback cb, MusicCallback music_cb, bool reset_stats);
     void worker_loop();
     struct RecoveryCheck {
+        uint64_t generation = 0;
         std::vector<float> pcm;
         std::string keyword;
         std::chrono::steady_clock::time_point deadline;
@@ -93,6 +78,7 @@ private:
     std::atomic<uint64_t> detections_{0};
     std::atomic<uint64_t> ignored_noise_{0}, ignored_mentions_{0}, ignored_playback_{0};
     std::string status_str_ = "uninitialized";
+    uint64_t graph_revision_ = 0, model_loads_ = 0; // guarded by stat_mu_
     WakeGraphDiagnostics graph_status_; // guarded by stat_mu_
     std::mutex stat_mu_;
 

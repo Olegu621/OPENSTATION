@@ -13,7 +13,7 @@ function fragment(a,b) {
 }
 
 function catalog() {
-  const hidden = new Set(), tabs = {astVoice:"alice", remoteLong:"system", btnPairBleRemote:"remote",
+  const hidden = new Set(), tabs = {astVoice:"alice", astVoiceBargeIn:"alice", remoteLong:"system", btnPairBleRemote:"remote",
     mqttPass:"system", otaTrackChoices:"system", sysDnsChoice:"system", tvCompanion:"alice"};
   const node = id => ({
     id,
@@ -44,9 +44,11 @@ test("Catalog covers controls beyond the old suggestion list and preserves the a
   assert.equal(lookup("", false).length, 8);
   assert.ok(entries.length > 80);
   for (const [id, group] of Object.entries({
-    astVoice:"alice", tvCompanion:"alice", btnPairBleRemote:"remote", remoteLong:"remote",
+    astVoice:"alice", astVoiceBargeIn:"alice", tvCompanion:"alice", btnPairBleRemote:"remote", remoteLong:"remote",
     otaTrackChoices:"system", sysDnsChoice:"network", tmKind:"timers"
   })) assert.equal(entries.find(hit => hit.id === id).group, group);
+  assert.equal(lookup("отключить перебивание")[0].id, "astVoiceBargeIn");
+  assert.equal(lookup("команды bluetooth")[0].id, "astQuickMusic");
   assert.equal(lookup("канал обновлений")[0].id, "otaTrackChoices");
   assert.equal(lookup("автоподбор днс")[0].id, "sysAutoDns");
   assert.equal(lookup("выбрать dns вручную")[0].id, "sysDnsChoice");

@@ -41,7 +41,7 @@ int main(int argc,char** argv){
  cb.clear_playback=[&]{playback_end.store(0);};
  cb.is_playback_or_tail_active=[&]{return tick()<playback_end.load();};
  cb.quick_command=[&](const QuickAction& a){if(!routed&&a.command==QuickCommand::Stop)++stops;else ++unexpected;};
- cb.short_music_command=[&](const std::string& action,bool context,const std::atomic<bool>*){
+ cb.short_music_command=[&](const std::string& action,bool context,const std::atomic<bool>*,std::optional<uint64_t>){
   if(routed&&action=="stop"&&!context)++stops;else ++unexpected;
   Value v=Value::make_obj();v["ok"]=Value::make_bool(true);v["handled"]=Value::make_bool(true);return v;
  };
@@ -58,15 +58,27 @@ int main(int argc,char** argv){
   }
  };
  Value report=Value::make_obj();report["physicalMicrophone"]=Value::make_bool(false);report["audiblePlayback"]=Value::make_bool(false);
+ auto swap_name=[&](const char* alias,const char* key){
+  auto before=manager.get_status_json()["wakeWord"];
+  auto revision=before["graphRevision"].as_i64(),loads=before["modelLoads"].as_i64();
+  assert(revision>0&&loads>0);
+  // A fast stream swap can finish before the first poll. Wait for the new
+  // revision, not a transient not-ready state.
+  auto start=tick();cfg.kws_keywords=alias;manager.update_config(cfg);
+  assert(wait([&]{return ready()&&manager.get_status_json()["wakeWord"]["graphRevision"].as_i64()>revision;},90));
+  auto elapsed=tick()-start;
+  report[key]=Value::make_int(elapsed);
+  auto after=manager.get_status_json()["wakeWord"];
+  assert(after["modelLoads"].as_i64()==loads);
+  std::printf("QA14 swapms=%lld loads=%lld\n",(long long)elapsed,(long long)loads);
+ };
  auto save=[&]{std::ofstream f(dir+"result.json");f<<report.dump(2);f.close();assert(f);};
  feed(alice_pcm);bool alice=wait([&]{return stops==1&&!manager.is_active();},10);
  report["aliceStopMusicOnce"]=Value::make_bool(alice);save();if(!alice){manager.stop();return 4;}
- std::this_thread::sleep_for(std::chrono::seconds(1));cfg.kws_keywords="Джарвис";manager.update_config(cfg);
- assert(wait([&]{return !ready();},5));assert(wait(ready,90));
+ std::this_thread::sleep_for(std::chrono::seconds(1));swap_name("Джарвис","jarvisSwitchMs");
  feed(jarvis_pcm);bool jarvis=wait([&]{return stops==2&&!manager.is_active();},10);
  report["jarvisStopMusicOnce"]=Value::make_bool(jarvis);save();if(!jarvis){manager.stop();return 5;}
- std::this_thread::sleep_for(std::chrono::seconds(1));cfg.kws_keywords="Алиса";manager.update_config(cfg);
- assert(wait([&]{return !ready();},5));assert(wait(ready,90));
+ std::this_thread::sleep_for(std::chrono::seconds(1));swap_name("Алиса","aliceSwitchMs");
  assert(manager.send_text_prompt("Расскажи длинную сказку про волшебный лес. Начни: Меня зовут Алиса, и вот моя история."));
  bool spoken=wait([&]{return manager.state()==AssistantState::Speaking&&tick()<playback_end.load();},35);
  report["replyBegan"]=Value::make_bool(spoken);save();if(!spoken){manager.stop();return 6;}

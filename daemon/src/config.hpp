@@ -10,6 +10,7 @@
 #include <vector>
 #include "platform/device_profile.hpp"
 #include "utils/json_min.hpp"
+#include "net/ha_policy.hpp"
 
 namespace openstation {
 
@@ -314,6 +315,14 @@ struct AlarmEntry {
 struct HomeAssistantConfig {
     std::string url;   // e.g. http://192.168.1.10:8123 (no trailing slash)
     std::string token; // long-lived access token; never exposed via status JSON
+    std::set<std::string> response_services{};
+
+    static bool valid_services(const json::Value& v) {
+        if (!v.is_arr() || v.arr_val.size() > ha_policy::MaxServices) return false;
+        for (const auto& item : v.arr_val)
+            if (!item.is_str() || !ha_policy::field(ha_policy::Qualified, item.as_str())) return false;
+        return true;
+    }
 };
 
 struct YandexIotConfig {

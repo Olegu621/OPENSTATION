@@ -47,7 +47,7 @@ inline ShortMusicCommand short_music_command(const std::string& raw, const std::
     if (text == "продолжи музыку" || text == "возобнови музыку" ||
         text == "продолжить воспроизведение" || text == "сними музыку с паузы")
         return ShortMusicCommand::Resume;
-    if (text == "дальше" || text == "следующая" || text == "следующее" || text == "следующий" ||
+    if (text == "дальше" || text == "далее" || text == "следующая" || text == "следующее" || text == "следующий" ||
         text == "следующая песня" || text == "следующий трек") return ShortMusicCommand::Next;
     if (text == "предыдущая" || text == "предыдущее" || text == "предыдущий" ||
         text == "предыдущая песня" || text == "предыдущий трек") return ShortMusicCommand::Prev;

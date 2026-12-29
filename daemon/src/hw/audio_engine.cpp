@@ -2332,18 +2332,18 @@ void AudioEngine::set_first_sound_cb(FirstSoundCallback cb) {
 
 void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                            bool hold, uint32_t hold_id, bool clocked, int64_t room_session) {
-    play_pcm_impl(samples, frame_count, sample_rate, channels, hold, hold_id, clocked, room_session, nullptr);
+    play_pcm_impl(samples, frame_count, sample_rate, channels, hold, hold_id, clocked, room_session, false);
 }
 
 void AudioEngine::start_wyoming_tts() {
     std::lock_guard<std::mutex> lk(dsp_play_mu_);
-    wyoming_resampler_.start_utterance();
+    playback_dsp_.start_utterance();
 }
 
 void AudioEngine::play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels) {
     // Keep normal queueing and gain. Clocked audio can drop chunks, and hold IDs
     // are reserved for the assistant's response ledger and volume control.
-    play_pcm_impl(samples, frame_count, sample_rate, channels, false, 0, false, -1, &wyoming_resampler_);
+    play_pcm_impl(samples, frame_count, sample_rate, channels, false, 0, false, -1, true);
 }
 
 bool AudioEngine::clocked_room_locked(size_t input_frames, int sample_rate) const {
@@ -2366,7 +2366,7 @@ bool AudioEngine::clocked_room_locked(size_t input_frames, int sample_rate) cons
 
 void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                                 bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                                WyomingTtsResampler* wyoming) {
+                                bool wyoming) {
     if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
     const auto cur_epoch = playback_epoch_.load();
 
@@ -2405,143 +2405,26 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
             if (clocked && !clocked_room_locked(frame_count, sample_rate)) return;
             playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
         }
-        if (cur_epoch != play_dsp_epoch_ || (room_session < 0 && playback_was_idle)) {
-            play_resampler_.reset();
-            play_resampler_oneshot_.reset();
-            eq16_.reset();
-            pro_c2_.reset();
-            pro_l2_.reset();
-            play_dsp_epoch_ = cur_epoch;
-        }
-        if (wyoming) {
-            wyoming->process_to_48k(samples, frame_count, sample_rate, channels, cur_epoch,
-                                    play_dsp_l_, play_dsp_r_);
-        } else {
-            // Interleaved 48 kHz system chimes must not wipe 24 kHz TTS filter history.
-            const bool is_streamed = (hold_id != 0) || clocked;
-            auto& resampler = is_streamed ? play_resampler_ : play_resampler_oneshot_;
-            resampler.process_to_48k(samples, frame_count, sample_rate, channels,
-                                     play_dsp_l_, play_dsp_r_, room_session < 0 && is_streamed);
-        }
-        const size_t out_frames = play_dsp_l_.size();
-        chunk.samples_48k_stereo.resize(out_frames * 2);
-
-        const bool apply_eq16 = (room_session < 0) && sdsp.eq16_enabled;
-        if (apply_eq16) {
-            eq16_.configure(sdsp.eq16_bands, 2.1, 48000.0);
-        }
-        const bool run_eq16 = apply_eq16 && eq16_.has_active_bands();
-        if (run_eq16 != play_dsp_eq16_was_on_) {
-            eq16_.reset();
-            play_dsp_eq16_was_on_ = run_eq16;
-        }
-        const bool apply_dynamics = (room_session < 0) && (run_eq16 || sdsp.pro_c2_enabled || sdsp.pro_l2_enabled);
-        const bool run_c2 = (room_session < 0) && sdsp.pro_c2_enabled && sdsp.pro_c2_amount > 0.01;
-        const bool run_l2 = (room_session < 0) && sdsp.pro_l2_enabled;
-        if (run_c2 != play_dsp_c2_was_on_) {
-            pro_c2_.reset();
-            play_dsp_c2_was_on_ = run_c2;
-        }
-        if (run_l2 != play_dsp_l2_was_on_) {
-            pro_l2_.reset();
-            play_dsp_l2_was_on_ = run_l2;
-        }
-        if (apply_dynamics && out_frames > 0) {
-            if (std::abs(sdsp.pre_gain_db) > 0.05) {
-                const double pg = std::pow(10.0, std::clamp(sdsp.pre_gain_db, -6.0, 6.0) / 20.0);
-                for (size_t i = 0; i < out_frames; ++i) {
-                    play_dsp_l_[i] *= pg;
-                    play_dsp_r_[i] *= pg;
-                }
-            }
-            if (run_eq16) {
-                eq16_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
-            }
-            if (run_c2) {
-                const double amt = std::clamp(sdsp.pro_c2_amount, 0.0, 1.0);
-                dsp_f64::ProC2Config c2;
-                c2.enabled = true;
-                c2.style = sdsp.pro_c2_style;
-                c2.threshold_db = -10.0 - amt * 16.0;
-                c2.ratio = 1.4 + amt * 4.6;
-                c2.knee_db = 6.0 + amt * 6.0;
-                c2.attack_ms = 14.0 - amt * 8.0;
-                c2.release_ms = 160.0 - amt * 50.0;
-                c2.auto_release = true;
-                c2.sc_hpf_hz = 85.0;
-                c2.lookahead_ms = 1.5;
-                c2.wet_mix = 1.0;
-                c2.auto_makeup = true;
-                c2.makeup_db = 0.0;
-                pro_c2_.configure(c2);
-                pro_c2_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
-            }
-            if (run_l2) {
-                dsp_f64::ProL2Config l2;
-                l2.enabled = true;
-                l2.style = sdsp.pro_l2_style;
-                l2.ceiling_dbtp = std::clamp(sdsp.pro_l2_ceiling_dbtp, -6.0, -0.05);
-                l2.lookahead_ms = 2.0;
-                l2.release_ms = 90.0;
-                l2.stereo_link = 1.0;
-                l2.oversampling = (sdsp.pro_l2_oversampling >= 8) ? 8 : 4;
-                l2.true_peak = sdsp.pro_l2_true_peak;
-                pro_l2_.configure(l2);
-                pro_l2_.process_stereo(play_dsp_l_.data(), play_dsp_r_.data(), out_frames);
-            }
-            const auto l2t = pro_l2_.telemetry();
-            {
-                std::lock_guard<std::mutex> slk(studio_dsp_mu_);
-                studio_dsp_tele_.eq16_active = run_eq16;
-                studio_dsp_tele_.pro_c2_active = run_c2;
-                studio_dsp_tele_.pro_c2_gr_db = run_c2 ? pro_c2_.last_gain_reduction_db() : 0.0;
-                studio_dsp_tele_.pro_l2_active = run_l2;
-                studio_dsp_tele_.pro_l2_gr_db = run_l2 ? l2t.last_gr_db : 0.0;
-                studio_dsp_tele_.pro_l2_true_peak_dbtp = run_l2 ? l2t.max_true_peak_dbtp : -120.0;
-                studio_dsp_tele_.pro_l2_momentary_lufs = run_l2 ? l2t.momentary_lufs : -70.0;
-                studio_dsp_tele_.pro_l2_short_term_lufs = run_l2 ? l2t.short_term_lufs : -70.0;
-            }
-        } else if (room_session < 0) {
+        const PlaybackContext playback{cur_epoch, hold_id, playback_was_idle, clocked,
+                                       room_session >= 0, wyoming, tts_gain_.load()};
+        StudioDspTelemetry levels;
+        if (!playback_dsp_.render(samples, frame_count, sample_rate, channels, sdsp,
+                                  playback, chunk.samples_48k_stereo, levels) ||
+            chunk.samples_48k_stereo.empty()) return;
+        const size_t out_frames = chunk.samples_48k_stereo.size() / 2;
+        if (room_session < 0) {
+            // The input worker owns the clarity readings in the same object.
             std::lock_guard<std::mutex> slk(studio_dsp_mu_);
-            studio_dsp_tele_.eq16_active = false;
-            studio_dsp_tele_.pro_c2_active = false;
-            studio_dsp_tele_.pro_c2_gr_db = 0.0;
-            studio_dsp_tele_.pro_l2_active = false;
-            studio_dsp_tele_.pro_l2_gr_db = 0.0;
-            studio_dsp_tele_.pro_l2_true_peak_dbtp = -120.0;
-            studio_dsp_tele_.pro_l2_momentary_lufs = -70.0;
-            studio_dsp_tele_.pro_l2_short_term_lufs = -70.0;
+            studio_dsp_tele_.eq16_active = levels.eq16_active;
+            studio_dsp_tele_.pro_c2_active = levels.pro_c2_active;
+            studio_dsp_tele_.pro_c2_gr_db = levels.pro_c2_gr_db;
+            studio_dsp_tele_.pro_l2_active = levels.pro_l2_active;
+            studio_dsp_tele_.pro_l2_gr_db = levels.pro_l2_gr_db;
+            studio_dsp_tele_.pro_l2_true_peak_dbtp = levels.pro_l2_true_peak_dbtp;
+            studio_dsp_tele_.pro_l2_momentary_lufs = levels.pro_l2_momentary_lufs;
+            studio_dsp_tele_.pro_l2_short_term_lufs = levels.pro_l2_short_term_lufs;
         }
-        // Dedicated assistant TTS gain (keeps system hardware volume untouched while speaking!).
-        if (room_session < 0 && hold_id != 0 && !clocked && out_frames > 0) {
-            const double tg = tts_gain_.load();
-            if (std::abs(tg - 1.0) > 0.01) {
-                auto soft_lim = [](double x) -> double {
-                    const double ax = std::abs(x);
-                    if (ax <= 0.85) return x;
-                    const double excess = ax - 0.85;
-                    const double out = 0.85 + 0.145 * std::tanh(excess / 0.145);
-                    return (x >= 0.0) ? out : -out;
-                };
-                for (size_t i = 0; i < out_frames; ++i) {
-                    play_dsp_l_[i] = soft_lim(play_dsp_l_[i] * tg);
-                    play_dsp_r_[i] = soft_lim(play_dsp_r_[i] * tg);
-                }
-            }
-        }
-        const bool use_dither = (room_session < 0) && (apply_dynamics || sample_rate != 48000);
-        for (size_t i = 0; i < out_frames; ++i) {
-            if (use_dither) {
-                chunk.samples_48k_stereo[i * 2] = tpdf_dither_.quantize(play_dsp_l_[i]);
-                chunk.samples_48k_stereo[i * 2 + 1] = tpdf_dither_.quantize(play_dsp_r_[i]);
-            } else {
-                chunk.samples_48k_stereo[i * 2] = static_cast<int16_t>(
-                    std::clamp<long long>(std::llround(play_dsp_l_[i] * 32768.0), -32768LL, 32767LL));
-                chunk.samples_48k_stereo[i * 2 + 1] = static_cast<int16_t>(
-                    std::clamp<long long>(std::llround(play_dsp_r_[i] * 32768.0), -32768LL, 32767LL));
-            }
-        }
-        if (room_session < 0 && !clocked && out_frames > 0) {
+        if (room_session < 0 && !clocked) {
             StereoTapCallback tap;
             {
                 std::lock_guard<std::mutex> tlk(stereo_tap_mu_);

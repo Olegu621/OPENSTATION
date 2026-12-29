@@ -5,6 +5,28 @@ const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
 
+test("Gemini status distinguishes setup delay, retries and a recovered expired session", () => {
+  const c = {};
+  vm.runInNewContext(fragment("app.js", "function geminiConnectionNote(", "function geminiTestError("), c);
+  const diag = {provider:"gemini", attempts:1, readyMs:0, responses:1};
+  const conf = {mode:"gemini", routing:"live", geminiApiKeySet:true};
+  const note = (fields, status, settings) =>
+    c.geminiConnectionNote({lastRoute:"live", diag:{...diag, ...fields}, ...status}, {...conf, ...settings});
+  assert.equal(note(), "");
+  assert.equal(note({readyMs:1999}), "");
+  assert.equal(note({readyMs:2345}), "Подключение заняло 2,3 с");
+  assert.equal(note({attempts:2, readyMs:-1}), "");
+  assert.equal(note({attempts:2, readyMs:null}), "");
+  assert.equal(note({attempts:2, expiredSessions:1, responses:0}), "Попыток подключения — 2");
+  assert.equal(note({attempts:2, expiredSessions:1}), "Сеанс восстановлен");
+  assert.equal(note({attempts:3}, {lastError:"не удалось"}), "");
+  assert.equal(note({attempts:3}, {lastRoute:"pc"}), "");
+  assert.equal(note({attempts:3, provider:"openai"}), "");
+  assert.equal(note({attempts:2}, {}, {mode:"openai"}), "");
+  assert.equal(note({attempts:2}, {}, {geminiApiKeySet:false}), "");
+  assert.equal(c.geminiConnectionNote({}, conf), "");
+});
+
 function fragment(file, start, end) {
   const src = fs.readFileSync(path.join(__dirname, "../web_ui", file), "utf8").replace(/\r\n/g,"\n");
   const a = src.indexOf(start), b = src.indexOf(end, a);

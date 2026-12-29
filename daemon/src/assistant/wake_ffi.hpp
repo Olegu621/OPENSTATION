@@ -45,5 +45,23 @@ extern "C" uint32_t os_wake_streams(uint32_t flags);
 extern "C" uint32_t os_wake_feed(uint32_t flags);
 extern "C" uint8_t os_voice_stop(uint32_t flags);
 extern "C" uint8_t os_voice_dispatch(uint8_t source, uint32_t flags);
+extern "C" uint32_t os_instant_revision(bool eligible);
+extern "C" int32_t os_wake_result_age(size_t submitted, Bytes label, float base,
+                                       const float* timestamps, int32_t count);
+
+inline std::string copy(Bytes s) {
+    return std::string(reinterpret_cast<const char*>(s.data), s.size);
+}
+using Write = void (*)(void*, Bytes);
+extern "C" bool os_builtin_event(Bytes plugin, Bytes op, Bytes settings, bool enabled, void*, Write);
+
+struct RuleCallbacks {
+    void* ctx;
+    bool (*delta)(void*, int32_t);
+    bool (*media)(void*, Bytes, uint64_t);
+    bool (*tool)(void*, Bytes, Bytes);
+};
+extern "C" uint8_t os_instant_execute(uint32_t ticket, uint32_t flags, uint64_t phone,
+                                      int32_t step, const RuleCallbacks* callbacks);
 
 } // namespace openstation::wake_ffi

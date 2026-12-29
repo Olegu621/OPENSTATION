@@ -7,6 +7,7 @@
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/music_reply_policy.hpp"
 #include "assistant/music_router.hpp"
+#include "assistant/bluetooth_voice.hpp"
 #include "assistant/agent_action.hpp"
 #include "assistant/voice_intent.hpp"
 #include "assistant/assistant_manager.hpp"
@@ -33,7 +34,12 @@
 #include "hw/audio_engine.hpp"
 #include "hw/pcm_duck_proxy.hpp"
 #include "hw/hdmi_route_worker.hpp"
+#ifdef OPENSTATION_RUST_DISPLAY
+extern "C" char* os_hdmi_request(uint32_t, const char*, size_t, uint32_t*);
+extern "C" void os_hdmi_release(char*);
+#else
 #include "hw/hdmi_modes.hpp"
+#endif
 #include "assistant/native_wake_dispatcher.hpp"
 #include "hw/tv_power_policy.hpp"
 #include "hw/framebuffer_hw.hpp"
@@ -62,6 +68,7 @@
 #include "net/zigbee_mqtt.hpp"
 #include "net/zigbee_control.hpp"
 #include "net/spotify_music.hpp"
+#include "assistant/focus_helper_command.hpp"
 #include "net/external_media_session.hpp"
 #include "net/soundcloud_music.hpp"
 #include "net/qobuz_music.hpp"
@@ -74,6 +81,22 @@
 #include "net/grounded_search.hpp"
 #include "ota/ota_health.hpp"
 #include "ota/ota_trial.hpp"
+#include "ota/ota_rust.hpp"
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+extern "C" uint64_t os_host_render_ms();
+extern "C" char* os_host_call(const char*, size_t, void*, void(*)(void*, const char*, uint32_t), int*);
+extern "C" void os_host_release(char*);
+#endif
+#ifdef OPENSTATION_RUST_SETUP
+extern "C" bool os_setup_due(uint64_t);
+extern "C" bool os_setup_owns_presentation();
+extern "C" bool os_setup_manual();
+extern "C" char* os_setup_call(const char*, const char*, const char*, size_t, uint64_t, void*,
+                              bool(*)(void*, uint32_t, const char*, const char*, const char*), uint32_t*);
+extern "C" void os_setup_release(char*);
+extern "C" char* os_setup_music_call(const char*, size_t, uint64_t, void*,
+    const char* (*)(void*, const char*, const char*), uint32_t*);
+#endif
 #include "system/stability.hpp"
 #include "ota/ota_manager.hpp"
 #include "ota/ota_release_track.hpp"
@@ -93,6 +116,23 @@
 #include "plugins/openclaw_plugin.hpp"
 #include "plugins/mqtt_broker_plugin.hpp"
 #include "system/startup_volume_policy.hpp"
+#ifdef OPENSTATION_RUST_VOLUME
+namespace output_ffi {
+struct Memory { int32_t levels[4], active, last, user; };
+struct Limits { int32_t cap, boot, initial; uint8_t pending, alert; };
+struct Update { int32_t level, target, resume; char save[48]; };
+struct Desired {
+    int32_t ti, woofer, tweeter, headphone, analog, digital, channel, speakers, jack, hdmi_mute;
+};
+struct Report { uint32_t attempted, failed, loopback; };
+extern "C" Memory os_output_boot(const char*, const char*, int32_t, int32_t);
+extern "C" int32_t os_output_resume(Memory);
+extern "C" Update os_output_update(Memory*, const char*, int32_t, uint8_t, Limits);
+extern "C" uint8_t os_volume_needs_apply(int32_t, int32_t, uint8_t, uint8_t);
+extern "C" Report os_mixer_repair(void*, int32_t(*)(void*, const char*),
+    uint8_t(*)(void*, const char*, int32_t), const Desired*, int32_t, int64_t);
+}
+#endif
 #include "system/alarm_schedule.hpp"
 #include "web/connect_room.hpp"
 #include "plugins/plugin_manager.hpp"
@@ -148,7 +188,7 @@
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.48";
+constexpr const char* kFirmwareVersion = "2.0.49";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -375,6 +415,14 @@ static bool general_news_goal(const std::string& goal) {
 }
 
 int main(int argc, char** argv) {
+#if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
+    if (argc > 1 && strcmp(argv[1], "--ota-control") == 0) {
+        const auto& profile = openstation::platform::current_profile();
+        if (argc != 3 || !profile.has_android) return 2;
+        return openstation::ota_rust::os_ota_control(argv[2], kFirmwareVersion,
+            profile.kind == openstation::platform::DeviceKind::One);
+    }
+#endif
     // Fast-path lightweight PCM ducking proxy for Spotify Connect (librespot -> audiosink).
     // Runs before any daemon initialization so startup latency and memory stay tiny.
     if (argc >= 4 && strcmp(argv[1], "--pcm-duck") == 0) {
@@ -630,7 +678,19 @@ int main(int argc, char** argv) {
     openstation::DaemonInstanceLock instance_lock;
     const std::string lock_path = std::string(openstation::platform::current_profile().data_dir) + "/openstationd.lock";
     if (!instance_lock.acquire(lock_path.c_str()) &&
-        !instance_lock.acquire("/data/local/openstation/openstationd.lock")) {
+        !instance_lock.acquire("/data/local/openstation/openstationd.lock")
+#if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
+        && !([&] {
+            const int error = errno;
+            if ((error == EACCES || error == EAGAIN) &&
+                openstation::platform::current_profile().kind == openstation::platform::DeviceKind::One &&
+                openstation::ota_rust::os_ota_control("handoff", kFirmwareVersion, 1) == 0)
+                return instance_lock.acquire(lock_path.c_str());
+            errno = error;
+            return false;
+        })()
+#endif
+    ) {
         const int error = errno;
         fprintf(stderr, "OpenStation instance lock: %s\n", strerror(error));
         return (error == EACCES || error == EAGAIN) ? 0 : 1;
@@ -657,7 +717,12 @@ int main(int argc, char** argv) {
         const auto sep = trial.find(' ');
         if (!trial_boot_id.empty() && sep != std::string::npos && trial.substr(0, sep) != trial_boot_id) {
             trial_boot = trial.substr(sep + 1) == kFirmwareVersion;
+#if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
+            spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion,
+                            dev_prof.daemon_bin_path});
+#else
             spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion});
+#endif
         }
     }
     Logger::instance().init((std::string(dev_prof.data_dir) + "/openstationd.log").c_str());
@@ -1046,17 +1111,7 @@ int main(int argc, char** argv) {
         if (access(kFocusDex, R_OK) != 0) {
             return "{\"ok\":false,\"error\":\"wifi helper dex unavailable\"}";
         }
-        std::vector<std::string> argv = {
-            "/system/bin/env",
-            "-u", "LD_LIBRARY_PATH",
-            "ANDROID_DATA=/data",
-            "ANDROID_ROOT=/system",
-            std::string("CLASSPATH=") + kFocusDex,
-            "/system/bin/app_process",
-            "/system/bin",
-            "FocusHelper"
-        };
-        for (const auto& a : helper_args) argv.push_back(a);
+        const auto argv = focus_helper_command(is_one, kFocusDex, helper_args);
         const ShellResult sr = run_argv_with_timeout(argv, timeout_sec, 65536);
         const std::string tag = "WIFI_JSON:";
         const size_t pos = sr.output.find(tag);
@@ -1077,37 +1132,32 @@ int main(int argc, char** argv) {
     };
 
     std::mutex media_helper_mu;
-    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action, const std::string& extra_arg = "") -> bool {
-        if (is_midi) return false;
+    using MediaDispatch = SpotifyMusic::MediaDispatch;
+    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action, const std::string& extra_arg = "") {
+        if (is_midi) return MediaDispatch::Rejected;
         std::lock_guard<std::mutex> lk(media_helper_mu);
         install_focus_dex();
-        if (access(kFocusDex, R_OK) != 0) return false;
+        if (access(kFocusDex, R_OK) != 0) return MediaDispatch::Rejected;
         const std::string target = package.empty() ? "any" : package;
-        std::vector<std::string> argv = {
-            "/system/bin/env",
-            "-u", "LD_LIBRARY_PATH",
-            "ANDROID_DATA=/data",
-            "ANDROID_ROOT=/system",
-            std::string("CLASSPATH=") + kFocusDex,
-            "/system/bin/app_process",
-            "/system/bin",
-            "FocusHelper",
-            "--media-cmd",
-            target,
-            action
-        };
+        auto argv = focus_helper_command(is_one, kFocusDex, {"--media-cmd", target, action});
         if (!extra_arg.empty()) argv.push_back(extra_arg);
-        const ShellResult sr = run_argv_with_timeout(argv, 4, 8192);
+        const int timeout = is_one && target == "com.spotify.tv.android" ? 7 : 4;
+        const ShellResult sr = run_argv_with_timeout(argv, timeout, 8192);
+#ifdef OPENSTATION_RUST_MEDIA
+        return static_cast<MediaDispatch>(music::os_focus_dispatch(sr.output.data(), sr.output.size(), sr.timed_out));
+#else
         const std::string tag = "MEDIA_JSON:";
         const size_t pos = sr.output.find(tag);
-        if (pos == std::string::npos) return false;
+        if (pos == std::string::npos) return sr.timed_out ? MediaDispatch::TimedOut : MediaDispatch::Rejected;
         const size_t start = pos + tag.size();
         const size_t end = sr.output.find('\n', start);
         const std::string line = trim_ws_copy(
             end == std::string::npos ? sr.output.substr(start) : sr.output.substr(start, end - start));
         json::Value parsed;
-        return json::Parser::parse(line, parsed) && parsed.is_obj() &&
-               parsed.get("ok") && parsed.get("ok")->as_bool(false);
+        if (!json::Parser::parse(line, parsed) || !parsed.is_obj() || !parsed.get("ok"))
+            return sr.timed_out ? MediaDispatch::TimedOut : MediaDispatch::Rejected;
+        return parsed.get("ok")->as_bool(false) ? MediaDispatch::Sent : MediaDispatch::Rejected;
+#endif
     };
 
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
@@ -1170,6 +1220,12 @@ int main(int argc, char** argv) {
     // last user volume (target) on the first sound. The target is persisted because
     // Android's own volume is overwritten by the startup value.
     std::atomic<int> startup_volume_target{-1};
+    std::atomic<int> pre_mute_volume_pct{25};
+#ifdef OPENSTATION_RUST_VOLUME
+    const bool separate_outputs = !is_midi && !is_one;
+    output_ffi::Memory output_memory{};
+    std::atomic<uint32_t> mixer_repairs{0}, mixer_repair_failures{0};
+#endif
     // Loudest volume allowed while the station comes up (audio.startup_max_volume on power-on, else 100).
     std::atomic<int> startup_max_pct{100};
     std::atomic<bool> startup_ramp_pending{false};
@@ -1382,6 +1438,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> bluetooth_adapter_enabled{false};  // Physical BT/BLE radio state
     std::atomic<bool> bluetooth_discoverable{false};
     std::atomic<bool> bluetooth_a2dp_connected{false};
+    bluetooth_voice::Playback phone_playback;
     std::atomic<int64_t> bt_discoverable_until_ms{0};
     std::mutex bt_meta_mu;
     std::string bt_a2dp_device;
@@ -1430,6 +1487,7 @@ int main(int argc, char** argv) {
             audio.play_bt_chime(discoverable ? "discoverable" : "connected");
         } else {
             bluetooth_a2dp_connected.store(false);
+            phone_playback.report(0, 0, steady_ms_now());
             {
                 std::lock_guard<std::mutex> lk(bt_meta_mu);
                 bt_a2dp_device.clear();
@@ -1718,6 +1776,14 @@ int main(int argc, char** argv) {
         } else if (init_pct >= 1) {
             write_text_file_atomic(kVolumeTargetPath, std::to_string(init_pct) + "\n");
         }
+#ifdef OPENSTATION_RUST_VOLUME
+        if (separate_outputs) {
+            output_memory = output_ffi::os_output_boot(cfg.audio.effective_route().c_str(), kVolumeTargetPath,
+                target_pct, cfg.audio.startup_max_volume);
+            target_pct = output_memory.last;
+            pre_mute_volume_pct.store(output_ffi::os_output_resume(output_memory));
+        }
+#endif
         startup_volume_target.store(target_pct);
         if (is_one) {
             // Seed DSP shared memory with the saved/probed volume right away instead of the default 35%.
@@ -2157,9 +2223,49 @@ int main(int argc, char** argv) {
         if (out_hp) *out_hp = hp;
     };
 
+#ifdef OPENSTATION_RUST_VOLUME
+    // Serialized with wheel, voice, Android and API writes by vol_apply_mu.
+    auto sync_output_unlocked = [&](int pct, bool user) {
+        if (!separate_outputs) return -1;
+        std::string output;
+        int initial;
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            output = cfg.audio.effective_route();
+            initial = cfg.audio.startup_max_volume;
+        }
+        const output_ffi::Limits limits{
+            effective_vol_cap(), startup_max_pct.load(), initial,
+            static_cast<uint8_t>(startup_ramp_pending.load()),
+            static_cast<uint8_t>(alarm_vol_override_active.load())
+        };
+        const auto update = output_ffi::os_output_update(&output_memory, output.c_str(), pct, user, limits);
+        if (update.level >= 0) {
+            startup_volume_target.store(update.target);
+            pre_mute_volume_pct.store(update.resume);
+            if (!limits.pending) startup_ramp_cancel.store(true);
+            if (update.save[0] && !write_text_file_atomic(kVolumeTargetPath, update.save)) {
+                LOGW("Audio", "Could not persist output volumes");
+            }
+        }
+        return update.level;
+    };
+#endif
     auto reapply_current_volume_and_route = [&](bool force_vol = true, bool apply_route_now = true) {
         std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
-        const int cur_pct = volume_osd_pct.load();
+        int cur_pct = volume_osd_pct.load();
+        bool sync_volume = false;
+#ifdef OPENSTATION_RUST_VOLUME
+        if (apply_route_now) {
+            const int next = sync_output_unlocked(cur_pct, false);
+            if (next >= 0) {
+                cur_pct = next;
+                volume_osd_pct.store(next);
+                last_daemon_vol_cmd_ms.store(steady_ms_now());
+                sync_volume = true;
+            }
+        }
+#endif
         apply_curve_unlocked(cur_pct, force_vol, apply_route_now, apply_route_now);
         if (apply_route_now) {
             std::string route_now;
@@ -2168,7 +2274,7 @@ int main(int argc, char** argv) {
                 route_now = cfg.audio.effective_route();
             }
             if (!uses_hdmi(route_now) || hdmi_policy_state.load() == 1) {
-                push_hdmi_route_to_launcher(route_now, cur_pct, false);
+                push_hdmi_route_to_launcher(route_now, cur_pct, sync_volume);
             }
         }
     };
@@ -2205,6 +2311,33 @@ int main(int argc, char** argv) {
         bool want_hp = !want_muted &&
                        (route_snap == "headphones" || (route_snap == "both" && !want_hdmi) ||
                         (route_snap == "auto" && hp_plugged));
+#ifdef OPENSTATION_RUST_VOLUME
+        const int sy_ch = openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), cur_pct);
+        const output_ffi::Desired desired{
+            ti_codec, exp_woo, exp_twe, ti_codec ? std::clamp(exp_hp, 0, 63) : exp_hp,
+            kTas5825mAnalogUnityReg, kTas5825mDigitalUnityReg, sy_ch,
+            want_spk, want_hp, !want_hdmi || want_muted
+        };
+        std::string actual_lb;
+        const char* want_lb = openstation::loopback_source_for_revision(route_snap == "hdmi", mixer.hw_revision());
+        const int32_t lb = mixer.get_enum("Loopback tmdin lb source", actual_lb)
+            ? static_cast<int32_t>(actual_lb != want_lb) : INT32_MIN;
+        const auto report = output_ffi::os_mixer_repair(&mixer,
+            [](void* m, const char* key) -> int32_t {
+                long value = 0;
+                return static_cast<AlsaMixer*>(m)->get_int(key, value) ? static_cast<int32_t>(value) : INT32_MIN;
+            },
+            [](void* m, const char* key, int32_t value) -> uint8_t {
+                return static_cast<AlsaMixer*>(m)->set_int(key, value, -1);
+            }, &desired, lb, steady_ms_now());
+        if (report.attempted) {
+            const bool lb_error = report.loopback && !mixer.set_enum("Loopback tmdin lb source", want_lb);
+            ++mixer_repairs;
+            if (report.failed || lb_error) ++mixer_repair_failures;
+            LOGW("Audio", "Selective ALSA repair mask=%x failed=%x loopback_error=%d",
+                report.attempted, report.failed, lb_error ? 1 : 0);
+        }
+#else
         const char* kWooVolCtrl = ti_codec ? "Woofer Digital Playback Volume" : "Woofer Master Playback Volume";
         const char* kTweVolCtrl = ti_codec ? "Tweeters DSP Playback Volume" : "Tweeters Master Playback Volume";
         const char* kHpVolCtrl = ti_codec ? "Headphone HPA Volume" : "Headphone DAC Playback Volume";
@@ -2293,6 +2426,7 @@ int main(int argc, char** argv) {
                 mixer.apply_output_route(route_snap, hp_plugged, want_muted);
             }
         }
+#endif
         last_applied_woo = exp_woo;
         last_applied_twe = exp_twe;
         last_applied_hp = exp_hp;
@@ -2326,6 +2460,11 @@ int main(int argc, char** argv) {
     std::atomic<bool> ext_music_playing{false};
     std::atomic<bool> ext_session_playing{false};
     std::atomic<bool> ext_session_is_video{false};
+    std::atomic<bool> ext_session_is_phone{false};
+    auto phone_stream = [&]() -> uint64_t {
+        return is_midi ? 0 : phone_playback.current(steady_ms_now(),
+            ext_session_playing.load() && ext_session_is_video.load());
+    };
     std::function<bool()> is_spotify_playing_cb;
     auto update_led_music_playing = [&]() {
         bool ym_playing = false;
@@ -2633,6 +2772,12 @@ int main(int argc, char** argv) {
         const int clamped = std::clamp(pct, 0, 100);
         startup_ramp_cancel.store(true);
         startup_ramp_pending.store(false);
+#ifdef OPENSTATION_RUST_VOLUME
+        if (separate_outputs) {
+            sync_output_unlocked(clamped, true);
+            return;
+        }
+#endif
         if (startup_volume_target.exchange(clamped) != clamped) {
             write_text_file_atomic(kVolumeTargetPath, std::to_string(clamped) + "\n");
         }
@@ -2657,6 +2802,12 @@ int main(int argc, char** argv) {
         bool sent_udp = false;
         {
             std::lock_guard<std::mutex> lk(vol_apply_mu);
+#ifdef OPENSTATION_RUST_VOLUME
+            if (source == AndroidVolumeWrite::Internal) {
+                const int restore = sync_output_unlocked(pct, false);
+                if (restore >= 0) pct = restore;
+            }
+#endif
             const auto plan = plan_android_volume_write(source, volume_osd_pct.load(), pct, cap,
                                                         startup_ramp_cancel.load() || g_stop.load());
             if (!plan) return volume_osd_pct.load();
@@ -3065,7 +3216,6 @@ int main(int argc, char** argv) {
         return true;
     };
     std::atomic<int64_t> last_hw_remote_vol_ms{0};
-    std::atomic<int> pre_mute_volume_pct{25};
     inputs.seed_headphone_state(AudioConfig::jack_inserted.load());
     {
         std::lock_guard<std::mutex> lk(cfg_mu);
@@ -4607,12 +4757,14 @@ int main(int argc, char** argv) {
         audio.clear_playback_queue();
     };
     acb.speaker_fifo_active = [&]() { return audio.is_playing(); };
+    acb.phone_stream = phone_stream;
     acb.is_music_playing = [&]() {
         // The capture thread must not poll services or run network commands.
         // Exclude video/TV/movie apps (SmartTube, YouTube, Kinopoisk, VLC, etc.) so dialogue
         // in films does not trigger quick music volume commands ("громче"/"тише").
         if (spotify_music.is_live_playing() || ext_music_playing.load()) return true;
-        if (ext_session_playing.load() && !ext_session_is_video.load()) return true;
+        if (phone_stream()) return true;
+        if (ext_session_playing.load() && !ext_session_is_video.load() && !ext_session_is_phone.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused && !music_state.buffering &&
                steady_ms_now() - music_state.updated_ms <= 12000;
@@ -4657,6 +4809,7 @@ int main(int argc, char** argv) {
         audio.play_error_chime();
     };
     std::atomic<bool> saw_speaking_in_turn{false};
+    std::atomic<bool> spotify_tv_before_duck{false};
     acb.set_visual_state = [&](VoiceVisualState vst) {
         leds.set_voice_state(vst);
         if (vst == VoiceVisualState::Speaking) {
@@ -4671,6 +4824,8 @@ int main(int argc, char** argv) {
         const bool should_duck = (vst == VoiceVisualState::Thinking ||
                                   vst == VoiceVisualState::Speaking ||
                                   (vst == VoiceVisualState::Listening && !is_post_reply_followup));
+        if (is_one && should_duck && !music_duck_active.load())
+            spotify_tv_before_duck.store(spotify_music.is_live_tv_session() && spotify_music.is_live_playing());
         set_music_duck(should_duck);
         if (alarm_vol_override_active.load()) return;
         // Scale assistant TTS PCM gain directly instead of boosting system hardware volume
@@ -5467,6 +5622,7 @@ int main(int argc, char** argv) {
         }
         ext_session_playing.store(false);
         ext_session_is_video.store(false);
+        ext_session_is_phone.store(false);
         return changed;
     };
     spotify_music.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
@@ -5689,11 +5845,15 @@ int main(int argc, char** argv) {
     auto poll_android_external_media = [&](bool& out_spotify_changed, bool& out_ext_changed) {
         out_spotify_changed = false;
         out_ext_changed = false;
+        const int64_t observed = steady_ms_now();
         const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 3, 512 * 1024);
         if (g_stop.load() || sessions.exit_code != 0) return;
         const auto labels = copy_app_labels_map();
         ExternalMediaSession best;
-        if (select_best_external_media_session(sessions.output, best, "com.openstation.launcher", labels)) {
+        const bool found = select_best_external_media_session(sessions.output, best, "com.openstation.launcher", labels);
+        const bool phone = found && best.package == "com.android.bluetooth";
+        phone_playback.session(phone && best.playing, observed);
+        if (found) {
             struct timespec bt {};
             const int64_t boot_ms = (clock_gettime(CLOCK_BOOTTIME, &bt) == 0)
                 ? (static_cast<int64_t>(bt.tv_sec) * 1000LL + static_cast<int64_t>(bt.tv_nsec) / 1000000LL)
@@ -5725,6 +5885,7 @@ int main(int argc, char** argv) {
                     ++ext_media_state.seq;
                     out_ext_changed = true;
                 }
+                ext_session_is_phone.store(phone);
                 ext_session_playing.store(best.playing || best.buffering);
                 {
                     std::string p_low = best.package;
@@ -5787,7 +5948,12 @@ int main(int argc, char** argv) {
         }
         // Prefer direct MediaController.TransportControls via FocusHelper (uid=0) so commands
         // reach the target player even when another app holds Android's Media button session.
-        bool dispatched = run_media_helper_cmd(target_pkg, key, extra_arg);
+        const auto dispatch_status = run_media_helper_cmd(target_pkg, key, extra_arg);
+        const bool dispatched = dispatch_status != MediaDispatch::Rejected;
+        // Bluetooth commands must never fall back to unscoped Android key events.
+        if (!dispatched && target_pkg == "com.android.bluetooth") {
+            return music::error("bluetooth_unavailable", "Телефон не принял команду по Bluetooth");
+        }
         if (!dispatched && key == "seek") {
             return music::error("seek_unsupported", "Перемотка не поддерживается этим Bluetooth/внешним плеером");
         }
@@ -5817,7 +5983,7 @@ int main(int argc, char** argv) {
         sync_external_media_led_and_launcher(true);
         json::Value ok_v = json::Value::make_obj();
         ok_v["ok"] = json::Value::make_bool(true);
-        ok_v["confirmed"] = json::Value::make_bool(true);
+        ok_v["confirmed"] = json::Value::make_bool(dispatch_status != MediaDispatch::TimedOut);
         ok_v["silent"] = json::Value::make_bool(true);
         ok_v["stopSession"] = json::Value::make_bool(true);
         ok_v["service"] = json::Value::make_str("external");
@@ -5880,11 +6046,71 @@ int main(int argc, char** argv) {
         ui["voice"] = json::Value::make_bool(true);
         send_udp_json(8086, ui.dump(-1));
     };
-    acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
+    auto dispatch_phone_transport = [&](const std::string& action, std::optional<uint64_t> expected,
+                                        const std::atomic<bool>* abort) -> std::optional<json::Value> {
+        using namespace bluetooth_voice;
+        const auto current = phone_stream();
+        const auto dest = route(action, expected.value_or(current), current);
+        if (dest == Route::Player) return std::nullopt;
+        json::Value result;
+        if (dest == Route::Cancel || (abort && abort->load()) || g_stop.load()) {
+            result = music::error("cancelled", "Источник воспроизведения изменился");
+        } else if (const char* key = transport(dest); key &&
+                   run_media_helper_cmd("com.android.bluetooth", key) == MediaDispatch::Sent) {
+            // MediaController reports dispatch, not acknowledgement by the phone.
+            result = json::Value::make_obj();
+            result["ok"] = json::Value::make_bool(true);
+            result["dispatched"] = json::Value::make_bool(true);
+            result["confirmed"] = json::Value::make_bool(false);
+            result["silent"] = json::Value::make_bool(true);
+            result["stopSession"] = json::Value::make_bool(true);
+        } else {
+            result = music::error("bluetooth_unavailable", "Не удалось передать команду телефону по Bluetooth");
+        }
+        result["service"] = json::Value::make_str("bluetooth");
+        result["handled"] = json::Value::make_bool(true);
+        return result;
+    };
+#ifdef OPENSTATION_RUST_MEDIA
+    acb.music_command_timeout_ms = [&](const json::Value& args) {
+        auto service = music::str(args, "service");
+        if (service.empty()) service = music::str(args, "provider");
+        if (service.empty()) service = music_router.selected();
+        return music::music_voice_timeout_ms(service, music::str(args, "action"),
+                                             spotify_music.is_tv_player() || spotify_music.is_live_tv_session());
+    };
+#endif
+    auto prepare_spotify_voice = [&](const std::string& action, const std::string& service,
+                                     const std::atomic<bool>* abort) {
+#ifdef OPENSTATION_RUST_MEDIA
+        if (!is_one || !music_duck_active.load()) return;
+        auto notify = [&](uint8_t event) -> bool {
+            if (g_stop.load() || (abort && abort->load())) return event != 0;
+            if (event == 0) { set_music_duck(false); return true; }
+            return music::str(spotify_music.music_status(abort), "state") == "playing";
+        };
+        music::os_focus_prepare({is_one, music_duck_active.load(), spotify_music.is_live_tv_session(),
+                spotify_music.is_tv_player(), spotify_tv_before_duck.load(), music::transport(action),
+                g_stop.load() || (abort && abort->load())},
+            music::media_text(service), music::media_text(action), music::media_text(music_router.selected()),
+            &notify, [](void* ctx, uint8_t event)->bool {
+                try { return (*static_cast<decltype(notify)*>(ctx))(event); } catch(...) {return event != 0;}
+            });
+#else
+        (void)action; (void)service; (void)abort;
+#endif
+    };
+    acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort,
+                                  std::optional<uint64_t> expected_phone) {
         agent_action::Event step(display_action, {"remote_control","MEDIA","Кнопка плеера"});
         auto command = json::Value::make_obj();
         command["action"] = json::Value::make_str(action);
         step.start(command);
+        if (auto phone = dispatch_phone_transport(action, expected_phone, abort)) {
+            step.finish(music::success(*phone));
+            return std::move(*phone);
+        }
+        prepare_spotify_voice(action, "", abort);
         auto result=music_router.short_command(action,dialogue_context,abort);
         const bool router_ok = music::field(result, "handled").as_bool() &&
                                music::success(result) &&
@@ -5921,6 +6147,10 @@ int main(int argc, char** argv) {
              action.c_str(),music::field(result,"handled").as_bool(),music::str(result,"service").c_str(),music::success(result));
         return result;
     };
+#ifdef OPENSTATION_RUST_WAKE
+    acb.video_active = [&]() { return ext_session_playing.load() && ext_session_is_video.load(); };
+    acb.volume_delta = [&](int32_t pct) { step_android_volume_pct(pct, true); };
+#endif
     acb.quick_command = [&](const QuickAction& action) {
         const auto command = action.command;
         if (command == QuickCommand::None) return;
@@ -6071,9 +6301,16 @@ int main(int argc, char** argv) {
             default: return;
         }
         if (player_action) {
+            if (media_key) {
+                if (auto phone = dispatch_phone_transport(media_key, std::nullopt, &g_stop)) {
+                    feedback(music::success(*phone));
+                    return;
+                }
+            }
             auto args=json::Value::make_obj();
             args["action"]=json::Value::make_str(command==QuickCommand::Seek?"seek":media_key);
             if(command==QuickCommand::Seek){args["mode"]=json::Value::make_str("relative");args["seconds"]=json::Value::make_int(action.seconds);}
+            prepare_spotify_voice(music::str(args, "action"), "", &g_stop);
             auto result=music_router.execute(args,&g_stop);
             if(music::success(result)){
                 if (music::str(result, "service") == "spotify") {
@@ -8620,11 +8857,15 @@ int main(int argc, char** argv) {
                 return music::error("invalid_seconds", "Неверная позиция или смещение перемотки");
             if (requested_action == "toggle") routed_args["action"] = Value::make_str("play_pause");
             if (requested_action == "previous") routed_args["action"] = Value::make_str("prev");
-            auto result = music_router.execute(routed_args, abort);
-            // Fall back to active Bluetooth / external Android media session for transport & seek commands.
             const std::string act_low = music::str(routed_args, "action");
             const std::string svc_low = music::str(routed_args, "service");
             const bool is_bt_req = music::bluetooth_service(svc_low);
+            if (is_bt_req || svc_low.empty()) {
+                if (auto phone = dispatch_phone_transport(act_low, std::nullopt, abort)) return std::move(*phone);
+            }
+            prepare_spotify_voice(act_low, svc_low, abort);
+            auto result = music_router.execute(routed_args, abort);
+            // Fall back to active Bluetooth / external Android media session for transport & seek commands.
             const bool is_ext_transport = (act_low == "play" || act_low == "pause" || act_low == "play_pause" ||
                                            act_low == "stop" || act_low == "next" ||
                                            act_low == "prev" || act_low == "seek" ||
@@ -9163,40 +9404,17 @@ int main(int argc, char** argv) {
                 ha, openstation::http_perform, entity_id, start_time, end_time, period, &g_stop, win_start, win_end).body;
         }
 
-        if (name == "ha_call_service") {
+        if (name == "ha_call_service" || name == "ha_list_services") {
             HomeAssistantConfig ha;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 ha = cfg.home_assistant;
             }
-            std::string domain = args.get("domain") ? args.get("domain")->as_str() : "";
-            std::string service = args.get("service") ? args.get("service")->as_str() : "";
-            std::string entity_id = args.get("entity_id") ? args.get("entity_id")->as_str() : "";
-            Value extra = Value::make_obj();
-            if (const auto* dj = args.get("data_json"); dj && dj->is_str() && !dj->as_str().empty()) {
-                Value parsed;
-                if (!json::Parser::parse(dj->as_str(), parsed) || !parsed.is_obj()) {
-                    res["ok"] = Value::make_bool(false);
-                    res["error"] = Value::make_str("data_json must be a JSON object");
-                    return res;
-                }
-                extra = std::move(parsed);
-            }
-            if (const auto* b = args.get("brightness_pct"); b && b->is_num()) {
-                extra["brightness_pct"] = Value::make_int(std::clamp(b->as_int(100), 0, 100));
-            }
-            if (const auto* t = args.get("temperature"); t && t->is_num()) {
-                extra["temperature"] = Value::make_num(t->as_double(22.0));
-            }
-            auto r = openstation::ha_call_service_with(
-                ha, openstation::http_perform, domain, service, entity_id,
-                &extra, /*allow_assistant_domains=*/true, &g_stop);
-            if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
+            if (name == "ha_list_services")
+                return openstation::ha_fetch_services_with(ha, openstation::http_perform, true, abort).body;
+            auto r = openstation::ha_execute_service_with(ha, openstation::http_perform, args, abort);
+            if (r.body.get("ok") && r.body.get("ok")->as_bool(false))
                 leds.trigger_task_icon("sparkle", 80, 220, 255, 3600);
-                if (domain == "scene" || domain == "script" || domain == "automation") {
-                    r.body["stopSession"] = Value::make_bool(true);
-                }
-            }
             return r.body;
         }
 
@@ -9585,6 +9803,10 @@ int main(int argc, char** argv) {
 
     auto dsp_plugin = std::make_shared<openstation::DspPlugin>();
     plugins.register_native_plugin(dsp_plugin);
+#ifdef OPENSTATION_RUST_WAKE
+    plugins.register_native_plugin(std::make_shared<openstation::RustBuiltin>("instant-commands"));
+    plugins.register_native_plugin(std::make_shared<openstation::RustBuiltin>("vpn-proxy"));
+#endif
     // "Плавная громкость": quiet low end of the volume slider. Settings changes re-apply the current
     // volume at once (same percent, so a pending startup ramp is unaffected); saved settings loaded by
     // plugins.init() only update the curve, and the regular volume apply picks them up.
@@ -9870,7 +10092,7 @@ int main(int argc, char** argv) {
     };
 
     std::atomic<int64_t> mix_busy_until{0}, mix_report_time{0};
-    std::atomic<int> dsp_stages{-1}, mix_cut{-1};
+    std::atomic<int> dsp_stages{-1};
     auto current_dsp_stages = [&]() {
         return steady_ms_now() - mix_report_time.load() < 4000 ? dsp_stages.load() : -1;
     };
@@ -9883,24 +10105,10 @@ int main(int argc, char** argv) {
     };
     DspHostCallbacks dsp_host;
     dsp_host.playback_active = media_in_use;
-    dsp_host.describe_mix = [&](json::Value& rt) {
-        const int stages = current_dsp_stages();
-        rt["stages"] = json::Value::make_int(stages);
-        rt["attenuationDb"] = json::Value::make_num(stages < 1 ? -1. : mix_cut.load() / 4.);
-        if (stages == 0) rt["androidBackend"] = json::Value::make_str("DynamicsProcessing недоступен");
-        if (stages == 1) rt["androidBackend"] = json::Value::make_str("Только PreEQ и лимитер");
-    };
     const bool ti_bound = hw::scan_i2c_audio().tas_bound;
     dsp_host.use_ti = [&mixer, ti_bound]() { return ti_bound || mixer.codec_family() == "ti_tas5825"; };
-    std::atomic<bool> dsp_launcher_synced{false};
     dsp_host.send_launcher_dsp = [&](const json::Value& payload) -> bool {
-        if (!is_udp_port_bound(8086)) {
-            dsp_launcher_synced.store(false);
-            return false;
-        }
-        const bool ok = send_udp_json(8086, payload.dump(-1));
-        dsp_launcher_synced.store(ok);
-        return ok;
+        return is_udp_port_bound(8086) && send_udp_json(8086, payload.dump(-1));
     };
     dsp_host.mixer_get_bool = [&](const char* ctrl, bool& out_val) -> bool {
         std::lock_guard<std::mutex> vol_lk(vol_apply_mu);
@@ -9926,7 +10134,7 @@ int main(int argc, char** argv) {
         }
         save_cfg();
     };
-    dsp_host.on_studio_dsp_changed = [&](const DspSettings& eff, bool enabled) {
+    dsp_host.on_studio_dsp_changed = [&](const DspSettings& eff, bool enabled, uint32_t local) {
         StudioDspConfig sc;
         const bool active = enabled && eff.preset != "stock";
         sc.clarity_vx_enabled = enabled && eff.clarity_vx_enabled;
@@ -9940,10 +10148,10 @@ int main(int argc, char** argv) {
         sc.pro_l2_ceiling_dbtp = std::clamp(eff.limiter_ceiling_db, -6.0, -0.05);
         sc.pro_l2_oversampling = (eff.pro_l2_oversampling >= 8) ? 8 : 4;
         sc.pro_l2_true_peak = eff.pro_l2_true_peak;
-        // Android session-0 DynamicsProcessing already applies preGainDb (and 16-band EQ when synced)
-        // to all shared AAudio output including daemon streams; keep daemon-side duplicates bypassed.
-        sc.pre_gain_db = 0.0;
-        sc.eq16_enabled = active && eff.eq16_enabled && !dsp_launcher_synced.load();
+        // Android may expose only PreEQ and a limiter. Use the station's
+        // software path for missing stages, never duplicate session-0 gain.
+        sc.pre_gain_db = active && (local & openstation::dsp_delivery::LocalGain) ? eff.pre_gain_db : 0.;
+        sc.eq16_enabled = active && eff.eq16_enabled && (local & openstation::dsp_delivery::LocalEq);
         sc.eq16_bands = eff.eq16_bands;
         audio.update_studio_dsp(sc);
     };
@@ -9957,7 +10165,6 @@ int main(int argc, char** argv) {
         o["claritySnrDb"] = json::Value::make_num(r2(t.clarity_snr_db));
         o["clarityPitchHz"] = json::Value::make_num(std::round(t.clarity_pitch_hz));
         o["eq16Active"] = json::Value::make_bool(t.eq16_active);
-        o["eq16Backend"] = json::Value::make_str(dsp_launcher_synced.load() ? "DynamicsProcessing 16-band" : "AudioEngine f64");
         o["proC2Active"] = json::Value::make_bool(t.pro_c2_active);
         o["proC2GrDb"] = json::Value::make_num(r2(t.pro_c2_gr_db));
         o["proL2Active"] = json::Value::make_bool(t.pro_l2_active);
@@ -10030,7 +10237,7 @@ int main(int argc, char** argv) {
     }
 
     auto request_location_check = [&]() {
-        dns_auto_needed.store(true);
+        dns_auto_needed.store(!openstation::os_assistant_tunnel());
         dns_jobs.cancel(dns_auto_abort);
     };
     acb.on_geo_blocked = request_location_check;
@@ -10083,6 +10290,11 @@ int main(int argc, char** argv) {
             return result;
         }
         if (g_stop.load() || dns_voice_busy()) return dns_deferred();
+        if (const char* pause = openstation::os_proxy_dns_pause()) {
+            json::Value message;
+            json::Parser::parse(pause, message);
+            return message;
+        }
         DaemonConfig c;
         {
             std::lock_guard<std::mutex> lk(cfg_mu);
@@ -10111,7 +10323,7 @@ int main(int argc, char** argv) {
             return out;
         }
         auto cancelled = [&]() {
-            if (g_stop.load() || dns_auto_abort.load() || dns_voice_busy()) return true;
+            if (g_stop.load() || dns_auto_abort.load() || dns_voice_busy() || openstation::os_assistant_tunnel()) return true;
             std::lock_guard<std::mutex> lk(cfg_mu);
             return dns_settings_changed(c, cfg);
         };
@@ -10836,10 +11048,10 @@ fi
             const int64_t last = dns_auto_last_ms.load();
             // The one-hour connection cache is a routing hint. A missed automatic
             // scan must not keep an old successful check green in the panel.
-            const bool fresh = last > 0 && steady_ms_now() - last < 20 * 60 * 1000;
+            const bool fresh = !openstation::os_assistant_tunnel() && last > 0 && steady_ms_now() - last < 20 * 60 * 1000;
             root["privateDnsGeminiOk"] = Value::make_bool(fresh && dns_auto_gemini_ok);
             const auto& ac = c.assistant;
-            const bool same_profile = ac.enabled && ac.mode == "gemini" && ac.routing == "live" &&
+            const bool same_profile = !openstation::os_assistant_tunnel() && ac.enabled && ac.mode == "gemini" && ac.routing == "live" &&
                 ac.gemini_proxy_host == "smart-auto" && !ac.gemini_api_key.empty() &&
                 dns_live_key_tag == std::hash<std::string>{}(ac.gemini_api_key) &&
                 dns_live_model == assistant.effective_gemini_live_model(ac.gemini_model);
@@ -10905,6 +11117,13 @@ fi
                                      ? "ready"
                                      : (hdmi_policy_failed.load() ? "error" : "pending");
         au["effectiveRoute"] = Value::make_str(c.audio.effective_route());
+#ifdef OPENSTATION_RUST_VOLUME
+        if (separate_outputs) {
+            au["separateOutputVolume"] = Value::make_bool(true);
+            au["mixerRepairs"] = Value::make_int(mixer_repairs.load());
+            au["mixerRepairFailures"] = Value::make_int(mixer_repair_failures.load());
+        }
+#endif
         au["hdmiRouteState"] = Value::make_str(hdmi_state);
         au["jackInserted"] = Value::make_bool(AudioConfig::jack_inserted.load());
         au["micHardwareMuted"] = Value::make_bool(inputs.mic_hardware_muted());
@@ -10942,6 +11161,13 @@ fi
         }
         root["assistant"]["chatgptOAuth"] = chatgpt_oauth.status_json();
         root["startupShownThisBoot"] = Value::make_bool(is_startup_shown_flag());
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        root["renderLeaseMs"] = Value::make_int(os_host_render_ms());
+#endif
+#ifdef OPENSTATION_RUST_SETUP
+        root["setupSchema"] = Value::make_int(1);
+        root["setupManual"] = Value::make_bool(os_setup_manual());
+#endif
         {
             const std::string raw_post_ota_ver = read_first_line(kPostOtaWizardPath);
             const bool post_ota_valid =
@@ -11343,7 +11569,79 @@ fi
         return stability::report(s, kFirmwareVersion);
     };
     YandexIotPairing yiot_pairing;
-    auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
+#ifdef OPENSTATION_RUST_SETUP
+    // Boundary only. Device-owned state never comes from the client JSON.
+    auto setup_request = [&](const HttpRequest* req) -> HttpResponse {
+        using json::Value;
+        const auto now = steady_ms_now();
+        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+        Value f = Value::make_obj(), a = Value::make_obj();
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu);
+            const auto& ac = cfg.assistant;
+            f["completed"] = Value::make_bool(cfg.setup_completed);
+            f["unavailable"] = Value::make_bool(cfg.settings_read_failed());
+            f["port"] = Value::make_int(cfg.web_port);
+            a["mode"] = Value::make_str(ac.mode);
+            a["enabled"] = Value::make_bool(ac.enabled);
+            a["route"] = Value::make_str(ac.routing);
+            a["gemini"] = Value::make_bool(!ac.gemini_api_key.empty());
+            a["openai"] = Value::make_bool(!ac.openai_api_key.empty());
+            a["pc"] = Value::make_bool(!ac.pc_address.empty());
+            a["cloud"] = Value::make_bool(!ac.cloud_api_key.empty());
+            a["wyoming"] = Value::make_bool(cfg.wyoming.enabled);
+        }
+        a["oauth"] = Value::make_bool(chatgpt_oauth.is_logged_in());
+        f["credentials"] = std::move(a);
+        {
+            std::lock_guard<std::mutex> lk(bt_meta_mu);
+            f["connected"] = Value::make_bool(remote_connected);
+            f["age"] = Value::make_int(now - remote_report_ms);
+        }
+        {
+            std::lock_guard<std::mutex> lk(music_mu);
+            f["yandex"] = Value::make_bool(music_state.has_auth);
+        }
+        f["otherMusic"] = Value::make_bool(spotify_music.is_linked() || qobuz_music.is_logged_in() ||
+            tidal_music.is_logged_in() || (navidrome_plugin && navidrome_plugin->is_enabled_and_configured()));
+        f["player"] = Value::make_str(music_router.selected());
+        f["pinned"] = Value::make_bool(music_router.is_locked());
+        f["ip"] = Value::make_str(MdnsResponder::detect_local_ipv4());
+        f["hasRemote"] = Value::make_bool(dev_prof.has_android);
+        f["tvInput"] = Value::make_bool(req && req->from_loopback);
+        f["panelAccess"] = Value::make_bool(req && !req->origin.empty());
+        f["tick"] = Value::make_bool(!req);
+        f["ota"] = ota.get_status_json();
+        f["rollbackFile"] = Value::make_bool(file_exists_plain((std::string(dev_prof.data_dir) + "/ota_last_error.txt").c_str()));
+        f["confirmed"] = Value::make_bool(openstation::should_show_post_ota_wizard(
+            read_first_line(kPostOtaWizardPath), kFirmwareVersion));
+        auto apply = [&](uint32_t op, const char* track, const char* ver, const char* build) -> bool {
+            switch (op) {
+            case 1: mark_startup_shown_flag(); leds.trigger_startup_show(5800); return true;
+            case 2: return ota.check_now();
+            case 3: return ota.start_install(false, track, ver, build).accepted;
+            case 4: return ::unlink(kPostOtaWizardPath) == 0 || errno == ENOENT;
+            case 5: {
+                std::scoped_lock lk(cfg_mu, save_mu);
+                auto next = cfg;
+                next.setup_completed = true;
+                return cfg.commit(next);
+            }
+            default: return false;
+            }
+        };
+        uint32_t code = 400;
+        const std::string snapshot = f.dump(-1);
+        std::unique_ptr<char, decltype(&os_setup_release)> view(os_setup_call(
+            dev_prof.data_dir, snapshot.c_str(), req ? req->body.data() : nullptr, req ? req->body.size() : 0,
+            now, &apply, [](void* ctx, uint32_t op, const char* track, const char* ver, const char* build) {
+                return (*static_cast<decltype(apply)*>(ctx))(op, track, ver, build);
+            }, &code), os_setup_release);
+        return HttpResponse::json(view ? view.get() : "{\"error\":\"invalid_setup_request\"}", code);
+    };
+#endif
+
+    auto station_handler = [&](const HttpRequest& req) -> HttpResponse {
         auto json_err = [](const std::string& msg, int code = 400) {
             json::Value e = json::Value::make_obj();
             e["ok"] = json::Value::make_bool(false);
@@ -11359,6 +11657,12 @@ fi
             std::lock_guard<std::mutex> lk(cfg_mu);
             if (cfg.settings_read_failed()) return json_err(read_error, 409);
         }
+#ifdef OPENSTATION_RUST_SETUP
+        if ((req.method == "GET" && req.path == "/api/setup/state" && req.body.empty()) ||
+            (req.method == "POST" && req.path == "/api/setup/action" && !req.body.empty())) {
+            return setup_request(&req);
+        }
+#endif
             if (req.path == "/api/system/display") {
 #ifdef OPENSTATION_RUST_DISPLAY
                 return picture::handle(req, dev_prof.has_android, ota.is_busy(), picture::os_display_request);
@@ -12167,6 +12471,11 @@ fi
                 if (!json::Parser::parse(req.body, v) || !v.is_obj()) {
                     return HttpResponse::json("{\"error\":\"invalid json\"}", 400);
                 }
+                if (const auto* ha = v.get("homeAssistant"); ha && ha->is_obj()) {
+                    if (const auto* services = ha->get("responseServices");
+                        services && !HomeAssistantConfig::valid_services(*services))
+                        return HttpResponse::json("{\"error\":\"Укажите до 16 сервисов в формате домен.сервис\"}", 400);
+                }
                 if (const auto* iot = v.get("yandexIot"); iot && iot->is_obj() &&
                     (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) yiot_pairing.invalidate();
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
@@ -12174,6 +12483,20 @@ fi
                 bool assistant_name_changed = false;
                 {
                     std::scoped_lock lk(cfg_mu, save_mu);
+                    if (const auto* ha = v.get("homeAssistant"); ha && ha->get("responseServices")) {
+                        const auto* expected = ha->get("expectedResponseServices");
+                        bool stale = ha->get("expectedUrl") && ha->get("expectedUrl")->as_str() != cfg.home_assistant.url;
+                        if (expected) {
+                            if (!HomeAssistantConfig::valid_services(*expected)) stale = true;
+                            else {
+                                std::set<std::string> seen;
+                                for (const auto& id : expected->arr_val) seen.insert(id.as_str());
+                                stale |= seen != cfg.home_assistant.response_services;
+                            }
+                        }
+                        if (stale)
+                            return HttpResponse::json("{\"error\":\"Настройки Home Assistant изменились. Обновите страницу.\"}",409);
+                    }
                     if (const auto* a=v.get("assistant"); a && a->get("listener") &&
                         a->get("listener")->as_str()!=cfg.assistant.listener)
                         return HttpResponse::json("{\"error\":\"Активный профиль изменился. Обновите страницу.\"}",409);
@@ -12187,6 +12510,9 @@ fi
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
                     c.from_json(v);
+#ifdef OPENSTATION_RUST_SETUP
+                    c.setup_completed = cfg.setup_completed;
+#endif
                     if (const auto* ot = v.get("ota"); ot && ot->get("releaseTrack") &&
                         !ota_track::valid(ot->get("releaseTrack")->as_str()))
                         return json_err("Неизвестный канал обновлений");
@@ -12472,6 +12798,7 @@ fi
                 bluetooth_adapter_enabled.store(adapter_on);
                 bluetooth_discoverable.store(discoverable);
                 bluetooth_a2dp_connected.store(a2dp_conn);
+                if (!adapter_on || !a2dp_conn) phone_playback.report(0, 0, steady_ms_now());
                 {
                     std::lock_guard<std::mutex> lk(bt_meta_mu);
                     bt_a2dp_device = std::move(a2dp_dev);
@@ -12519,6 +12846,9 @@ fi
                     if (const auto* s = bv.get("silent"); s && s->is_bool()) silent = s->as_bool(silent);
                 }
                 bool already = is_startup_shown_flag();
+#ifdef OPENSTATION_RUST_SETUP
+                if (os_setup_owns_presentation()) { already = true; force = false; }
+#endif
                 if (!already || force) {
                     trigger_startup_presentation(!silent, false);
                 }
@@ -12700,6 +13030,21 @@ fi
                 return HttpResponse::json(run_wifi_helper_json(
                     {"--wifi-forget", ssid_b64, std::to_string(net_id)}, 10));
             }
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+            if (req.path == "/api/plugins/host" && (req.method == "GET" || req.method == "POST")) {
+                int status = 400;
+                std::unique_ptr<char, decltype(&os_host_release)> reply(os_host_call(
+                    req.method == "GET" ? nullptr : req.body.c_str(), req.body.size(),
+                    leds.screen_present() ? &leds : nullptr,
+                    [](void* hw, const char* text, uint32_t ms) {
+                        static_cast<FramebufferHw*>(hw)->trigger_screen_text(text, 255, 255, 255, ms);
+                    }, &status), os_host_release);
+                return HttpResponse::json(reply ? reply.get() : "{}", status);
+            }
+#endif
+            if (req.path == "/api/plugins/dsp/status" && req.method == "GET") {
+                return HttpResponse::json(dsp_plugin->get_delivery_json().dump(-1));
+            }
             if (req.path == "/api/plugins" && req.method == "GET") {
                 return HttpResponse::json(plugins.get_plugins_json().dump(-1));
             }
@@ -12749,7 +13094,7 @@ fi
                     const std::string pid = v.get("id") ? v.get("id")->as_str() : "";
                     const bool enabled = v.get("enabled") ? v.get("enabled")->as_bool(false) : false;
                     std::string err;
-                    if (!plugins.set_enabled(pid, enabled, err)) return json_err(err, 404);
+                    if (!plugins.set_enabled(pid, enabled, err, v.get("baseRevision"))) return json_err(err, 404);
                     json::Value out = json::Value::make_obj();
                     out["ok"] = json::Value::make_bool(true);
                     out["id"] = json::Value::make_str(pid);
@@ -13053,6 +13398,23 @@ fi
             if (req.method == "GET" && req.path == "/api/assistant/chatgpt_oauth/status") {
                 return HttpResponse::json(chatgpt_oauth.status_json().dump(-1));
             }
+#ifdef OPENSTATION_RUST_CATALOG
+            if (req.method == "GET" && req.path == "/api/assistant/chatgpt_oauth/models") {
+                std::string proxy;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    proxy = cfg.assistant.openai_oauth_proxy;
+                }
+                json::Value out = json::Value::make_obj();
+                out["models"] = json::Value::make_arr();
+                uint64_t generation = 0;
+                for (const auto& model : chatgpt_oauth.selectable_models(proxy, &generation)) {
+                    out["models"].push(json::Value::make_str(model));
+                }
+                out["catalogGeneration"] = json::Value::make_int(generation);
+                return HttpResponse::json(out.dump(-1));
+            }
+#endif
             if (req.method == "POST" && req.path == "/api/assistant/chatgpt_oauth/start") {
                 std::string proxy;
                 {
@@ -13460,6 +13822,13 @@ fi
                 const bool manual = opts.get("manual") && opts.get("manual")->as_bool();
                 {
                     std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+#ifdef OPENSTATION_RUST_SETUP
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        if (!cfg.setup_completed && (complete || dismiss))
+                            return json_err("Завершите настройку на станции или в панели", 409);
+                    }
+#endif
                     if (!dismiss) {
                         std::scoped_lock lk(cfg_mu, save_mu);
                         auto next = cfg;
@@ -14069,7 +14438,8 @@ fi
                     } else if (stale || (!user_event && age_ms >= 0 && age_ms < 900)) {
                         suppressed = true;
                     } else {
-                        int pct = volume_osd_pct.load();
+                        const int previous_pct = volume_osd_pct.load();
+                        int pct = previous_pct;
                         bool first_sync = !first_vol_state_seen.exchange(true);
                         if (startup_ramp_pending.load() && !show_osd) {
                             // Keep startup volume before the first sound; background Android sync must not bypass it.
@@ -14091,8 +14461,13 @@ fi
                                 volume_osd_pct.store(pct);
                             }
                         }
-                        apply_curve_unlocked(pct, show_osd || first_sync, true, false);
-                        reconcile_unlocked();
+#ifdef OPENSTATION_RUST_VOLUME
+                        if (output_ffi::os_volume_needs_apply(previous_pct, pct, first_sync, show_osd || user_event))
+#endif
+                        {
+                            apply_curve_unlocked(pct, show_osd || first_sync, true, false);
+                            reconcile_unlocked();
+                        }
                         applied_pct = pct;
                     }
                 }
@@ -14319,6 +14694,17 @@ fi
                 out["error"] = json::Value::make_str("Яндекс Музыка недоступна на Station Midi — используйте интернет-радио");
                 return HttpResponse::json(out.dump(-1), 501);
             }
+#ifdef OPENSTATION_RUST_DISPLAY
+            if ((req.method == "GET" && req.path == "/api/display/modes") ||
+                (req.method == "POST" && (req.path == "/api/display/mode" || req.path == "/api/display/settings"))) {
+                if (!dev_prof.has_android) return json_err("not_supported_on_midi", 501);
+                const uint32_t op = req.method == "GET" ? 0u : (req.path == "/api/display/mode" ? 1u : 2u);
+                uint32_t status = 500;
+                std::unique_ptr<char, decltype(&os_hdmi_release)> data(
+                    os_hdmi_request(op, req.body.data(), req.body.size(), &status), os_hdmi_release);
+                return data ? HttpResponse::json(data.get(), status) : json_err("display unavailable", 500);
+            }
+#else
             if (req.method == "GET" && req.path == "/api/display/modes") {
                 if (is_midi) return HttpResponse::json("{\"ok\":false,\"error\":\"not_supported_on_midi\"}", 501);
                 const auto caps = openstation::hdmi::read_modes();
@@ -14370,6 +14756,7 @@ fi
                 out["rebootHint"] = json::Value::make_bool(true);
                 return HttpResponse::json(out.dump(-1));
             }
+#endif
             auto login_error = [](const char* reason, const char* message, int status) {
                 json::Value out = json::Value::make_obj();
                 out["ok"] = json::Value::make_bool(false);
@@ -15087,12 +15474,16 @@ fi
                 out["ringingAlarm"] = json::Value::make_null();
                 return HttpResponse::json(out.dump(-1));
             }
-            if ((req.method == "GET" && req.path == "/api/ha/states") ||
+            if ((req.method == "GET" && (req.path == "/api/ha/states" || req.path == "/api/ha/services")) ||
                 (req.method == "POST" && req.path == "/api/ha/service")) {
                 HomeAssistantConfig ha;
                 {
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     ha = cfg.home_assistant;
+                }
+                if (req.path == "/api/ha/services") {
+                    auto r = openstation::ha_fetch_services_with(ha, openstation::http_perform, false, &g_stop);
+                    return HttpResponse::json(r.body.dump(-1), r.http_status);
                 }
                 if (req.path == "/api/ha/service") {
                     json::Value v;
@@ -16039,6 +16430,35 @@ fi
             return HttpResponse::json("{\"error\":\"unknown endpoint\"}", 404);
         };
 
+    auto http_handler = [&](const HttpRequest& req) -> HttpResponse {
+#ifdef OPENSTATION_RUST_SETUP
+        if (req.method == "POST" && req.path == "/api/setup/music") {
+            std::string answer;
+            auto dispatch = [&](const char* path, const char* json_body) {
+                HttpRequest sub;
+                sub.method = "POST";
+                sub.path = path;
+                sub.content_type = "application/json";
+                sub.body = json_body;
+                sub.host = req.host;
+                sub.origin = req.origin;
+                sub.from_loopback = req.from_loopback;
+                auto result = station_handler(sub);
+                answer.assign(result.body.begin(), result.body.end());
+                return answer.c_str();
+            };
+            uint32_t status = 400;
+            std::unique_ptr<char, decltype(&os_setup_release)> result(os_setup_music_call(
+                req.body.data(), req.body.size(), steady_ms_now(), &dispatch,
+                [](void* ctx, const char* path, const char* body) {
+                    return (*static_cast<decltype(dispatch)*>(ctx))(path, body);
+                }, &status), os_setup_release);
+            return HttpResponse::json(result ? result.get() : "{\"ok\":false}", status);
+        }
+#endif
+        return station_handler(req);
+    };
+
     bool http_started = false;
     for (int http_try = 0; http_try < 20 && !g_stop.load(); ++http_try) {
         if (http.start(start_cfg.web_port, http_handler, [&](const std::string& ws_msg) {
@@ -16088,7 +16508,7 @@ fi
                     bool enabled;
                     {
                         std::lock_guard<std::mutex> lk(cfg_mu);
-                        enabled = cfg.network.auto_dns;
+                        enabled = cfg.network.auto_dns && !openstation::os_assistant_tunnel();
                     }
                     if (!enabled) {
                         if (dns_auto_last_ms.exchange(0) > 0) openstation::set_proxy_route_preferred(false);
@@ -16437,6 +16857,9 @@ fi
     auto next_music_sync = std::chrono::steady_clock::now();
     int64_t ext_music_until_ms = 0;
     bool initial_startup_show_played = false;
+#ifdef OPENSTATION_RUST_SETUP
+    initial_startup_show_played = !start_cfg.setup_completed;
+#endif
     auto last_voice_udp_tp = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     auto last_ws_tp = std::chrono::steady_clock::now();
     auto last_mqtt_tp = std::chrono::steady_clock::now();
@@ -16446,6 +16869,9 @@ fi
     int ws_idle_ticks = 0;
 
     while (!g_stop.load()) {
+#ifdef OPENSTATION_RUST_SETUP
+        if (os_setup_due(steady_ms_now())) (void)setup_request(nullptr);
+#endif
         if (!is_midi && dns_voice_busy()) dns_auto_abort.store(true);
         if (!initial_udp_synced && is_udp_port_bound(8086)) {
             DaemonConfig c_init;
@@ -16530,13 +16956,21 @@ fi
                                 maybe_start_startup_ramp();
                             }
                             if (v.get("dp") && v.get("cut")) {
-                                dsp_stages.store(std::clamp(v.get("dp")->as_int(-1), -1, 2));
-                                mix_cut.store(std::clamp(v.get("cut")->as_int(-1), -1, 24));
+                                const int stage = v.get("dp")->as_int(-1);
+                                const auto* receipt = v.get("dspAck");
+                                const auto* bands = v.get("dspBands");
+                                dsp_plugin->report_launcher(stage, bands ? bands->as_int() : 0, v.get("cut")->as_int(-1),
+                                    receipt && receipt->is_num(), receipt ? receipt->as_i64() : 0);
+                                dsp_stages.store(stage >= 0 && stage <= 2 ? stage : -1);
                                 mix_report_time.store(steady_ms_now());
                             }
                         }
                         if (cmd_v && cmd_v->is_str() && cmd_v->as_str() == "music_active") {
                             const bool pl = v.get("playing") && v.get("playing")->as_bool(false);
+                            if (const auto* mode = v.get("btAudio")) {
+                                const auto* stream = v.get("btStream");
+                                phone_playback.report(mode->as_int(), stream ? stream->as_i64() : 0, steady_ms_now());
+                            }
                             ext_music_until_ms = pl ? steady_ms_now() + 6000 : 0;
                             if (ext_music_playing.exchange(pl) != pl) update_led_music_playing();
                         }

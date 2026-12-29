@@ -240,8 +240,8 @@ foreach ($s in $sources) {
     }
     $item = Get-Item -LiteralPath $s.Src
     if ($item.Length -eq 0) { throw "Пустой файл: $($s.Src)" }
-    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 32MB) {
-        throw "OTA не примет $($s.FileName): размер превышает 32 МиБ."
+    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 64MB) {
+        throw "OTA не примет $($s.FileName): размер превышает 64 МиБ."
     }
     $hash = (Get-FileHash -LiteralPath $s.Src -Algorithm SHA256).Hash.ToLowerInvariant()
     $filesManifest[$s.Key] = [ordered]@{

@@ -5,12 +5,37 @@ edition = "2024"
 rust-version = "1.85"
 publish = false
 
+[features]
+midi-wake = []
+
 [dependencies]
 base64 = "0.22.1"
 serde_json = "1.0"
+http = "1"
+percent-encoding = "2"
+sha2 = "0.10"
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+libc = "0.2"
+openstation-plugin-ipc = { path = "host-sdk" }
+tungstenite = "0.24"
+
+# The subscription client is off the audio path. Use the same provider on
+# Android, embedded Linux and the host's network tests.
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies.ureq]
+version = "=3.6.0"
+default-features = false
+features = ["rustls-no-provider", "rustls-webpki-roots"]
+
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies.rustls]
+version = "0.23"
+default-features = false
+features = ["std", "ring", "tls12"]
 
 [lib]
-crate-type = ["staticlib"]
+# CMake links the static library. Device integration tests link the same
+# implementation through Cargo without importing individual source files.
+crate-type = ["staticlib", "rlib"]
 
 [profile.dev]
 panic = "abort"

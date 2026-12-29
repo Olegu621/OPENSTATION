@@ -3,6 +3,7 @@
 use super::{Bytes, Output, Spoken};
 use core::ops::Range;
 
+mod custom;
 mod graphs;
 
 const MARKER: &str = "▁";
@@ -16,6 +17,7 @@ pub struct Lexicon {
     index: Vec<Range<usize>>,
     yo: bool,
     dash: bool,
+    blank_zero: bool,
 }
 
 static EMPTY: Lexicon = Lexicon {
@@ -23,6 +25,7 @@ static EMPTY: Lexicon = Lexicon {
     index: Vec::new(),
     yo: false,
     dash: false,
+    blank_zero: false,
 };
 
 fn trim(s: &str) -> &str {
@@ -33,6 +36,9 @@ impl Lexicon {
     fn parse(raw: &[u8]) -> Self {
         let mut pool = Vec::with_capacity(raw.len());
         let mut index = Vec::new();
+        // Only a known zero-index blank is safe as a neutral base in Sherpa.
+        // Leave an unfamiliar/ambiguous dictionary on the standalone model path.
+        let mut blank = None;
         for row in raw.split(|&b| b == b'\n') {
             let row = row.strip_suffix(b"\r").unwrap_or(row);
             let stop = row
@@ -40,6 +46,9 @@ impl Lexicon {
                 .rposition(|b| matches!(b, b' ' | b'\t'))
                 .unwrap_or(row.len());
             let token = &row[..stop];
+            if token == b"<blk>" || row.get(stop + 1..) == Some(b"0") {
+                blank = Some(blank.is_none() && matches!(row, b"<blk> 0" | b"<blk>\t0"));
+            }
             if matches!(token.first(), None | Some(b'<' | b'#')) {
                 continue;
             }
@@ -52,6 +61,7 @@ impl Lexicon {
         let mut lexicon = Self {
             pool,
             index,
+            blank_zero: blank == Some(true),
             ..Self::default()
         };
         lexicon.yo = lexicon.contains("ё".as_bytes());
@@ -89,6 +99,11 @@ impl Lexicon {
 
     fn phrase(&self, raw: &str, with_label: bool, out: &mut Output<'_>) {
         let raw = trim(raw);
+        // A raw Sherpa spelling may include a user-supplied label. Only the
+        // live registry may associate its private tickets with an action.
+        if with_label && raw.contains("os_ic_") {
+            return;
+        }
         if with_label && raw.contains(MARKER) {
             out.push(raw.as_bytes());
             return;
@@ -167,6 +182,9 @@ impl Lexicon {
             raw
         };
         for part in raw.split(['\n', '/', ';', ',']) {
+            if part.contains("os_ic_") {
+                continue;
+            }
             let before = out.required;
             if self.index.is_empty() {
                 out.push(trim(part).as_bytes());
@@ -310,6 +328,16 @@ mod tests {
         assert_eq!(run(&EMPTY, " #1, @А / Б; ", 2), "#1\n@А\nБ\n");
         assert_eq!(run(&EMPTY, "Alice", 0), "");
         assert_eq!(run(&EMPTY, " ", 2).as_bytes(), DEFAULT);
+    }
+
+    #[test]
+    fn private_tickets_cannot_be_supplied_as_wake_names() {
+        let lex = Lexicon::parse("▁али 1\nса 2\n".as_bytes());
+        for v in ["алиса @os_ic_00000042", "▁али са @os_ic_00000042"] {
+            assert!(run(&lex, v, 1).is_empty());
+            assert_eq!(run(&EMPTY, v, 2).as_bytes(), DEFAULT);
+            assert_eq!(run(&lex, &format!("{v}/алиса"), 2), "▁али са @алиса\n");
+        }
     }
 
     #[test]

@@ -212,10 +212,19 @@ std::string resolve_redirect_url(const ParsedUrl& base, const std::string& locat
 }
 
 int connect_tcp(const std::string& host,
+                [[maybe_unused]] const std::string& authority,
+                [[maybe_unused]] bool verified,
                 int port,
                 int timeout_ms,
                 const std::atomic<bool>* abort_req,
                 std::string& err_out) {
+#ifdef OPENSTATION_TCP_RUST_ABI
+    const auto result = resolver::os_tls_connect(host.c_str(), authority.c_str(), port, timeout_ms,
+            resolver::TcpProfile::Http, verified,
+            {abort_req, nullptr, nullptr, resolver::openstation_read_stop});
+    err_out = result.error;
+    return result.fd;
+#else
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -286,6 +295,7 @@ int connect_tcp(const std::string& host,
     freeaddrinfo(res);
     err_out = std::string("TCP connect failed: ") + strerror(last_err);
     return -1;
+#endif
 }
 
 struct BioCtx {
@@ -397,7 +407,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     const std::string& tcp_host = !req.connect_host_override.empty()
                                       ? req.connect_host_override
                                       : (req.connect_host.empty() ? u.host : req.connect_host);
-    int fd = connect_tcp(tcp_host, u.port, std::max(500, rem_ms()), req.abort_req, conn_err);
+    int fd = connect_tcp(tcp_host, u.host, use_tls && req.verify_tls, u.port, rem_ms(), req.abort_req, conn_err);
     if (fd < 0) {
         resp.error = conn_err;
         return resp;

@@ -71,13 +71,21 @@ inline VoiceStopTarget voice_stop_target(bool pending, bool playback, bool activ
 #endif
 }
 
+#ifdef OPENSTATION_RUST_WAKE
+inline uint32_t voice_dispatch_flags(bool current, bool wake, bool quick, bool legacy, bool interrupt,
+                                     bool active, bool aborted, bool suppressed, bool alarm, bool tail, bool track) {
+    return uint32_t(current) | (wake << 1) | (quick << 2) | (legacy << 3) |
+        (interrupt << 4) | (active << 5) | (aborted << 6) | (suppressed << 7) |
+        (alarm << 8) | (tail << 9) | (track << 10);
+}
+#endif
+
 inline bool dispatch_music(MusicTrigger source, bool current, bool wake, bool quick, bool legacy,
                            bool interrupt, bool active, bool aborted, bool suppressed,
                            bool alarm, bool tail, bool track) {
 #ifdef OPENSTATION_RUST_WAKE
-    const uint32_t flags = uint32_t(current) | (wake << 1) | (quick << 2) | (legacy << 3) |
-        (interrupt << 4) | (active << 5) | (aborted << 6) | (suppressed << 7) |
-        (alarm << 8) | (tail << 9) | (track << 10);
+    const uint32_t flags = voice_dispatch_flags(current, wake, quick, legacy, interrupt, active, aborted,
+                                                suppressed, alarm, tail, track);
     return wake_ffi::os_voice_dispatch(static_cast<uint8_t>(source), flags) != 0;
 #else
     return native_dispatch_music(source, current, wake, quick, legacy, interrupt, active,

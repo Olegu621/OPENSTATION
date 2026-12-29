@@ -371,7 +371,7 @@
     $("astRouteHint").textContent = ({
       pc: "Для ответов используется компьютер в домашней сети. Голос распознаёт Gemini.",
       cloud: "Ниже выберите модель и добавьте её ключ. Для распознавания речи доступны Gemini и DeepSeek.",
-      chatgpt_oauth: "Войдите в аккаунт ChatGPT ниже. Ключ API не нужен.",
+      chatgpt_oauth: "Для входа нужен аккаунт ChatGPT. Ключ API не требуется.",
       openai: "Для голосового диалога через OpenAI Realtime нужен ключ API. Подписка ChatGPT оплачивается отдельно.",
       gemini: "Gemini Live · Только функции Free Tier. При отказе Google локальные команды останутся доступны.",
       wyoming: "Запросы обрабатывает Home Assistant.",
@@ -393,6 +393,10 @@
     if ((patch.openaiApiKey && !saved?.openaiApiKeySet) ||
         (patch.geminiApiKey && !saved?.geminiApiKeySet)) {
       throw new Error("Станция не подтвердила сохранение ключа");
+    }
+    globalThis.osCheckChatGptSave?.(patch, saved);
+    if (patch.voiceBargeInMode && saved?.voiceBargeInMode !== patch.voiceBargeInMode) {
+      throw new Error("Станция не подтвердила режим перебивания");
     }
     if (patch.openaiDelivery && saved?.openaiDelivery !== patch.openaiDelivery) {
       throw new Error("Станция не подтвердила интонацию");
@@ -427,11 +431,11 @@
     } else if (logged) {
       const who = [info.email, info.plan ? String(info.plan).toUpperCase() : ""].filter(Boolean).join(" · ");
       const rtSuffix = info.realtimeState === "ready"
-        ? " · Голос: Realtime"
+        ? " · Голос Realtime" + (info.realtimeHint ? " · " + info.realtimeHint : "")
         : (info.realtimeState === "fallback" ? " · Режим: Codex + TTS" : "");
       const errSuffix = info.error ? ` · Ошибка: ${info.error}` : "";
       st.textContent = `Вход выполнен${who ? ": " + who : ""}${rtSuffix}${errSuffix}`;
-      st.className = info.error ? "status-banner warn" : "status-banner ok";
+      st.className = info.error || info.realtimeHint ? "status-banner warn" : "status-banner ok";
     } else if (info.error) {
       st.textContent = `Ошибка входа: ${info.error}`;
       st.className = "status-banner err";
@@ -964,6 +968,7 @@
     window.scrollTo(0,0);
     house.tab(tabName);
     activeTab = tabName;
+    if (tabName === "alice") window.osRefreshChatGpt?.();
     if (startupComplete) loadTabData(tabName);
     setSpotifyFrameVisibility();
   }
@@ -1581,7 +1586,6 @@
       }
       if ($("astMaxSess")) ast.maxSessionSec = parseInt($("astMaxSess").value, 10) || 120;
       if ($("astEchoGuard")) ast.echoGuard = $("astEchoGuard").checked;
-      if ($("astVoiceBargeIn")) ast.voiceBargeInMode = $("astVoiceBargeIn").value;
       if ($("astQuietWhisper")) ast.quietWhisperReply = $("astQuietWhisper").checked;
       if ($("astSpeakerRecognition")) ast.speakerRecognition = $("astSpeakerRecognition").checked;
       if ($("astAgentMode")) ast.agentMode = $("astAgentMode").checked;
@@ -1611,6 +1615,10 @@
     }
     if (want("assistantDelivery")) {
       payload.assistant = {...payload.assistant, openaiDelivery: $("astDelivery").value};
+    }
+
+    if (want("voiceBarge") && $("astVoiceBargeIn")) {
+      payload.assistant = { ...payload.assistant, voiceBargeInMode: $("astVoiceBargeIn").value };
     }
 
     if (want("followUp") && $("astFollowUp")) {
@@ -1669,6 +1677,9 @@
       if (want("ringSleep") && next.config?.ledRing?.sleepOff !== payload.ledRing.sleepOff) {
         throw new Error("Станция не подтвердила состояние кольца");
       }
+      if (want("voiceBarge") && !dirtySections.has("voiceBarge")) {
+        updateVoiceBargeInHint("Сохранено.");
+      }
       if (want("followUp") && !dirtySections.has("followUp")) {
         const saved = effectiveAssistantConfig(next).followUpSec;
         if (saved !== payload.assistant?.followUpSec) throw new Error("Станция не подтвердила паузу после ответа");
@@ -1692,12 +1703,16 @@
         if (notify || want("assistantMode")) showToast(msg);
       } else if (notify && !payload.assistant?.mode) showToast("Настройки сохранены");
     } catch (e) {
-      sentSections.forEach(s => { if (s !== "ringSleep" && s !== "location") dirtySections.add(s); });
+      sentSections.forEach(s => { if (s !== "ringSleep" && s !== "location" && s !== "voiceBarge") dirtySections.add(s); });
       if (payload.location && pendingCity !== null && !dirtySections.has("location")) {
         cityHint("Город не сохранён. Проверьте связь со станцией.", true);
       }
       if (want("ringSleep") && !dirtySections.has("ringSleep")) {
         $("ringSleepOff").checked = !!state?.config?.ledRing?.sleepOff;
+      }
+      if (want("voiceBarge") && !dirtySections.has("voiceBarge")) {
+        $("astVoiceBargeIn").value = voiceBargeMode(effectiveAssistantConfig(state));
+        updateVoiceBargeInHint("Изменение не сохранено.");
       }
       if (want("followUp")) showFollowUpStatus("Не удалось сохранить. Выберите паузу ещё раз.", true);
       if (payload.assistant?.mode) assistantSaveStatus("failed", "Не сохранено. " + e.message);
@@ -2299,15 +2314,14 @@
     if ($("wizWakePhraseRow")) $("wizWakePhraseRow").style.display = show;
   }
 
-  function syncAssistantNameLabels(name, ww) {
+  function syncAssistantNameLabels(name, ww, wakeName) {
     const clean = (name || "").trim() || "Алиса";
     const wwState = ww || lastWakeWordStatus || {};
-    const isAlisa = clean.toLowerCase() === "алиса" || clean.toLowerCase() === "alisa";
     const avail = Array.isArray(wwState.availablePhrases) ? wwState.availablePhrases : [];
-    const hasStock = isAlisa && avail.length > 0;
-    const stockActive = isAlisa && wwState.engine === "stock";
-    const stockFallback = isAlisa && !!wwState.stockFallback;
-    const phraseName = (stockActive && getWakePhrase() === "yandex") ? "Яндекс" : clean;
+    const hasStock = avail.length > 0;
+    const stockActive = wwState.engine === "stock";
+    const stockFallback = !!wwState.stockFallback;
+    const phraseName = wakeName || ((stockActive && getWakePhrase() === "yandex") ? "Яндекс" : clean);
     syncWakePhraseVisibility(hasStock);
     document.querySelectorAll(".js-ast-name").forEach((el) => { el.textContent = clean; });
     if ($("sideTabAlice")) $("sideTabAlice").dataset.title = clean;
@@ -2338,7 +2352,7 @@
             ? "Штатный споттер недоступен — включён резервный OpenStation KWS."
             : "Используется OpenStation KWS.");
       }
-      $("astNameHint").textContent = `Ассистент откликается на имя «${clean}» и автоматически подбирает стиль и голос. ${engNote}`;
+      $("astNameHint").textContent = `Слово активации «${phraseName}». ${engNote}`;
     }
     document.querySelectorAll("#astNamePresets .seg, #wizNamePresets .seg").forEach((b) => {
       b.classList.toggle("active", (b.dataset.aname || "").toLowerCase() === clean.toLowerCase());
@@ -2393,7 +2407,7 @@
     },
     openai: {
       id: "openai", label: "ChatGPT (OpenAI Realtime)",
-      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
+      models: ["gpt-realtime-2.1-mini", "gpt-realtime-2.1", "gpt-realtime-1.5", "gpt-realtime-2"], defaultModel: "gpt-realtime-2.1-mini", defaultVoice: "marin",
       keyLabel: "OpenAI API Key", keyPlaceholder: "sk-proj-...", keySet: false,
       routeLabel: "Соединение с OpenAI (свой SNI-прокси)", routeSupported: false, routeHint: "",
       warning: "Доступ к OpenAI через VPN формально нарушает его условия — в августе 2026 массово блокировали аккаунты. Продолжайте на свой риск.",
@@ -2504,6 +2518,7 @@
     if (el) el.style.display = show ? "" : "none";
   }
   function fillModelSelect(sel, models, current) {
+    if (window.osRealtimeOptions?.(sel, models, current)) return;
     if (!sel) return;
     const list = Array.isArray(models) ? models.filter((m) => typeof m === "string" && m) : [];
     const cur = (current || "").trim();
@@ -2679,14 +2694,13 @@
     return { muted, off, ready };
   }
   function applyAliceBanner(astState, ast, cfgAst) {
-    const cleanName = (cfgAst?.name || "").trim() || "Алиса";
+    const cleanName = (ast?.profileOverride?.name || cfgAst?.name || "").trim() || "Алиса";
     const ww = ast?.wakeWord || {};
     lastWakeWordStatus = ww;
     syncWakePhraseUI(cfgAst?.wakePhrase || "alisa");
-    syncAssistantNameLabels(cleanName, ww);
-    const isAlisa = cleanName.toLowerCase() === "алиса" || cleanName.toLowerCase() === "alisa";
-    const stockActive = isAlisa && ww.engine === "stock";
-    const phraseName = (stockActive && (ww.phrase === "яндекс" || getWakePhrase() === "yandex")) ? "Яндекс" : cleanName;
+    syncAssistantNameLabels(cleanName, ww, ast?.profileOverride?.effectiveWakeName);
+    const stockActive = ww.engine === "stock";
+    const phraseName = ast?.profileOverride?.effectiveWakeName || ((stockActive && (ww.phrase === "яндекс" || getWakePhrase() === "yandex")) ? "Яндекс" : cleanName);
     const stRu = ALICE_STATE_RU[astState] || astState;
     const qb = $("btnQuickAlice");
     if (qb) {
@@ -2844,6 +2858,11 @@
     if (!d) return;
     state = d;
     syncSettingsRecovery(d);
+    if (d.setupSchema === 1 && !d.settingsReadFailed &&
+        (d.config?.setupCompleted === false || d.setupManual || $("osFirstRun"))) {
+      if (!$("osFirstRun")) enterStationSetup(false);
+      return;
+    }
     if (!isMidi && (d.platform === "midi" || d.hasAndroid === false)) applyMidiUi();
     if (!isOne && d.platform === "one") applyOneUi();
     const hw = d.hardware || {};
@@ -3075,18 +3094,22 @@
           if (canSyncAssistantChoice()) syncAssistantChoice(c);
           $("astPcAddress").value = c.pcAddress || "";
           $("astPcModel").value = c.pcModel || "";
-          if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-1.5";
-          if ($("astOauthVoice") && document.activeElement !== $("astOauthVoice"))
-            $("astOauthVoice").value = c.openaiOauthVoice || "marin";
-          if ($("astOauthModel")) {
-            const m = c.openaiOauthModel || "gpt-6.2-sol";
-            if (!Array.from($("astOauthModel").options || []).some((o) => o.value === m)) {
-              const opt = document.createElement("option");
-              opt.value = m;
-              opt.textContent = m;
-              $("astOauthModel").appendChild(opt);
+          if (window.osChatGptOptions) {
+            window.osChatGptOptions(ast.chatgptOAuth, c, voicesForProvider("openai"), isChatGptOAuthActive());
+          } else {
+            if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-1.5";
+            if ($("astOauthVoice") && document.activeElement !== $("astOauthVoice"))
+              $("astOauthVoice").value = c.openaiOauthVoice || "marin";
+            if ($("astOauthModel")) {
+              const m = c.openaiOauthModel || "gpt-6.2-sol";
+              if (!Array.from($("astOauthModel").options || []).some((o) => o.value === m)) {
+                const opt = document.createElement("option");
+                opt.value = m;
+                opt.textContent = m;
+                $("astOauthModel").appendChild(opt);
+              }
+              $("astOauthModel").value = m;
             }
-            $("astOauthModel").value = m;
           }
           if ($("astOauthProxy")) $("astOauthProxy").value = c.openaiOauthProxy || "smart-auto";
           showRouting();
@@ -3121,7 +3144,7 @@
       } else if (c.routing === "chatgpt_oauth") {
         const oa = ast.chatgptOAuth || {};
         if (!oa.loggedIn) info.push("Выполните вход в ChatGPT");
-        else info.push("ChatGPT OAuth (" + (c.openaiOauthRealtimeModel || "gpt-realtime-1.5") + ")");
+        else info.push("ChatGPT · выбрана " + (c.openaiOauthRealtimeModel || "gpt-realtime-1.5"));
       } else if (c.routing !== "live") {
         const deepSeek = deepSeekStatus(c);
         if (deepSeek) info.push(deepSeek.text);
@@ -3132,6 +3155,8 @@
         info.push("Нужен ключ Gemini");
       }
       if (last) info.push("Последний запрос — " + last);
+      const connection = geminiConnectionNote(ast, c);
+      if (connection) info.push(connection);
       $("astRouteStatus").textContent = info.join(" · ");
     }
     applyMusicState(d.music || {});
@@ -3367,10 +3392,8 @@
         if ($("astGeminiAffective")) $("astGeminiAffective").checked = cfgAst.geminiAffectiveDialog === true;
         if ($("astGeminiProactive")) $("astGeminiProactive").checked = cfgAst.geminiProactiveAudio !== false;
         if ($("astEchoGuard")) $("astEchoGuard").checked = cfgAst.echoGuard !== false;
-        if ($("astVoiceBargeIn")) {
-          const mode = cfgAst.voiceBargeInMode;
-          $("astVoiceBargeIn").value = ["full", "commands", "off"].includes(mode)
-            ? mode : (cfgAst.voiceBargeIn === false ? "off" : "commands");
+        if ($("astVoiceBargeIn") && !dirtySections.has("voiceBarge")) {
+          $("astVoiceBargeIn").value = voiceBargeMode(cfgAst);
           updateVoiceBargeInHint();
         }
         if ($("astQuietWhisper")) $("astQuietWhisper").checked = cfgAst.quietWhisperReply === true;
@@ -3395,6 +3418,7 @@
         }
       }
 
+      if (cfg.homeAssistant) syncHaServices(cfg.homeAssistant);
       if (cfg.homeAssistant && !haDraft) {
         if ($("haUrl") && document.activeElement !== $("haUrl")) {
           $("haUrl").value = cfg.homeAssistant.url || "";
@@ -4203,20 +4227,26 @@
     });
   }
 
-  function updateVoiceBargeInHint() {
+  function voiceBargeMode(config) {
+    const mode = config.voiceBargeInMode;
+    return ["full", "commands", "off"].includes(mode) ? mode :
+      (config.voiceBargeIn === false ? "off" : "commands");
+  }
+  function updateVoiceBargeInHint(status = "") {
     const hints = {
-      full: "Прерывание при обнаружении речи. Риск остановки из-за эха. Команды: «стоп», «замолчи», «хватит».",
-      commands: "Команды остановки: «стоп», «замолчи», «хватит». Перебивание словом «Алиса» пока ненадёжно.",
-      off: "Голосовые прерывания отключены, включая команды остановки и обращение по имени во время ответа."
+      full: "Начните говорить, чтобы задать новый вопрос. Ответ может прерваться из-за разговора рядом или эха.",
+      commands: "Назовите ассистента по имени или скажите «стоп», «замолчи» или «хватит». Остальная речь не прервёт ответ.",
+      off: "Во время ответа ассистент не реагирует на голос. Это не отключает команды для музыки и будильников."
     };
     if ($("astVoiceBargeInHint")) {
-      $("astVoiceBargeInHint").textContent = hints[$("astVoiceBargeIn")?.value] || hints.commands;
+      const description = hints[$("astVoiceBargeIn")?.value] || hints.commands;
+      $("astVoiceBargeInHint").textContent = status ? status + " " + description : description;
     }
   }
   if ($("astVoiceBargeIn")) {
     $("astVoiceBargeIn").addEventListener("change", () => {
-      updateVoiceBargeInHint();
-      scheduleConfigPush("assistant");
+      updateVoiceBargeInHint("Сохраняем…");
+      scheduleConfigPush("voiceBarge");
     });
     updateVoiceBargeInHint();
   }
@@ -6305,6 +6335,13 @@
     return true;
   }
 
+  window.openstationAcceptStatus = acceptStatus;
+  window.osRefreshChatGpt = () => {
+    if (state?.config?.assistant && !saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener) {
+      window.osChatGptOptions?.(state.assistant?.chatgptOAuth, effectiveAssistantConfig(state), voicesForProvider("openai"), isChatGptOAuthActive());
+    }
+  };
+
   async function pollStatus(notify = false) {
     if (statusRequest) return;
     const controller = new AbortController();
@@ -6419,7 +6456,7 @@
     };
     ws.onclose = () => {
       wsHadDisconnect = true;
-      setConn(false);
+      pollStatus();
       startHttpFallbackPoll();
       clearInterval(wsWatchdogTimer);
       wsWatchdogTimer = null;
@@ -6494,6 +6531,7 @@
     };
   }
   document.addEventListener("visibilitychange", () => {
+    window.osRefreshChatGpt();
     if (!document.hidden && (!ws || ws.readyState > 1)) {
       connectWs();
     }
@@ -6525,6 +6563,23 @@
       body.geminiProxyHost = proxyEl ? proxyEl.value.trim() : "smart-auto";
     }
     return body;
+  }
+
+  function geminiConnectionNote(ast, config) {
+    const diag = ast?.diag;
+    if (ast?.lastRoute !== "live" || diag?.provider !== "gemini" || ast.lastError ||
+        config?.mode !== "gemini" || config.routing !== "live" || !config.geminiApiKeySet ||
+        !Number.isInteger(diag.readyMs) || diag.readyMs < 0 || !Number.isInteger(diag.attempts) ||
+        diag.attempts < 1) return "";
+    if (diag.attempts > 1) {
+      return diag.expiredSessions > 0 && diag.responses > 0
+        ? "Сеанс восстановлен"
+        : "Попыток подключения — " + diag.attempts;
+    }
+    // Keep fast, healthy connections quiet. This interval ends at setup,
+    // before waiting for a transcript, model output or playback.
+    if (diag.readyMs < 2000) return "";
+    return "Подключение заняло " + (diag.readyMs / 1000).toFixed(1).replace(".", ",") + " с";
   }
 
   function geminiTestError(r) {
@@ -6802,7 +6857,22 @@
     return m ? (parseInt(m[1], 10) || 1) : 0;
   }
 
+  // Bind the existing dashboard to the Rust first-run client. Keep the
+  // legacy editor available for phones connected to pre-migration firmware.
+  let setupLoad;
+  function enterStationSetup(manual) {
+    if (!setupLoad) setupLoad = import("/station-setup.js")
+      .then(async m => { await m.default(); m.enter_setup(manual); })
+      .catch(() => showToast("Не удалось открыть мастер. Проверьте соединение со станцией.", true))
+      .finally(() => { setupLoad = null; });
+    return setupLoad;
+  }
+  document.addEventListener("openstation:setup-finished", () => pollStatus());
+
   function openWizard(step = 1) {
+    if (state?.setupSchema === 1 && !state.settingsReadFailed && !isPostOtaValid(state)) {
+      return enterStationSetup(state.config?.setupCompleted === true);
+    }
     if (isMidi || state?.settingsReadFailed || !$("wizardModal")) return;
     if ($("wizardModal").style.display !== "flex") {
       wizReturnFocus = document.activeElement;
@@ -7660,12 +7730,14 @@
   const hdmiSelect = $("hdmiDisplayMode");
   const hdmiApply = $("btnHdmiModeApply");
   const hdmiReload = $("btnHdmiModeRefresh");
+  const hdmiNative = $("btnHdmiNative");
 
   function hdmiState(busy) {
     hdmiBusy = busy;
     hdmiSelect.disabled = busy || !hdmiSelect.value && hdmiSelect.options.length <= 1;
     hdmiApply.disabled = busy || !hdmiSelect.value || hdmiSelect.value === hdmiCurrent;
     hdmiReload.disabled = busy;
+    if (hdmiNative) hdmiNative.disabled = busy;
     hdmiReload.textContent = busy ? "Проверяем…" : "Обновить";
   }
 
@@ -7680,26 +7752,29 @@
       if (!r.ok || !Array.isArray(r.modes)) throw new Error();
       const names = r.connected === false ? [] : [...new Set(r.modes.filter(
         m => typeof m === "string" && /^[\w-]{3,31}$/.test(m) && /\d/.test(m)))];
-      const modes = names.map(displayModeInfo).sort((a, b) => b.height - a.height || b.hz - a.hz);
-      hdmiCurrent = r.connected === false ? "" : r.current || "";
-      badge.textContent = hdmiCurrent ? displayModeInfo(hdmiCurrent).label : "—";
+      const modes = r.connected === false ? [] : r.choices ??
+        names.map(displayModeInfo).sort((a, b) => b.height - a.height || b.hz - a.hz);
+      hdmiCurrent = r.connected === false ? "" : r.selection || r.current || "";
+      badge.textContent = hdmiCurrent ? r.currentLabel || displayModeInfo(hdmiCurrent).label : "—";
+      if (hdmiNative) hdmiNative.hidden = !r.choices || r.connected === false;
       hdmiSelect.replaceChildren();
       if (!modes.length) {
         const unplugged = r.connected === false;
         hdmiSelect.add(new Option(unplugged ? "ТВ не подключён" : "Нет доступных режимов", ""));
-        hint.textContent = unplugged ? "Подключите телевизор по HDMI и нажмите «Обновить»." :
+        hint.textContent = unplugged ? "Подключите телевизор по HDMI и нажмите «Обновить»." : r.modeHint ||
           "Не удалось получить список режимов. Включите ТВ, выберите вход HDMI и нажмите «Обновить».";
         return;
       }
       const selected = names.includes(pending) ? pending : names.includes(hdmiCurrent) ? hdmiCurrent : "";
-      if (!selected) hdmiSelect.add(new Option("Выберите режим", ""));
+      if (!selected || r.currentOnly) hdmiSelect.add(new Option(r.currentOnly ? r.currentLabel + " · сейчас" : "Выберите режим", ""));
       for (const mode of modes) {
         const label = mode.label + (mode.raw === r.preferred ? " · ТВ" : "");
         hdmiSelect.add(new Option(label, mode.raw));
       }
       hdmiSelect.value = selected;
       const uhd = modes.filter(m => m.uhd);
-      if (uhd.length) {
+      if (r.modeHint) hint.textContent = r.modeHint;
+      else if (uhd.length) {
         hint.textContent = "4K доступно. Частота до " + uhd[0].hz + " Гц." +
           (uhd[0].hz < 50 && modes.some(m => m.height === 1080 && m.hz >= 50)
             ? " Для более плавного движения выберите 1080p с высокой частотой." : "");
@@ -7710,6 +7785,7 @@
         hint.textContent = why + " Если ТВ поддерживает 4K, проверьте настройки входа HDMI, подключите станцию напрямую и нажмите «Обновить».";
       }
     } catch {
+      if (hdmiNative) hdmiNative.hidden = true;
       hdmiSelect.replaceChildren(new Option("Нет данных", ""));
       badge.textContent = "—";
       hint.textContent = "Не удалось проверить HDMI. Повторите запрос.";
@@ -7717,6 +7793,15 @@
   }
   if (hdmiSelect && hdmiApply && hdmiReload) {
     hdmiSelect.addEventListener("change", () => hdmiState(hdmiBusy));
+    hdmiNative?.addEventListener("click", async () => {
+      hdmiState(true);
+      try {
+        await api("/api/display/settings", "POST", {});
+        showToast("Выберите разрешение на ТВ и нажмите «Обновить» в панели.");
+      } catch {
+        showToast("Не удалось открыть настройки экрана на ТВ.", true);
+      } finally { hdmiState(false); }
+    });
     hdmiReload.addEventListener("click", loadHdmiDisplayModes);
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && document.body.classList.contains("tab-system")) loadHdmiDisplayModes();
@@ -7727,7 +7812,7 @@
       hdmiState(true);
       try {
         const r = await api("/api/display/mode", "POST", { mode });
-        if (r.appliedNow) showToast("Режим HDMI изменён на " + displayModeInfo(r.activeMode || mode).label);
+        if (r.appliedNow) showToast("Режим HDMI изменён на " + (r.activeLabel || displayModeInfo(r.activeMode || mode).label));
         else showToast("Станция пока не подтвердила новый режим HDMI. Проверьте изображение.", true);
       } catch {
         showToast("Не удалось переключить HDMI. Проверьте список доступных режимов.", true);
@@ -8309,6 +8394,140 @@
     media_player: "M3 5h18v12H3zM8 21h8"
   };
   const HA_ON = ["on", "open", "opening", "heat", "cool", "heat_cool", "auto", "dry", "fan_only", "cleaning", "playing"];
+  // No background scans. Permissions change one exact service at a time.
+  const haResponses = $("haResponses");
+  const validHaService = s => typeof s === "string" && /^[a-z0-9_]{1,128}\.[a-z0-9_]{1,128}$/.test(s);
+  function haGrants(cfg) {
+    return Array.isArray(cfg?.responseServices)
+      ? [...new Set(cfg.responseServices.filter(validHaService))].sort() : [];
+  }
+  let haServicesKey = "", haEndpoint = "", haSaving = false, haScanId = 0;
+  let haChoices = new Map();
+  function haNotice(message, error = false) {
+    const note = $("haResponseStatus");
+    note.classList.toggle("error", error);
+    note.textContent = message;
+  }
+  function resetHaChoices() {
+    ++haScanId;
+    haChoices.clear();
+    $("haResponseChoices").hidden = true;
+    $("haResponsePick").replaceChildren();
+    $("haResponseDetail").textContent = "";
+    $("haResponseId").value = "";
+    $("haResponseFind").disabled = false;
+    haNotice("");
+  }
+  function syncHaServices(cfg) {
+    if (!haResponses) return;
+    const endpoint = cfg?.tokenSet && cfg.url || "";
+    haResponses.hidden = !endpoint;
+    if (endpoint !== haEndpoint) {
+      haEndpoint = endpoint;
+      haServicesKey = "";
+      resetHaChoices();
+    }
+    const ids = haGrants(cfg);
+    const key = JSON.stringify(ids);
+    if (!endpoint || key === haServicesKey) return;
+    haServicesKey = key;
+    $("haResponseCount").textContent = ids.length ? "Разрешено " + ids.length : "Нет разрешений";
+    const list = $("haResponseList");
+    list.replaceChildren();
+    for (const id of ids) {
+      const row = document.createElement("div");
+      const name = document.createElement("span");
+      name.textContent = id;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "Убрать";
+      btn.setAttribute("aria-label", "Убрать " + id);
+      btn.addEventListener("click", () => changeHaPermission(id, false));
+      row.append(name, btn);
+      list.append(row);
+    }
+  }
+  async function changeHaPermission(id, grant) {
+    if (haSaving || !haEndpoint) return;
+    if (!validHaService(id)) return haNotice("Введите точное имя из двух частей, например script.energy_report.", true);
+    const current = haGrants(state?.config?.homeAssistant);
+    if (grant && current.includes(id)) return haNotice("Сервис уже разрешён.");
+    if (grant && current.length >= 16) return haNotice("Разрешено 16 сервисов. Сначала уберите один из списка.", true);
+    if (!grant && !current.includes(id)) return;
+    const ids = grant ? [...current, id].sort() : current.filter(v => v !== id);
+    const endpoint = haEndpoint;
+    haSaving = true;
+    haNotice("Сохраняем…");
+    const controls = haResponses.querySelectorAll("input, select, button:not(#haResponseFind)");
+    controls.forEach(el => { el.disabled = true; });
+    try {
+      const saved = await pushPartialConfig({homeAssistant: {
+        responseServices: ids, expectedUrl: endpoint, expectedResponseServices: current
+      }});
+      const cfg = saved?.config?.homeAssistant;
+      if (!cfg?.tokenSet || cfg.url !== endpoint || !Array.isArray(cfg.responseServices) ||
+          JSON.stringify(haGrants(cfg)) !== JSON.stringify(ids)) {
+        haNotice("Станция не подтвердила изменение. Обновите страницу и проверьте список.", true);
+        return;
+      }
+      syncHaServices(cfg);
+      if (grant) {
+        $("haResponseId").value = "";
+        $("haResponsePick").value = "";
+        $("haResponseDetail").textContent = "";
+      }
+      haNotice(grant ? "Сервис разрешён." : "Разрешение отозвано.");
+    } finally {
+      controls.forEach(el => { el.disabled = false; });
+      haSaving = false;
+    }
+  }
+  if (haResponses) {
+    const id = $("haResponseId"), pick = $("haResponsePick"), find = $("haResponseFind");
+    $("haResponseAdd").addEventListener("click", () => changeHaPermission(id.value.trim(), true));
+    id.addEventListener("input", () => {
+      pick.value = "";
+      $("haResponseDetail").textContent = "";
+      haNotice("");
+    });
+    pick.addEventListener("change", () => {
+      const service = haChoices.get(pick.value);
+      id.value = service?.id || "";
+      const params = Object.keys(service?.fields || {});
+      $("haResponseDetail").textContent = service ? [service.description,
+        params.length ? "Параметры — " + params.join(", ") : "",
+        service.advertised ? "" : "Проверьте, что этот сервис умеет возвращать данные."
+      ].filter(Boolean).join(" · ") : "";
+      haNotice("");
+    });
+    find.addEventListener("click", async () => {
+      if (find.disabled || !haEndpoint || haSaving) return;
+      const scan = ++haScanId;
+      find.disabled = true;
+      haNotice("Получаем список…");
+      try {
+        const data = await api("/api/ha/services");
+        if (scan !== haScanId) return;
+        if (!data?.ok || !Array.isArray(data.services)) throw new Error();
+        haChoices = new Map(data.services.filter(v => validHaService(v?.id)).map(v => [v.id,v]));
+        pick.replaceChildren(new Option("Выберите сервис", ""));
+        for (const key of [...haChoices.keys()].sort()) {
+          const label = haChoices.get(key).name;
+          pick.add(new Option(label ? label + " · " + key : key, key));
+        }
+        $("haResponseChoices").hidden = !haChoices.size;
+        $("haResponseDetail").textContent = "";
+        haNotice(!haChoices.size ? "Подходящих сервисов нет. Можно ввести имя вручную." :
+          data.truncated ? "Показана часть списка. Остальные сервисы можно добавить по имени." : "");
+      } catch {
+        if (scan === haScanId) haNotice("Не удалось получить список. Проверьте подключение или введите имя вручную.", true);
+      } finally {
+        if (scan === haScanId) find.disabled = false;
+      }
+    });
+  }
+
   let haEntities = [];
   let haRoom = "";
   let haLoadSerial = 0;
@@ -8701,6 +8920,7 @@
         $("haUrl").value = url;
         $("haToken").value = "";
         $("haToken").placeholder = "Токен сохранён. Оставьте поле пустым, чтобы использовать его снова";
+        if (haResponses) resetHaChoices();
         if ($("haConnectionStatus")) $("haConnectionStatus").textContent = "Проверяем подключение…";
         await loadHome();
       } finally {

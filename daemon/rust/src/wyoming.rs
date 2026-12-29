@@ -2,6 +2,8 @@
 //! lock. The sample cursor never restarts when a connection or a turn ends.
 use std::slice;
 
+#[cfg(any(unix, test))]
+mod admission;
 mod wire;
 
 const HISTORY: usize = 9600; // 600 ms of 16 kHz mono

@@ -102,6 +102,7 @@ public:
 #endif
 
 #ifdef OPENSTATION_RUST_WAKE
+extern "C" bool os_wyoming_admit(int, const char*, void*, bool (*)(void*));
 struct TxQueue;
 extern "C" bool os_wyoming_enqueue(TxQueue*,uint8_t,const int16_t*,size_t);
 extern "C" bool os_wyoming_dequeue(TxQueue*,Packet*);

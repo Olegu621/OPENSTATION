@@ -4,28 +4,28 @@
   "channel": "midi",
   "device": "cucumber",
   "isBeta": true,
-  "version": "2.0.47",
+  "version": "2.0.49",
   "autonomous": true,
-  "changelog": "Станция Миди (Beta). Улучшили обработку голоса, команды плеера и работу Wyoming. Доработали подключение Яндекс Дома и настройки в веб-панели.",
-  "buildTimeUtc": "2026-12-28T17:20:28Z",
+  "changelog": "Станция Миди (бета). Исправили запуск голосового помощника на системах с 64-битным Linux. Сохранили поддержку 32-битных библиотек. Обновили веб-панель, Wyoming и управление умным домом.",
+  "buildTimeUtc": "2026-12-29T17:34:56Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 13567504,
-      "sha256": "7f627c4439c8ab56c766d2199a89536aa64ab14222f0cd46c4fe8dddf740275b",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47-midi/openstationd"
+      "size": 16982352,
+      "sha256": "ade26755aaa3852e0e56fe2aec236dc49708e231325cac442917f0f6d05c24f9",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49-midi/openstationd"
     },
     "midi_alice_wake": {
       "fileName": "midi_alice_wake",
-      "size": 51444,
-      "sha256": "6b565cddad151a77afd45f91169f77f9f23e94c5be6c9fd8ed2570f8da73dbdf",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47-midi/midi_alice_wake"
+      "size": 436572,
+      "sha256": "ea8b604d3de808ac0d5497149ae48891bc632bcc09d4c067c5aa843bceeed8f4",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49-midi/midi_alice_wake"
     },
     "install_script": {
       "fileName": "install_midi.sh",
       "size": 15178,
       "sha256": "53f6a707967ff5c35a0ee350a8dffc6de21f9a6ed6d8ab3d9ce2d48da077cd1d",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.47-midi/install_midi.sh"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49-midi/install_midi.sh"
     }
   }
 }

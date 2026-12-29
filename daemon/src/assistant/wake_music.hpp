@@ -11,7 +11,7 @@
 
 namespace openstation {
 
-enum class MusicAction : uint32_t { Pass, Filtered, Next, Previous, Pause, Louder, Quieter, Stop, NextS, LouderLong, QuieterLong };
+enum class MusicAction : uint32_t { Pass, Filtered, Next, Previous, Pause, Louder, Quieter, Stop, NextS, LouderLong, QuieterLong, PauseLong };
 
 inline const char* music_action_name(MusicAction action) {
     switch (action) {
@@ -21,7 +21,7 @@ inline const char* music_action_name(MusicAction action) {
         case MusicAction::Louder: return "louder";
         case MusicAction::Quieter: return "quieter";
         case MusicAction::Stop: return "stop";
-        default: return nullptr;
+        default: return static_cast<uint32_t>(action) >= 64 ? "phrase" : nullptr;
     }
 }
 
@@ -33,7 +33,7 @@ struct MusicTracker {
     void clear() { candidate = remaining = 0; }
 };
 static_assert(sizeof(MusicTracker) == 16);
-enum MusicContext : uint32_t { MusicEligible = 1, MusicStopHit = 2, MusicGuard = 4 };
+enum MusicContext : uint32_t { MusicEligible = 1, MusicStopHit = 2, MusicGuard = 4, LocalEligible = 8 };
 
 #if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_WAKE_PARITY)
 #ifdef OPENSTATION_WAKE_PARITY
@@ -45,7 +45,7 @@ inline WakeAddressHistory::MusicDecision guarded_music(const WakeAddressHistory&
     using A = MusicAction;
     if (h.count < 12) return D::Reject;
     const int limit = action == A::NextS || action == A::Previous ? 36 : action == A::Stop ? 18
-                    : action == A::QuieterLong || action == A::LouderLong ? 50 : 27;
+                    : action == A::QuieterLong || action == A::LouderLong || action == A::PauseLong ? 50 : 27;
     std::array<float, WakeAddressHistory::capacity> levels;
     float peak = 0;
     for (int i = 0; i < h.count; ++i) {
@@ -72,7 +72,7 @@ inline WakeAddressHistory::MusicDecision guarded_music(const WakeAddressHistory&
             ++total;
             voiced += f.voiced;
             hiss += f.sibilant && !f.voiced;
-        } else if (++gap >= (adaptive ? 9 : 14)) {
+        } else if (++gap >= 14) {
             if (total < 2 || !voiced || (voiced == 1 && !hiss)) return D::Reject;
             const int start = i - gap;
             if (action == A::NextS && start - tail >= 6) {
@@ -83,7 +83,7 @@ inline WakeAddressHistory::MusicDecision guarded_music(const WakeAddressHistory&
                     }
                 }
             }
-            return tail < 9 ? D::Wait : D::Accept;
+            return tail < 16 ? D::Wait : D::Accept;
         }
     }
     return D::Reject;
@@ -99,6 +99,7 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
         else if (hit == "music_next_s") action = A::NextS;
         else if (hit == "music_prev") action = A::Previous;
         else if (hit == "music_pause") action = A::Pause;
+        else if (hit == "music_pause_long") action = A::PauseLong;
         else if (hit == "music_louder_long") action = A::LouderLong;
         else if (hit == "music_quieter_long") action = A::QuieterLong;
         else if (hit == "music_louder") action = A::Louder;
@@ -107,6 +108,7 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
         else return A::Pass;
     }
     const auto raw = action;
+    if (action == A::PauseLong) action = A::Pause;
     if (action == A::LouderLong) action = A::Louder;
     if (action == A::QuieterLong) action = A::Quieter;
     const auto elapsed = [now](int64_t start, uint64_t delay) {
@@ -119,7 +121,7 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
         return A::Filtered;
     }
     const bool longer = action == A::Previous || action == A::NextS;
-    const int limit = longer ? 35 : action == A::Stop ? 18 : action == A::Quieter ? 30 : 26;
+    const int limit = raw == A::PauseLong || raw == A::LouderLong || raw == A::QuieterLong ? 50 : longer ? 35 : action == A::Stop ? 18 : action == A::Quieter ? 30 : 26;
     using Decision = WakeAddressHistory::MusicDecision;
     const auto decision = flags & MusicGuard ? guarded_music(history, raw)
         : history.music_decision(action == A::NextS, limit, 5, false, false);
@@ -130,7 +132,7 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
     }
     if (!tick && decision == Decision::Wait) {
         state.candidate = static_cast<uint32_t>(raw);
-        state.remaining = flags & MusicGuard ? 12 : action == A::Quieter ? 10 : 7;
+        state.remaining = flags & MusicGuard ? 20 : action == A::Quieter ? 10 : 7;
     } else if (tick && (decision == Decision::Reject || !state.remaining || --state.remaining == 0)) {
         state.clear();
     }
@@ -144,6 +146,8 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
 
 #ifdef OPENSTATION_RUST_WAKE
 namespace wake_ffi {
+extern "C" bool os_wake_playback_signal(float, float, float, bool);
+extern "C" bool os_wake_rollover(const WakeAddressHistory*, int32_t, float, float, bool);
 extern "C" uint32_t os_wake_music(MusicTracker*, const WakeAddressHistory*, Bytes,
                                    int64_t now, int64_t last_name, uint32_t flags);
 }

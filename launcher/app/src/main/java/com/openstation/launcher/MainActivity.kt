@@ -99,6 +99,10 @@ class MainActivity : Activity() {
             }
         }
 
+        fun refreshRenderFromService() {
+            activeInstance?.get()?.let { a -> a.runOnUiThread { a.pollDaemonStatus() } }
+        }
+
         fun refreshPanelFromService(theme: String) {
             val act = activeInstance?.get() ?: return
             act.runOnUiThread {
@@ -210,7 +214,7 @@ class MainActivity : Activity() {
     private var reconnectTv = false
 
     private fun maybeOpenMusicTv(s: YmPlayerSnapshot) {
-        if (!launcherResumed || !hdmiKnown || !hdmiRenderAllowed || !s.playing || s.buffering) return
+        if (!launcherResumed || !hdmiKnown || !physicalDisplay || !s.playing || s.buffering) return
         val player = StationAudioService.instance?.musicPlayer ?: return
         val serial = player.tvStarts.get()
         if (!reconnectTv && serial == tvStart) return
@@ -223,7 +227,7 @@ class MainActivity : Activity() {
             overlay = homeCustomOpen || appsDrawerOpen || appContextOpen || appInfoOpen ||
                 weatherOverlay.visibility == View.VISIBLE,
             displayOn = window.decorView.display?.state == android.view.Display.STATE_ON,
-            hdmi = hdmiRenderAllowed, newSession = serial != tvStart, reconnect = reconnectTv
+            hdmi = physicalDisplay, newSession = serial != tvStart, reconnect = reconnectTv
         )
         val slide = !reconnectTv && !screensaverOverlay.isOpen
         reconnectTv = false
@@ -235,6 +239,31 @@ class MainActivity : Activity() {
             syncCompanion()
         }
         openMusicPlayer(provider = "yandex", slide = slide)
+    }
+
+    init { System.loadLibrary("openstation_setup") }
+    private var physicalDisplay = true
+    private external fun updateLease(requested: Long, ttl: Long, now: Long): Boolean
+    private external fun shouldDraw(physical: Boolean, now: Long): Boolean
+    private external fun nextCheck(now: Long): Long
+    private external fun homeWindow(decor: View, focused: Boolean)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        homeWindow(window.decorView, hasFocus)
+    }
+
+    private val expireRender = Runnable { syncRendering() }
+
+    private fun onRenderLease(requested: Long, ttl: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (updateLease(requested, ttl, now)) syncRendering() else scheduleRenderExpiry()
+    }
+
+    private fun scheduleRenderExpiry() {
+        handler.removeCallbacks(expireRender)
+        val delay = nextCheck(SystemClock.elapsedRealtime())
+        if (delay > 0) handler.postDelayed(expireRender, delay)
     }
 
     private var hdmiRenderAllowed = true
@@ -265,7 +294,15 @@ class MainActivity : Activity() {
 
     private fun applyHdmiRendering(allowed: Boolean) {
         hdmiKnown = true
-        reconnectTv = allowed && !hdmiRenderAllowed
+        reconnectTv = allowed && !physicalDisplay
+        physicalDisplay = allowed
+        syncRendering()
+    }
+
+    private fun syncRendering() {
+        if (!hdmiKnown || !launcherResumed) return
+        scheduleRenderExpiry()
+        val allowed = shouldDraw(physicalDisplay, SystemClock.elapsedRealtime())
         hdmiRenderAllowed = allowed
         syncMenuVisibility()
         AnimatedSpriteHelper.syncAll(windowActive = allowed)
@@ -669,12 +706,7 @@ class MainActivity : Activity() {
         ModernTlsCompat.installGlobal(this)
         activeInstance = java.lang.ref.WeakReference(this)
         window.setBackgroundDrawable(null)
-        // Keep the home shelf on the same display edge as the full-screen player.
-        @Suppress("DEPRECATION")
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-            View.SYSTEM_UI_FLAG_FULLSCREEN or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_STABLE or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
-            View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        homeWindow(window.decorView, true)
         LiquidGlassKit.ensureInitialized(this)
 
         val requiredPermissions = mutableListOf(Manifest.permission.RECORD_AUDIO)
@@ -864,6 +896,7 @@ class MainActivity : Activity() {
         tvStart = StationAudioService.instance?.musicPlayer?.tvStarts?.get() ?: 0L
         hdmiKnown = false
         launcherResumed = true
+        if (setupCompletedState == false) wizardAutoOpenedThisRun = false
         scheduleScreensaver()
         AnimatedSpriteHelper.syncAll(windowActive = hdmiRenderAllowed)
         if (hdmiRenderAllowed && ::screensaverOverlay.isInitialized) screensaverOverlay.onHostResume()
@@ -912,6 +945,7 @@ class MainActivity : Activity() {
         handler.removeCallbacks(musicSaver)
         menuAccessibility?.removeAccessibilityStateChangeListener(menuAccessListener)
         hdmiRenderMonitor.stop()
+        handler.removeCallbacks(expireRender)
         handler.removeCallbacks(saverIdleRunnable)
         handler.removeCallbacks(otaDialogPollRunnable)
         saverPreviewRunnable?.let { handler.removeCallbacks(it) }
@@ -4142,6 +4176,7 @@ class MainActivity : Activity() {
         val mediaTicket = StationAudioService.remotePlayback.beginRead()
         try {
             pollExecutor.execute {
+                val requestedAt = SystemClock.elapsedRealtime()
                 val revision = conversationRevision
                 val weatherRevision = StationWeather.shared.revision
                 var conn: HttpURLConnection? = null
@@ -4170,7 +4205,7 @@ class MainActivity : Activity() {
                         val newFwVer = root.optString("firmwareVersion", fwVer).ifBlank { fwVer }
                         val postOtaPendingRaw = root.optBoolean("postOtaWizardPending", false)
                         val postOtaVer = root.optString("postOtaWizardVersion", "").trim()
-                        val postOtaPending = OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, newFwVer)
+                        val postOtaPending = setupDone && OtaUiGuard.shouldLaunchUpdateComplete(postOtaPendingRaw, postOtaVer, newFwVer)
                         val postOtaNotes = root.optString("postOtaChangelog", "").trim()
                         val currentUpdateTime = currentPackageUpdateTime()
                         val newRingMode = ringCfg?.optString("mode", ringMode) ?: ringMode
@@ -4280,7 +4315,7 @@ class MainActivity : Activity() {
                             settingsReadFailed = false
                             updateStatusVisibility()
                             fwVer = newFwVer
-                            if (postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
+                            if (setupDone && postOtaPendingRaw && !postOtaPending && !stalePostOtaDismissedThisRun) {
                                 stalePostOtaDismissedThisRun = true
                                 postAsync("http://127.0.0.1:8080/api/setup/dismiss_ota_wizard", "{}")
                             }
@@ -4354,7 +4389,7 @@ class MainActivity : Activity() {
                             val resolved = MusicHomeDisplayPolicy.resolveSnapshot(
                                 localSnap, media.current.selected, preferredMusicProvider, spotifyLinkedState)
                             if (resolved != latestMusicSnap) renderMusicSnapshot(resolved)
-                            applyOtaUi(daemonOta)
+                            if (setupDone) applyOtaUi(daemonOta)
                             syncPills()
                             if (::eqWidgetController.isInitialized) {
                                 eqWidgetController.syncFromDaemon(eqPreset, eqBandsJson, eqBassBoost)
@@ -4396,8 +4431,11 @@ class MainActivity : Activity() {
                                 wizardAutoOpenedThisRun = false
                             }
                             setupCompletedState = setupDone
-                            if (!wizardAutoOpenedThisRun) {
-                                if (forceSetupWizard) {
+                            onRenderLease(requestedAt, root.optLong("renderLeaseMs", 0))
+                            if (root.optBoolean("setupManual", false)) {
+                                openSetupWizard(manual = false)
+                            } else if (!wizardAutoOpenedThisRun) {
+                                if (!setupDone || forceSetupWizard) {
                                     launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
                                     wizardAutoOpenedThisRun = true
                                     openSetupWizard(manual = false, postOtaVer = afterUpdate)
@@ -4949,7 +4987,7 @@ class MainActivity : Activity() {
         val avail = cur.optBoolean("updateAvailable", false)
         val busy = cur.optBoolean("busy", false)
         val otaState = cur.optString("state")
-        if (otaState in setOf("downloading", "verifying", "installing", "restarting") && !isFinishing) {
+        if (setupCompletedState == true && otaState in setOf("downloading", "verifying", "installing", "restarting") && !isFinishing) {
             try {
                 otaDialog?.dismiss()
                 startActivity(Intent(this, OtaProgressActivity::class.java).apply {

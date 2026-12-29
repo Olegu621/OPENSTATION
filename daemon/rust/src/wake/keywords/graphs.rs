@@ -14,18 +14,21 @@ const MUSIC: &[Phrase] = &[
     Phrase("предыдущее", 1.05, 0.18, "prev"),
     Phrase("предыдущий", 1.05, 0.18, "prev"),
     Phrase("пауза", 1.10, 0.19, "pause"),
+    Phrase("поставь на паузу", 1.20, 0.17, "pause_long"),
     Phrase("громче", 1.15, 0.19, "louder"),
     Phrase("погромче", 1.15, 0.18, "louder_long"),
     Phrase("сделай громче", 1.20, 0.17, "louder_long"),
     Phrase("сделай погромче", 1.20, 0.17, "louder_long"),
     Phrase("прибавь звук", 1.20, 0.17, "louder_long"),
     Phrase("прибавь громкость", 1.20, 0.17, "louder_long"),
+    Phrase("увеличь громкость", 1.20, 0.17, "louder_long"),
     Phrase("тише", 1.35, 0.16, "quieter"),
     Phrase("потише", 1.25, 0.16, "quieter_long"),
     Phrase("сделай тише", 1.20, 0.16, "quieter_long"),
     Phrase("сделай потише", 1.20, 0.16, "quieter_long"),
     Phrase("убавь звук", 1.20, 0.17, "quieter_long"),
     Phrase("убавь громкость", 1.20, 0.17, "quieter_long"),
+    Phrase("уменьши громкость", 1.20, 0.17, "quieter_long"),
 ];
 
 fn music(lex: &Lexicon, sensitivity: i32, out: &mut Output<'_>) {
@@ -44,6 +47,16 @@ fn music(lex: &Lexicon, sensitivity: i32, out: &mut Output<'_>) {
         if out.required > before {
             out.push(b"\n");
         }
+    }
+    // The acoustic model also emits "м ень" where greedy tokenization
+    // produces "мен ь". Without the full phrase a suffix can match "громче".
+    let softer = "▁у м ень ши ▁гр ом ко сть";
+    if softer
+        .split_ascii_whitespace()
+        .all(|s| lex.contains(s.as_bytes()))
+    {
+        out.push(softer.as_bytes());
+        out.push(format!(" :1.20 #{:.2} @music_quieter_long\n", 0.17 + bump).as_bytes());
     }
     // ru-vosk-small lacks the merged initial "▁ти". Only add alternative
     // pronunciations when *all* their tokens are present in this dictionary.
@@ -112,6 +125,11 @@ pub unsafe extern "C" fn os_wake_graph(
             sensitivity,
             &mut dst,
         ),
+        // CreateStreamWithKeywords *adds* to the base graph. In name-only
+        // mode the base must contain no previous name and no stop command.
+        // The transducer never traverses an arc for blank (index 0).
+        // SAFETY: null is an absent dictionary, otherwise a live handle.
+        2 if unsafe { value.as_ref() }.is_some_and(|lex| lex.blank_zero) => dst.push(b"<blk>\n"),
         _ => return 0,
     }
     dst.required
@@ -161,10 +179,31 @@ mod tests {
         assert_eq!(run(&EMPTY, text, 9, 10), "");
     }
     #[test]
+    fn neutral_base_has_no_spoken_label_and_requires_a_known_blank() {
+        for raw in ["<blk> 0\n▁а 1\n", "<blk>\t0\r\n▁а 1\n"] {
+            let lex = Lexicon::parse(raw.as_bytes());
+            assert_eq!(run(&lex, "Макс", 2, 85), "<blk>\n");
+            assert!(!lex.contains(b"<blk>"));
+        }
+        for raw in [
+            "",
+            "<blk> 1\n",
+            "<blk> 0\n<blk> 2",
+            "<blk> 0\nx 0",
+            "<unk> 0",
+            "<blk> 00\n",
+        ] {
+            assert_eq!(run(&Lexicon::parse(raw.as_bytes()), "Макс", 2, 85), "");
+        }
+    }
+    #[test]
     fn music_requires_dictionary_and_preserves_every_available_pronunciation() {
         let lex = Lexicon::parse("▁ 1\nти 2\nше 3\nш 4\nе 5\n▁т 6\nи 7\n".as_bytes());
         let data = run(&lex, "", 1, 85);
-        assert_eq!(data.lines().count(), 24);
+        assert_eq!(data.lines().count(), 27);
+        assert!(data.contains("@music_pause_long\n"));
+        assert_eq!(data.matches("@music_louder_long\n").count(), 6);
+        assert_eq!(data.matches("@music_quieter_long\n").count(), 6);
         assert!(data.contains("▁ ти ше :1.35 #0.17 @music_quieter\n"));
         assert!(data.contains("ти ше :1.35 #0.17 @music_quieter\n"));
         assert!(data.contains("ти ш е :1.35 #0.17 @music_quieter\n"));

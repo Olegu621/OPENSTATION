@@ -6,6 +6,12 @@ use crate::gate::{IdleGate, os_gate_threshold};
 const WINDOW: usize = 512;
 const CAPACITY: usize = 40;
 const LEAD: u32 = 16;
+// Align playback phrases to a full 640 ms encoder shift. With the usual
+// 512 ms pre-roll a consonant can straddle two chunks and prune the whole
+// multi-word hypothesis. These samples are already in the ring, so there
+// is no wait and no second recognition pass.
+const PHRASE_LEAD: u32 = 20;
+const MUSIC_GRAPH: u8 = 0x80;
 
 #[repr(C)]
 pub struct Frames {
@@ -32,17 +38,30 @@ pub extern "C" fn os_wake_push_frame(store: &mut Frames, window: &[f32; WINDOW])
     store.samples[head].copy_from_slice(window);
     store.head = ((head + 1) % CAPACITY) as u32;
     store.filled = store.filled.min(CAPACITY as u32 - 1) + 1;
-    // Include the current frame while retaining 16 *earlier* windows.
-    store.lead = store.lead.min(LEAD) + 1;
+    // Keep the current frame plus enough preceding windows for either graph.
+    store.lead = store.lead.min(PHRASE_LEAD) + 1;
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_context(store: &mut Frames, mode: u8) -> Range {
+    context(
+        store,
+        mode,
+        mode == (MUSIC_GRAPH | PRECEDING) && super::instant::active(),
+    )
+}
+
+fn context(store: &mut Frames, mode: u8, phrases: bool) -> Range {
     let cap = CAPACITY as u32;
     let filled = store.filled.min(cap);
-    let (skip, count) = match mode {
+    let (skip, count) = match mode & !MUSIC_GRAPH {
         PRECEDING => {
-            let count = store.lead.min(filled).saturating_sub(1).min(LEAD);
+            let limit = if phrases && mode & MUSIC_GRAPH != 0 {
+                PHRASE_LEAD
+            } else {
+                LEAD
+            };
+            let count = store.lead.min(filled).saturating_sub(1).min(limit);
             store.lead = filled.min(1);
             (store.lead, count)
         }
@@ -147,6 +166,42 @@ mod tests {
         assert_eq!(os_wake_context(&mut store, CONTINUATION).count, 40);
         assert_eq!(os_wake_context(&mut store, 99).count, 0);
     }
+    #[test]
+    fn only_a_new_playing_phrase_stream_gets_a_full_encoder_shift() {
+        for (mode, phrases, count) in [
+            (PRECEDING, true, LEAD),
+            (MUSIC_GRAPH, false, LEAD),
+            (MUSIC_GRAPH, true, PHRASE_LEAD),
+        ] {
+            let mut store = Frames {
+                samples: [[0.; WINDOW]; CAPACITY],
+                head: 0,
+                filled: 0,
+                lead: 0,
+            };
+            for i in 1..=42 {
+                os_wake_push_frame(&mut store, &[i as f32; WINDOW]);
+            }
+            let range = context(&mut store, mode, phrases);
+            assert_eq!(range.count, count);
+            for i in 0..count {
+                let idx = (range.start + i) as usize % CAPACITY;
+                assert_eq!(store.samples[idx][0], (42 - count + i) as f32);
+            }
+            assert_eq!(context(&mut store, mode, phrases).count, 0);
+            os_wake_push_frame(&mut store, &[43.; WINDOW]);
+            assert_eq!(
+                context(&mut store, MUSIC_GRAPH, true),
+                Range { start: 1, count: 1 }
+            );
+            for _ in 0..40 {
+                os_wake_push_frame(&mut store, &[44.; WINDOW]);
+            }
+            assert_eq!(context(&mut store, MUSIC_GRAPH | REFRESH, true).count, LEAD);
+            assert_eq!(context(&mut store, CONTINUATION, true).count, 40);
+        }
+    }
+
     #[test]
     fn a_whisper_needs_sibilance_and_three_windows() {
         let (mut state, idle) = (Speech::default(), IdleGate::default());

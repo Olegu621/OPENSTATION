@@ -99,7 +99,7 @@
   familyHeading.classList.add("settings-secondary");
 
   const response = fold("Отклик и команды без имени", $("astWakeEn").closest(".grid-2-tight"),
-    row("astQuickMusic"), row("astWakeGuard"), row("astQuietWhisper"));
+    row("astVoiceBargeIn"), row("astQuickMusic"), $("instantVoiceMount"), row("astWakeGuard"), row("astQuietWhisper"));
   row("micSensitivity").after($("followUpControl"), response);
   fold("Шумоподавление и эхо", row("captureMode"),
     $("nsEnable").closest(".grid-2-tight"), $("pdmGain").closest(".grid-2-tight"));
@@ -365,6 +365,7 @@
     ["settingsDownload", "Копия настроек", "резервная копия восстановить перенос сохранить файл бэкап backup"],
     ["stationTimeCard", "Время и часовой пояс", "часы настроить изменить время синхронизация дата ntp часовой пояс timezone"],
     ["devHost", "Адрес и имя станции в сети", "wi-fi wifi вай фай вайфай адрес ip телефон подключение ethernet интернет локальная сеть имя станции сетью"],
+    ["serviceProxyMount", "Прокси для сервисов", "сеть система подключение прокси vpn vless xray socks5 http connect gemini telegram openai"],
     ["sysAutoDns", "Автоподбор DNS", "настройки dns днс сеть интернет подобрать автоматически"],
     ["sysDnsChoice", "Защищённый DNS", "настройки днс выбрать сервер вручную ручной выбор провайдер"],
     ["btnSmartOpenWizard", "Мастер настройки", "первая настройка начать сначала как настроить колонку пошагово"],
@@ -392,7 +393,9 @@
     ["aliceHistory", "История общения", "разговор переписка ответы диалог алиса"],
     ["micSensitivity", "Чувствительность микрофонов", "голос плохо слышит меня речь микрофон микрофоны дальность чувствительность настройка микрофонов"],
     ["astWakeEn", "Отклик на имя", "голос пробуждение вызов алиса активация"],
-    ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса"],
+    ["astVoiceBargeIn", "Как прервать ответ голосом", "перебивание перебивать прерывание отключить не прерывать стоп голос речь ассистента"],
+    ["instantVoiceMount", "Быстрые фразы", "команды без имени ассистента свои добавить настроить музыка офлайн без интернета"],
+    ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса bluetooth блютуз офлайн без интернета тише громче пауза"],
     ["astWakeGuard", "Защита от ложных срабатываний", "ложное пробуждение включается сама kws защита"],
     ["astQuietWhisper", "Тихий ответ на шёпот", "шепотом тихо алиса"],
     ["astFollowUp", "Пауза после ответа", "продолжение диалога слушать сколько секунд ждать ожидание следующей фразы тишина не приглушать звук алиса"],
@@ -438,6 +441,7 @@
     ["houseReadings", "Датчики", "показания история график умный дом"],
     ["houseHA", "Устройства Home Assistant", "умный дом home assistant подключить автоматизации ха"],
     ["yandexIotCard", "Дом с Алисой", "яндекс умный дом устройства приборы управление голосом доступ токен"],
+    ["haResponses", "Ответы сервисов Home Assistant", "esphome сервис скрипт датчик статистика разрешения return_response"],
     ["haLocalCard", "Home Assistant на колонке", "установить переустановить обновить удалить home assistant ха ha"],
     ["zigbeeCard", "Устройства Zigbee", "подключить zigbee зигби датчик лампа лента rgb цвет подсветка розетка умный дом"],
     ["btnPluginImportOpen", "Добавить плагин", "установить расширения плагины модули"],
@@ -603,7 +607,7 @@
       const panel = target.closest(".panel");
       const section = panel ? document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]')?.dataset.title : "Управление";
       const group = target.closest("#timersCard") ? "timers" : id.startsWith("remote") ? "remote" :
-        /^(mqtt|wyo|wifiAdb|sysDns|sysAutoDns|devHost|osmOpenWifiBtn|btnQuickBt)/.test(id) ? "network" :
+        /^(mqtt|wyo|wifiAdb|sysDns|sysAutoDns|serviceProxyMount|devHost|osmOpenWifiBtn|btnQuickBt)/.test(id) ? "network" :
         panel?.id?.slice(4) || "overview";
       const rank = q ? matches(terms, normalize(label), normalize(aliases), normalize(section || "")) : 1;
       if (rank) hits.push({id, label, kind, section, group, rank:rank - (fromForm ? .25 : 0)});

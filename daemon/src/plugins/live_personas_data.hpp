@@ -12,6 +12,7 @@
 
 #include "assistant/assistant_voices.hpp"
 #include "plugins/live_personas_voice.hpp"
+#include "plugins/persona_ffi.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/json_min.hpp"
 #include "utils/text.hpp"
@@ -358,6 +359,11 @@ inline std::string face_scene(const std::string& style) {
 
 inline std::string profile_prompt(const Persona& p, const std::string& memory,
                                   const std::string& assigned_name = {}) {
+#ifdef OPENSTATION_RUST_PERSONA
+    return ffi::text(ffi::os_persona_prompt, ffi::Prompt{
+        ffi::view(p.character_prompt), ffi::view(p.name), ffi::view(assigned_name),
+        ffi::view(p.speech_style), ffi::view(memory), {p.expressiveness, p.humor, p.talkativeness}});
+#else
     std::string s = p.character_prompt;
     const auto name = voices_detail::trim_ws(assigned_name);
     if (!name.empty() && name != p.name) {
@@ -375,6 +381,7 @@ inline std::string profile_prompt(const Persona& p, const std::string& memory,
     if (!p.speech_style.empty()) s += "\nСтиль речи: " + p.speech_style + ".";
     if (!memory.empty()) s += "\nПамять последних реплик:\n" + memory;
     return s;
+#endif
 }
 
 } // namespace personas

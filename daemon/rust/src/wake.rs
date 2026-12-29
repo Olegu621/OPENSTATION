@@ -1,10 +1,15 @@
 //! Wake-word policy. The daemon owns the clocks, text and playback history.
 //! Inputs and output buffers are lent for a single call, even on a sizing pass.
 
+mod bluetooth;
+mod clock;
 mod commands;
 mod frames;
 mod input;
+mod instant;
+mod intent;
 mod keywords;
+mod model;
 mod music;
 mod stop;
 mod streams;

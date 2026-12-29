@@ -1,4 +1,4 @@
-﻿# Build native static Linux aarch64 openstationd + armhf midi_alice_wake for Yandex Station Midi (YNDX-00054 / cucumber).
+﻿# Build native static Linux aarch64 openstationd + dual-ABI Rust midi_alice_wake for Yandex Station Midi (YNDX-00054 / cucumber).
 param(
     [string]$Version = "",
     [ValidateSet("stable","beta")][string]$ReleaseTrack = "stable"
@@ -78,19 +78,12 @@ if ($Strip) {
     Copy-Item -Force $BuiltBin $DestBin
 }
 
-# Build armhf glibc 2.36 stock «Алиса» VQE + spotter helper when Zig is present
-$WakeSrc = Join-Path $release.Source "midi_alice_wake.c"
+# CMake embeds aarch64 and emits armhf for the existing installer.
 $WakeBin = Join-Path $OutDir "midi_alice_wake"
 if ($release.Track -eq "beta") {
     Copy-Item -LiteralPath (Join-Path $release.Source "install_midi.sh") -Destination $OutDir -Force
-    if (-not $ZigExe -or -not (Test-Path -LiteralPath $WakeSrc)) {
-        Copy-Item -LiteralPath (Join-Path $release.Source "midi_alice_wake") -Destination $WakeBin -Force
-    }
 }
-if ($ZigExe -and (Test-Path $WakeSrc)) {
-    & $ZigExe cc -target arm-linux-gnueabihf.2.36 -O2 -s -o $WakeBin $WakeSrc -lm
-    if ($LASTEXITCODE -ne 0) { throw "Failed to build armhf midi_alice_wake helper" }
-}
+Copy-Item -LiteralPath (Join-Path $BuildDir "midi_alice_wake") -Destination $WakeBin -Force -ErrorAction Stop
 
 $Size = (Get-Item $DestBin).Length
 $Sha = (Get-FileHash $DestBin -Algorithm SHA256).Hash.ToLower()

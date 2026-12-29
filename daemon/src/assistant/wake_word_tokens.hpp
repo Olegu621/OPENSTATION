@@ -60,6 +60,7 @@ public:
         return !vocab_.empty();
     }
 
+    std::string neutral_graph() const { return {}; }
     std::string idle_graph(const std::string& normal_keywords, int sensitivity, float name_score) const {
         std::string idle_keywords;
         std::istringstream input(normal_keywords);
@@ -105,12 +106,14 @@ public:
         add_music_kw("предыдущее", 1.05, 0.18, "@music_prev");
         add_music_kw("предыдущий", 1.05, 0.18, "@music_prev");
         add_music_kw("пауза", 1.10, 0.19, "@music_pause");
+        add_music_kw("поставь на паузу", 1.20, 0.17, "@music_pause_long");
         add_music_kw("громче", 1.15, 0.19, "@music_louder");
         add_music_kw("погромче", 1.15, 0.18, "@music_louder_long");
         add_music_kw("сделай громче", 1.20, 0.17, "@music_louder_long");
         add_music_kw("сделай погромче", 1.20, 0.17, "@music_louder_long");
         add_music_kw("прибавь звук", 1.20, 0.17, "@music_louder_long");
         add_music_kw("прибавь громкость", 1.20, 0.17, "@music_louder_long");
+        add_music_kw("увеличь громкость", 1.20, 0.17, "@music_louder_long");
         // ru-vosk-small/tokens.txt lacks "▁ти", so greedy encoding splits "тише" as
         // "▁т + и + ше" (rare bare onset). Add fused-syllable variant "ти + ше" (and
         // "ти + ш + е") while keeping thresholds high enough to resist TV/movie speech.
@@ -120,6 +123,13 @@ public:
         add_music_kw("сделай потише", 1.20, 0.16, "@music_quieter_long");
         add_music_kw("убавь звук", 1.20, 0.17, "@music_quieter_long");
         add_music_kw("убавь громкость", 1.20, 0.17, "@music_quieter_long");
+        add_music_kw("уменьши громкость", 1.20, 0.17, "@music_quieter_long");
+        if (has_token("▁у") && has_token("м") && has_token("ень") && has_token("ши") &&
+            has_token("▁гр") && has_token("ом") && has_token("ко") && has_token("сть")) {
+            char mod[96];
+            std::snprintf(mod, sizeof(mod), ":1.20 #%.2f @music_quieter_long\n", 0.17 + sens_bump);
+            music_keywords += std::string("▁у м ень ши ▁гр ом ко сть ") + mod;
+        }
         {
             char mod[96];
             std::snprintf(mod, sizeof(mod), ":1.35 #%.2f @music_quieter\n", 0.16 + sens_bump);
@@ -467,6 +477,8 @@ struct Lexicon;
 extern "C" size_t os_wake_graph(const Lexicon*, Bytes names, uint8_t mode, int32_t sensitivity,
                                  float name_score, uint8_t* out, size_t capacity);
 extern "C" Lexicon* os_wake_lexicon_new(Bytes text);
+extern "C" void os_instant_graph(const Lexicon*, Bytes names, Bytes graph, uint32_t revision,
+                                  bool playing, void* ctx, Write write);
 extern "C" void os_wake_lexicon_free(Lexicon* value);
 extern "C" uint8_t os_wake_lexicon_has(const Lexicon* value, Bytes token);
 extern "C" size_t os_wake_keywords(const Lexicon* value, Bytes input, uint8_t mode,
@@ -496,6 +508,11 @@ public:
         lexicon_.reset(wake_ffi::os_wake_lexicon_new(wake_ffi::view(text)), wake_ffi::os_wake_lexicon_free);
         return !empty();
     }
+    std::string neutral_graph() const {
+        return wake_ffi::render([&](uint8_t* data, size_t n) {
+            return wake_ffi::os_wake_graph(lexicon_.get(), {}, 2, 0, 0, data, n);
+        });
+    }
     std::string idle_graph(const std::string& names, int sensitivity, float score) const {
         return wake_ffi::render([&](uint8_t* data, size_t n) {
             return wake_ffi::os_wake_graph(lexicon_.get(), wake_ffi::view(names), 0, sensitivity, score, data, n);
@@ -514,6 +531,14 @@ public:
         result.resize(size);
         if (repeat) render();
         return result;
+    }
+    void extend_graph(std::string& graph, const std::string& names, uint32_t revision, bool playing) const {
+        std::string next;
+        wake_ffi::os_instant_graph(lexicon_.get(), wake_ffi::view(names), wake_ffi::view(graph),
+            revision, playing, &next, [](void* ctx, wake_ffi::Bytes data) {
+                *static_cast<std::string*>(ctx) = wake_ffi::copy(data);
+            });
+        if (!next.empty()) graph.swap(next);
     }
     bool empty() const { return !lexicon_; }
     bool has_token(const std::string& token) const {

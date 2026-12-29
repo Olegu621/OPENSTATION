@@ -1,10 +1,18 @@
 #pragma once
 #include "assistant/smart_dns.hpp"
 #include <atomic>
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace openstation {
+#if defined(OPENSTATION_RUST_DNS) && (defined(__ANDROID__) || defined(__linux__))
+extern "C" uint64_t os_assistant_tunnel(bool openai = false);
+extern "C" const char* os_proxy_dns_pause();
+#else
+inline constexpr uint64_t os_assistant_tunnel(bool = false) { return 0; }
+inline constexpr const char* os_proxy_dns_pause() { return nullptr; }
+#endif
 class TlsWsClient;
 enum class GeminiRefusal;
 

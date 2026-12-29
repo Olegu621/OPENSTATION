@@ -363,6 +363,23 @@ impl History {
     /// foreground utterance, including its soft syllables, before committing.
     /// Frames are 32 ms. 0 rejects, 1 accepts, 2 waits for the trailing pause.
     pub(crate) fn standalone_command(&self, limit: usize, initial_s: bool) -> u8 {
+        self.standalone_since(limit, initial_s, CAP)
+    }
+
+    /// Reject speech that started before the first matching Sherpa token.
+    /// This also catches a negation immediately preceding a valid phrase.
+    pub(crate) fn standalone_since(&self, limit: usize, initial_s: bool, oldest: usize) -> u8 {
+        self.standalone_window(limit, initial_s, oldest, 0)
+    }
+    /// In reverse history, the first audible frame cannot be older than
+    /// 'oldest' and the last one cannot be more recent than 'newest'.
+    pub(crate) fn standalone_window(
+        &self,
+        limit: usize,
+        initial_s: bool,
+        oldest: usize,
+        newest: usize,
+    ) -> u8 {
         let n = self.len();
         if n < 12 {
             return 0;
@@ -388,15 +405,18 @@ impl History {
         let Some(end) = (0..n).find(|&i| foreground.has(self.ago(i))) else {
             return 0;
         };
-        if end > 34 {
+        if end > 34 || end < newest {
             return 0;
         }
-        let gap_needed = if adaptive { 9 } else { 14 };
+        // A noisy room must not shorten the *pause* separating words.
+        // 14 frames before the phrase and 16 after keep a short comma
+        // ("тише воды, ниже травы") from acting as an end of command.
+        let gap_needed = 14;
         let (mut gap, mut voiced, mut hiss, mut total) = (0, 0, 0, 0);
         for i in end..n {
             let f = self.ago(i);
             if foreground.has(f) {
-                if i - end >= limit {
+                if i > oldest || i - end >= limit {
                     return 0;
                 }
                 gap = 0;
@@ -422,7 +442,7 @@ impl History {
                         }
                     }
                 }
-                return if end < 9 { 2 } else { 1 };
+                return if end < 16 { 2 } else { 1 };
             }
         }
         0
@@ -457,6 +477,50 @@ impl History {
             .map(|i| self.ago(i).level)
             .fold(0., f32::max)
     }
+}
+
+/// The speaker can be playing even when echo cancellation has left only
+/// silence. Feeding those frames to KWS forever makes the decoder alignment
+/// depend on how long the track has been playing. Keep Silero and the
+/// circular pre-roll, but let KWS drain its normal 960 ms tail in that case.
+/// Use a low, capped floor: music, quiet words and short transients still
+/// start a stream even if Silero is uncertain or the noise estimate is high.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_playback_signal(rms: f32, peak: f32, floor: f32, voiced: bool) -> bool {
+    // Silero can keep its speech flag set for more than two seconds
+    // after a word has ended. A latched flag by itself is not a new
+    // syllable. Keep the lower threshold for a faint voiced consonant,
+    // but let the normal tail expire on echo-cancelled room noise.
+    peak >= 144.
+        || rms >= (floor * 1.35).clamp(24., 32.)
+        || voiced && (peak >= 72. || rms >= (floor * 1.12).clamp(22., 24.))
+}
+
+/// Continuous speaker playback otherwise retains Sherpa state indefinitely.
+/// Prefer a full quiet decoder tail. A single dip between syllables or right
+/// at the last phoneme is too early: the last encoder chunk is still pending.
+/// Keep the original hard upper bound for persistently loud backgrounds.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_rollover(
+    h: &History,
+    windows: i32,
+    mean: f32,
+    avg: f32,
+    pending: bool,
+) -> bool {
+    const BEGIN: i32 = 937; // ~30 s
+    const LIMIT: i32 = 1_250; // 40 s
+    const QUIET: usize = 30; // 960 ms, as for the normal KWS hangover
+    if windows >= LIMIT {
+        return true;
+    }
+    if windows < BEGIN || pending || mean > avg * 0.85 || h.len() < QUIET {
+        return false;
+    }
+    (0..QUIET).all(|i| {
+        let f = h.ago(i);
+        !f.audible && !(f.above_music_floor && (f.voiced || f.sibilant))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -650,6 +714,59 @@ mod tests {
             &mut idle, 160., 610., 160., 80, false, false, 0, false
         ));
     }
+    #[test]
+    fn only_drain_in_quiet_echo_cancelled_playback() {
+        for floor in [0., 16., 21., 90., 300.] {
+            assert!(!os_wake_playback_signal(22., 85., floor, false));
+            assert!(os_wake_playback_signal(32., 90., floor, false));
+            assert!(os_wake_playback_signal(16., 150., floor, false));
+            assert!(os_wake_playback_signal(16., 80., floor, true));
+        }
+    }
+
+    #[test]
+    fn lingering_vad_cannot_bridge_two_utterances_over_a_quiet_bed() {
+        let mut tail = 30;
+        for i in 0..66 {
+            // The recorded classifier stayed high even after 66 quiet
+            // windows. Closing the decoder must not require it to reset.
+            let r = 20.25 + (i % 3) as f32 * 0.25;
+            if os_wake_playback_signal(r, 35., 21., true) {
+                tail = 30;
+            } else if tail > 0 {
+                tail -= 1;
+            }
+        }
+        assert_eq!(tail, 0);
+        assert!(os_wake_playback_signal(23.6, 51., 21., true));
+        assert!(os_wake_playback_signal(16., 72., 90., true));
+        assert!(!os_wake_playback_signal(0., 0., 0., true));
+    }
+
+    #[test]
+    fn decoder_refresh_leaves_the_end_of_a_word_for_the_old_stream() {
+        let mut h = History::default();
+        for _ in 0..96 {
+            os_history_push(&mut h, 18., 24., false, false);
+        }
+        assert!(!os_wake_rollover(&h, 936, 0., 1., false));
+        assert!(os_wake_rollover(&h, 937, 0., 1., false));
+        for _ in 0..37 {
+            os_history_push(&mut h, 680., 24., true, false);
+        }
+        // This is where a single dip discarded "убавь громкость".
+        for i in 0..29 {
+            os_history_push(&mut h, 18., 24., false, false);
+            assert!(!os_wake_rollover(&h, 937 + i, 0., 1., false));
+        }
+        os_history_push(&mut h, 18., 24., false, false);
+        assert!(os_wake_rollover(&h, 966, 0., 1., false));
+        assert!(!os_wake_rollover(&h, 966, 0., 1., true));
+        os_history_push(&mut h, 900., 24., true, true);
+        assert!(!os_wake_rollover(&h, 1249, 0., 1., false));
+        assert!(os_wake_rollover(&h, 1250, 1., 1., false));
+    }
+
     #[test]
     fn suppress_continuous_speech_not_an_isolated_name() {
         let mut h = History::default();

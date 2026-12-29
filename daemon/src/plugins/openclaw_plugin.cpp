@@ -2,6 +2,7 @@
 
 #include "assistant/tls_ws_client.hpp"
 #include "utils/base64.hpp"
+#include "net/bounded_resolver.hpp"
 #include "utils/logger.hpp"
 
 #include <mbedtls/sha1.h>
@@ -109,13 +110,21 @@ public:
                  const std::atomic<bool>& stop_flag,
                  int timeout_ms = 8000) {
         close();
+#ifdef OPENSTATION_TCP_RUST_ABI
+        const auto result = resolver::os_tcp_connect(host.c_str(), port, timeout_ms, resolver::TcpProfile::Gateway,
+                {&stop_flag, nullptr, nullptr, resolver::openstation_read_stop});
+        err_out = result.error;
+        const int fd = result.fd;
+        if (fd < 0) return false;
+#else
         struct addrinfo hints {};
         hints.ai_family = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         char port_str[16] {};
         std::snprintf(port_str, sizeof(port_str), "%d", port);
         struct addrinfo* res = nullptr;
-        if (::getaddrinfo(host.c_str(), port_str, &hints, &res) != 0 || !res) {
+        if (resolver::resolve(host.c_str(), port_str, hints, &res, std::min(timeout_ms, 3000),
+                              &stop_flag) != 0 || !res) {
             err_out = "DNS error for " + host;
             return false;
         }
@@ -140,6 +149,7 @@ public:
             err_out = "TCP connect failed";
             return false;
         }
+#endif
         fd_ = fd;
 
         unsigned char key_raw[16] {};

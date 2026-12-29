@@ -20,6 +20,21 @@
 
 namespace openstation {
 
+struct RelayObservation {
+    uint32_t values[5]{};
+    uint8_t seen{};
+    bool matched{};
+};
+static_assert(sizeof(RelayObservation) == 24);
+#ifdef OPENSTATION_RUST_ZIGBEE
+extern "C" unsigned os_relay_hobeian(const char*, size_t, const char*, size_t);
+extern "C" int os_relay_observe(RelayObservation*, const uint8_t*, size_t, bool, bool, bool, bool);
+extern "C" void os_relay_observed(const RelayObservation*, void*, void (*)(void*, const char*, uint32_t));
+extern "C" unsigned os_relay_count(const char*, size_t, const char*, size_t);
+extern "C" uint64_t os_relay_id(uint64_t, unsigned);
+extern "C" unsigned os_relay_report(unsigned, uint16_t, uint8_t);
+#endif
+
 struct ZigbeeDevice {
     uint64_t ieee = 0;
     uint16_t short_addr = 0;
@@ -52,28 +67,55 @@ struct ZigbeeDevice {
         bool known = false, on = false, pending = false;
     };
     std::array<Gang, 4> gangs{};
-    bool hobeian_switch() const {
+    RelayObservation relay_observation{};
+    unsigned hobeian_switch() const {
+#ifdef OPENSTATION_RUST_ZIGBEE
+        return os_relay_hobeian(model.data(), model.size(), manufacturer.data(), manufacturer.size());
+#else
         return model == "ZG-302Z1" && manufacturer == "HOBEIAN";
+#endif
     }
     int64_t next_health_read_ms = 0;
     bool is_ts0013() const {
         return model == "TS0013" && manufacturer == "_TZ3000_teuxbx4c";
     }
+    unsigned gang_count() const {
+#ifdef OPENSTATION_RUST_ZIGBEE
+        return os_relay_count(model.data(), model.size(), manufacturer.data(), manufacturer.size());
+#else
+        return is_ts0013() ? 3u : 1u;
+#endif
+    }
+    bool multi_gang() const { return gang_count() > 1; }
+    unsigned report_channel(uint16_t cluster, uint8_t src) const {
+#ifdef OPENSTATION_RUST_ZIGBEE
+        return os_relay_report(gang_count(), cluster, src);
+#else
+        return cluster == 6 && (src == 2 || src == 3) ? src : 1;
+#endif
+    }
     // Local IDs are used only by the UI and integrations, never on the radio.
     uint64_t logical_id(unsigned ep) const {
+#ifdef OPENSTATION_RUST_ZIGBEE
+        return os_relay_id(ieee, ep);
+#else
         return ep == 1 ? ieee : ieee ^ (0x0200000000000000ULL | ep);
+#endif
     }
     ZigbeeDevice view(unsigned ep) const {
         auto v = *this;
-        if (!is_ts0013() || ep < 1 || ep > 3) return v;
+        if (!multi_gang() || ep < 1 || ep > gang_count()) return v;
         v.endpoints = {static_cast<uint8_t>(ep)};
         v.on_ep = ep;
         if (ep > 1) {
             v.ieee = logical_id(ep);
-            v.name = gangs[ep].name.empty() ? "TS0013 " + std::to_string(ep) : gangs[ep].name;
+            v.name = gangs[ep].name.empty() ? model + " " + std::to_string(ep) : gangs[ep].name;
             v.room = gangs[ep].room;
             v.has_on = gangs[ep].known;
             v.on_state = gangs[ep].on;
+            // Motion belongs to the physical device, not a second MQTT entity.
+            v.has_occupancy = v.occupancy = false;
+            v.relay_observation = {};
         }
         return v;
     }
@@ -363,6 +405,11 @@ private:
     uint16_t allocate_short_addr_locked();
     ZigbeeDevice* find_device_by_short_locked(uint16_t short_addr);
     ZigbeeDevice* find_device_by_query_locked(const std::string& q, unsigned& endpoint);
+#ifdef OPENSTATION_RUST_ZIGBEE
+    enum class RelayEvent : unsigned { Start, Report, Command };
+    int relay_locked(ZigbeeDevice&, unsigned, RelayEvent, bool = false, const std::string& = {});
+    unsigned relay_route_locked(uint64_t id) const;
+#endif
     bool unique_gang_locked(uint64_t id) const;
     std::vector<ZigbeeDevice> views_locked() const;
     static void update_device_category_locked(ZigbeeDevice& d);

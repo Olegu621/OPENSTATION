@@ -6,4 +6,7 @@
         <item name="android:textColorPrimary">#F1F5F9</item>
         <item name="android:textColorSecondary">#94A3B8</item>
     </style>
+    <style name="Theme.OpenStationLauncher.Home" parent="Theme.OpenStationLauncher">
+        <item name="android:windowFullscreen">true</item>
+    </style>
 </resources>

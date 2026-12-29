@@ -80,9 +80,11 @@ test("HA checks the address and asks before reusing a token on another server", 
   const ui={haUrl:field(), haToken:field(), btnHaSave:field()};
   const saved={url:"http://old-host:8123", tokenSet:false};
   const sent=[], notices=[], prompts=[];
+  let clearedCatalog=0;
   let approved=false;
   const save = app.slice(app.indexOf('if ($("btnHaSave"))'), app.indexOf('if ($("btnHaReconfig"))'));
   vm.runInNewContext(save, {
+    haResponses: {}, resetHaChoices: () => { ++clearedCatalog; },
     URL, $:id=>ui[id], state:{config:{homeAssistant:saved}}, haDraft:false,
     confirm:text=>{prompts.push(text);return approved;}, showToast:text=>notices.push(text), loadHome(){},
     pushPartialConfig:async patch=>{
@@ -100,6 +102,7 @@ test("HA checks the address and asks before reusing a token on another server", 
   approved=true;
   await ui.btnHaSave.click();
   assert.deepEqual(sent,[{url:"http://new-host:8123"}]);
+  assert.equal(clearedCatalog,1);
   ui.haUrl.value="https://domain?wrong";
   ui.haToken.value="new-token";
   await ui.btnHaSave.click();
@@ -108,6 +111,7 @@ test("HA checks the address and asks before reusing a token on another server", 
   await ui.btnHaSave.click();
   assert.equal(prompts.length,2);
   assert.deepEqual(sent[1],{url:"https://xn--d1aqf.xn--p1ai", token:"new-token"});
+  assert.equal(clearedCatalog,2);
   assert.equal(ui.haToken.value,"");
 });
 

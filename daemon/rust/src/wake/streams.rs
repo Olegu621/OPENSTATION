@@ -52,10 +52,14 @@ const KEEP_TAIL: u32 = 8;
 
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_feed(flags: u32) -> u32 {
+    feed(flags, super::instant::active())
+}
+
+fn feed(flags: u32, instant: bool) -> u32 {
     let alarm = flags & (IDLE | RINGING) == IDLE | RINGING && flags & (NAME | MEDIA) != 0;
     let music = flags & (IDLE | TRACK | NAME | RINGING | REPLY) == IDLE | TRACK | NAME;
-    let local_name =
-        flags & (IDLE | NAME) == IDLE | NAME && (flags & STOCK == 0 || flags & SECOND != 0);
+    let local_name = flags & (IDLE | NAME) == IDLE | NAME
+        && (flags & STOCK == 0 || flags & SECOND != 0 || instant);
     let command = flags & COMMAND != 0;
     let reply = flags & REPLY != 0;
     if !(alarm || local_name || (music && flags & MEDIA != 0) || command || reply) {
@@ -73,6 +77,15 @@ pub extern "C" fn os_wake_feed(flags: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt_in_uses_the_existing_idle_stream_without_enabling_the_wake_word() {
+        assert_eq!(feed(IDLE | STOCK | NAME, false), 0);
+        assert_eq!(feed(IDLE | STOCK | NAME, true), FEED);
+        assert_eq!(feed(IDLE | STOCK | NAME | TRACK, true), FEED | MUSIC_ENV);
+        assert_eq!(feed(IDLE | STOCK, true), 0);
+        assert_eq!(feed(STOCK | NAME, true), 0);
+    }
 
     #[test]
     fn carry_name_tail_only_into_an_active_voice_turn() {

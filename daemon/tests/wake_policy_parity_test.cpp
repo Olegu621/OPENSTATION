@@ -52,7 +52,7 @@ static void check_music_commands() {
             const bool speech = j>=silence && j<silence+talk && rng()%7;
             frames.push(float(level + rng()%(speech?1900:20)), float(level), speech, rng()%4==0);
         }
-        const std::string label = i%5==0 ? "music_louder_long" : i%5==1 ? "music_quieter_long" : labels[rng()%7];
+        const std::string label = i%5==0 ? "music_louder_long" : i%5==1 ? "music_quieter_long" : i%5==2 ? "music_pause_long" : labels[rng()%7];
         const uint32_t flags=MusicEligible|MusicGuard|(label=="стоп"?uint32_t(MusicStopHit):0U);
         MusicTracker a,b;
         const auto expected=old::recognize_music(a,frames,label,10000,0,flags);
@@ -153,7 +153,11 @@ int main(int argc, char** argv) {
     for (int s=10;s<=100;++s) {
         const auto words=active.music_graph(s);
         assert(words==previous.music_graph(s));
-        if (argc>1) assert(words.find("@music_quieter")!=std::string::npos);
+        if (argc>1) {
+            assert(words.find("@music_quieter")!=std::string::npos);
+            assert(words.find("@music_pause_long")!=std::string::npos);
+            assert(words.find("▁у м ень ши ▁гр ом ко сть :1.20")!=std::string::npos);
+        }
         for (const auto& entry:entries) {
             const auto names=active.format_keywords_buf(entry);
             const float bias=idle_name_score(names,s);

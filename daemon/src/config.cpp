@@ -3,6 +3,7 @@
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/catalog_rust.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
@@ -470,11 +471,15 @@ void DaemonConfig::sanitize_and_validate() {
         if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
             assistant.voice_barge_in_mode = "commands";
         }
+#ifdef OPENSTATION_RUST_CATALOG
+        if (!catalog::accepts(catalog::Direct, assistant.openai_model)) {
+#else
         if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+#endif
             LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
             assistant.openai_model = "gpt-realtime-2.1-mini";
         }
-        if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_voice)) {
             assistant.openai_voice = "marin";
         }
         if (!is_one_of(assistant.openai_delivery, {"natural", "calm", "expressive", "custom"})) {
@@ -494,18 +499,24 @@ void DaemonConfig::sanitize_and_validate() {
         }
         assistant.openai_proxy_host = std::move(clean_oa_proxy);
         if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
+#ifdef OPENSTATION_RUST_CATALOG
+        if (!catalog::accepts(catalog::OAuth, assistant.openai_oauth_realtime_model)) {
+#else
         if (!is_one_of(assistant.openai_oauth_realtime_model,
                        {"gpt-realtime-1.5", "gpt-live-1.1-codex",
                         "gpt-realtime-2.1-mini", "gpt-realtime-2.1",
                         "gpt-realtime-mini", "gpt-realtime"})) {
+#endif
             assistant.openai_oauth_realtime_model = "gpt-realtime-1.5";
         }
-        if (!is_one_of(assistant.openai_oauth_voice,
-                       {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_oauth_voice)) {
             assistant.openai_oauth_voice = "marin";
         }
         if (assistant.openai_oauth_model == "gpt-5.4" || assistant.openai_oauth_model == "gpt-5.2") {
             assistant.openai_oauth_model = "gpt-6.3-astra";
+#ifdef OPENSTATION_RUST_CATALOG
+        } else if (!catalog::accepts(catalog::Text, assistant.openai_oauth_model)) {
+#else
         } else if (assistant.openai_oauth_model == "gpt-5.4-mini" ||
                    assistant.openai_oauth_model == "gpt-5.3-codex" ||
                    assistant.openai_oauth_model == "gpt-5.1-codex-mini" ||
@@ -513,6 +524,7 @@ void DaemonConfig::sanitize_and_validate() {
                               {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna",
                                "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
                                "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna", "gpt-reserve"})) {
+#endif
             assistant.openai_oauth_model = "gpt-6.2-sol";
         }
         std::string clean_oauth_proxy;
@@ -1011,6 +1023,9 @@ json::Value DaemonConfig::to_json() const {
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
+    ha["responseServices"] = Value::make_arr();
+    for (const auto& id : home_assistant.response_services)
+        ha["responseServices"].push(Value::make_str(id));
     root["homeAssistant"] = std::move(ha);
 
     Value yiot = Value::make_obj();
@@ -1476,11 +1491,23 @@ void DaemonConfig::from_json(const json::Value& v) {
     }
 
     if (auto* ha = v.get("homeAssistant"); ha && ha->is_obj()) {
+        const auto old_url = home_assistant.url;
+        const auto old_token = home_assistant.token;
         if (auto* x = ha->get("url"); x && x->is_str()) home_assistant.url = x->as_str();
         if (auto* clr = ha->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
             home_assistant.token.clear();
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
             home_assistant.token = x->as_str();
+        }
+        // Never silently carry an allowlist over to a different HA server or user.
+        if (home_assistant.url != old_url || home_assistant.token != old_token)
+            home_assistant.response_services.clear();
+        if (const auto* ids = ha->get("responseServices")) {
+            home_assistant.response_services.clear();
+            if (HomeAssistantConfig::valid_services(*ids) &&
+                !home_assistant.url.empty() && !home_assistant.token.empty()) {
+                for (const auto& item : ids->arr_val) home_assistant.response_services.insert(item.as_str());
+            }
         }
     }
 

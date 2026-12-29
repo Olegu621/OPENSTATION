@@ -230,6 +230,7 @@ private:
     double scene_trans_dur_sec_ = 0.45;
     std::vector<FloatRgb> scr_prev_frame_;
     std::vector<FloatRgb> scr_curr_frame_;
+    std::vector<MatrixRgb> scr_face_frame_;
     std::vector<FloatRgb> scr_trail_buf_;
     std::vector<LedParticle> scr_particles_;
     float prev_bass_energy_ = 0.0f;

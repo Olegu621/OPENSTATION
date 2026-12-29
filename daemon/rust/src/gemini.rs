@@ -5,7 +5,9 @@ use serde_json::Value;
 use std::{collections::HashSet, ffi::c_void, slice};
 
 mod audio;
+mod diagnostics;
 mod error;
+mod resumption;
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Debug)]

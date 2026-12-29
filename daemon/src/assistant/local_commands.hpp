@@ -19,6 +19,17 @@ struct Intent {
     Intent(Kind k = Kind::Unknown, int n = 0, std::string s = {}, QuickAction q = {})
         : kind(k), number(n), text(std::move(s)), media(std::move(q)) {}
 };
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_SPOKEN_PARITY)
+#ifdef OPENSTATION_SPOKEN_PARITY
+namespace legacy {
+using legacy_quick::quick_command_from_transcript;
+using legacy_quick::quick_duration_seconds;
+using legacy_quick::quick_duration_number;
+using legacy_quick::quick_request;
+using legacy_quick::quick_single_target;
+using legacy_quick::take_prefix;
+using legacy_quick::take_suffix;
+#endif
 inline std::string_view clean(std::string_view s) {
     auto begin = s.find_first_not_of(" ,\t\r\n");
     if (begin == s.npos) return {};
@@ -137,24 +148,6 @@ inline std::string power_target(std::string_view name) {
     return std::string(name);
 }
 
-// An exact user-given name wins. A tie must never choose the first device.
-template<class Devices, class Normalize>
-inline int power_device_index(const Devices& devices, const std::string& query, Normalize normalize) {
-    if (query.empty()) return -1;
-    const auto declined = power_target(query);
-    int exact = -1, fallback = -1;
-    for (size_t i = 0; i < devices.size(); ++i) {
-        const auto name = normalize(devices[i]);
-        if (name == query) {
-            if (exact >= 0) return -2;
-            exact = static_cast<int>(i);
-        } else if (name == declined) {
-            fallback = fallback == -1 ? static_cast<int>(i) : -2;
-        }
-    }
-    return exact >= 0 ? exact : fallback;
-}
-
 // Arguments are normalized to lower case by the ASR/text entry point.
 // Only exact, bounded commands may operate hardware. No partial ASR hypotheses.
 inline Intent parse(std::string_view text, std::string_view name = {}) {
@@ -254,6 +247,52 @@ inline std::string scene_candidate_phrase(std::string_view text, std::string_vie
     auto s = quick_request(strip_name(text, name));
     if (s.empty() || s.size() > 80) return {};
     return std::string(s);
+}
+
+#ifdef OPENSTATION_SPOKEN_PARITY
+} // namespace legacy
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+static_assert(int(Kind::Media)==1 && int(Kind::Scene)==13);
+inline Intent parse(std::string_view text,std::string_view name = {}) {
+    const auto r=spoken_ffi::os_parse_spoken(spoken_ffi::bytes(text),spoken_ffi::bytes(name),1);
+    if (r.kind <= 0 || r.kind > int(Kind::Scene) || r.size>sizeof(r.text)) return {};
+    if (r.kind == int(Kind::Media)) {
+        auto action=spoken_ffi::media(r);
+        if(action.command==QuickCommand::None) return {};
+        return {Kind::Media,0,{},std::move(action)};
+    }
+    return {Kind(r.kind),r.value,std::string(r.text,r.size)};
+}
+inline std::string normalized_target(std::string_view s, std::string_view name, uint8_t mode) {
+    return wake_ffi::render([&](uint8_t* dst, size_t capacity) {
+        return spoken_ffi::os_spoken_target(spoken_ffi::bytes(s),spoken_ffi::bytes(name),mode,dst,capacity);
+    });
+}
+inline std::string light_name(std::string_view name) { return normalized_target(name,{},0); }
+inline std::string power_target(std::string_view name) { return normalized_target(name,{},1); }
+inline std::string scene_candidate_phrase(std::string_view text,std::string_view name={}) {
+    return normalized_target(text,name,2);
+}
+#endif
+
+// An exact user-given name wins. A tie must never choose the first device.
+template<class Devices, class Normalize>
+inline int power_device_index(const Devices& devices, const std::string& query, Normalize normalize) {
+    if (query.empty()) return -1;
+    const auto declined = power_target(query);
+    int exact = -1, fallback = -1;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto name = normalize(devices[i]);
+        if (name == query) {
+            if (exact >= 0) return -2;
+            exact = static_cast<int>(i);
+        } else if (name == declined) {
+            fallback = fallback == -1 ? static_cast<int>(i) : -2;
+        }
+    }
+    return exact >= 0 ? exact : fallback;
 }
 
 inline bool uses_internet(QuickCommand command) {

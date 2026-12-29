@@ -60,7 +60,6 @@ class MainActivity : Activity(), StationTransportManager.Listener {
     private var wifiDialog: WifiSetupDialog? = null
 
     private val panel = StationPanel()
-    private var promptedWifiOnce = false
     private var promptedBtEnableOnce = false
     private var searchingSince = 0L
     private val refreshSearch = Runnable { onTransportStateChanged(transport.snapshot()) }
@@ -123,7 +122,6 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             putBoolean(IntentKeys.EXTRA_REMEMBER, remember)
         }
 
-        promptedWifiOnce = false
         wifiDialog?.dismiss()
         wifiDialog = null
         if (panel.current != null) {
@@ -255,21 +253,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             pushNativeStationProfileToWeb(snapshot)
             PlaybackService.start(this)
 
-            // Freshly flashed station connected over Bluetooth with NO Wi-Fi:
-            // automatically open the Wi-Fi setup sheet once so the user can pick their router right away!
-            if (!promptedWifiOnce &&
-                snapshot.mode == StationTransportManager.TransportMode.BLUETOOTH &&
-                !snapshot.wifiConnected &&
-                snapshot.wifiIp.isBlank()
-            ) {
-                promptedWifiOnce = true
-                val page = panel.current
-                webView.postDelayed({
-                    if (page === panel.current && !isFinishing && !isDestroyed && !transport.snapshot().wifiConnected) {
-                        openWifiConfigurator()
-                    }
-                }, 700L)
-            }
+            // First run owns Wi-Fi. The native quick action remains available offline.
         } else if (panel.current == null) {
             errorOverlay.visibility = View.VISIBLE
             val now = android.os.SystemClock.elapsedRealtime()
@@ -694,6 +678,7 @@ class MainActivity : Activity(), StationTransportManager.Listener {
             lower.endsWith(".html") || lower.endsWith(".htm") -> "text/html"
             lower.endsWith(".js") || lower.endsWith(".mjs") -> "application/javascript"
             lower.endsWith(".css") -> "text/css"
+            lower.endsWith(".wasm") -> "application/wasm"
             lower.endsWith(".svg") -> "image/svg+xml"
             lower.endsWith(".png") -> "image/png"
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") -> "image/jpeg"

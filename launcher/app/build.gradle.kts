@@ -19,8 +19,8 @@ android {
         applicationId = "com.openstation.launcher"
         minSdk = 23
         targetSdk = 28
-        versionCode = 137
-        versionName = "2.0.48"
+        versionCode = 138
+        versionName = "2.0.49"
     }
 
     buildFeatures {
@@ -87,11 +87,10 @@ dependencies {
     testImplementation("org.json:json:20240303")
 }
 
-// Release and debug use the same navigation and saver engine. An explicit
-// opt-out keeps Kotlin compatibility builds possible without an NDK.
+// First run always uses Rust. Only the optional screensaver can be disabled.
 val rustSaver = providers.gradleProperty("openstationRustSaver").getOrElse("true")
 require(rustSaver == "true" || rustSaver == "false") { "Expected -PopenstationRustSaver=true or false" }
-if (rustSaver == "true") {
+run {
     val targets = mapOf(
         "arm64-v8a" to ("aarch64-linux-android" to "aarch64-linux-android23"),
         "armeabi-v7a" to ("armv7-linux-androideabi" to "armv7a-linux-androideabi23"),
@@ -107,7 +106,7 @@ if (rustSaver == "true") {
         .firstOrNull { it.isFile } ?: error("Set ANDROID_NDK_HOME to an installed Android NDK")
     val rust = file("rust-saver/src/lib.rs")
     val bridge = file("rust-saver/saver_jni.c")
-    val libs = layout.buildDirectory.dir("generated/saverJni/${abis.joinToString("_")}").get().asFile
+    val libs = layout.buildDirectory.dir("generated/saverJni/$rustSaver/${abis.joinToString("_")}").get().asFile
     android.sourceSets.getByName("main").jniLibs.srcDir(libs)
     abis.forEach { abi ->
         val (target, androidTarget) = targets.getValue(abi)
@@ -129,6 +128,32 @@ if (rustSaver == "true") {
                 "-Clink-arg=${bridge.relativeTo(projectDir).invariantSeparatorsPath}",
                 rust.relativeTo(projectDir).invariantSeparatorsPath, "-o", lib)
         }
-        tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(link) }
+        val setupRoot = file("rust-setup")
+        val setupTarget = layout.buildDirectory.dir("setupCargo").get().asFile
+        val setupLib = libs.resolve("$abi/libopenstation_setup.so")
+        val setup = tasks.register<Exec>("linkRustSetup_$abi") {
+            inputs.files(fileTree("rust-setup/src") { include("**/*.rs") },
+                file("rust-setup/Cargo.toml"), file("rust-setup/Cargo.lock"),
+                file("../../daemon/rust/src/setup/motion.rs"))
+            outputs.file(setupLib)
+            workingDir(setupRoot)
+            environment("CARGO_ENCODED_RUSTFLAGS", listOf(
+                "--remap-path-prefix=${System.getProperty("user.home")}=/rust",
+                "--remap-path-prefix=${rootDir.parentFile.absolutePath}=/openstation"
+            ).joinToString("\u001f"))
+            commandLine("cargo", "rustc", "--locked", "--lib", "--target", target,
+                "--release", "--target-dir", setupTarget.absolutePath,
+                "--", "-C", "linker=$clang", "-C", "link-arg=--target=$androidTarget",
+                "-C", "link-arg=-Wl,--no-undefined,-z,max-page-size=16384")
+            doLast {
+                setupLib.parentFile.mkdirs()
+                setupTarget.resolve("$target/release/libopenstation_setup.so")
+                    .copyTo(setupLib, overwrite = true)
+            }
+        }
+        tasks.matching { it.name == "preBuild" }.configureEach {
+            dependsOn(setup)
+            if (rustSaver == "true") dependsOn(link)
+        }
     }
 }

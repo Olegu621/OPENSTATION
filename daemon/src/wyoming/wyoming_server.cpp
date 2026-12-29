@@ -504,6 +504,30 @@ bool WyomingServer::send_event(const std::shared_ptr<ClientConn>& conn, const st
     return ok;
 }
 
+json::Value WyomingServer::describe_info() const {
+    WyomingConfig c;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        c = cfg_;
+    }
+    json::Value info = json::Value::make_obj();
+    json::Value sat = json::Value::make_obj();
+    sat["name"] = json::Value::make_str(c.device_name);
+    sat["description"] = json::Value::make_str(
+        std::string(platform::current_profile().edition_name) + " Voice Satellite");
+    json::Value attr = json::Value::make_obj();
+    attr["name"] = json::Value::make_str("OpenStation");
+    attr["url"] = json::Value::make_str("https://github.com/openstation");
+    sat["attribution"] = std::move(attr);
+    sat["installed"] = json::Value::make_bool(true);
+    sat["version"] = json::Value::make_str("1.0.0");
+    sat["area"] = json::Value::make_str("Living Room");
+    sat["has_vad"] = json::Value::make_bool(!c.pulsar_nearest && !c.always_stream);
+    sat["supports_trigger"] = json::Value::make_bool(true);
+    info["satellite"] = std::move(sat);
+    return info;
+}
+
 void WyomingServer::accept_loop() {
     name_worker("os.wyoming.rx");
     while (running_.load()) {
@@ -537,10 +561,17 @@ void WyomingServer::accept_loop() {
         char ip[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
         std::string ip_str(ip);
-        LOGI("Wyoming", "Home Assistant connected from %s", ip_str.c_str());
 
         auto conn = std::make_shared<ClientConn>();
         conn->fd = cfd;
+#ifdef OPENSTATION_RUST_WAKE
+        const bool replacing = client_connected_.load();
+        if (replacing && !wyoming::os_wyoming_admit(cfd, describe_info().dump(-1).c_str(), this,
+                [](void* server) { return static_cast<WyomingServer*>(server)->running_.load(); })) continue;
+        if (!running_.load()) break;
+#else
+        constexpr bool replacing = false;
+#endif
         std::shared_ptr<ClientConn> prev;
         {
             std::lock_guard<std::mutex> lk(client_mu_);
@@ -549,9 +580,9 @@ void WyomingServer::accept_loop() {
             peer_addr_ = ip_str;
             finish_audio_locked(false);
             client_connected_.store(false);
-            remote_run_pipeline_.store(false);
+            remote_run_pipeline_.store(replacing);
         }
-        // Evict any previous/half-open peer immediately so HA reconnects without waiting for keepalive.
+        // The admission handshake consumed run-satellite on a replacement.
         shutdown_conn(prev);
         prev.reset();
         {
@@ -566,6 +597,7 @@ void WyomingServer::accept_loop() {
             std::lock_guard<std::mutex> tlk(tx_mu_);
             clear_tx_locked();
         }
+        LOGI("Wyoming", "Home Assistant connected from %s", ip_str.c_str());
         client_connected_.store(true);
         std::lock_guard<std::mutex> clk(client_thread_mu_);
         client_thread_ = std::thread([this, conn, ip_str]() {
@@ -653,27 +685,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
         }
 
         if (type == "describe") {
-            WyomingConfig c;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu_);
-                c = cfg_;
-            }
-            json::Value info = json::Value::make_obj();
-            json::Value sat = json::Value::make_obj();
-            sat["name"] = json::Value::make_str(c.device_name);
-            sat["description"] = json::Value::make_str(
-                std::string(platform::current_profile().edition_name) + " Voice Satellite");
-            json::Value attr = json::Value::make_obj();
-            attr["name"] = json::Value::make_str("OpenStation");
-            attr["url"] = json::Value::make_str("https://github.com/openstation");
-            sat["attribution"] = std::move(attr);
-            sat["installed"] = json::Value::make_bool(true);
-            sat["version"] = json::Value::make_str("1.0.0");
-            sat["area"] = json::Value::make_str("Living Room");
-            sat["has_vad"] = json::Value::make_bool(!c.pulsar_nearest && !c.always_stream);
-            sat["supports_trigger"] = json::Value::make_bool(true);
-            info["satellite"] = std::move(sat);
-            send_event(conn, "info", info);
+            send_event(conn, "info", describe_info());
         } else if (type == "run-satellite") {
             LOGI("Wyoming", "HA requested run-satellite");
             std::lock_guard<std::mutex> lk(client_mu_);

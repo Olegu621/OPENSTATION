@@ -1820,7 +1820,22 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   color: var(--text); white-space: pre-wrap; word-break: break-word; max-height: 180px; overflow: auto;
 }
 
-.dsp-studio-card { gap: 16px; }
+.dsp-studio-card { gap: 12px; }
+.dsp-studio-card > .pl-desc:empty { display: none; }
+.dsp-studio-card .js-dsp-output-note { margin: 0; line-height: 1.45; }
+.dsp-studio-card .pl-tag { max-width: 100%; overflow-wrap: anywhere; }
+.dsp-studio-card .dsp-eq16-head > div:first-child { flex: 1 1 220px; }
+.dsp-studio-card .dsp-eq16-head > div:last-child { margin-left: auto; }
+.dsp-studio-card .dsp-cols > :only-child, .dsp-studio-card .dsp-cols > :first-child:has(+ [hidden]) {
+  grid-column: 1 / -1;
+}
+@media (max-width: 480px) {
+  #soundDspMount .dsp-studio-card { padding: 12px; }
+  .dsp-studio-card .dsp-subcard { padding: 12px 10px; }
+  .dsp-studio-card .dsp-eq16-head { gap: 4px; }
+  .dsp-studio-card .dsp-presets-bar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; }
+  .dsp-studio-card .dsp-presets-bar .seg { min-height: 42px; padding: 4px; white-space: normal; }
+}
 .dsp-studio-card.bypassed .dsp-body { opacity: 0.58; filter: saturate(0.65); }
 .dsp-curve-panel {
   border-radius: 16px; padding: 12px 14px;
@@ -1853,6 +1868,7 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   justify-items: center; align-items: end; touch-action: pan-y;
 }
 .dsp-eq16-col { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; width: 100%; }
+.dsp-eq16-col:focus-within .dsp-eq16-val, .dsp-eq16-col:has([data-eq16-dragging]) .dsp-eq16-val { color: var(--accent); }
 .dsp-eq16-val { font-size: 0.66rem; color: var(--muted); font-variant-numeric: tabular-nums; line-height: 1; white-space: nowrap; }
 .dsp-eq16-track,
 #tab-plugins .dsp-eq16-track {
@@ -1866,7 +1882,12 @@ body.offline .content { opacity: 0.45; pointer-events: none; }
   -webkit-appearance: none; appearance: none;
   width: 102px; height: 7px; flex-shrink: 0;
   padding: 0; margin: 0; border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.14);
+  /* Keep the native hit box. Only the painted track should be narrow. */
+  background: linear-gradient(to right, transparent var(--eq-start,50%), var(--accent) var(--eq-start,50%),
+    var(--accent) var(--eq-end,50%), transparent var(--eq-end,50%)) center / calc(100% - var(--volume-thumb)) 5px no-repeat,
+    linear-gradient(var(--muted),var(--muted)) center / 2px 13px no-repeat,
+    linear-gradient(rgba(145,156,177,.4),rgba(145,156,177,.4)) center / calc(100% - var(--volume-thumb)) 5px no-repeat;
+  border: 0; box-shadow: none;
   transform: rotate(-90deg); transform-origin: center;
   cursor: pointer; touch-action: none;
 }
