@@ -272,7 +272,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
     led_screen.auto_brightness_sensitivity = std::clamp(led_screen.auto_brightness_sensitivity, 25, 300);
-    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
+    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 0, 100);
 
     if (!is_one_of(audio.output_route, {"auto", "speakers", "headphones", "both", "hdmi"})) {
         audio.output_route = "speakers";

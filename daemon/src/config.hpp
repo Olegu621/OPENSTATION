@@ -70,7 +70,7 @@ struct LedScreenConfig {
     int brightness = 100;                // 0..100 or max_brightness
     int auto_brightness_sensitivity = 100; // 25..300% lux curve sensitivity (default 100)
     bool auto_brightness = true;
-    int scroll_speed = 45;
+    int scroll_speed = 45; // 1..100, 0: default speed of a voice reply
 };
 
 struct AudioConfig {

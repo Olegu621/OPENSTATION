@@ -60,7 +60,17 @@ public:
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
     // Returns the effective duration: a scrolling text is never shown shorter than one full pass.
     int trigger_screen_text(const std::string& text, uint8_t r = 0, uint8_t g = 212, uint8_t b = 255, int duration_ms = 3500);
+    // The text of a voice reply. It passes once at a constant speed, whatever the voice
+    // state is, and its last letters stay for a second. Any other text replaces it, only a
+    // track title does not. Returns the time on the matrix.
+    int64_t show_voice_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, double px_per_sec);
+    void stop_voice_text();
     void trigger_music_track_banner(const std::string& title, uint8_t r = 110, uint8_t g = 231, uint8_t b = 255);
+    // ledScreen.scrollSpeed (1..100) in matrix columns per second: 5.3 to 33.
+    static double scroll_px_per_sec(int scroll_speed) { return 5.0 + (scroll_speed / 100.0) * 28.0; }
+    // The same for a voice reply, where 0 means the default speed.
+    static double voice_text_px_per_sec(int scroll_speed) { return scroll_speed > 0 ? scroll_px_per_sec(scroll_speed) : 28.0; }
+    static int64_t voice_text_duration_ms(const std::string& text, double px_per_sec);
     static int measure_text_pixel_width(const std::string& text);
     static int compute_full_scroll_duration_ms(const std::string& text, double px_per_sec = 18.0, int screen_w = 25);
     void trigger_weather(int temp_c, const std::string& cond_code, int duration_ms = 12000);
@@ -173,6 +183,7 @@ private:
     std::chrono::steady_clock::time_point scr_override_start_{};
     bool scr_override_one_shot_ = false;
     double scr_override_speed_ = 22.0;
+    bool scr_voice_text_ = false; // the override text is a voice reply
 
     bool music_playing_ = false;
     std::atomic<bool> hdmi_output_{false};

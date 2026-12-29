@@ -162,6 +162,18 @@ int main() {
         assert(writer.home_assistant.response_services.size() == 1);
         assert(writer.home_assistant.response_services.count("script.usage"));
     }
+    {   // 0 stays 0 (default speed of a voice reply), other values are 1..100.
+        DaemonConfig screen;
+        assert(screen.led_screen.scroll_speed == 45);
+        for (const auto& [text, speed] : {std::pair{R"({"ledScreen":{"scrollSpeed":0}})", 0},
+                                          std::pair{R"({"ledScreen":{"scrollSpeed":-5}})", 0},
+                                          std::pair{R"({"ledScreen":{"scrollSpeed":82}})", 82},
+                                          std::pair{R"({"ledScreen":{"scrollSpeed":500}})", 100}}) {
+            screen.from_json(parse_patch(text));
+            screen.sanitize_and_validate();
+            assert(screen.led_screen.scroll_speed == speed);
+        }
+    }
     {
         DaemonConfig buttons, restored;
         buttons.from_json(parse_patch(R"({"input":{"rotaryStep":2}})"));

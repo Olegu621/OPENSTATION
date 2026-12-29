@@ -28,5 +28,18 @@ int main() {
     const int giant_ms = FramebufferHw::compute_full_scroll_duration_ms(giant, 16.0, 25);
     assert(giant_ms == 180000);
 
+    // A voice reply uses ledScreen.scrollSpeed on the same scale as the "text" mode.
+    const auto near = [](double a, double b) { return a > b - 0.01 && a < b + 0.01; };
+    assert(near(FramebufferHw::voice_text_px_per_sec(1), 5.28));
+    assert(near(FramebufferHw::voice_text_px_per_sec(45), 17.6));
+    assert(near(FramebufferHw::voice_text_px_per_sec(100), 33.0));
+    assert(near(FramebufferHw::voice_text_px_per_sec(0), 28.0)); // default
+    // 230 letters are 1379 columns, 2 more to the stop and a second to read the end.
+    const std::string reply(230, 'A');
+    assert(FramebufferHw::voice_text_duration_ms(reply, 17.6) == 79466);
+    assert(FramebufferHw::voice_text_duration_ms(reply, 28.0) == 50322);
+    assert(FramebufferHw::voice_text_duration_ms(std::string(403, 'A'), 5.28) > 180000); // never cut
+    assert(FramebufferHw::voice_text_duration_ms("OK", 17.6) == 3500);
+
     return 0;
 }

@@ -16,6 +16,12 @@ struct TurnEvent {
     bool delta = false;
 };
 
+// Where the voice is in the current reply.
+struct Voice {
+    double spoken = 0; // characters
+    bool started = false, done = true;
+};
+
 // Follows one Home Assistant voice turn for the music duck, the LEDs and the
 // HDMI companion. HA sends a reply faster than real time, so the end of the
 // transfer ("idle" after "tts") is not the end of the sound. The owner
@@ -147,10 +153,28 @@ public:
         }
     }
 
+    // "queued_ms" is the same as for on_text().
+    Voice voice(int64_t now, int64_t queued_ms = -1) const {
+        if (phase_ != Phase::Speaking || model_.empty()) return {};
+        if (queued_ms < 0) queued_ms = std::max<int64_t>(0, audio_end_ - now);
+        // Only sound that has left the queue counts, so gaps and a late start do not.
+        const int64_t played = std::max<int64_t>(0, sound_ms_ - queued_ms);
+        const auto chars = static_cast<double>(count(model_));
+        Voice v;
+        v.started = played > 0;
+        v.done = draining_ && queued_ms == 0;
+        if (sound_ms_ > 0) v.spoken = chars * static_cast<double>(played) / static_cast<double>(sound_ms_);
+        // More sound may follow, then the share above is too large.
+        if (!draining_) v.spoken = std::min(v.spoken, static_cast<double>(played) / kCharMs);
+        return v;
+    }
+
     std::vector<TurnEvent> take_events() { return std::exchange(events_, {}); }
 
 private:
     static constexpr const char* kSpace = " \t\r\n";
+    static bool lead_byte(char c) { return (c & 0xC0) != 0x80; }
+    static int64_t count(const std::string& text) { return std::count_if(text.begin(), text.end(), lead_byte); }
     // HA may ask for "." or an empty string when there is nothing to say.
     static std::string spoken(const std::string& text) {
         const auto first = text.find_first_not_of(kSpace);
@@ -162,16 +186,8 @@ private:
     // up to the end of a word. Offsets always fall on a space or the end, so the
     // launcher gets valid UTF-8 and appends to its caption instead of restarting.
     size_t reveal_end(int64_t now, int64_t queued_ms) const {
-        const auto lead_byte = [](char c) { return (c & 0xC0) != 0x80; };
-        const int64_t chars = std::count_if(model_.begin(), model_.end(), lead_byte);
-        if (chars <= kWholeChars) return model_.size();
-        // Only sound that has left the queue counts, so gaps and a late start do not.
-        if (queued_ms < 0) queued_ms = std::max<int64_t>(0, audio_end_ - now);
-        const int64_t played = std::max<int64_t>(0, sound_ms_ - queued_ms);
-        int64_t spoken = sound_ms_ > 0 ? chars * played / sound_ms_ : 0;
-        // More sound may follow, then the share above is too large.
-        if (!draining_) spoken = std::min(spoken, played / kCharMs);
-        int64_t left = spoken + kLeadChars;
+        if (count(model_) <= kWholeChars) return model_.size();
+        int64_t left = static_cast<int64_t>(voice(now, queued_ms).spoken) + kLeadChars;
         size_t at = 0;
         while (at < model_.size() && (left > 0 || !lead_byte(model_[at]))) left -= lead_byte(model_[at++]);
         at = std::min(model_.find_first_of(kSpace, at), model_.size());

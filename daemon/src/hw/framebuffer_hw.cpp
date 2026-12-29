@@ -549,6 +549,16 @@ int FramebufferHw::compute_full_scroll_duration_ms(const std::string& text, doub
     return std::clamp(ms, 4500, 180000);
 }
 
+// The reply stops when its last letter is this far from the right edge, clear of the edge fade.
+static constexpr int kVoiceTextMargin = 2;
+
+int64_t FramebufferHw::voice_text_duration_ms(const std::string& text, double px_per_sec) {
+    static constexpr int kScreenW = 25;
+    const int txt_w = measure_text_pixel_width(text);
+    if (txt_w <= kScreenW) return 3500; // stands still
+    return static_cast<int64_t>(std::ceil((txt_w + kVoiceTextMargin) * 1000.0 / std::max(1.0, px_per_sec))) + 1000;
+}
+
 void FramebufferHw::trigger_music_track_banner(const std::string& title, uint8_t r, uint8_t g, uint8_t b) {
     if (title.empty()) return;
     const int dur_ms = compute_full_scroll_duration_ms(title, 18.0, 25);
@@ -563,6 +573,8 @@ void FramebufferHw::trigger_music_track_banner(const std::string& title, uint8_t
         if (scr_override_one_shot_ && scr_override_text_ == title && now < scr_text_until_) {
             return;
         }
+        if (scr_voice_text_ && now < scr_text_until_) return;
+        scr_voice_text_ = false;
         scr_override_text_ = title;
         scr_override_color_ = Rgb{r, g, b};
         scr_override_one_shot_ = true;
@@ -676,6 +688,7 @@ int FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8
         std::lock_guard<std::mutex> lk(mu_);
         scr_override_text_ = text;
         scr_override_color_ = Rgb{r, g, b};
+        scr_voice_text_ = false;
         scr_override_one_shot_ = false;
         scr_override_speed_ = 22.0;
         // A scrolling banner must outlive one full pass (text width + screen width),
@@ -690,6 +703,34 @@ int FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8
     }
     cv_.notify_all();
     return duration_ms;
+}
+
+int64_t FramebufferHw::show_voice_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, double px_per_sec) {
+    const int64_t duration_ms = voice_text_duration_ms(text, px_per_sec);
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        scr_override_text_ = text;
+        scr_override_color_ = Rgb{r, g, b};
+        scr_override_one_shot_ = true;
+        scr_override_speed_ = std::max(1.0, px_per_sec);
+        scr_voice_text_ = true;
+        scr_override_start_ = std::chrono::steady_clock::now();
+        scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(duration_ms);
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+    return duration_ms;
+}
+
+void FramebufferHw::stop_voice_text() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!scr_voice_text_) return;
+        scr_voice_text_ = false;
+        scr_text_until_ = {};
+        ++wake_seq_;
+    }
+    cv_.notify_all();
 }
 
 void FramebufferHw::trigger_bluetooth_visual(const std::string& bt_state, int duration_ms) {
@@ -1496,6 +1537,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     double scr_override_elapsed = 0.0;
     bool scr_override_one_shot = false;
     double scr_override_speed = 22.0;
+    bool scr_voice_text = false;
     bool music_vis_active = false;
     bool playing = false;
     bool ny_active = false;
@@ -1580,6 +1622,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             scr_override_col = scr_override_color_;
             scr_override_one_shot = scr_override_one_shot_;
             scr_override_speed = scr_override_speed_;
+            scr_voice_text = scr_voice_text_;
             scr_override_elapsed = std::chrono::duration<double>(now - scr_override_start_).count();
         }
         // Persistent alert indicator wins over transient scenes; a scene alone is transient.
@@ -3491,6 +3534,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         int txt_w = measure_text_pixel_width(scr_override_txt);
         double fx = compute_marquee_scroll_x(
             scr_override_elapsed, txt_w, static_cast<int>(W), scr_override_speed, scr_override_one_shot);
+        if (scr_voice_text && txt_w > static_cast<int>(W))
+            fx = static_cast<double>(W) - std::min<double>(txt_w + kVoiceTextMargin, scr_override_elapsed * scr_override_speed);
         draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
     } else if (vstate != VoiceVisualState::Idle) {
         render_face_scene(static_cast<int>(vstate));
@@ -3981,7 +4026,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             scroll_px_f_ = 0.0;
             draw_text_subpixel(cfg.text, std::floor(static_cast<double>(W - txt_w) * 0.5), top_y, col, false);
         } else {
-            double px_per_sec = 5.0 + (cfg.scroll_speed / 100.0) * 28.0;
+            double px_per_sec = scroll_px_per_sec(cfg.scroll_speed);
             double span = static_cast<double>(txt_w + static_cast<int>(W));
             scroll_px_f_ = std::fmod(scroll_px_f_ + dt_sec * px_per_sec, std::max(1.0, span));
             draw_text_subpixel(cfg.text, static_cast<double>(W) - scroll_px_f_, top_y, col, true);

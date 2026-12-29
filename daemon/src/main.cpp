@@ -146,6 +146,7 @@ extern "C" Report os_mixer_repair(void*, int32_t(*)(void*, const char*),
 #include "utils/logger.hpp"
 #include "utils/daemon_instance_lock.hpp"
 #include "web/http_ws_server.hpp"
+#include "wyoming/marquee.hpp"
 #include "wyoming/turn.hpp"
 #include "wyoming/wyoming_server.hpp"
 #include "pulsar/pulsar_wake.hpp"
@@ -10645,6 +10646,8 @@ int main(int argc, char** argv) {
         leds.set_voice_state(phase == Phase::Listening ? VoiceVisualState::Listening
             : phase == Phase::Thinking ? VoiceVisualState::Thinking
             : phase == Phase::Speaking ? VoiceVisualState::Speaking : VoiceVisualState::Idle);
+        // A new question replaces the reply before it at once.
+        if (phase == Phase::Listening) leds.stop_voice_text();
         set_music_duck(wyo_turn.active());
     };
     wyoming.start(
@@ -17032,13 +17035,47 @@ fi
             const int64_t queued_ms = audio.playback_queue_ms();
             const bool playing = audio.playback_queue_depth() > 0 || audio.is_playback_or_tail_active(250);
             std::vector<wyoming::TurnEvent> events;
+            static wyoming::Marquee led_line; // only this thread uses it
+            static std::string led_text;
+            static int led_scroll_speed = 0;
+            wyoming::Voice voice;
             {
                 std::lock_guard<std::mutex> lk(wyo_turn_mu);
                 if (wyo_turn.tick(steady_ms_now(), playing, queued_ms)) show_wyoming_turn();
                 events = wyo_turn.take_events();
+                voice = wyo_turn.voice(steady_ms_now(), queued_ms);
                 if (wyo_turn.active() && !assistant.is_active()) wyo_state = wyo_turn.shown(steady_ms_now());
             }
-            for (const auto& event : events) assistant.publish_wyoming_event(event);
+            for (const auto& event : events) {
+                assistant.publish_wyoming_event(event);
+                if (event.state == "listening") {
+                    led_line.cancel();
+                    leds.stop_voice_text();
+                }
+                if (event.role != "model" || event.delta || assistant.is_active()) continue;
+                bool marquee;
+                {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    marquee = !cfg.led_screen.disable_reply_marquee;
+                    led_scroll_speed = cfg.led_screen.scroll_speed;
+                }
+                leds.stop_voice_text();
+                led_text = marquee ? wyoming::Marquee::line(event.text) : std::string();
+                led_line.begin(led_text);
+            }
+            // The line starts with the voice and then passes at its own readable speed, also
+            // when the turn is already idle. A direct session takes the matrix over.
+            if (assistant.is_active()) {
+                led_line.cancel();
+                leds.stop_voice_text();
+            }
+            if (led_line.due(voice)) {
+                const double speed = FramebufferHw::voice_text_px_per_sec(led_scroll_speed);
+                const int64_t shown_ms = leds.show_voice_text(led_text, 0, 220, 235, speed);
+                LOGI("Wyoming", "LED line: %lld chars, scrollSpeed %d, %.1f px/s, %.1f s",
+                     static_cast<long long>(wyoming::Marquee::length(led_text)), led_scroll_speed, speed,
+                     static_cast<double>(shown_ms) / 1000.0);
+            }
         }
         bool v_act = assistant.is_active() || !wyo_state.empty() || audio.is_playback_or_tail_active(250);
         // Renew fallback ducking for dictation and Wyoming even without voice_level events.
