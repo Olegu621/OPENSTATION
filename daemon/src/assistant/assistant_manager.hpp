@@ -50,6 +50,7 @@ struct AssistantCallbacks {
     std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_music_playing;
+    std::function<int(const json::Value&)> music_command_timeout_ms;
     std::function<bool()> is_playback_or_tail_active;
     std::function<bool()> speaker_fifo_active;
     // Frames of a response (play_pcm hold_id) already handed to the audio driver.

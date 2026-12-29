@@ -2,6 +2,7 @@
 #include <cassert>
 #include <iostream>
 #ifndef _WIN32
+#include <unistd.h>
 #include "test_directory.hpp"
 #endif
 using namespace openstation;using namespace openstation::music;
@@ -58,7 +59,92 @@ static void check_voice_seek() {
  assert(normalize_voice_seek(v)&&str(v,"mode")=="absolute"&&!v.get("position_sec"));
  assert(external_seek_position_ms(v,30000,0,1,ms)&&ms==0);
 }
+static void check_spotify_tv_startup() {
+    assert(kSpotifyTvStartup > std::chrono::seconds(52));
+    assert(kSpotifyTvSwitch < kSpotifyTvStartup);
+    for (const auto* action : {"play_query", "play_liked"}) {
+        assert(awaiting_spotify_tv("spotify", action, true));
+        assert(!awaiting_spotify_tv("spotify", action, false));
+        assert(!awaiting_spotify_tv("yandex", action, true));
+        assert(music_voice_timeout_ms("spotify", action, true) >
+               std::chrono::duration_cast<std::chrono::milliseconds>(kSpotifyTvStartup).count());
+        assert(music_voice_timeout_ms("spotify", action, false) == 10000);
+        assert(music_voice_timeout_ms("yandex", action, true) == 10000);
+    }
+    for (const auto* action : {"stop", "pause", "play", "next", "prev", "queue_query"}) {
+        assert(!awaiting_spotify_tv("spotify", action, true));
+        assert(music_voice_timeout_ms("spotify", action, true) == 10000);
+    }
+
+    // Opening a URI isn't confirmation. Wait for a new playing session and
+    // never issue the original command a second time while waiting.
+    int calls = 0, polls = 0;
+    Service tv;
+    tv.id = "spotify";
+    tv.actions = {"play_liked"};
+    tv.status = [&](auto) {
+        if (!calls) return state("idle");
+        if (++polls == 1) return state("paused");
+        auto current = state("playing", "new");
+        current["buffering"] = Value::make_bool(polls == 2);
+        return current;
+    };
+    tv.execute = [&](const std::string&, const Value&, auto) {
+        ++calls;
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        result["opened"] = Value::make_bool(true);
+        return result;
+    };
+    Router router("", "spotify", [&] { return std::vector<Service>{tv}; });
+    Value args = Value::make_obj();
+    args["action"] = Value::make_str("play_liked");
+    const auto result = router.execute(args, nullptr);
+    assert(success(result) && field(result, "confirmed").as_bool());
+    assert(calls == 1 && polls == 3);
+
+    // A cancelled cold start must not claim playback or retry the intent.
+    std::atomic<bool> abort{false};
+    calls = polls = 0;
+    tv.status = [&](auto) {
+        if (calls) {
+            ++polls;
+            abort.store(true);
+        }
+        return state("idle");
+    };
+    const auto cancelled = router.execute(args, &abort);
+    assert(!success(cancelled) && str(cancelled, "code") == "cancelled");
+    assert(!field(cancelled, "confirmed").as_bool() && field(cancelled, "silent").as_bool());
+    assert(calls == 1 && polls == 1);
+
+    // A remote stop can take over during verification. The old request
+    // must not attribute a later playing snapshot to itself.
+    calls = polls = 0;
+    tv.actions.insert("stop");
+    tv.execute = [&](const std::string& action, const Value&, auto) {
+        ++calls;
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        result[action == "stop" ? "confirmed" : "opened"] = Value::make_bool(true);
+        return result;
+    };
+    tv.status = [&](auto) {
+        if (!calls) return state("idle");
+        if (++polls == 1) {
+            Value stop = Value::make_obj();
+            stop["service"] = Value::make_str("spotify");
+            stop["action"] = Value::make_str("stop");
+            assert(success(router.execute(stop, nullptr)));
+        }
+        return state("playing", "new");
+    };
+    const auto superseded = router.execute(args, nullptr);
+    assert(!success(superseded) && str(superseded, "code") == "cancelled");
+    assert(field(superseded, "silent").as_bool() && calls == 2);
+}
 int main(){
+ check_spotify_tv_startup();
  check_external_transport();
  check_voice_seek();
  {

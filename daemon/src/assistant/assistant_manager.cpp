@@ -3440,6 +3440,9 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         error = std::move(item.error);
         return item.status;
     };
+    const auto music_timeout_ms = [&](const json::Value& args) {
+        return cb_.music_command_timeout_ms ? cb_.music_command_timeout_ms(args) : 10000;
+    };
     auto execute_search = [&](const std::string& name, const json::Value& args) {
         auto task = std::async(std::launch::async, [&]() {
             SessionToolCallScope tool_scope;
@@ -4163,7 +4166,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                             if (cancellable) {
                                 tool_abort_.store(false);
                                 if (name_interrupt_pending_.load()) tool_abort_.store(true);
-                                tool_deadline_ms_.store(steady_now_ms() + (name == "run_agent" ? 45000 : name == "web_search" ? 25000 : name == "manage_apps" ? 20000 : 10000));
+                                const int budget_ms = name == "run_agent" ? 45000 :
+                                    name == "web_search" ? 25000 : name == "manage_apps" ? 20000 :
+                                    name == "music_control" ? music_timeout_ms(args) : 10000;
+                                tool_deadline_ms_.store(steady_now_ms() + budget_ms);
                             }
                             res = (name == "web_search" || name == "music_control" || name == "run_agent") ? execute_search(name, args) :
                                 (cb_.execute_tool ? cb_.execute_tool(name, args, cancellable ? &tool_abort_ : nullptr)
@@ -4620,7 +4626,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     set_state(AssistantState::Thinking);
                     const auto args = artist_play_args(artist);
                     tool_abort_.store(session_abort_.load() || name_interrupt_pending_.load());
-                    tool_deadline_ms_.store(steady_now_ms() + 10000);
+                    tool_deadline_ms_.store(steady_now_ms() + music_timeout_ms(args));
                     auto result = execute_search("music_control", args);
                     tool_deadline_ms_.store(0);
                     if (session_abort_.load() || name_interrupt_pending_.load()) return true;

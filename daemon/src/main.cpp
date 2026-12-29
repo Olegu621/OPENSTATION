@@ -15,6 +15,7 @@
 #include "assistant/openai_realtime.hpp"
 #include "assistant/chatgpt_oauth.hpp"
 #include "assistant/dictation_manager.hpp"
+#include "assistant/focus_helper_command.hpp"
 #include "assistant/focus_helper_dex.hpp"
 #include "assistant/timer_manager.hpp"
 #include "assistant/tls_ws_client.hpp"
@@ -1046,17 +1047,7 @@ int main(int argc, char** argv) {
         if (access(kFocusDex, R_OK) != 0) {
             return "{\"ok\":false,\"error\":\"wifi helper dex unavailable\"}";
         }
-        std::vector<std::string> argv = {
-            "/system/bin/env",
-            "-u", "LD_LIBRARY_PATH",
-            "ANDROID_DATA=/data",
-            "ANDROID_ROOT=/system",
-            std::string("CLASSPATH=") + kFocusDex,
-            "/system/bin/app_process",
-            "/system/bin",
-            "FocusHelper"
-        };
-        for (const auto& a : helper_args) argv.push_back(a);
+        const auto argv = focus_helper_command(is_one, kFocusDex, helper_args);
         const ShellResult sr = run_argv_with_timeout(argv, timeout_sec, 65536);
         const std::string tag = "WIFI_JSON:";
         const size_t pos = sr.output.find(tag);
@@ -1077,37 +1068,28 @@ int main(int argc, char** argv) {
     };
 
     std::mutex media_helper_mu;
-    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action, const std::string& extra_arg = "") -> bool {
-        if (is_midi) return false;
+    using MediaDispatch = SpotifyMusic::MediaDispatch;
+    auto run_media_helper_cmd = [&](const std::string& package, const std::string& action, const std::string& extra_arg = "") {
+        if (is_midi) return MediaDispatch::Rejected;
         std::lock_guard<std::mutex> lk(media_helper_mu);
         install_focus_dex();
-        if (access(kFocusDex, R_OK) != 0) return false;
+        if (access(kFocusDex, R_OK) != 0) return MediaDispatch::Rejected;
         const std::string target = package.empty() ? "any" : package;
-        std::vector<std::string> argv = {
-            "/system/bin/env",
-            "-u", "LD_LIBRARY_PATH",
-            "ANDROID_DATA=/data",
-            "ANDROID_ROOT=/system",
-            std::string("CLASSPATH=") + kFocusDex,
-            "/system/bin/app_process",
-            "/system/bin",
-            "FocusHelper",
-            "--media-cmd",
-            target,
-            action
-        };
+        auto argv = focus_helper_command(is_one, kFocusDex, {"--media-cmd", target, action});
         if (!extra_arg.empty()) argv.push_back(extra_arg);
-        const ShellResult sr = run_argv_with_timeout(argv, 4, 8192);
+        const int timeout = is_one && target == "com.spotify.tv.android" ? 7 : 4;
+        const ShellResult sr = run_argv_with_timeout(argv, timeout, 8192);
         const std::string tag = "MEDIA_JSON:";
         const size_t pos = sr.output.find(tag);
-        if (pos == std::string::npos) return false;
+        if (pos == std::string::npos) return sr.timed_out ? MediaDispatch::TimedOut : MediaDispatch::Rejected;
         const size_t start = pos + tag.size();
         const size_t end = sr.output.find('\n', start);
         const std::string line = trim_ws_copy(
             end == std::string::npos ? sr.output.substr(start) : sr.output.substr(start, end - start));
         json::Value parsed;
-        return json::Parser::parse(line, parsed) && parsed.is_obj() &&
-               parsed.get("ok") && parsed.get("ok")->as_bool(false);
+        if (!json::Parser::parse(line, parsed) || !parsed.is_obj() || !parsed.get("ok"))
+            return sr.timed_out ? MediaDispatch::TimedOut : MediaDispatch::Rejected;
+        return parsed.get("ok")->as_bool(false) ? MediaDispatch::Sent : MediaDispatch::Rejected;
     };
 
     // Live native Yandex Music state pushed by StationAudioService (/api/music/state)
@@ -4657,6 +4639,7 @@ int main(int argc, char** argv) {
         audio.play_error_chime();
     };
     std::atomic<bool> saw_speaking_in_turn{false};
+    std::atomic<bool> spotify_tv_before_duck{false};
     acb.set_visual_state = [&](VoiceVisualState vst) {
         leds.set_voice_state(vst);
         if (vst == VoiceVisualState::Speaking) {
@@ -4671,6 +4654,10 @@ int main(int argc, char** argv) {
         const bool should_duck = (vst == VoiceVisualState::Thinking ||
                                   vst == VoiceVisualState::Speaking ||
                                   (vst == VoiceVisualState::Listening && !is_post_reply_followup));
+        if (is_one && should_duck && !music_duck_active.load()) {
+            spotify_tv_before_duck.store(spotify_music.is_live_tv_session() &&
+                                         spotify_music.is_live_playing());
+        }
         set_music_duck(should_duck);
         if (alarm_vol_override_active.load()) return;
         // Scale assistant TTS PCM gain directly instead of boosting system hardware volume
@@ -5787,7 +5774,7 @@ int main(int argc, char** argv) {
         }
         // Prefer direct MediaController.TransportControls via FocusHelper (uid=0) so commands
         // reach the target player even when another app holds Android's Media button session.
-        bool dispatched = run_media_helper_cmd(target_pkg, key, extra_arg);
+        bool dispatched = run_media_helper_cmd(target_pkg, key, extra_arg) == MediaDispatch::Sent;
         if (!dispatched && key == "seek") {
             return music::error("seek_unsupported", "Перемотка не поддерживается этим Bluetooth/внешним плеером");
         }
@@ -5880,11 +5867,43 @@ int main(int argc, char** argv) {
         ui["voice"] = json::Value::make_bool(true);
         send_udp_json(8086, ui.dump(-1));
     };
+    acb.music_command_timeout_ms = [&](const json::Value& args) {
+        auto service = music::str(args, "service");
+        if (service.empty()) service = music::str(args, "provider");
+        if (service.empty()) service = music_router.selected();
+        return music::music_voice_timeout_ms(service, music::str(args, "action"),
+                                             spotify_music.is_tv_player() || spotify_music.is_live_tv_session());
+    };
+    // On Android 6 Spotify TV pauses for AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK.
+    // Release that focus before the router selects a player. Never send a play
+    // command here: a deliberately paused session must stay paused.
+    auto prepare_spotify_voice = [&](const std::string& action, const std::string& service,
+                                     const std::atomic<bool>* abort) {
+        if (!is_one || !music_duck_active.load() || (abort && abort->load())) return;
+        if (!service.empty() && !music::spotify_service(service)) return;
+        const bool start = music::starts_catalog_item(action);
+        if (start) {
+            if (service.empty() && !music::spotify_service(music_router.selected())) return;
+            if (!spotify_music.is_tv_player() && !spotify_music.is_live_tv_session()) return;
+        } else if (!music::transport(action) || !spotify_music.is_live_tv_session()) {
+            return;
+        }
+        const bool was_playing = spotify_tv_before_duck.load();
+        set_music_duck(false);
+        if (!was_playing || start) return;
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        do {
+            std::this_thread::sleep_for(std::chrono::milliseconds(75));
+            if (g_stop.load() || (abort && abort->load())) return;
+            if (music::str(spotify_music.music_status(abort), "state") == "playing") return;
+        } while (std::chrono::steady_clock::now() < until);
+    };
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort) {
         agent_action::Event step(display_action, {"remote_control","MEDIA","Кнопка плеера"});
         auto command = json::Value::make_obj();
         command["action"] = json::Value::make_str(action);
         step.start(command);
+        prepare_spotify_voice(action, "", abort);
         auto result=music_router.short_command(action,dialogue_context,abort);
         const bool router_ok = music::field(result, "handled").as_bool() &&
                                music::success(result) &&
@@ -6074,6 +6093,7 @@ int main(int argc, char** argv) {
             auto args=json::Value::make_obj();
             args["action"]=json::Value::make_str(command==QuickCommand::Seek?"seek":media_key);
             if(command==QuickCommand::Seek){args["mode"]=json::Value::make_str("relative");args["seconds"]=json::Value::make_int(action.seconds);}
+            prepare_spotify_voice(music::str(args, "action"), "", &g_stop);
             auto result=music_router.execute(args,&g_stop);
             if(music::success(result)){
                 if (music::str(result, "service") == "spotify") {
@@ -8620,6 +8640,7 @@ int main(int argc, char** argv) {
                 return music::error("invalid_seconds", "Неверная позиция или смещение перемотки");
             if (requested_action == "toggle") routed_args["action"] = Value::make_str("play_pause");
             if (requested_action == "previous") routed_args["action"] = Value::make_str("prev");
+            prepare_spotify_voice(music::str(routed_args, "action"), music::str(routed_args, "service"), abort);
             auto result = music_router.execute(routed_args, abort);
             // Fall back to active Bluetooth / external Android media session for transport & seek commands.
             const std::string act_low = music::str(routed_args, "action");

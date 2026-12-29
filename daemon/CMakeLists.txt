@@ -291,6 +291,7 @@ if(OPENSTATION_BUILD_TESTS)
     endfunction()
 
     set(OPENSTATION_HEADER_ONLY_TESTS
+        focus_helper_command_test
         log_export_test
         volume_command_test
         conversation_context_test

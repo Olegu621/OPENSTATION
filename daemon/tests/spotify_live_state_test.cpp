@@ -86,7 +86,7 @@ int main() {
     sp.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
         last_pkg = pkg;
         last_act = act;
-        return true;
+        return openstation::SpotifyMusic::MediaDispatch::Sent;
     });
     assert(sp.apply_tv_session(true, false, "Starboy", "The Weeknd", "Starboy", 12000, "com.spotify.music"));
     assert(sp.is_live_tv_session());
@@ -109,6 +109,50 @@ int main() {
     }
     assert(sp.clear_tv_session());
     assert(!sp.is_live_tv_session());
+
+    // The catalog id survives when Android reports the same track. It must
+    // not redirect transport to the Web API, even after a pause or refresh.
+    assert(sp.handle_receiver_event(body_json, started, banner));
+    assert(sp.apply_tv_session(true, false, "Song B", "Band B", "", 0));
+    assert(sp.live_snapshot_json(snap, 0, upd, seq3));
+    assert(snap.get("trackId")->as_str() == "1111111111111111111111");
+    assert(sp.is_live_tv_session());
+    sp.on_receiver_stopped();
+    assert(sp.is_live_playing());
+    assert(sp.apply_tv_session(false, true, "Song B", "Band B", "", 1500));
+    assert(!sp.is_live_playing() && sp.is_live_tv_session());
+    auto send = [&](const char* action, const char* expected) {
+        last_pkg.clear();
+        last_act.clear();
+        auto args = openstation::json::Value::make_obj();
+        args["action"] = openstation::json::Value::make_str(action);
+        assert(sp.voice_command(args).status == 200);
+        assert(last_pkg == "com.spotify.tv.android" && last_act == expected);
+    };
+    send("play", "play");
+    send("next", "next");
+    send("stop", "pause");
+    // Timeout is ambiguous. Do not retry via media dispatch or claim success.
+    int attempts = 0;
+    sp.set_android_media_cmd_cb([&](const std::string&, const std::string&) {
+        ++attempts;
+        return openstation::SpotifyMusic::MediaDispatch::TimedOut;
+    });
+    for (const char* action : {"next", "play", "stop"}) {
+        const auto result = sp.music_command(action, openstation::json::Value::make_obj(), nullptr);
+        assert(result.get("pending") && result.get("pending")->as_bool());
+        assert(!result.get("confirmed")->as_bool() && !result.get("started"));
+    }
+    assert(attempts == 3);
+    assert(sp.clear_tv_session());
+    assert(!sp.is_live_tv_session());
+
+    // A real local Connect start does take ownership back from Android.
+    assert(sp.apply_tv_session(false, true, "Song B", "Band B", "", 1500));
+    assert(sp.handle_receiver_event(body_play, started, banner));
+    assert(!sp.is_live_tv_session() && sp.is_live_playing());
+    assert(!sp.clear_tv_session());
+    assert(!sp.apply_tv_session(false, true, "Song B", "Band B", "", 1500));
 
     // 6. Test station Spotify device name & metadata matching (OpenStation Max, yandexstation_2, Spotify TV)
     assert(openstation::SpotifyMusic::is_station_device_name("OpenStation Max"));

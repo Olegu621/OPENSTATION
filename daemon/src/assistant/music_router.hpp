@@ -2,6 +2,7 @@
 #include "utils/json_min.hpp"
 #include "assistant/music_genre.hpp"
 #include "assistant/short_music_command.hpp"
+#include "assistant/spotify_tv_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -117,6 +118,7 @@ class Router {
  struct Cache{Value value;Clock::time_point at;std::string revision;};
  std::function<std::vector<Service>()> registry_;std::string path_,selected_="yandex";bool locked_=false;
  std::mutex mu_,command_mu_;std::map<std::string,Cache> cache_;
+ std::atomic<uint64_t> spotify_generation_{0};
  Value state(const Service& s,const std::atomic<bool>* abort,bool force=false){
   {std::lock_guard<std::mutex> lk(mu_);auto it=cache_.find(s.id);if(!force&&it!=cache_.end()&&it->second.revision==s.revision&&Clock::now()-it->second.at<std::chrono::seconds(2))return it->second.value;}
   Value v;try{v=s.status(abort);}catch(...){v=error("status_failed","Не удалось проверить музыкальный сервис");}
@@ -222,6 +224,7 @@ public:
       if(sub_act.empty())return error("unsupported_action","Сервис «"+sv.name+"» не поддерживает паузу");
       Value sub_args=args;sub_args["action"]=Value::make_str(sub_act);sub_args["service"]=Value::make_str(pid);
       Value sub_res;
+      if(pid=="spotify")++spotify_generation_;
       try{sub_res=sv.execute(sub_act,sub_args,abort);}catch(...){sub_res=error("execution_failed","Сервис не подтвердил выполнение команды");}
       bool sub_ok=success(sub_res)&&field(sub_res,"confirmed").as_bool();
       if(success(sub_res)&&!sub_ok){
@@ -288,6 +291,7 @@ public:
    return error("player_state_changed","Состояние проигрывателя изменилось. Повтори команду.");
   args["action"]=Value::make_str(action);
   const auto routed=Clock::now();
+  const auto spotify_generation=target=="spotify"?++spotify_generation_:0;
   try { result=s.execute(action,args,abort); } catch(...) { result=error("execution_failed","Сервис не подтвердил выполнение команды. Повторять автоматически нельзя"); }result["service"]=Value::make_str(target);
   const auto executed=Clock::now();
   // Do not trust a shell exit code or accepted=true as confirmation of playback.
@@ -296,9 +300,16 @@ public:
    if(!field(result,"pending").as_bool())confirmed=true;
   }
   if(success(result)&&!confirmed){
-   const auto deadline=Clock::now()+std::chrono::seconds(5);
+   const bool tv_start=awaiting_spotify_tv(target,action,field(result,"opened").as_bool());
+   const auto prior=str(before,"state");
+   const bool cold=tv_start&&prior!="playing"&&prior!="paused";
+   const auto deadline=Clock::now()+(cold?kSpotifyTvStartup:tv_start?kSpotifyTvSwitch:std::chrono::seconds(5));
+   // The Android intent has already been dispatched. Don't hold up the
+   // remote's pause/stop or other services while the TV WebView boots.
+   if(tv_start)command.unlock();
    do{
     if(abort&&abort->load())break;
+    if(tv_start&&spotify_generation_.load()!=spotify_generation)break;
     Value after=state(s,abort,true);const auto st=str(after,"state");
     // Buffering counts as an active player for transport routing, but a
     // changed cover or track ID does not mean that audio has started.
@@ -319,8 +330,16 @@ public:
      else if(action=="play")confirmed=st=="playing";
      else if(action=="play_my_wave"||action=="play_query"||action=="play_liked")confirmed=st=="playing"&&(str(before,"state")!="playing"||str(before,"itemId")!=str(after,"itemId"));
     }
-    if(confirmed)break;std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    if(confirmed)break;
+    // Checking a TV session runs dumpsys. Avoid hammering system_server on cold starts.
+    std::this_thread::sleep_for(std::chrono::milliseconds(cold?900:tv_start?400:150));
    }while(Clock::now()<deadline);
+   if(tv_start&&((abort&&abort->load())||spotify_generation_.load()!=spotify_generation)){
+    auto cancelled=error("cancelled","Команда отменена");
+    cancelled["silent"]=Value::make_bool(true);
+    cancelled["stopSession"]=Value::make_bool(true);
+    return cancelled;
+   }
   }
   if(success(result)&&!confirmed)result=error("outcome_unconfirmed","Команда принята, но результат пока не подтверждён. Повторно её не выполняю");
   if(confirmed){
