@@ -925,6 +925,14 @@ inline bool parse_aps_frame(const std::vector<uint8_t>& nwk_pay,
         nwk_pay.data() + nwk_pay.size() - 4, out.payload);
 }
 
+// Device announced by an unsecured APS Device_annce, 0 if it's another message.
+inline uint64_t device_annce_ieee(const std::vector<uint8_t>& nwk_pay) {
+    ApsFrame aps;
+    if (nwk_pay.empty() || (nwk_pay[0] & 0x20) || !parse_aps_frame(nwk_pay, {}, 0, aps)) return 0;
+    if (aps.frame_type != 0 || aps.profile_id != 0 || aps.cluster_id != 0x0013 || aps.payload.size() < 12) return 0;
+    return read_le64(aps.payload.data() + 3);
+}
+
 inline std::vector<uint8_t> build_aps_data(uint8_t dst_ep,
                                            uint16_t cluster_id,
                                            uint16_t profile_id,

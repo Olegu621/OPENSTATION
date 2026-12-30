@@ -381,6 +381,9 @@ private:
     void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
     void read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure);
     void restore_reporting_locked(ZigbeeDevice& dev);
+    bool repeated_broadcast_locked(uint16_t src_short, uint8_t seq);
+    void forget_broadcasts_locked(uint16_t src_short);
+    friend struct ZigbeeRouteTest;
     friend struct ZigbeeTclkTest;
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
@@ -500,6 +503,7 @@ private:
     std::unordered_map<uint64_t, bool> src_matched_exts_;
     std::unordered_map<uint16_t, bool> src_matched_shorts_;
     std::unordered_map<uint64_t, int64_t> last_interview_ms_;
+    std::unordered_map<uint32_t, int64_t> broadcasts_; // source << 8 | NWK sequence -> time
     int64_t last_beacon_log_ms_ = 0;
     int64_t last_decrypt_err_log_ms_ = 0;
     std::deque<IndirectTxEntry> indirect_queue_;
