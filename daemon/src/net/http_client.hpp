@@ -8,6 +8,8 @@
 
 namespace openstation {
 
+struct HttpClientResponse;
+
 struct HttpClientRequest {
     std::string method = "GET";
     std::string url;
@@ -20,8 +22,18 @@ struct HttpClientRequest {
     bool verify_tls = true;
     const std::atomic<bool>* abort_req = nullptr;
     std::function<void(size_t)> on_body_progress;
-    // Optional zero-RAM streaming sink for HTTP 200 non-chunked bodies; return false to abort.
+    // Optional zero-RAM streaming sink for HTTP 200 bodies; return false to abort.
     std::function<bool(const char* data, size_t len)> on_body_chunk;
+    // Opt-in: with on_body_chunk, incrementally decode chunked HTTP 200 bodies into sink.
+    bool stream_chunked = false;
+    // Opt-in: max gap between successful socket reads (also bounds first-byte/header read).
+    int idle_timeout_ms = 0;
+    // Opt-in: for unframed (no Content-Length, non-chunked) bodies, also accept transport EOF without
+    // close_notify (MBEDTLS_ERR_SSL_CONN_EOF) as end of body. Clean EOF (close_notify / TCP FIN) already
+    // ends unframed bodies. Resets, timeouts and other IO errors still fail; framed bodies stay strict.
+    bool allow_eof_terminated_body = false;
+    // Called after response headers are parsed and before body bytes are streamed.
+    std::function<bool(const HttpClientResponse& headers)> on_headers;
     // Optional pre-redirect URL validator; returning false aborts redirect before connecting.
     std::function<bool(const std::string& next_url, std::string& out_error)> allow_redirect;
     // Alternate TCP destination only. Host header, TLS SNI and certificate identity
@@ -40,8 +52,12 @@ struct HttpClientResponse {
     std::map<std::string, std::string> headers; // lower-cased keys
     std::string body;
     bool truncated = false;
+    bool headers_rejected = false;
     std::string error;
     bool via_opengemini = false;
+    size_t raw_body_bytes = 0; // Raw body bytes received from socket (incl. with headers, before chunk decoding)
+    int last_io_rc = 0;        // 0 on timeout; last non-positive read_some code/error on read failure
+    long long body_ms = 0;     // Elapsed ms in body receive loop
 };
 
 HttpClientResponse http_perform(const HttpClientRequest& req);
