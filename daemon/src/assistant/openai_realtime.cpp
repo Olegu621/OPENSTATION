@@ -1,4 +1,5 @@
 #include "assistant/openai_realtime.hpp"
+#include "assistant/catalog_rust.hpp"
 
 #include "utils/base64.hpp"
 
@@ -335,7 +336,11 @@ bool is_echo_transcript(const std::string& transcript, const std::string& output
 // ---------------------------------------------------------------------------
 
 bool model_allowed(const std::string& model) {
+#ifdef OPENSTATION_RUST_CATALOG
+    return catalog::accepts(catalog::Direct, model);
+#else
     return model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1";
+#endif
 }
 
 std::string sanitize_api_key(const std::string& raw) {
@@ -678,7 +683,7 @@ std::string user_text_for(const ErrorInfo& info) {
 Session::Session(const SessionParams& params) : params_(params) {
     params_.keywords = clean_keywords(params.keywords);
     if (params_.voice.empty()) params_.voice = kDefaultVoice;
-    resampler_.reset();
+    input_.clear();
     // Without input transcription no transcript event will ever arrive.
     transcript_done_ = !params_.transcription;
 }
@@ -1430,22 +1435,15 @@ std::vector<live::LiveEvent> Session::take_due(int64_t now_ms, std::vector<std::
 // ---------------------------------------------------------------------------
 
 void Session::on_audio_16k(const int16_t* pcm, size_t n, std::vector<std::string>& tx) {
-    std::vector<int16_t> pcm24;
-    pcm24.reserve(n + n / 2 + 3);
-    resampler_.process(pcm, n, pcm24);
-    if (pcm24.empty()) return;
-    Value msg = Value::make_obj();
-    msg["type"] = Value::make_str("input_audio_buffer.append");
-    msg["audio"] = Value::make_str(b64::encode(reinterpret_cast<const uint8_t*>(pcm24.data()), pcm24.size() * 2));
-    append(std::move(msg), tx);
-    appended_ = true;
-    appended_ms_ += static_cast<int64_t>(pcm24.size() / 24);
+    std::string frame;
+    if (encode_audio_16k(pcm, n, frame) && !frame.empty()) tx.push_back(std::move(frame));
 }
 
 bool Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     // The server rejects a commit with less than 100 ms of audio (buffer too small):
     // a create after such a commit makes the model re-answer the previous turn.
-    if (!appended_ || appended_ms_ < 100) return false;
+    // Count samples, not the sum of rounded packet durations.
+    if (input_.samples() < 2400) return false;
     // A replacement voice turn must still pass the echo check even if the
     // previous one has not received its final transcript yet.
     gate_on_transcript = gate_on_transcript || transcript_gate_;
@@ -1453,8 +1451,7 @@ bool Session::end_turn(std::vector<std::string>& tx, bool gate_on_transcript) {
     awaiting_input_commit_ = next_event_id();
     append(make_event("input_audio_buffer.commit", awaiting_input_commit_), tx);
     transcript_done_ = !params_.transcription;
-    appended_ = false;
-    appended_ms_ = 0;
+    input_.clear();
     if (gate_on_transcript && params_.transcription) {
         // A turn that interrupted a reply may be the station hearing that reply: let the
         // server transcribe it first (resolve_transcript_gate decides), no create yet.
@@ -1595,8 +1592,7 @@ void Session::on_local_barge_in_played(uint64_t cur_played_48k, uint64_t prev_pl
 
 void Session::clear_input_buffer(std::vector<std::string>& tx) {
     append(make_event("input_audio_buffer.clear", next_event_id()), tx);
-    appended_ = false;
-    appended_ms_ = 0;
+    input_.clear();
 }
 
 void Session::cancel_response(std::vector<std::string>& tx) {

@@ -85,6 +85,42 @@ int main() {
     bad_url.replace(bad_url.find("oauth.yandex.ru"), std::string("oauth.yandex.ru").size(), "example.invalid");
     auto invalid = auth.start(client, "key&secret", "a", time, [&](const auto&) { return reply(200, bad_url); });
     assert(invalid.http_status == 502 && !invalid.body.get("qrSvg"));
+    auto device_code = [&](HttpClientResponse response) {
+        auto result = auth.start(client, "key&secret", "variant", time, [&](const auto& req) {
+            check_request(req);
+            return response;
+        });
+        private_response(result);
+        return result;
+    };
+    auto alt = device_code(reply(200,
+        R"({"device_code":"D+private","user_code":"ABC-987","verification_uri":"https://ya.ru/device/","interval":"6","expires_in":"5000"})"));
+    assert(alt.http_status == 200 && str_field(alt.body, "verificationUrl") == "https://ya.ru/device");
+    assert(alt.body.get("expiresIn")->as_int() == 600 && alt.body.get("interval")->as_int() == 6);
+    auth.cancel("variant");
+    auto verify_error = [&](HttpClientResponse r, int status, const char* text) {
+        const auto result = device_code(r);
+        assert(result.http_status == status && !result.body.get("session") && !result.body.get("qrSvg"));
+        assert(str_field(result.body, "error").find(text) != std::string::npos);
+    };
+    verify_error(reply(403, "<html>key&secret</html>"), 403, "права");
+    verify_error(reply(429, ""), 429, "позже");
+    verify_error(reply(503, "{}"), 502, "недоступен");
+    verify_error(reply(302, device_reply), 502, "перенаправление");
+    verify_error(reply(400, R"({"error":"invalid_client","error_description":"actual_token"})"), 400, "ClientID");
+    verify_error(reply(400, R"({"error":"invalid_scope"})"), 400, "iot:view");
+    verify_error(reply(200, bad_url), 502, "адрес");
+    auto part = reply(200, device_reply);
+    part.truncated = true;
+    verify_error(part, 502, "неполный");
+    HttpClientResponse fail;
+    fail.error = "TLS handshake failed: key&secret";
+    verify_error(fail, 502, "защищённое");
+    fail.error = "DNS failed: key&secret";
+    verify_error(fail, 502, "DNS");
+    fail.error = "HTTP request timeout";
+    verify_error(fail, 504, "вовремя");
+    assert(writes == 0 && calls == 0);
     auto cancelled = auth.start(client, "key&secret", "a", time, [&](const auto&) {
         auth.invalidate(); // Simulate manual save while /device/code is in flight.
         return reply(200, device_reply);
@@ -157,5 +193,26 @@ int main() {
     time += 5000;
     auto granted = reply(200, R"({"token_type":"Bearer","access_token":"actual_token","scope":"iot:control iot:view"})");
     assert(poll("eight", granted).body.get("ok")->as_bool() && writes == 2);
+    auto info = reply(200, R"({"status":"ok","devices":[{"id":"lamp","name":"private lamp"}]})");
+    auto test_token = [&](const std::string& token, HttpClientResponse response, bool clear = false) {
+        auto result = auth.connect(token, [&](const auto& req) {
+            assert(req.method == "GET" && req.verify_tls && req.max_redirects == 0);
+            assert(req.url == "https://api.iot.yandex.net/v1.0/user/info");
+            assert(req.headers.at("Authorization") == "Bearer actual_token");
+            if (clear) auth.invalidate();
+            return response;
+        }, save);
+        private_response(result);
+        assert(!result.body.get("devices"));
+        return result;
+    };
+    assert(test_token("bad token", info).http_status == 400 && writes == 2);
+    assert(test_token("actual_token", reply(401, "actual_token")).http_status == 401 && writes == 2);
+    assert(test_token("actual_token", reply(200, "{}")).http_status == 502 && writes == 2);
+    assert(test_token("actual_token", info, true).http_status == 409 && writes == 2);
+    start("nine");
+    assert(test_token("actual_token", info).body.get("enabled")->as_bool() && writes == 3);
+    time += 5000;
+    assert(poll("nine", success).http_status == 409 && writes == 3);
     std::puts("PASS Yandex IoT device pairing: permissions, timing, cancellation, private responses and save");
 }

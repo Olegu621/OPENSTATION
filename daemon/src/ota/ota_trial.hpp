@@ -17,13 +17,13 @@ prepare_previous() {
   if [ -s "$D/firmware_manifest.json" ]; then
     cp -f "$D/firmware_manifest.json" "$D/firmware_manifest.json.prev" || return 1
   fi
-  printf '%s %s\n' "$BOOT" "$TARGET_VER" > "$D/ota_trial.tmp" || return 1
+  printf '%s %s\n' "$BOOT" "$TARGET_VER" > "$D/ota_trial.tmp" && chmod 600 "$D/ota_trial.tmp" || return 1
   HAS_PREV=1
 }
 if ! prepare_previous; then
   echo 'Не удалось сохранить предыдущую версию перед OTA' > "$D/ota_last_error.txt"
   mv -f "$D/ota_apply.sh" "$D/ota_apply.failed.sh"
-  rm -f "$D/pause_usb_guard" 2>/dev/null || true
+  rm -f "$D/pause_usb_guard" "$D/.daemon_retry" 2>/dev/null || true
   exit 1
 fi
 )SH";
@@ -32,6 +32,7 @@ fi
 // A stale .ready file, a PID reused across boots or a hung main loop cannot confirm it.
 inline constexpr char kTrialGuard[] = R"SH(
 D=/data/local/openstation
+BIN_TARGET="${2:-$D/openstationd}"
 read old target < "$D/ota_trial" || exit 0
 boot=$(cat /proc/sys/kernel/random/boot_id) || exit 0
 [ -n "$boot" ] && [ "$boot" != "$old" ] && [ -n "$target" ] || exit 0
@@ -39,7 +40,7 @@ boot=$(cat /proc/sys/kernel/random/boot_id) || exit 0
 # A ROM boot script can already have copied the fallback over an unreadable
 # binary. Reconcile only an exact byte-for-byte match, never a different build.
 if [ "$target" != "$1" ]; then
-  cmp -s "$D/openstationd.prev" "$D/openstationd" || exit 0
+  cmp -s "$D/openstationd.prev" "$BIN_TARGET" || exit 0
 fi
 lock="$D/ota_guard.$boot"
 mkdir "$lock" 2>/dev/null || exit 0
@@ -84,7 +85,7 @@ while [ "$n" -lt 96 ]; do
   read source_boot source_pid tick < "$D/ota_pulse" 2>/dev/null || true
   if [ "$committed" = "$old $target" ] && [ "$version" = "$target" ] && [ "$boot" = "$source_boot" ] &&
      [ -n "$pid" ] && [ "$source_pid" = "$pid" ] && [ -n "$tick" ] &&
-     [ "$(readlink "/proc/$pid/exe")" = "$D/openstationd" ]; then
+     [ "$(readlink "/proc/$pid/exe")" = "$BIN_TARGET" ]; then
     if [ "$lastpid" != "$pid" ]; then stable=0; last=; fi
     if [ "$tick" != "$last" ]; then stable=$((stable+1)); fi
     lastpid=$pid
@@ -108,11 +109,22 @@ case "$(timeout 5 "$D/openstationd.prev" --version 2>/dev/null)" in
   *) exit 1 ;;
 esac
 same_trial || exit 0
-mv -f "$D/openstationd.prev" "$D/openstationd" || exit 1
+restore_rc=0
+if [ -n "$2" ]; then
+  "$BIN_TARGET" --ota-control restore || restore_rc=$?
+  case "$restore_rc" in 0|3) ;; *) exit 1 ;; esac
+else
+  mv -f "$D/openstationd.prev" "$BIN_TARGET" || exit 1
+fi
 restore_manifest || echo 'Не удалось восстановить манифест' >> "$D/boot.log"
 echo 'Обновление не завершилось или служба не ответила после загрузки Android. Выполнен откат демона.' > "$D/ota_last_error.txt"
 rm -f "$D/ota_committed" "$D/ota_pulse" "$D/openstationd.ready" "$D/post_ota_wizard.ver" "$D/ota_trial"
 sync
+if [ -n "$2" ]; then
+  [ "$restore_rc" = 0 ] || exit 0
+  "$BIN_TARGET" --daemon </dev/null >>"$D/boot.log" 2>&1
+  exit $?
+fi
 for sig in TERM KILL; do
   for p in $(pidof openstationd 2>/dev/null); do
     if [ "$(readlink "/proc/$p/exe")" = "$D/openstationd (deleted)" ]; then kill -"$sig" "$p"; fi

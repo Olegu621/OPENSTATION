@@ -3,10 +3,7 @@
 // Runs the stock Yandex «Алиса» wake chain (VQE preset "cucumber" + Kaldi/NPU spotter
 // from /system/vendor/quasar/libs/libyandex_evil.so) for Station Midi.
 //
-// openstationd is a static aarch64-linux-musl binary: it cannot dlopen the 32-bit
-// armhf stock libraries, but the Linux kernel runs armhf binaries via 32-bit compat.
-// A small dynamically linked glibc helper (firmware/midi/midi_alice_wake.c) loads the
-// stock library, runs VQE + spotter and prints "WAKE alisa ..." lines on stdout.
+// A separate glibc child loads the stock library for the matching ABI.
 // This class streams raw hw:0,2 frames (8 ch @ 96 kHz S16: 4 mics + 4 reference) to the
 // helper over stdin and dispatches WAKE lines to the daemon's native wake callback.
 //
@@ -35,6 +32,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+
+#ifdef OPENSTATION_RUST_MIDI_WAKE
+extern "C" int os_midi_wake_start(int*, int*, char*, size_t);
+#endif
 
 namespace openstation {
 
@@ -82,7 +83,7 @@ public:
         return spawn_internal(std::move(on_wake), std::move(on_status));
     }
 
-    // Called periodically on the capture thread: if the external armhf helper died
+    // Called periodically on the capture thread: if the external glibc helper died
     // (e.g. replaced during OTA or killed by OOM), reap it and respawn with backoff.
     void ensure_alive() {
         if (running_.load(std::memory_order_relaxed) || explicitly_stopped_.load(std::memory_order_relaxed)) {
@@ -127,6 +128,18 @@ private:
                         std::function<void(bool)> on_status) {
         cleanup_process_only();
         if (!on_wake) return false;
+#ifdef OPENSTATION_RUST_MIDI_WAKE
+        rotate_log_if_large("/data/openstation/midi_alice_wake.log");
+        char detail[512]{};
+        const pid_t pid = os_midi_wake_start(&in_fd_, &out_fd_, detail, sizeof(detail));
+        helper_found_.store(pid > 0, std::memory_order_relaxed);
+        if (pid <= 0) {
+            set_error(detail);
+            LOGW("MidiWake", "%s", detail);
+            return false;
+        }
+        const std::string helper(detail);
+#else
         std::string helper = find_helper();
         if (helper.empty()) {
             helper_found_.store(false, std::memory_order_relaxed);
@@ -186,6 +199,7 @@ private:
         ::close(out_pipe[1]);
         in_fd_ = in_pipe[1];
         out_fd_ = out_pipe[0];
+#endif
         pid_ = pid;
         saw_helper_err_.store(false, std::memory_order_relaxed);
         last_exit_code_.store(0, std::memory_order_relaxed);
@@ -317,6 +331,7 @@ public:
     }
 
 private:
+#ifndef OPENSTATION_RUST_MIDI_WAKE
     static std::string find_helper() {
         std::vector<std::string> candidates;
         if (const char* env = ::getenv("OPENSTATION_MIDI_WAKE_HELPER"); env && *env) candidates.emplace_back(env);
@@ -336,6 +351,7 @@ private:
         return "";
     }
 
+#endif
     void writer_loop() {
         while (true) {
             std::vector<int16_t> chunk;

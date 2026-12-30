@@ -74,6 +74,8 @@ int main() {
         assert(evs.size() == 1 && evs[0].error_kind == ErrorKind::Quota);
         evs = parse_gemini_server_json(R"({"error":{"message":"Service UNAVAILABLE in your REGION"}})");
         assert(evs.size() == 1 && evs[0].error_kind == ErrorKind::GeoBlocked);
+        evs = parse_gemini_server_json(R"({"error":{"code":503,"message":"Service unavailable"}})");
+        assert(evs.size() == 1 && evs[0].error_kind == ErrorKind::Server);
         // Keywords are case-insensitive; geo wins over quota (legacy checked the route first).
         evs = parse_gemini_server_json(R"({"error":{"message":"Country not supported, quota issues too"}})");
         assert(evs.size() == 1 && evs[0].error_kind == ErrorKind::GeoBlocked);
@@ -226,6 +228,10 @@ int main() {
         expect_signature(R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAECAwQF"},"text":"x"}]}}})", "model_turn_begin|model_audio");
         // Several audio parts keep their order.
         expect_signature(R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAECAwQF"}},{"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAECAwQF"}}]}}})", "model_turn_begin|model_audio|model_audio");
+        // Compressed PCM variants and partial/corrupt samples must not become speaker noise.
+        expect_signature(R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/pcmu","data":"AAECAwQF"}},{"inlineData":{"data":"AAEC"}},{"inlineData":{"data":"AAECAwQF#"}}]}}})", "model_turn_begin");
+        evs = parse_gemini_server_json(R"({"serverContent":{"modelTurn":{"parts":[{"inlineData":{"mimeType":"audio/l16;bitrate=32000; RATE = 16000","data":"__8="}}]}}})");
+        assert(evs.size()==2 && evs[1].audio_rate==16000 && evs[1].audio==std::vector<uint8_t>({255,255}));
         // Empty deltas are ignored like in the legacy code.
         expect_signature(R"({"serverContent":{"inputTranscription":{"text":""},"outputTranscription":{"text":""},"modelTurn":{"parts":[{"text":""}]}}})", "model_turn_begin");
         // thought=true text is skipped; a non-bool thought counts as false.
@@ -300,24 +306,37 @@ int main() {
     }
 
     // --- classify_gemini_close ---
-    assert(classify_gemini_close(1007, "") == ErrorKind::GeoBlocked);
-    assert(classify_gemini_close(1006, "") == ErrorKind::GeoBlocked);
-    assert(classify_gemini_close(0, "") == ErrorKind::GeoBlocked);
+    assert(classify_gemini_close(1007, "") == ErrorKind::InvalidRequest);
+    assert(classify_gemini_close(1006, "") == ErrorKind::Transport);
+    assert(classify_gemini_close(0, "") == ErrorKind::Transport);
     assert(classify_gemini_close(1000, "User country is not supported") == ErrorKind::GeoBlocked);
     assert(classify_gemini_close(1000, "unsupported region") == ErrorKind::GeoBlocked);
     assert(classify_gemini_close(1000, "LOCATION not supported") == ErrorKind::GeoBlocked);
-    assert(classify_gemini_close(1011, "") == ErrorKind::Quota);
+    assert(classify_gemini_close(1011, "") == ErrorKind::Server);
     assert(classify_gemini_close(1000, "Quota exceeded") == ErrorKind::Quota);
     assert(classify_gemini_close(1000, "billing") == ErrorKind::Quota);
     assert(classify_gemini_close(1000, "plan required") == ErrorKind::Quota);
     assert(classify_gemini_close(1000, "") == ErrorKind::None);
     assert(classify_gemini_close(1000, "normal closure") == ErrorKind::None);
     assert(classify_gemini_close(1008, "policy violation") == ErrorKind::None);
-    assert(classify_gemini_close(1013, "try again later") == ErrorKind::None);
+    assert(classify_gemini_close(1013, "try again later") == ErrorKind::Server);
     assert(classify_gemini_close(4000, "") == ErrorKind::None);
-    // Geo takes precedence over quota (legacy tried the route fallback first).
-    assert(classify_gemini_close(1007, "quota") == ErrorKind::GeoBlocked);
-    assert(classify_gemini_close(0, "billing") == ErrorKind::GeoBlocked);
+    // The explicit reason takes precedence over a generic WebSocket code.
+    assert(classify_gemini_close(1007, "quota") == ErrorKind::Quota);
+    assert(classify_gemini_close(0, "billing") == ErrorKind::Quota);
+    assert(classify_gemini_close(1008, "Allocation exceeded for the current plan") == ErrorKind::Quota);
+    assert(classify_gemini_close(1011, "Allocation for planet is unavailable") == ErrorKind::Server);
+    assert(classify_gemini_close(1008, "USER_LOCATION_UNSUPPORTED") == ErrorKind::GeoBlocked);
+    const std::string action = R"({"toolCall":{"functionCalls":[{"id":"unique","name":"read"}]}})";
+    openstation::GeminiSessionEvents stream;
+    std::deque<LiveEvent> held;
+    auto failed = stream.parse(R"({"error":{"code":503},"toolCall":{"functionCalls":[{"id":"unique","name":"read"}]}})", held);
+    assert(failed.size() == 1 && failed[0].kind == Kind::Error);
+    assert(stream.parse(action, held).size() == 1);
+    stream.connect(true);
+    assert(stream.parse(action, held).empty());
+    stream.connect(false);
+    assert(stream.parse(action, held).size() == 1);
 
     return 0;
 }

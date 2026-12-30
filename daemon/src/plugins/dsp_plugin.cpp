@@ -21,6 +21,11 @@
 namespace openstation {
 namespace {
 
+int64_t dsp_now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kFs = 48000.0;
 constexpr int kAmpTweeters = 0x2a;
@@ -1054,7 +1059,8 @@ bool DspPlugin::on_settings_changed(std::map<std::string, json::Value>& io_setti
         std::abs(next.limiter_ceiling_db - cfg_.limiter_ceiling_db) < 1e-4 &&
         next.notch_120 == cfg_.notch_120 &&
         next.phase_apf == cfg_.phase_apf &&
-        next.hw_dsp == cfg_.hw_dsp;
+        next.hw_dsp == cfg_.hw_dsp &&
+        !(next.eq16_enabled && (!cfg_.eq16_enabled || next.eq16_bands != cfg_.eq16_bands));
 
     if (preset_changed && next.preset != "custom" && audio_params_same_as_prev) {
         DspSettings::apply_preset_defaults(next.preset, next);
@@ -1097,14 +1103,7 @@ bool DspPlugin::apply_all_locked(std::string& out_hw_status, std::string& out_er
     pending_hw_ = hw_supported_ && host_.playback_active && host_.playback_active() &&
                   (hw_regs_changed || sw_relay_changed);
     const auto eff = effective_settings_locked();
-    if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(eff, enabled_));
-    } else {
-        launcher_synced_ = false;
-    }
-    if (host_.on_studio_dsp_changed) {
-        host_.on_studio_dsp_changed(eff, enabled_);
-    }
+    send_profile_locked(eff, dsp_now_ms(), false);
 
     if (ti) {
         hw_active_ = hw_verified_ = applied_known_ = false;
@@ -1251,15 +1250,44 @@ void DspPlugin::flush_when_idle() {
     apply_all_locked(status, err);
 }
 
+json::Value DspPlugin::launcher_payload_locked(const DspSettings& effective) const {
+    auto packet = build_android_dsp_payload(effective, enabled_);
+    packet["dspRevision"] = json::Value::make_int(delivery_.revision());
+    return packet;
+}
+
+void DspPlugin::update_software_locked(const DspSettings& effective, int64_t now) {
+    local_ = delivery_.plan(now) & dsp_delivery::Local;
+    if (host_.on_studio_dsp_changed)
+        host_.on_studio_dsp_changed(effective, enabled_, local_);
+}
+
+void DspPlugin::send_profile_locked(const DspSettings& effective, int64_t now, bool retry) {
+    if (!retry) delivery_.begin(now);
+    const bool sent = host_.send_launcher_dsp && host_.send_launcher_dsp(launcher_payload_locked(effective));
+    delivery_.sent(now, sent, retry);
+    if (!retry || (delivery_.plan(now) & dsp_delivery::Local) != local_)
+        update_software_locked(effective, now);
+}
+
+void DspPlugin::report_launcher(int stage, int bands, int attenuation, bool capable, int64_t receipt) {
+    // Drop a busy heartbeat rather than blocking the main loop on an amplifier write.
+    std::unique_lock<std::mutex> lk(mu_, std::try_to_lock);
+    if (!lk || delivery_.revision() == 0) return;
+    const auto now = dsp_now_ms();
+    delivery_.accept(now, stage, bands, attenuation, capable, receipt);
+    const auto plan = delivery_.plan(now);
+    if (plan & dsp_delivery::Retry) {
+        // Only resend metadata. Do not write registers, toggle relays or save settings.
+        send_profile_locked(effective_settings_locked(), now, true);
+    } else if ((plan & dsp_delivery::Local) != local_) {
+        update_software_locked(effective_settings_locked(), now);
+    }
+}
+
 void DspPlugin::sync_runtime() {
     std::lock_guard<std::mutex> lk(mu_);
-    const auto eff = effective_settings_locked();
-    if (host_.send_launcher_dsp) {
-        launcher_synced_ = host_.send_launcher_dsp(build_android_dsp_payload(eff, enabled_));
-    }
-    if (host_.on_studio_dsp_changed) {
-        host_.on_studio_dsp_changed(eff, enabled_);
-    }
+    send_profile_locked(effective_settings_locked(), dsp_now_ms(), false);
     if (!ti_locked()) read_mixer_state_locked();
 }
 
@@ -1467,13 +1495,48 @@ json::Value DspPlugin::on_tool(const std::string& tool_name,
     return res;
 }
 
-json::Value DspPlugin::build_runtime_json_locked() const {
+json::Value DspPlugin::delivery_json_locked() const {
     using json::Value;
     Value rt = Value::make_obj();
     rt["enabled"] = Value::make_bool(enabled_);
     rt["preset"] = Value::make_str(cfg_.preset);
-    rt["androidBackend"] = Value::make_str(launcher_synced_ ? "DynamicsProcessing (API 28)" : "Ожидание синхронизации");
-    if (host_.describe_mix) host_.describe_mix(rt);
+    const auto now = dsp_now_ms();
+    const auto plan = delivery_.plan(now);
+    const int stages = delivery_.stage(now);
+    const bool applied = (plan & dsp_delivery::Confirmed) != 0;
+    const int bands = applied && stages == 2 ? delivery_.bands() : 0;
+    const char* status = applied ? "applied" :
+                         (plan & dsp_delivery::Legacy) ? "legacy" :
+                         (plan & dsp_delivery::Rejected) ? "failed" :
+                         stages == 0 ? "unavailable" :
+                         stages < 0 ? "offline" : "pending";
+    const char* backend = (plan & dsp_delivery::Legacy) ? "Без подтверждения" :
+                          (plan & dsp_delivery::Rejected) ? "Профиль не подтверждён" :
+                          stages == 0 ? "DynamicsProcessing недоступен" :
+                          stages < 0 ? "Нет данных от лаунчера" :
+                          !applied ? "Применяем профиль" :
+                          stages == 1 ? "Только PreEQ и лимитер" :
+                          bands == 6 ? "DynamicsProcessing · 6 полос" : "DynamicsProcessing · 16 полос";
+    rt["androidBackend"] = Value::make_str(backend);
+    rt["dspStatus"] = Value::make_str(status);
+    rt["postEqBands"] = Value::make_int(bands);
+    rt["stages"] = Value::make_int(stages);
+    rt["attenuationDb"] = Value::make_num(stages < 1 || delivery_.attenuation() < 0 ? -1. : delivery_.attenuation() / 4.);
+    rt["eq16Backend"] = Value::make_str((local_ & dsp_delivery::LocalEq) ? "Служба · 16 полос" :
+            bands == 6 ? "Android · сведено в 6 полос" : bands == 16 ? "Android · 16 полос" :
+            "Нет подтверждения");
+    rt["dspRevision"] = Value::make_int(delivery_.revision());
+    return rt;
+}
+
+json::Value DspPlugin::get_delivery_json() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return delivery_json_locked();
+}
+
+json::Value DspPlugin::build_runtime_json_locked() const {
+    using json::Value;
+    auto rt = delivery_json_locked();
     rt["pendingHw"] = Value::make_bool(pending_hw_);
     rt["ti"] = Value::make_bool(ti_locked());
     rt["hwSupported"] = Value::make_bool(hw_supported_);
@@ -1487,9 +1550,11 @@ json::Value DspPlugin::build_runtime_json_locked() const {
     rt["tweetersEq"] = Value::make_bool(tweeters_eq_actual_);
     rt["precisionRoomBandsCount"] = Value::make_int(static_cast<int>(cfg_.room_bands.size()));
     if (host_.get_studio_dsp_telemetry) {
-        rt["studioDsp"] = host_.get_studio_dsp_telemetry();
+        auto studio = host_.get_studio_dsp_telemetry();
+        studio["eq16Backend"] = rt["eq16Backend"];
+        rt["studioDsp"] = std::move(studio);
     }
-    rt["androidPayload"] = build_android_dsp_payload(effective_settings_locked(), enabled_);
+    rt["androidPayload"] = launcher_payload_locked(effective_settings_locked());
     rt["curve"] = compute_response_curve(effective_settings_locked(), enabled_).to_json();
     return rt;
 }

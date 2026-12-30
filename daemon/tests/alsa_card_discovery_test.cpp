@@ -1,4 +1,7 @@
 #include "hw/alsa_card_discovery.hpp"
+#if !defined(_WIN32)
+#include "test_directory.hpp"
+#endif
 
 #include <cassert>
 #include <cstdio>
@@ -117,12 +120,8 @@ int main() {
     // 6. sysfs I2C codec scan differentiates bound drivers from unbound DTB nodes
 #if !defined(_WIN32)
     {
-        const char* base_tmp = (::access("/tmp", W_OK | X_OK) == 0) ? "/tmp" : "/data/local/tmp";
-        std::string tmpl_str = std::string(base_tmp) + "/os_i2c_test_XXXXXX";
-        std::string tmpl_buf = tmpl_str;
-        char* root = ::mkdtemp(&tmpl_buf[0]);
-        assert(root != nullptr);
-        std::string rdir(root);
+        TestDirectory dir("alsa_i2c");
+        const auto& rdir = dir.path();
         std::string d_bound = rdir + "/2-002a";
         std::string d_unbound = rdir + "/0-0008";
         assert(::mkdir(d_bound.c_str(), 0755) == 0);
@@ -135,17 +134,12 @@ int main() {
             std::fputs("i2c:es8156\n", f);
             std::fclose(f);
         }
-        assert(::symlink("/sys/bus/i2c/drivers/sy6045s", (d_bound + "/driver").c_str()) == 0);
+        const std::string driver = rdir + "/sy6045s";
+        assert(::mkdir(driver.c_str(), 0755) == 0);
+        assert(::symlink(driver.c_str(), (d_bound + "/driver").c_str()) == 0);
 
         const std::string got = scan_sysfs_i2c_audio_codecs(rdir.c_str());
         assert(got == "0-0008:es8156(no-drv),2-002a:sy6045s");
-
-        ::unlink((d_bound + "/driver").c_str());
-        ::unlink((d_bound + "/modalias").c_str());
-        ::unlink((d_unbound + "/modalias").c_str());
-        ::rmdir(d_bound.c_str());
-        ::rmdir(d_unbound.c_str());
-        ::rmdir(rdir.c_str());
     }
 #endif
 

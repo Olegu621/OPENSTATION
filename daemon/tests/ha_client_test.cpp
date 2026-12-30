@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include "net/ha_client.hpp"
 
 #include <cassert>
@@ -14,7 +17,122 @@ static openstation::HttpClientResponse ha_response(const std::string& body, bool
     return r;
 }
 
+static void check_service_responses() {
+    using namespace openstation;
+    using json::Value;
+    auto parse = [](const std::string& data) {
+        Value v;
+        assert(json::Parser::parse(data,v));
+        return v;
+    };
+    HomeAssistantConfig cfg{"http://home.lan:8123/", "secret-token"};
+    int calls = 0;
+    auto args = parse(R"({"domain":"esphome","service":"eso_p1_voltage_statistics","return_response":true,"data_json":"{\"phase\":2,\"period\":\"2026-11\",\"below_v\":207}"})");
+    const auto sample = parse(R"({"events":7,"minimum_v":192.4,"total_duration_s":843,"longest_duration_s":216,"coverage_percent":99.8})");
+    std::atomic<bool> cancel{false};
+    auto call = [&](const HttpClientRequest& req) {
+        assert(req.method == "POST" && req.max_redirects == 0 && req.abort_req == &cancel);
+        assert(req.headers.at("Authorization") == "Bearer secret-token");
+        assert(req.url == "http://home.lan:8123/api/services/esphome/eso_p1_voltage_statistics?return_response");
+        assert(parse(req.body).dump(-1) == parse(args["data_json"].as_str()).dump(-1));
+        ++calls;
+        return ha_response("{\"changed_states\":[{\"hidden\":true}],\"service_response\":" + sample.dump(-1) + "}");
+    };
+    assert(!ha_execute_service_with(cfg, call, args, &cancel).body["ok"].as_bool());
+    assert(!HomeAssistantConfig::valid_services(parse(R"(["*.read"])")));
+    assert(!HomeAssistantConfig::valid_services(parse(R"(["a.b",true])")));
+    assert(!HomeAssistantConfig::valid_services(parse(R"("esphome.read")")));
+    assert(HomeAssistantConfig::valid_services(parse(R"(["esphome.read","script.info"])")));
+    Value too_many = Value::make_arr();
+    for (size_t i=0;i<=ha_policy::MaxServices;++i) too_many.push(Value::make_str("x.f"+std::to_string(i)));
+    assert(!HomeAssistantConfig::valid_services(too_many));
+    cfg.response_services = {"esphome.eso_p1_voltage_statistics","script.usage","script.turn_on","light.turn_off"};
+    auto reject = [&](Value a) {
+        auto r = ha_execute_service_with(cfg, call, a, &cancel);
+        assert(!r.body["ok"].as_bool());
+        assert(calls == 0);
+    };
+    for (const char* bad : {"esphome.","*","../other","text?return_response","eso_p1_voltage_statistics2"}) {
+        auto a = args;
+        a["service"] = Value::make_str(bad);
+        reject(a);
+    }
+    for (auto v : {Value::make_bool(false),Value::make_str("true"),Value::make_int(1),Value::make_null()}) {
+        auto a = args;
+        a["return_response"] = v;
+        reject(a);
+    }
+    for (auto data : {"[]","{","{\"entity_id\":\"all\"}","{\"area_id\":\"living\"}","{\"return_response\":false}"}) {
+        auto a = args;
+        a["data_json"] = Value::make_str(data);
+        reject(a);
+    }
+    reject(parse(R"({"domain":"light","service":"turn_off"})"));
+    reject(parse(R"({"domain":"light","service":"turn_off","return_response":true})"));
+    reject(parse(R"({"domain":"script","service":"turn_on","return_response":true})"));
+    reject(parse(R"({"domain":"script","service":"usage","return_response":true,"entity_id":null})"));
+    assert(!ha_call_service_with(cfg,call,"esphome","eso_p1_voltage_statistics","",nullptr,false,&cancel,true).body["ok"].as_bool());
+    cancel.store(true);
+    reject(args);
+    cancel.store(false);
+    assert(calls == 0);
+    auto result = ha_execute_service_with(cfg, call, args, &cancel);
+    assert(result.http_status==200 && calls==1);
+    assert(result.body["service_response"].dump(-1)==sample.dump(-1));
+    assert(!result.body.get("changed_states") && !result.body.get("entity_id"));
+    assert(result.body.dump(-1).find("secret-token")==std::string::npos);
+
+    auto script = parse(R"({"domain":"script","service":"usage","return_response":true})");
+    auto read = ha_execute_service_with(cfg,[&](const HttpClientRequest& req) {
+        assert(req.body=="{}" && req.url.find("/script/usage?return_response")!=std::string::npos);
+        return ha_response(R"({"service_response":{"w":0,"ok":false}})");
+    },script);
+    assert(read.body["ok"].as_bool() && !read.body.get("stopSession"));
+    assert(read.body["service_response"]["w"].as_int(-1)==0);
+    auto action = ha_execute_service_with(cfg,[&](const HttpClientRequest& req) {
+        assert(req.url=="http://home.lan:8123/api/services/script/turn_on");
+        assert(parse(req.body)["entity_id"].as_str()=="script.usage");
+        return ha_response("[]");
+    },parse(R"({"domain":"script","service":"turn_on","entity_id":"script.usage"})"));
+    assert(action.body["ok"].as_bool() && action.body["stopSession"].as_bool());
+    auto fail = [&](HttpClientResponse reply) {
+        int n = 0;
+        auto r = ha_execute_service_with(cfg, [&](const HttpClientRequest&) { ++n;return reply; }, args);
+        assert(n==1 && !r.body["ok"].as_bool() && !r.body.get("service_response"));
+        assert(r.body.dump(-1).find("secret-token")==std::string::npos);
+        assert(r.body["do_not_repeat"].as_bool());
+    };
+    fail(ha_response("not json"));
+    fail(ha_response("[]"));
+    fail(ha_response(R"({"service_response":null})"));
+    fail(ha_response(R"({"service_response":{"a":"secret-token"}})"));
+    fail(ha_response("{}",true));
+    fail(ha_response("{\"service_response\":\"" + std::string(8192,'x') + "\"}"));
+    auto reply=ha_response("secret-token");
+    reply.status_code=400;
+    fail(reply);
+    reply.ok=false;
+    reply.error="secret-token";
+    fail(reply);
+
+    auto discover = [&](const HttpClientRequest& req) {
+        ++calls;
+        assert(req.method=="GET" && req.max_redirects==0 && req.url=="http://home.lan:8123/api/services");
+        return ha_response(R"([{"domain":"script","services":{"usage":{"name":"Meter","fields":{"phase":{"required":true,"description":"phase number","example":"private"}}},"other":{}}},{"domain":"weather","services":{"get_forecasts":{"response":{"optional":false}}}},{"domain":"light","services":{"turn_on":{}}}])");
+    };
+    auto list = ha_fetch_services_with(cfg,discover,true);
+    assert(list.body["services"].arr_val.size()==1);
+    auto& desc = list.body["services"].arr_val.front();
+    assert(desc["id"].as_str()=="script.usage");
+    assert(desc["fields"]["phase"]["required"].as_bool() && !desc["fields"]["phase"].get("example"));
+    assert(ha_fetch_services_with(cfg,discover,false).body["services"].arr_val.size()==3);
+    cfg.response_services.clear();
+    assert(ha_fetch_services_with(cfg,discover,true).body["services"].arr_val.empty() && calls==3);
+    std::puts("PASS HA response service, discovery, legacy control, denied paths and no duplicate POST");
+}
+
 int main() {
+    check_service_responses();
     using namespace openstation;
 
     // Set TZ before the first localtime call. MSVC otherwise keeps the host's DST bias.

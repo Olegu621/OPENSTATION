@@ -4,4 +4,7 @@
     <string name="service_notif_channel">OpenStation Audio &amp; Hardware</string>
     <string name="service_notif_title">OpenStation Max активен</string>
     <string name="service_notif_text">Системный EQ, визуализатор спектра LED и HDMI-CEC</string>
+    <string name="remote_pair_step">%1$s\u00a0\u00a0%2$s</string>
+    <string name="remote_pair_countdown">Поиск по Bluetooth · осталось %1$d\u00a0с</string>
+    <string name="remote_pair_battery">%1$s · Заряд %2$d%%</string>
 </resources>

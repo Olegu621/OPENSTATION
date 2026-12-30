@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Сборка и упаковка прошивки OpenStation One (Beta) для Яндекс Станции 1 (YNDX-0001 / tulip-d1 / Android 6.0.1 SDK 23)
-  в папку firmware/one/ с изолированным каналом обновлений "one" (manifest.json + SHA-256).
+  в папку firmware/one/ с изолированным каналом обновлений "one" (manifest-v2.json + SHA-256).
 .EXAMPLE
   .\scripts\build_one.ps1
 #>
@@ -9,7 +9,8 @@
 param(
     [string]$Version,
     [string]$Changelog = "OpenStation One (Beta): нативная поддержка Яндекс Станции 1 (YNDX-0001 / tulip-d1), 32-битный звук TAS5751M, 24-LED кольцо SN3236, энкодер громкости и свой канал OTA.",
-    [switch]$Clean
+    [switch]$Clean,
+    [ValidateSet("stable","beta")][string]$ReleaseTrack = "stable"
 )
 
 $ErrorActionPreference = "Stop"
@@ -90,24 +91,26 @@ $gradlePaths = @(Get-ChildItem "C:\Android\gradle*\bin\gradle.bat" -ErrorAction 
                @("$RootDir\launcher\gradlew.bat")
 $gradle = Resolve-FirstTool -Paths $gradlePaths -CommandName "gradle.bat" -HelpMsg "Gradle не найден."
 
+. "$PSScriptRoot\release_track.ps1"
+$release = Get-OpenStationRelease -Root $RootDir -Model one -Version $Version -ReleaseTrack $ReleaseTrack
 $buildDir = "$RootDir\daemon\build-one"
+if ($release.Track -eq "beta") { $buildDir += "-beta" }
 if ($Clean -and (Test-Path $buildDir)) {
     Remove-Item -Recurse -Force $buildDir
 }
 
-$needCmakeCfg = (-not (Test-Path "$buildDir\build.ninja")) -or
-                ((Get-Item "$RootDir\daemon\CMakeLists.txt").LastWriteTime -gt (Get-Item "$buildDir\build.ninja").LastWriteTime)
-if ($needCmakeCfg) {
-    Write-Host "[1/3] Конфигурирование CMake (arm64-v8a / android-23 / Release)..." -ForegroundColor Yellow
-    & $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
-        "-DCMAKE_MAKE_PROGRAM=$ninja" `
-        "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
-        "-DANDROID_ABI=arm64-v8a" `
-        "-DANDROID_PLATFORM=android-23" `
-        "-DANDROID_STL=c++_static" `
-        "-DCMAKE_BUILD_TYPE=Release"
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure (android-23) failed" }
-}
+# Reconfigure the release even when an older Ninja cache disabled Rust.
+Write-Host "[1/3] Конфигурирование CMake (arm64-v8a / android-23 / Release)..." -ForegroundColor Yellow
+& $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
+    "-DCMAKE_MAKE_PROGRAM=$ninja" `
+    "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
+    "-UOPENSTATION_RUST_*" `
+    "-DOPENSTATION_RUST_CORE=ON" `
+    "-DANDROID_ABI=arm64-v8a" `
+    "-DANDROID_PLATFORM=android-23" `
+    "-DANDROID_STL=c++_static" `
+    "-DCMAKE_BUILD_TYPE=Release"
+if ($LASTEXITCODE -ne 0) { throw "CMake configure (android-23) failed" }
 
 Write-Host "[2/3] Сборка openstationd + bootlogod для Android 6.0.1 (SDK 23)..." -ForegroundColor Yellow
 & $cmake --build $buildDir
@@ -126,27 +129,34 @@ if ($stripExe) {
 $env:JAVA_HOME = $javaHome
 $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_SDK_ROOT = $sdkRoot
+$env:ANDROID_NDK_HOME = $ndk
 
+# Both tracks share Gradle's output directory. An existing APK can belong
+# to the other checkout, so let Gradle evaluate its inputs on every build.
+foreach ($app in @("launcher", "ime")) {
+    Push-Location (Join-Path $RootDir $app)
+    try {
+        $launcherArgs = if ($app -eq "launcher") { "-PopenstationRustSaver=true" }
+        & $gradle assembleRelease $launcherArgs --no-daemon --console=plain
+        if ($LASTEXITCODE -ne 0) { throw "Gradle build failed for $app" }
+    } finally { Pop-Location }
+}
 $launcherApk = "$RootDir\launcher\app\build\outputs\apk\release\app-release.apk"
-if (-not (Test-Path $launcherApk)) {
-    Push-Location "$RootDir\launcher"
-    try {
-        & $gradle assembleRelease --no-daemon --console=plain
-        if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher build failed" }
-    } finally { Pop-Location }
-}
 $imeApk = "$RootDir\ime\app\build\outputs\apk\release\app-release.apk"
-if (-not (Test-Path $imeApk)) {
-    Push-Location "$RootDir\ime"
-    try {
-        & $gradle assembleRelease --no-daemon --console=plain
-        if ($LASTEXITCODE -ne 0) { throw "OpenStationIME build failed" }
-    } finally { Pop-Location }
+$launcherMetadata = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path (Split-Path -Parent $launcherApk) "output-metadata.json") | ConvertFrom-Json
+$launcherRelease = $launcherMetadata.elements | Where-Object { $_.outputFile -eq "app-release.apk" }
+if ($launcherRelease.versionName -ne $Version) {
+    throw "Версия ТВ-лаунчера '$($launcherRelease.versionName)' не совпадает с версией прошивки '$Version'."
 }
 
-Write-Host "[3/3] Упаковка firmware/one/ и генерация manifest.json (канал one)..." -ForegroundColor Yellow
-$fwOneDir = "$RootDir\firmware\one"
+Write-Host "[3/3] Упаковка firmware/one/ и генерация манифеста (канал one)..." -ForegroundColor Yellow
+$fwOneDir = $release.Directory
+if ($release.Track -eq "beta") { $haInstaller = Get-OpenStationHaInstaller -Root $RootDir }
 New-Item -ItemType Directory -Force -Path $fwOneDir | Out-Null
+if ($release.Track -eq "beta" -and $haInstaller) {
+    Copy-OpenStationHaInstaller -Installer $haInstaller -Directory $fwOneDir
+    Write-Host "  Приложите $fwOneDir\openstation-ha-installer к релизу $($release.Tag)" -ForegroundColor Gray
+}
 
 Copy-Item -LiteralPath "$buildDir\openstationd" -Destination "$fwOneDir\openstationd" -Force
 Copy-Item -LiteralPath "$buildDir\bootlogod" -Destination "$fwOneDir\bootlogod" -Force
@@ -154,6 +164,9 @@ Copy-Item -LiteralPath $launcherApk -Destination "$fwOneDir\OpenStationLauncher.
 Copy-Item -LiteralPath $imeApk -Destination "$fwOneDir\OpenStationIME.apk" -Force
 
 foreach ($helper in @("yst1_ampd", "libyst1route.so", "libfortify_compat.so", "apply.sh", "start.sh", "boot_net.sh", "wifi.sh", "mediaserver.sh", "audio_policy.conf")) {
+    if ($release.Track -eq "beta") {
+        Copy-Item -LiteralPath (Join-Path $release.Source $helper) -Destination (Join-Path $fwOneDir $helper) -Force
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $fwOneDir $helper))) {
         throw "В firmware\one отсутствует обязательный компонент Станции 1: $helper"
     }
@@ -174,11 +187,12 @@ foreach ($s in $otaSources) {
     $item = Get-Item -LiteralPath $path
     if ($item.Length -eq 0) { throw "Пустой файл: $path" }
     $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $assetName = if ($release.Track -eq "beta") { $s.FileName } else { $s.AssetName }
     $filesManifest[$s.Key] = [ordered]@{
         fileName = $s.FileName
         size     = [int64]$item.Length
         sha256   = $hash
-        url      = "https://github.com/Olegu621/OPENSTATION/releases/download/v$Version/$($s.AssetName)"
+        url      = "$($release.AssetUrl)/$assetName"
     }
     Write-Host ("  + {0,-26} {1,8:N0} байт  sha256:{2}..." -f $s.FileName, $item.Length, $hash.Substring(0, 16)) -ForegroundColor Gray
 }
@@ -196,7 +210,10 @@ $manifest = [ordered]@{
     files        = $filesManifest
 }
 
+if ($release.Track -eq "beta") { $manifest["releaseTrack"] = "beta" }
 $manifestJson = ($manifest | ConvertTo-Json -Depth 6) + "`n"
-[System.IO.File]::WriteAllText((Join-Path $fwOneDir "manifest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
+# Keep the original Android 6 bridge intact for clients with the pre-2.0.47 installer.
+$manifestName = if ($release.Track -eq "beta") { "manifest.json" } else { "manifest-v2.json" }
+[System.IO.File]::WriteAllText((Join-Path $fwOneDir $manifestName), $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
-Write-Host "=== Прошивка OpenStation One (Beta) готова в firmware/one/ (версия $Version) ===" -ForegroundColor Green
+Write-Host "=== Прошивка One $($release.Tag) готова в $fwOneDir ===" -ForegroundColor Green

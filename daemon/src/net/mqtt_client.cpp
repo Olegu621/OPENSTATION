@@ -1,4 +1,5 @@
 #include "net/mqtt_client.hpp"
+#include "net/bounded_resolver.hpp"
 #include "utils/logger.hpp"
 
 #include <arpa/inet.h>
@@ -137,13 +138,18 @@ bool MqttClient::send_packet(const uint8_t* data, size_t len) {
 }
 
 bool MqttClient::connect_broker(const MqttConfig& c) {
+#ifdef OPENSTATION_TCP_RUST_ABI
+    const int fd = resolver::os_tcp_connect(c.host.c_str(), c.port, 6000, resolver::TcpProfile::Mqtt,
+            {nullptr, nullptr, &running_, resolver::openstation_read_stop}).fd;
+#else
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
     char port_s[16];
     snprintf(port_s, sizeof(port_s), "%d", c.port);
-    if (getaddrinfo(c.host.c_str(), port_s, &hints, &res) != 0 || !res) {
+    if (resolver::resolve(c.host.c_str(), port_s, hints, &res, 3000, nullptr,
+                          ::getaddrinfo, resolver::Purpose::Normal, nullptr, &running_) != 0 || !res) {
         return false;
     }
 
@@ -170,6 +176,7 @@ bool MqttClient::connect_broker(const MqttConfig& c) {
         ::close(cand);
     }
     freeaddrinfo(res);
+#endif
     if (fd < 0) return false;
 
     {

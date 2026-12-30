@@ -99,10 +99,15 @@ int main() {
     assert(voice_stop_target(false, false, false, true, true, true, true) == VoiceStopTarget::Music);
     assert(voice_stop_target(false, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
 
-    // Let the named music transcript finish when the legacy quick path is off.
+    // Without a router, leave the first stop to transcription.
     assert(voice_stop_target(true, false, true, true, false, true, false, true, true) == VoiceStopTarget::Ignore);
     assert(voice_stop_target(true, false, true, true, false, true, true, true, true) == VoiceStopTarget::Assistant);
     assert(voice_stop_target(true, false, true, true, false, true, false, false, true) == VoiceStopTarget::Assistant);
+    assert(voice_stop_target(true, true, true, true, false, true, false, true, true, true) == VoiceStopTarget::NamedMusic);
+    assert(voice_stop_target(true, false, true, true, false, true, true, true, true, true) == VoiceStopTarget::Assistant);
+    assert(voice_stop_target(false, false, true, false, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
+    assert(voice_stop_target(false, false, false, true, false, true, false, true, true, true) == VoiceStopTarget::Ignore);
+    assert(voice_stop_target(false, true, true, true, false, false, false, true, true, true) == VoiceStopTarget::Assistant);
 
     BargeInGate gate;
     for (int i=0;i<100;++i) {

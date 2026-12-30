@@ -4,6 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CompanionTimelineTest {
+    @Test fun musicOverlayEntersFromTheCoverSideAndCrossesOffScreen() {
+        val dock = OverlayDock()
+        dock.update(true, 0, false)
+        assertTrue(dock.x(0f) > 960f)
+        assertEquals(926f, dock.x(1f), .01f)
+        for (now in 15L..420L step 15L) {
+            dock.update(false, now, false)
+            assertTrue(dock.x(1f) <= 34f || dock.x(1f) >= 926f)
+            if (now == 165L || now == 195L) assertTrue(dock.visible < .03f)
+        }
+        assertEquals(34f, dock.x(1f), .01f)
+        assertTrue(dock.x(0f) < 0f)
+    }
+
+    @Test fun rapidPageChangeReversesWithoutRestartingTheSlide() {
+        val dock = OverlayDock()
+        dock.update(false, 0, false)
+        dock.update(true, 45, false)
+        val midpoint = dock.x(1f)
+        dock.update(false, 45, false)
+        assertEquals(midpoint, dock.x(1f), .01f)
+        dock.update(false, 90, false)
+        assertEquals(34f, dock.x(1f), .01f)
+        dock.update(true, 91, true)
+        assertEquals(926f, dock.x(1f), .01f)
+    }
+
     private fun step(id: Long, time: Long, tool: String = "launch_app") =
         StationStep(id, tool, "Система", PixelCast.Role.SYSTEM, time)
 
@@ -217,6 +244,26 @@ class CompanionTimelineTest {
         path.tick(990L,true,.32f,.74f,false,board=true)
         path.tick(1440L,true,.32f,.74f,false,board=true)
         assertTrue(path.x < .23f)
+    }
+
+    @Test fun voiceFramesShareTexturesWithoutLosingAHeadOrMouthPosition() {
+        for (level in listOf(-1f, 0f, .19999f, .2f, .39999f, .4f, .6f, .8f, 1f, Float.NaN)) {
+            val old = (level * 5).toInt().coerceIn(0, 3)
+            for (pose in PixelCast.Pose.values()) {
+                val frame = pose.voiceFrame(level)
+                when (pose) {
+                    PixelCast.Pose.SPEAK -> {
+                        assertEquals(old > 0, frame > 0)
+                        assertEquals(old / 2, frame / 2)
+                    }
+                    PixelCast.Pose.LISTEN -> assertEquals(old / 2, frame / 2)
+                    else -> assertEquals(0, frame)
+                }
+            }
+        }
+        val levels = listOf(0f, .2f, .4f, .6f)
+        assertEquals(listOf(0, 0, 2, 2), levels.map(PixelCast.Pose.LISTEN::voiceFrame))
+        assertEquals(listOf(0, 1, 2, 2), levels.map(PixelCast.Pose.SPEAK::voiceFrame))
     }
 
     @Test fun spriteWakeupsDoNotSkipAnyBlinkOrPoseFrame() {

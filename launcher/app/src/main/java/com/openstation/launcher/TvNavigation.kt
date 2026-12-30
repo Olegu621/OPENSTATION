@@ -15,7 +15,14 @@ internal object TvNavigation {
     fun insertionIndex(index:Int,size:Int,next:Boolean):Int? =
         if(index !in 0 until size) null else if(next) index+1 else size
 
-    fun keepListening(quiet:Boolean,key:Int) = quiet && key !in 19..22 && key!=4 && key!=111
+    // In the music saver only. The launcher saver uses the arrows for scenes.
+    fun listeningTransport(quiet: Boolean, key: Int): Int = if (!quiet) key else when (key) {
+        21 -> 88 // DPAD_LEFT -> MEDIA_PREVIOUS
+        22 -> 87 // DPAD_RIGHT -> MEDIA_NEXT
+        else -> key
+    }
+
+    fun keepListening(quiet:Boolean,key:Int) = quiet && key!=19 && key!=20 && key!=4 && key!=111
 
     fun <T> searchOrder(groups: List<List<T>>, all: Boolean): List<T> =
         if (all) groups.flatMap { it.take(1) } + groups.flatMap { it.drop(1) } else groups.flatten()

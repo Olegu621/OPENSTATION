@@ -45,8 +45,13 @@ def mobile(browser):
     assert p.evaluate("window.__osmEnhancementsActive && typeof window.__osmOpenTab === 'function'")
     # All volume controls, including those in collapsed advanced settings, share
     # the guard. Track seeking must still accept direct taps.
-    assert p.evaluate("""() => [...document.querySelectorAll('input[type=range]')]
-        .filter(el => /vol/i.test(el.id) && getComputedStyle(el).pointerEvents === 'none').length""") == 12
+    assert p.evaluate("""() => {
+        const settings = [...document.querySelectorAll('input[type=range]:not([data-mini=seek])')];
+        const required = ['dashVol','sysVol','volQuick','alarmVolume','timerVolume','assistantVolume',
+                          'assistantMinVolume','uiVolumeStep','astVoiceVolStep','wooferVol','tweetersVol','hpVol'];
+        return required.every(id => settings.some(el => el.id === id)) &&
+               settings.every(el => getComputedStyle(el).pointerEvents === 'none');
+    }""")
     assert p.locator('[data-mini="seek"]').first.evaluate("e => e.style.pointerEvents !== 'none'")
     ui.navigate("music")
     p.wait_for_timeout(250)
@@ -72,6 +77,9 @@ def mobile(browser):
     ui.navigate("overview")
     dash = p.locator("#dashVol")
     p.touchscreen.tap(*track(dash, .9))
+    swipe(p, *track(dash, .36), 9, 7)
+    swipe(p, *track(dash, .36), 35, -90)
+    dash.evaluate("el => el.scrollIntoView({block:'center', behavior:'instant'})")
     p.wait_for_timeout(150)
     assert not ui.writes("audio/volume")
     swipe(p, *track(dash, .365), 100, 1)
@@ -131,6 +139,11 @@ def desktop(browser):
     p.mouse.move(*track(gain, .49), steps=3)
     p.mouse.up()
     assert 44 <= int(gain.input_value()) <= 51
+    trim = p.locator('#rooms input[type=range]').last
+    p.mouse.click(*track(trim, .9))
+    assert trim.input_value() == "0"
+    trim.press("ArrowRight")
+    assert trim.input_value() == "1"
     ui.close()
 
 

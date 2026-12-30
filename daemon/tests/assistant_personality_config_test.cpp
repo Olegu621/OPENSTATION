@@ -133,6 +133,36 @@ int main() {
         return value;
     };
     {
+        TestDirectory temp("ha-response");
+        DaemonConfig writer, reader;
+        writer.path = reader.path = temp.path() + "/settings.json";
+        const auto grant = parse_patch(R"({"homeAssistant":{"responseServices":["script.usage","esphome.voltage"]}})");
+        writer.from_json(grant);
+        assert(writer.home_assistant.response_services.empty());
+        writer.from_json(parse_patch(R"({"homeAssistant":{"url":"http://ha.local:8123","token":"test-account"}})"));
+        writer.from_json(grant);
+        assert(writer.home_assistant.response_services.size() == 2);
+        assert(writer.save() && reader.load());
+        const auto approved = writer.home_assistant.response_services;
+        assert(reader.home_assistant.response_services == approved);
+        reader.from_json(parse_patch(R"({"homeAssistant":{"token":""}})"));
+        assert(reader.home_assistant.response_services == approved);
+        for (const char* patch : {
+                 R"({"homeAssistant":{"url":"http://another-host.local"}})",
+                 R"({"homeAssistant":{"token":"new-account"}})",
+                 R"({"homeAssistant":{"clearToken":true}})",
+                 R"({"homeAssistant":{"responseServices":["script.usage","esphome.*"]}})",
+                 R"({"homeAssistant":{"responseServices":[]}})"}) {
+            auto changed = reader;
+            changed.from_json(parse_patch(patch));
+            assert(changed.home_assistant.response_services.empty());
+        }
+        reader.from_json(parse_patch(R"({"homeAssistant":{"responseServices":["script.usage"]}})"));
+        assert(reader.save() && writer.load());
+        assert(writer.home_assistant.response_services.size() == 1);
+        assert(writer.home_assistant.response_services.count("script.usage"));
+    }
+    {
         DaemonConfig buttons, restored;
         buttons.from_json(parse_patch(R"({"input":{"rotaryStep":2}})"));
         buttons.sanitize_and_validate();

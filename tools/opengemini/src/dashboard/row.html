@@ -1,0 +1,21 @@
+<details class="{state}" data-online="{online}">
+  <summary class="columns">
+    <span class="station"><i class="{model}" aria-hidden="true"></i>
+      <span>{name}<small><span class="sr">Версия </span>{version}</small></span>
+    </span>
+    <code><span class="sr">ID установки </span>{short}</code>
+    <span class="access"><span class="sr">Доступ </span>{access}</span>
+    <span class="status">{status}</span>
+    <span class="last"><span class="sr">Последняя связь </span>{last}</span>
+    <span class="count"><span class="sr">Сеансы </span>{active}</span>
+  </summary>
+  <div class="more">
+    <div>ID установки · SHA-256 открытого ключа
+      <code>{id}</code>
+    </div>
+    <div>Первая связь <b>{first}</b></div>
+    <div>Подключений <b>{connections}</b></div>
+    <div>Ключ сверяли вручную <b>{confirmed}</b></div>
+    <div class="controls">{controls}</div>
+  </div>
+</details>

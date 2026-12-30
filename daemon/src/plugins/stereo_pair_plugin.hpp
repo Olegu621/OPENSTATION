@@ -30,6 +30,8 @@ struct StereoPairHost {
     std::string bind_ip_override;
     int disc_port_override = 0;
     std::vector<std::string> test_peer_ips;
+    // Request a verified output reference only while connected as master.
+    std::function<void(bool)> set_master_capture;
 };
 
 struct StereoPairConfig {
@@ -103,8 +105,7 @@ public:
     void on_master_pcm_48k_stereo(int16_t* stereo_48k, size_t frames);
 
     // Full-system TDMOUT_A stereo loopback tap (Android apps + Bluetooth + daemon audio).
-    void on_master_loopback_pcm(const float* clean_interleaved, size_t frames,
-                                int tracked_ch, int lb_ch, int sample_rate);
+    void on_master_loopback_pcm(const float* stereo, size_t frames, int sample_rate);
 
     // Optional mirror of master volume changes to the connected slave station.
     void notify_master_volume(int pct);
@@ -142,6 +143,7 @@ private:
 
     void arm_master_tx(const std::string& peer_ip, int peer_audio_port, const std::string& local_channel);
     void disarm_master_tx();
+    void refresh_master_split();
     void start_slave_rx(int audio_port, int delay_ms, const std::string& allowed_peer_ip);
     void stop_slave_rx();
 
@@ -196,6 +198,11 @@ private:
     std::atomic<bool> tx_active_{false};
     std::atomic<bool> hw_channel_split_active_{false};
     std::atomic<int64_t> last_loopback_seen_ms_{0};
+    std::atomic<int64_t> last_loopback_audio_ms_{0};
+    std::atomic<int64_t> last_rx_ms_{0};
+    std::atomic<int> loopback_rate_{0};
+    std::mutex split_mu_;
+    std::string requested_split_ = "stereo";
     std::atomic<int> lb_hangover_frames_{0};
     mutable std::mutex tx_mu_;
     int tx_sock_ = -1;

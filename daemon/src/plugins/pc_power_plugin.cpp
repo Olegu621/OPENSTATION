@@ -42,6 +42,14 @@ bool bool_setting(const std::map<std::string, json::Value>& settings, const char
     if (it == settings.end()) return def;
     if (it->second.is_bool()) return it->second.as_bool(def);
     if (it->second.is_num()) return it->second.as_int(def ? 1 : 0) != 0;
+    if (it->second.is_str()) {
+        std::string flag;
+        for (unsigned char ch : it->second.as_str()) {
+            if (!std::isspace(ch)) flag.push_back(static_cast<char>(std::tolower(ch)));
+        }
+        if (flag == "false" || flag == "0" || flag == "no" || flag == "off") return false;
+        if (flag == "true" || flag == "1" || flag == "yes" || flag == "on") return true;
+    }
     return def;
 }
 
@@ -78,7 +86,7 @@ json::Value PcPowerPlugin::manifest_json() const {
             {"key": "port", "label": "Порт агента", "type": "number", "default": 8765, "min": 1, "max": 65535, "help": "Порт HTTP-агента на ПК"},
             {"key": "token", "label": "Токен агента", "type": "secret", "default": "", "help": "Секрет X-Auth-Token из config.json агента на ПК"},
             {"key": "announce", "label": "Озвучивать ответы на команды", "type": "bool", "default": true, "help": "Если выключено, команды выполняются без голосового подтверждения."},
-            {"key": "animations", "label": "Показывать LED-анимацию", "type": "bool", "default": true, "help": "Показывать анимацию на экране колонки при включении, выключении и перезагрузке ПК."}
+            {"key": "animations", "label": "Показывать LED-анимацию", "type": "bool", "default": true, "help": "Показывать на экране колонки проверку состояния, включение, выключение и перезагрузку ПК."}
         ],
         "tools": [
             {"name": "pc_power_on", "description": "Включить или разбудить компьютер по Wake-on-LAN (магический пакет на MAC из настроек).", "parameters": {}, "required": [], "runner": {"type": "native"}},
@@ -110,6 +118,7 @@ bool PcPowerPlugin::on_init(const std::map<std::string, json::Value>&, bool enab
 
 bool PcPowerPlugin::on_set_enabled(bool enabled, std::string&) {
     std::lock_guard<std::mutex> lk(mu_);
+    if (enabled != enabled_) ++check_generation_;
     enabled_ = enabled;
     return true;
 }
@@ -123,6 +132,8 @@ bool PcPowerPlugin::on_settings_changed(std::map<std::string, json::Value>& io_s
     }
     const int port = int_setting(io_settings, "port", 8765, 1, 65535);
     io_settings["port"] = json::Value::make_int(port);
+    std::lock_guard<std::mutex> lk(mu_);
+    ++check_generation_;
     return true;
 }
 
@@ -174,6 +185,16 @@ json::Value PcPowerPlugin::run_op(const std::string& op,
         req.headers["X-Auth-Token"] = token;
     }
 
+    // Both the panel and voice tools come through here. Never hold the
+    // plugin mutex while waiting for the PC or calling the display.
+    uint64_t generation = 0;
+    bool animate = false;
+    if (is_query) {
+        std::lock_guard<std::mutex> lk(mu_);
+        generation = ++check_generation_;
+        animate = enabled_ && on_check_ && bool_setting(settings, "animations", true);
+    }
+    if (animate) on_check_(Check::Checking);
     HttpClientResponse h = http_perform(req);
     const bool ok = h.ok && h.status_code >= 200 && h.status_code < 400;
     res["statusCode"] = Value::make_int(h.status_code);
@@ -186,15 +207,31 @@ json::Value PcPowerPlugin::run_op(const std::string& op,
         res["json"] = std::move(parsed);
     }
 
-    if (!ok && is_query && !h.ok && h.status_code == 0) {
-        const std::string msg = "Компьютер выключен или ещё загружается.";
-        res["ok"] = Value::make_bool(true);
-        res["offline"] = Value::make_bool(true);
-        res["message"] = Value::make_str(msg);
-        std::lock_guard<std::mutex> lk(mu_);
-        status_known_ = true;
-        last_online_ = false;
-        last_message_ = msg;
+    if (is_query) {
+        // A missing reply is a normal offline result. A rejected token or
+        // an unrelated HTTP page tells us nothing about the PC's state.
+        const auto* body = res.get("json");
+        const auto* accepted = body ? body->get("ok") : nullptr;
+        const bool online = h.ok && h.status_code == 200 && accepted && accepted->as_bool();
+        const bool offline = !h.ok && h.status_code == 0;
+        res["ok"] = Value::make_bool(online || offline);
+        if (offline) {
+            res["offline"] = Value::make_bool(true);
+            res["message"] = Value::make_str("Компьютер выключен или ещё загружается.");
+        } else if (online) {
+            if (!res.get("message")) res["message"] = Value::make_str("Компьютер включён.");
+        } else {
+            res["error"] = Value::make_str(!h.error.empty() ? h.error :
+                (ok ? "Некорректный ответ агента ПК" : "HTTP " + std::to_string(h.status_code)));
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (generation != check_generation_) return res;
+            status_known_ = online || offline;
+            last_online_ = online;
+            last_message_ = res[status_known_ ? "message" : "error"].as_str();
+        }
+        if (animate) on_check_(online ? Check::Online : offline ? Check::Offline : Check::Error);
         return res;
     }
 
@@ -207,13 +244,7 @@ json::Value PcPowerPlugin::run_op(const std::string& op,
             else if (op == "reboot") res["message"] = Value::make_str("Команда перезагрузки отправлена.");
             else res["message"] = Value::make_str("Компьютер включён.");
         }
-        if (!is_query && !announce) res["silent"] = Value::make_bool(true);
-        if (is_query) {
-            std::lock_guard<std::mutex> lk(mu_);
-            status_known_ = true;
-            last_online_ = true;
-            last_message_ = res["message"].as_str();
-        }
+        if (!announce) res["silent"] = Value::make_bool(true);
     }
     return res;
 }

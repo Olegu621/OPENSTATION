@@ -16,6 +16,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "sensor_ffi.hpp"
 
 namespace openstation::zigbee {
 
@@ -1264,6 +1265,12 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "contact", true, false, false, !alarm, 0.0, ""});
             if (tamper) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "tamper", true, false, false, true, 0.0, ""});
             if (low_bat) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "battery_low", true, false, false, true, 0.0, ""});
+#ifdef OPENSTATION_RUST_ZIGBEE
+        } else if (cluster_id == 0x0500 && out_cmd_id == 0x01 && (fc & 8) && off + 4 <= payload.size()) {
+            const auto zone = os_zb_zone_type(read_le16(payload.data() + off));
+            if (zone >= 0)
+                updates.push_back({cluster_id, src_ep, "zone_type", false, true, false, false, double(zone), ""});
+#endif
         } else if (cluster_id == 0xEF00 && (out_cmd_id == 0x01 || out_cmd_id == 0x02 || out_cmd_id == 0x05 || out_cmd_id == 0x06)) {
             // Tuya MCU protocol: 2-byte seq + repeated [dp_id(1), dp_type(1), len_be(2), val(len)]
             if (off + 2 <= payload.size()) {
@@ -1406,7 +1413,16 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         uint64_t uv = 0;
         bool bv = false;
         std::string sv;
+        [[maybe_unused]] const auto value_start = off;
         if (!skip_or_read_zcl_value(payload.data(), payload.size(), off, dtype, iv, uv, bv, sv)) break;
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (cluster_id == 0 || cluster_id == 0xFCC0) {
+            const auto pct = os_zb_aqara(cluster_id, attr_id, dtype, mfg_spec ? read_le16(payload.data() + 1) : -1,
+                                         payload.data() + value_start, off - value_start);
+            if (pct >= 0)
+                updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, double(pct), ""});
+        }
+#endif
 
         if (cluster_id == 0x0000) {
             if (attr_id == 0x0004 && !sv.empty()) updates.push_back({cluster_id, src_ep, "manufacturer", false, false, true, false, 0.0, sv});
@@ -1466,7 +1482,16 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             updates.push_back({cluster_id, src_ep, "humidity", false, true, false, false, static_cast<double>(uv) / 100.0, ""});
         } else if (cluster_id == 0x0406 && attr_id == 0x0000 && uv < 0xFF) {
             updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, (uv & 1u) != 0, 0.0, ""});
+#ifdef OPENSTATION_RUST_ZIGBEE
+        } else if (cluster_id == 0x0500 && attr_id == 0x0001 && dtype == 0x31) {
+            const auto zone = os_zb_zone_type(int32_t(uv));
+            if (zone >= 0)
+                updates.push_back({cluster_id, src_ep, "zone_type", false, true, false, false, double(zone), ""});
+        } else if (cluster_id == 0x0500 && attr_id == 0x0002 && (dtype == 0x19 || dtype == 0x21)) {
+            updates.push_back({cluster_id, src_ep, "contact", true, false, false, (uv & 3u) == 0, 0.0, ""});
+#else
         } else if (cluster_id == 0x0500 && attr_id == 0x0002) {
+#endif
             updates.push_back({cluster_id, src_ep, "alarm", true, false, false, (uv & 3u) != 0, 0.0, ""});
         } else if (cluster_id == 0x0B04) {
             if (attr_id == 0x050B) updates.push_back({cluster_id, src_ep, "power", false, true, false, false, static_cast<double>(iv), ""});

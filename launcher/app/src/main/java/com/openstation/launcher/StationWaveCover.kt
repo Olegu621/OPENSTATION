@@ -17,6 +17,9 @@ internal class StationWaveCover(context: Context, service: String) : ImageView(c
         // Only accessed on the UI thread. The worker holds no Activity or View.
         private var raster: Bitmap? = null
         private var loading = false
+        // The listening panel shares the browser's raster, including on a cold launch.
+        val placeholder: Bitmap? get() = raster?.takeUnless { it.isRecycled }
+        val pending: Boolean get() = loading
         private val waiting = mutableSetOf<StationWaveCover>()
 
         fun preload(context: Context) {
