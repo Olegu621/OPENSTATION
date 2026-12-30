@@ -2428,7 +2428,6 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
         PlaybackContext playback{cur_epoch, hold_id, playback_was_idle, clocked,
                                        room_session >= 0, wyoming, wyoming ? wyoming_voice_gain_ : tts_gain_.load()};
         playback.streamed = drain_ticket != 0;
-        StudioDspTelemetry levels;
         if (!playback_dsp_.render(samples, frame_count, sample_rate, channels, sdsp,
                                   playback, chunk.samples_48k_stereo, levels) ||
             chunk.samples_48k_stereo.empty()) return;
