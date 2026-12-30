@@ -1,11 +1,15 @@
+#include "net/zigbee_mqtt.hpp"
 #include "zigbee/zigbee_manager.hpp"
 #include "zigbee/zigbee_protocol.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
+#include <string>
+#include <tuple>
 #include <unistd.h>
 #include <vector>
 
@@ -90,7 +94,8 @@ struct ZigbeeRouteTest {
         return zigbee::build_aps_data(0, 0x0013, 0, 0, 1, false, zdo);
     }
     static Bytes onoff_report(bool on) {
-        return zigbee::build_aps_data(1, 0x0006, 0x0104, 1, 2, false, {0x18, 1, 0x0A, 0, 0, 0x10, uint8_t(on)});
+        static uint8_t counter = 0; // a device never repeats it soon
+        return zigbee::build_aps_data(1, 0x0006, 0x0104, 1, ++counter, false, {0x18, 1, 0x0A, 0, 0, 0x10, uint8_t(on)});
     }
 
     void relayed_frames_belong_to_the_author() {
@@ -241,10 +246,11 @@ struct ZigbeeRouteTest {
         far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
         assert(!far.rx_on_when_idle);
         sent = take();
-        assert(sent.size() == 2 && mgr.indirect_queue_.empty());
-        for (const auto& s : sent) assert(s.mac.dst_short == kRouterShort && s.nwk.dst_short == kFarShort);
-        assert(sent[0].aps.cluster_id == 0x0002 && sent[1].aps.cluster_id == 0x0005);
-        assert(zigbee::read_le16(sent[1].aps.payload.data() + 1) == kFarShort);
+        assert(sent.size() == 1 && mgr.indirect_queue_.empty());
+        assert(sent[0].mac.dst_short == kRouterShort && sent[0].nwk.dst_short == kFarShort);
+        assert(sent[0].aps.cluster_id == 0x0002);
+        assert(zigbee::read_le16(sent[0].aps.payload.data() + 1) == kFarShort);
+        const uint8_t node_tsn = sent[0].aps.payload[0];
 
         // Trust Center link key, asked and verified through the router
         const auto router_key = dev(kRouter).link_key;
@@ -266,27 +272,323 @@ struct ZigbeeRouteTest {
         far_says(verify);
         assert(far.link_key == tclk && dev(kRouter).link_key == router_key);
         sent = take();
-        assert(sent.size() == 3 && mgr.indirect_queue_.empty()); // confirmation, then the interview
+        assert(sent.size() == 1 && mgr.indirect_queue_.empty()); // confirmation, the first question is still open
         assert(sent[0].aps.payload[0] == 0x10 && sent[0].aps.payload[1] == 0x00);
         for (const auto& s : sent) assert(s.mac.dst_short == kRouterShort && s.nwk.dst_short == kFarShort);
 
         // Interview
-        Bytes eps{0x01, 0x00};
+        node_desc_rsp(node_tsn, 0x1037);
+        sent = take();
+        assert(sent.size() == 2 && sent[0].aps.frame_type == 2 && sent[1].aps.cluster_id == 0x0005);
+        Bytes eps{sent[1].aps.payload[0], 0x00};
         zigbee::write_le16(eps, kFarShort);
         eps.insert(eps.end(), {1, 1});
         far_says(zigbee::build_aps_data(0, 0x8005, 0, 0, 3, false, eps));
         sent = take();
         assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x0004 && sent[0].mac.dst_short == kRouterShort);
-        Bytes desc{0x02, 0x00};
+        Bytes desc{sent[0].aps.payload[0], 0x00};
         zigbee::write_le16(desc, kFarShort);
         desc.insert(desc.end(), {12, 1, 0x04, 0x01, 0x00, 0x01, 1, 2, 0, 0, 6, 0, 0});
         far_says(zigbee::build_aps_data(0, 0x8004, 0, 0, 4, true, desc));
         assert(far.interviewed && far.has_cluster(6) && far.category == "switch");
         assert(!dev(kRouter).has_cluster(6));
         sent = take();
-        assert(sent.size() >= 3 && sent[0].aps.frame_type == 2); // APS ACK, then setup
+        assert(sent.size() == 2 && sent[0].aps.frame_type == 2); // APS ACK, then the first step of the setup
+        assert(mgr.paced_.at(kFar).items.size() >= 3);
         for (const auto& s : sent) assert(s.mac.dst_short == kRouterShort && s.nwk.dst_short == kFarShort);
         assert(mgr.indirect_queue_.empty());
+    }
+
+    // ---- a sleepy two-gang switch behind a router ----
+
+    static Bytes far_simple_desc(uint8_t tsn, uint8_t ep, uint8_t counter) {
+        Bytes desc{tsn, 0x00};
+        zigbee::write_le16(desc, kFarShort);
+        desc.insert(desc.end(), {26, ep, 0x04, 0x01, 0x00, 0x01, 1, 7, 3, 0, 4, 0, 5, 0, 6, 0, 0, 0xE0, 1, 0xE0, 0, 0,
+                                 2, 0x19, 0, 0x0A, 0});
+        return zigbee::build_aps_data(0, 0x8004, 0, 0, counter, true, desc);
+    }
+    static Bytes far_endpoints(uint8_t tsn, uint8_t counter) {
+        Bytes eps{tsn, 0x00};
+        zigbee::write_le16(eps, kFarShort);
+        eps.insert(eps.end(), {2, 1, 2});
+        return zigbee::build_aps_data(0, 0x8005, 0, 0, counter, true, eps);
+    }
+    static size_t requests(const std::vector<Sent>& sent) {
+        return static_cast<size_t>(std::count_if(sent.begin(), sent.end(), [](const auto& s) { return s.aps.frame_type != 2; }));
+    }
+
+    // Neither the status nor the database wait for the link key exchange
+    void saved_without_link_key() {
+        open_network();
+        direct(kRouter, kRouterShort, update_device(kFar, kFarShort, Update::UnsecuredJoin));
+        far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
+        far_says(far_endpoints(1, 1));
+        far_says(far_simple_desc(2, 1, 2));
+        far_says(far_simple_desc(3, 2, 3));
+        assert(!dev(kFar).has_pending_link_key && dev(kFar).link_key == zigbee::kDefaultTrustCenterLinkKey);
+        const auto status = mgr.get_status_json();
+        const auto* devices = status.get("devices");
+        assert(devices && std::any_of(devices->arr_val.begin(), devices->arr_val.end(), [](const auto& d) {
+            return d.get("ieee")->as_str() == zigbee::ieee_to_hex(kFar) && d.get("category")->as_str() == "switch";
+        }));
+        char path[] = "/tmp/zigbee_route_XXXXXX";
+        const int fd = mkstemp(path);
+        assert(fd >= 0);
+        close(fd);
+        mgr.db_path_ = path;
+        assert(mgr.db_dirty_ && mgr.save_network_db(false));
+        ZigbeeManager restarted;
+        restarted.db_path_ = path;
+        assert(restarted.load_network_db());
+        const auto& far = restarted.devices_.at(kFar);
+        assert(far.short_addr == kFarShort && far.via == kRouter && far.parent == kRouter && !far.rx_on_when_idle);
+        assert((far.endpoints == Bytes{1, 2}) && far.interviewed && far.category == "switch");
+        unlink(path);
+    }
+
+    // One answer arrives several times: copies of the router, then a repeat of the device
+    void copies_do_not_repeat_the_setup() {
+        open_network();
+        direct(kRouter, kRouterShort, update_device(kFar, kFarShort, Update::UnsecuredJoin));
+        far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
+        far_says(far_endpoints(1, 1));
+        far_says(far_simple_desc(2, 1, 2));
+        take();
+        far_says(far_simple_desc(2, 1, 2));
+        const auto again = take();
+        printf("frames sent for a repeated Simple_Desc_rsp: %zu\n", again.size());
+        assert(requests(again) == 0);
+    }
+
+    // The device acknowledges a request and answers it
+    void ack(const Sent& s) { far_says(zigbee::build_aps_ack(s.aps)); }
+    void node_desc_rsp(uint8_t tsn, uint16_t mfg) {
+        Bytes desc{tsn, 0x00};
+        zigbee::write_le16(desc, kFarShort);
+        desc.insert(desc.end(), {0x02, 0x40, 0x80, uint8_t(mfg), uint8_t(mfg >> 8), 0x52, 0x52, 0, 0, 0x2C, 0x52, 0, 0});
+        far_says(zigbee::build_aps_data(0, 0x8002, 0, 0, ++far_counter, true, desc));
+    }
+    uint8_t far_counter = 100;
+
+    void sleepy_switch_joins() {
+        const auto now = ZigbeeManager::steady_ms_now();
+        open_network();
+        direct(kRouter, kRouterShort, update_device(kFar, kFarShort, Update::UnsecuredJoin));
+        assert(take().size() == 1 && mgr.last_db_save_ms_ == 0 && mgr.db_dirty_);
+        // In Home Assistant it appears when it is known what it is
+        MqttConfig mqtt;
+        mqtt.enabled = mqtt.discovery = true;
+        mqtt.base_topic = "test";
+        const auto announced = [&] {
+            const auto topics = zigbee::make_topics(mqtt, mgr.list_devices(), true);
+            return topics.count("homeassistant/switch/openstation_zb_" + zigbee::ieee_to_hex(kFar) + "/config") +
+                   10 * topics.count("homeassistant/sensor/openstation_zb_" + zigbee::ieee_to_hex(kFar) + "/config");
+        };
+        assert(announced() == 0);
+
+        far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
+        auto sent = take();
+        assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x0002); // the next one waits for the answer
+        ack(sent[0]);
+        assert(take().empty());
+        node_desc_rsp(sent[0].aps.payload[0], 0x120B); // Tuya: needs time after joining
+        assert(requests(take()) == 0);
+
+        // The key exchange goes on meanwhile, everything through the parent
+        Bytes ask{0x05, 0x00, 0x00};
+        far_says(zigbee::build_aps_data(0, 0x0002, 0, 0, ++far_counter, false, ask));
+        sent = take();
+        assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x8002 && sent[0].aps.payload[0] == 5);
+        assert(sent[0].mac.dst_short == kRouterShort && sent[0].nwk.dst_short == kFarShort);
+        far_says({0x01, 0x10, 0x08, 0x04});
+        sent = take();
+        assert(sent.size() == 1 && sent[0].aps.payload[0] == 0x05 && sent[0].aps.payload[1] == 0x04);
+        assert(sent[0].mac.dst_short == kRouterShort && sent[0].nwk.dst_short == kFarShort);
+        std::array<uint8_t, 16> tclk{};
+        std::copy_n(sent[0].aps.payload.begin() + 2, 16, tclk.begin());
+        assert(dev(kFar).pending_link_key == tclk && !dev(kRouter).has_pending_link_key);
+        mgr.maintain_joins_locked(now + 5000);
+        assert(take().empty());
+        const uint8_t tag = 0x03;
+        const auto hash = zigbee::zigbee_hmac_mmo(tclk, &tag, 1);
+        Bytes verify{0x01, 0x11, 0x0F, 0x04};
+        zigbee::write_le64(verify, kFar);
+        verify.insert(verify.end(), hash.begin(), hash.end());
+        far_says(verify);
+        sent = take(tclk);
+        assert(sent.size() == 1 && sent[0].aps.payload[0] == 0x10 && sent[0].aps.payload[1] == 0x00);
+        assert(sent[0].mac.dst_short == kRouterShort && dev(kFar).link_key == tclk);
+        mgr.maintain_joins_locked(now + 9000);
+        assert(take().empty());
+
+        // Now the questions: one frame in the router's buffer at any time
+        mgr.maintain_joins_locked(ZigbeeManager::steady_ms_now() + 10001);
+        mgr.paced_.at(kFar).settle_until_ms = 0; // the test doesn't really wait
+        std::vector<std::tuple<uint16_t, uint8_t, Bytes>> asked;
+        for (int step = 0; step < 60; ++step) {
+            sent = take();
+            const Sent* request = nullptr;
+            for (const auto& s : sent) {
+                assert(s.mac.dst_short == kRouterShort && s.nwk.dst_short == kFarShort);
+                if (s.aps.frame_type == 2) continue;
+                assert(!request);
+                request = &s;
+            }
+            if (!request) break;
+            const auto& aps = request->aps;
+            Bytes body(aps.payload.begin() + (aps.profile_id ? 2 : 1), aps.payload.end());
+            for (const auto& a : asked) assert(a != std::tuple(aps.cluster_id, aps.dst_ep, body));
+            asked.emplace_back(aps.cluster_id, aps.dst_ep, body);
+            ack(*request);
+            const uint8_t tsn = aps.payload[0], counter = ++far_counter;
+            if (aps.profile_id == 0 && aps.cluster_id == 0x0005) far_says(far_endpoints(tsn, counter));
+            else if (aps.profile_id == 0 && aps.cluster_id == 0x0004)
+                for (int copy = 0; copy < 3; ++copy) far_says(far_simple_desc(tsn, aps.payload.back(), counter));
+            else if (aps.profile_id == 0) {
+                assert(aps.cluster_id == 0x0021);
+                far_says(zigbee::build_aps_data(0, 0x8021, 0, 0, counter, false, {tsn, 0}));
+            } else if (aps.cluster_id == 0x0006 && aps.payload[2] == 0x00) {
+                far_says(zigbee::build_aps_data(1, 0x0006, 0x0104, aps.dst_ep, counter, false,
+                                                {0x18, aps.payload[1], 0x01, 0, 0, 0, 0x10, uint8_t(aps.dst_ep == 2)}));
+            } else if (aps.cluster_id == 0x0000 && aps.payload[2] == 0x00) {
+                Bytes rsp{0x18, aps.payload[1], 0x01, 0x04, 0x00, 0x00, 0x42, 16};
+                for (const char c : std::string("_TZ3000_jl7qyupf")) rsp.push_back(static_cast<uint8_t>(c));
+                rsp.insert(rsp.end(), {0x05, 0x00, 0x00, 0x42, 6, 'T', 'S', '0', '0', '1', '2'});
+                far_says(zigbee::build_aps_data(1, 0x0000, 0x0104, aps.dst_ep, counter, false, rsp));
+            }
+        }
+        assert(mgr.paced_.empty() && mgr.indirect_queue_.empty());
+        const auto times = [&](uint16_t cluster) {
+            return std::count_if(asked.begin(), asked.end(), [&](const auto& a) { return std::get<0>(a) == cluster; });
+        };
+        assert(times(0x0005) == 1 && times(0x0004) == 2 && times(0x0021) == 2 && times(0x0000) >= 1);
+        const auto& far = dev(kFar);
+        assert(far.model == "TS0012" && far.interviewed && far.category == "switch" && (far.endpoints == Bytes{1, 2}));
+        assert(announced() == 1);
+#ifdef OPENSTATION_RUST_ZIGBEE
+        assert(far.has_on && !far.on_state && far.gangs[2].known && far.gangs[2].on);
+#endif
+    }
+
+    void lost_requests_are_repeated() {
+        open_network();
+        direct(kRouter, kRouterShort, update_device(kFar, kFarShort, Update::UnsecuredJoin));
+        far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
+        auto sent = take();
+        assert(sent.size() == 2);
+        const auto first = sent[1];
+        auto now = ZigbeeManager::steady_ms_now();
+        mgr.maintain_joins_locked(now + 1000);
+        assert(take().empty());
+        for (int i = 0; i < 2; ++i) { // the same frame, the device can tell it is a copy
+            mgr.maintain_joins_locked(now += 3500);
+            sent = take();
+            assert(sent.size() == 1 && sent[0].nwk.payload == first.nwk.payload && sent[0].nwk.seq != first.nwk.seq);
+        }
+        mgr.maintain_joins_locked(now += 3500); // go on without the node descriptor
+        sent = take();
+        assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x0005);
+        // The device was only asleep and answers late
+        dev(kFar).network_key_ms -= 100000;
+        now = ZigbeeManager::steady_ms_now();
+        mgr.maintain_joins_locked(now + 4000); // a joined device polls less often
+        assert(take().empty());
+        far_says(far_endpoints(sent[0].aps.payload[0], 1));
+        sent = take();
+        assert(requests(sent) == 1);
+
+        // A command isn't kept behind the setup, and isn't repeated
+        mgr.send_zcl_frame(dev(kFar), 1, 6, 1, 2, {});
+        sent = take();
+        assert(sent.size() == 1 && sent[0].aps.payload[0] == 1 && sent[0].aps.payload[2] == 2);
+
+        // The device has moved to us: the rest goes the usual way, on its polls
+        const auto waiting = mgr.paced_.at(kFar).items.size();
+        dev(kFar).interviewed = true;
+        dev(kFar).via = 0;
+        mgr.maintain_joins_locked(now + 4500);
+        assert(waiting == 2 && mgr.paced_.empty() && mgr.indirect_queue_.size() == waiting);
+
+        // Removing it cancels everything except the request to leave
+        dev(kFar).via = kRouter;
+        mgr.indirect_queue_.clear();
+        mgr.send_zcl_frame(dev(kFar), 1, 0, 0, 0, {4, 0});
+        take();
+        char path[] = "/tmp/zigbee_route_XXXXXX";
+        close(mkstemp(path));
+        mgr.db_path_ = path;
+        assert(mgr.remove_device(zigbee::ieee_to_hex(kFar)));
+        unlink(path);
+        sent = take();
+        assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x0034 && mgr.paced_.empty());
+    }
+
+    void repeated_answers_are_acknowledged() {
+        add(kFar, kFarShort, false).model = "x";
+        auto report = zigbee::build_aps_data(1, 0x0006, 0x0104, 1, 9, true, {0x18, 1, 0x0A, 0, 0, 0x10, 1});
+        far_says(report);
+        assert(take().size() == 1 && dev(kFar).on_state);
+        dev(kFar).on_state = false;
+        far_says(report); // a copy of the router
+        assert(take().empty() && !dev(kFar).on_state);
+        mgr.heard_.at(kFar).back().last_ms -= 1600; // the device hasn't got our ACK
+        far_says(report);
+        auto sent = take();
+        assert(sent.size() == 1 && sent[0].aps.frame_type == 2 && sent[0].aps.aps_counter == 9 && !dev(kFar).on_state);
+        mgr.heard_.at(kFar).back().first_ms -= 9000; // too old to be the same frame
+        far_says(report);
+        assert(dev(kFar).on_state);
+        dev(kFar).on_state = false;
+        report[7] = 10; // another frame with the same contents
+        far_says(report);
+        assert(dev(kFar).on_state);
+    }
+
+    void unverified_link_key_does_not_block() {
+        open_network();
+        for (const uint64_t via : {uint64_t{0}, kRouter}) {
+            auto& far = add(kFar, kFarShort, false);
+            far.via = via;
+            if (via) far_says({0x01, 0x10, 0x08, 0x04});
+            else direct(kFar, kFarShort, {0x01, 0x10, 0x08, 0x04});
+            assert(mgr.tclk_pending_.count(kFar));
+            mgr.last_interview_ms_.clear();
+            const auto now = ZigbeeManager::steady_ms_now();
+            mgr.maintain_joins_locked(now + 19000);
+            assert(mgr.tclk_pending_.count(kFar) && !mgr.last_interview_ms_.count(kFar));
+            mgr.maintain_joins_locked(now + 21000);
+            assert(!mgr.tclk_pending_.count(kFar) && mgr.last_interview_ms_.count(kFar));
+            assert(far.has_pending_link_key); // it may still verify the key later
+            mgr.tx_queue_.clear();
+            mgr.paced_.clear();
+        }
+    }
+
+    void questions_wait_for_the_link_key() {
+        open_network();
+        direct(kRouter, kRouterShort, update_device(kFar, kFarShort, Update::UnsecuredJoin));
+        far_says(annce(kFar, kFarShort, 0x80), 0xFFFD);
+        const auto node_tsn = take().at(1).aps.payload[0];
+        far_says({0x01, 0x10, 0x08, 0x04});
+        assert(take().size() == 1); // the key
+        node_desc_rsp(node_tsn, 0x1037);
+        assert(requests(take()) == 0);
+        const auto now = ZigbeeManager::steady_ms_now();
+        mgr.maintain_joins_locked(now + 4000);
+        assert(take().empty());
+        mgr.maintain_joins_locked(now + 6001); // but not for ever
+        const auto sent = take();
+        assert(sent.size() == 1 && sent[0].aps.cluster_id == 0x0005);
+    }
+
+    void leave_is_noticed() {
+        const auto leave = [&](uint8_t options) {
+            dev(kRouter).online = true;
+            receive(kRouter, kRouterShort, kRouter, kRouterShort, 0xFFFD, ++nwk_seq, {0x04, options}, true, 1);
+            return !dev(kRouter).online;
+        };
+        assert(leave(0x00) && !leave(0x20) && !leave(0x40) && mgr.devices_.count(kRouter));
     }
 
     void update_device_statuses() {
@@ -517,6 +819,14 @@ struct ZigbeeRouteTest {
         ZigbeeRouteTest{}.strangers_are_ignored();
         ZigbeeRouteTest{}.codecs();
         ZigbeeRouteTest{}.join_through_router();
+        ZigbeeRouteTest{}.saved_without_link_key();
+        ZigbeeRouteTest{}.copies_do_not_repeat_the_setup();
+        ZigbeeRouteTest{}.sleepy_switch_joins();
+        ZigbeeRouteTest{}.lost_requests_are_repeated();
+        ZigbeeRouteTest{}.repeated_answers_are_acknowledged();
+        ZigbeeRouteTest{}.unverified_link_key_does_not_block();
+        ZigbeeRouteTest{}.questions_wait_for_the_link_key();
+        ZigbeeRouteTest{}.leave_is_noticed();
         ZigbeeRouteTest{}.update_device_statuses();
         ZigbeeRouteTest{}.many_joins_keep_references_valid();
         ZigbeeRouteTest{}.routes();

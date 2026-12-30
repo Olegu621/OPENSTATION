@@ -63,6 +63,7 @@ struct ZigbeeDevice {
     uint64_t via = 0;
     uint64_t parent = 0;
     int64_t network_key_ms = -1;
+    int64_t link_key_asked_ms = -1;
     int64_t route_logged_ms = -1;
 
     // Live state is read from the device after startup.
@@ -405,6 +406,34 @@ private:
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
 
+    // A sleepy device behind a router: the router keeps only a few frames for it, for
+    // several seconds. Our own requests go one at a time, the next one after an answer.
+    struct PacedRequest {
+        bool zdo = false;
+        uint16_t cluster = 0;
+        uint8_t ep = 0;
+        uint8_t tsn = 0;
+        std::vector<uint8_t> body; // without the sequence number, to find duplicates
+        std::vector<uint8_t> aps;
+        uint8_t aps_counter = 0;
+        int sends = 0;
+        bool acked = false;
+    };
+    struct PacedQueue {
+        std::deque<PacedRequest> items; // the first one is in flight if sent_ms >= 0
+        int64_t sent_ms = -1;
+        int64_t key_until_ms = 0;    // the device is busy with its link key
+        int64_t settle_until_ms = 0; // it has asked for time after joining
+    };
+    bool behind_router_asleep_locked(const ZigbeeDevice& dev) const;
+    bool pace_locked(uint64_t ieee, PacedRequest request);
+    void pump_paced_locked(uint64_t ieee, int64_t now);
+    void paced_answer_locked(uint64_t ieee, const zigbee::ApsFrame& aps);
+    void expect_link_key_locked(const ZigbeeDevice& dev, int64_t ms);
+    void forget_exchange_locked(uint64_t ieee);
+    void maintain_joins_locked(int64_t now);
+    bool repeated_aps_locked(uint64_t ieee, const zigbee::ApsFrame& aps, bool& acknowledge);
+
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,
                                 bool nwk_secure = true,
@@ -547,6 +576,14 @@ private:
     std::unordered_map<uint16_t, bool> src_matched_shorts_;
     std::unordered_map<uint64_t, int64_t> last_interview_ms_;
     std::unordered_map<uint32_t, int64_t> broadcasts_; // source << 8 | NWK sequence -> time
+    std::unordered_map<uint64_t, PacedQueue> paced_;
+    struct HeardAps {
+        uint8_t counter = 0, src_ep = 0;
+        uint16_t cluster = 0;
+        std::vector<uint8_t> payload;
+        int64_t first_ms = 0, last_ms = 0;
+    };
+    std::unordered_map<uint64_t, std::deque<HeardAps>> heard_; // recent unicast frames
     int64_t last_beacon_log_ms_ = 0;
     int64_t last_decrypt_err_log_ms_ = 0;
     std::deque<IndirectTxEntry> indirect_queue_;

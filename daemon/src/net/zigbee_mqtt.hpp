@@ -350,7 +350,8 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
         if (auto it = names.find(dev.name); it != names.end() && it->second == ieee_hex)
             result["zigbee2mqtt/" + dev.name] = result[state_topic];
 
-        if (disc) {
+        // Until the interview tells what it is, it would become a nameless sensor
+        if (disc && (dev.interviewed || dev.category != "unknown")) {
             std::string comp =
 #ifdef OPENSTATION_RUST_ZIGBEE
                                dev.ias_class() ? "binary_sensor" :
