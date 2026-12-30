@@ -1,6 +1,7 @@
 #include "assistant/chatgpt_oauth.hpp"
 
 #include "assistant/proxy_selector.hpp"
+#include "assistant/assistant_voices.hpp"
 #include "assistant/smart_dns.hpp"
 #include "net/http_client.hpp"
 #include "system/station_helpers.hpp"
@@ -104,6 +105,15 @@ std::string query_pereval_doh_ipv4(const std::string& domain, const std::atomic<
 
 } // namespace
 
+#ifdef OPENSTATION_RUST_CATALOG
+bool is_retired_codex_model(const std::string& model) {
+    return catalog::accepts(catalog::Retired, model);
+}
+
+bool model_allowed(const std::string& model) {
+    return catalog::accepts(catalog::Text, model);
+}
+#else
 bool is_retired_codex_model(const std::string& model) {
     return model == "gpt-5.4-mini" || model == "gpt-5.4" || model == "gpt-5.3-codex" ||
            model == "gpt-5.2" || model == "gpt-5.1-codex-mini" || model == "gpt-5" ||
@@ -129,6 +139,7 @@ bool model_allowed(const std::string& model) {
     }
     return true;
 }
+#endif
 
 std::string canonical_model(const std::string& model) {
     const std::string m = trim_copy(model);
@@ -138,6 +149,20 @@ std::string canonical_model(const std::string& model) {
     return kDefaultModel;
 }
 
+#ifdef OPENSTATION_RUST_CATALOG
+std::vector<std::string> parse_codex_models_catalog(const std::string& body,
+                                                    std::vector<std::string>* selectable) {
+    std::vector<std::string> out;
+    if (selectable) selectable->clear();
+    std::vector<std::string>* lists[] = {nullptr, &out, selectable};
+    catalog::os_catalog_parse(body.data(), body.size(), lists,
+        [](void* opaque, uint8_t kind, const char* id, size_t size) {
+            auto* target = static_cast<std::vector<std::string>**>(opaque)[kind];
+            if (target) target->emplace_back(id, size);
+        });
+    return out;
+}
+#else
 std::vector<std::string> parse_codex_models_catalog(const std::string& body) {
     std::vector<std::string> visible_fast;
     std::vector<std::string> visible_other;
@@ -185,6 +210,7 @@ std::vector<std::string> parse_codex_models_catalog(const std::string& body) {
     for (auto& s : hidden) out.push_back(std::move(s));
     return out;
 }
+#endif
 
 std::string extract_codex_http_error(const std::string& body) {
     const std::string trimmed = trim_copy(body);
@@ -215,11 +241,17 @@ std::string extract_codex_http_error(const std::string& body) {
     return {};
 }
 
+#ifdef OPENSTATION_RUST_CATALOG
+bool realtime_model_allowed(const std::string& model) {
+    return catalog::accepts(catalog::OAuth, model);
+}
+#else
 bool realtime_model_allowed(const std::string& model) {
     return model == "gpt-realtime-1.5" || model == "gpt-live-1.1-codex" ||
            model == "gpt-realtime-2.1-mini" || model == "gpt-realtime-2.1" ||
            model == "gpt-realtime-mini" || model == "gpt-realtime";
 }
+#endif
 
 std::string canonical_realtime_model(const std::string& model) {
     const std::string m = trim_copy(model);
@@ -229,11 +261,7 @@ std::string canonical_realtime_model(const std::string& model) {
 
 std::string canonical_realtime_voice(const std::string& voice) {
     const std::string v = trim_copy(voice);
-    if (v == "alloy" || v == "ash" || v == "ballad" || v == "coral" || v == "echo" ||
-        v == "sage" || v == "shimmer" || v == "verse" || v == "marin" || v == "cedar") {
-        return v;
-    }
-    return kDefaultRealtimeVoice;
+    return voice_known("openai", v) ? v : kDefaultRealtimeVoice;
 }
 
 std::string sanitize_proxy(const std::string& raw) {
@@ -544,6 +572,9 @@ void ChatGptOAuthManager::init(const std::string& token_path) {
     stopping_.store(false);
     std::lock_guard<std::mutex> lk(mu_);
     ++auth_epoch_;
+#ifdef OPENSTATION_RUST_CATALOG
+    catalog::os_catalog_reset(catalog_.get());
+#endif
     token_path_ = token_path.empty() ? kDefaultTokenPath : token_path;
     load_locked();
 }
@@ -666,6 +697,11 @@ json::Value ChatGptOAuthManager::status_json() const {
     o["error"] = Value::make_str(poll_error_);
     o["realtimeState"] = Value::make_str(realtime_state_);
     o["realtimeHint"] = Value::make_str(realtime_hint_);
+#ifdef OPENSTATION_RUST_CATALOG
+    o["realtimeModels"] = Value::make_arr();
+    catalog::append(o["realtimeModels"], true);
+    o["catalogGeneration"] = Value::make_int(catalog::os_catalog_generation(catalog_.get()));
+#endif
     return o;
 }
 
@@ -862,6 +898,42 @@ bool ChatGptOAuthManager::perform_get(const std::string& url,
     return false;
 }
 
+#ifdef OPENSTATION_RUST_CATALOG
+std::vector<std::string> ChatGptOAuthManager::selectable_models(const std::string& proxy_mode,
+                                                             uint64_t* generation) {
+    if (!is_logged_in()) return {};
+    return fetch_available_models(proxy_mode, &stopping_, true, generation);
+}
+
+std::vector<std::string> ChatGptOAuthManager::fetch_available_models(
+        const std::string& proxy_mode, const std::atomic<bool>* abort_req, bool picker, uint64_t* generation) {
+    struct Request {
+        ChatGptOAuthManager& manager;
+        const std::string& proxy;
+        const std::atomic<bool>* abort;
+        std::string body;
+        std::vector<std::string> models;
+    } request{*this, proxy_mode, abort_req, {}, {}};
+    const auto epoch = catalog::os_catalog_fetch(catalog_.get(), picker, &request,
+        [](void* opaque, const char** bytes, size_t* length) {
+            auto& r = *static_cast<Request*>(opaque);
+            std::string tok, acc, err;
+            int status = 0;
+            if (!r.manager.ensure_valid_access_token(r.proxy, tok, acc, err, false, r.abort) ||
+                !r.manager.perform_get(kCodexModelsUrl, "chatgpt.com", r.proxy, tok, acc,
+                                       8000, 1024 * 1024, r.abort, status, r.body, err) ||
+                status != 200) return false;
+            *bytes = r.body.data();
+            *length = r.body.size();
+            return true;
+        },
+        [](void* opaque, uint8_t, const char* id, size_t size) {
+            static_cast<Request*>(opaque)->models.emplace_back(id, size);
+        });
+    if (generation) *generation = epoch;
+    return std::move(request.models);
+}
+#else
 std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::string& proxy_mode,
                                                                      const std::atomic<bool>* abort_req) {
     const int64_t now = steady_now_s();
@@ -892,6 +964,7 @@ std::vector<std::string> ChatGptOAuthManager::fetch_available_models(const std::
     }
     return models;
 }
+#endif
 
 bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
                                                uint64_t expected_epoch,
@@ -922,7 +995,6 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
     parse_jwt_claims(new_at, c_at);
     if (!new_it.empty()) parse_jwt_claims(new_it, c_id);
 
-    std::string log_email, log_plan, log_acc;
     bool saved = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -948,10 +1020,11 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         else if (exp > 0) next.expires_at = exp;
         else next.expires_at = epoch_now() + 3600;
 
-        log_email = next.email;
-        log_plan = next.plan_type;
-        log_acc = next.account_id;
-
+#ifdef OPENSTATION_RUST_CATALOG
+        if (poll_pending_ || tokens_.account_id != next.account_id || tokens_.email != next.email) {
+            catalog::os_catalog_reset(catalog_.get());
+        }
+#endif
         tokens_ = std::move(next);
         poll_pending_ = false;
         poll_user_code_.clear();
@@ -961,15 +1034,16 @@ bool ChatGptOAuthManager::apply_token_response(const json::Value& tok_json,
         realtime_hint_.clear();
         realtime_unavail_until_ = 0;
         learned_codex_model_.clear();
+#ifndef OPENSTATION_RUST_CATALOG
         cached_catalog_models_.clear();
         cached_catalog_until_ = 0;
+#endif
         saved = save_locked();
     }
     if (!saved) {
         LOGW("ChatGptOAuth", "Logged in, but failed to persist token file %s", token_path_.c_str());
     }
-    LOGI("ChatGptOAuth", "Logged in (email=%s, plan=%s, account=%.8s...)",
-         log_email.c_str(), log_plan.c_str(), log_acc.c_str());
+    LOGI("ChatGptOAuth", "Signed in");
     return true;
 }
 
@@ -1153,6 +1227,9 @@ void ChatGptOAuthManager::logout() {
     stop_poll_thread_locked();
     std::lock_guard<std::mutex> lk(mu_);
     ++auth_epoch_;
+#ifdef OPENSTATION_RUST_CATALOG
+    catalog::os_catalog_reset(catalog_.get());
+#endif
     tokens_ = TokenState{};
     poll_pending_ = false;
     poll_user_code_.clear();
@@ -1162,8 +1239,10 @@ void ChatGptOAuthManager::logout() {
     realtime_hint_.clear();
     realtime_unavail_until_ = 0;
     learned_codex_model_.clear();
+#ifndef OPENSTATION_RUST_CATALOG
     cached_catalog_models_.clear();
     cached_catalog_until_ = 0;
+#endif
     ::unlink(token_path_.c_str());
     LOGI("ChatGptOAuth", "Logged out and cleared OAuth tokens");
 }
@@ -1305,24 +1384,28 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         realtime_state_ = "ready";
+#ifdef OPENSTATION_RUST_CATALOG
+                        realtime_hint_ = catalog::os_catalog_hint(p_idx, !server_model.empty(),
+                                                                  out_effective_model != requested_model);
+#else
                         realtime_hint_.clear();
+#endif
                         realtime_unavail_until_ = 0;
                     }
-                    LOGI("ChatGptOAuth", "Minted Realtime ephemeral key (model=%s, hosts=%zu)",
-                         out_effective_model.c_str(), out_connect_hosts.size());
+                    LOGI("ChatGptOAuth", "Minted Realtime ephemeral key (hosts=%zu)",
+                         out_connect_hosts.size());
                     return true;
                 }
                 out_err = "ChatGPT вернул client_secrets без ключа ek_";
-                LOGW("ChatGptOAuth", "Unexpected client_secrets payload: %.200s", resp_body.c_str());
+                LOGW("ChatGptOAuth", "Unexpected client_secrets response (HTTP %d)", status);
                 break;
             }
             if ((status == 400 || status == 404 || status == 422) && p_idx + 1 < payload_attempts.size()) {
-                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d: %.180s",
-                     p_idx, status, resp_body.c_str());
+                LOGW("ChatGptOAuth", "client_secrets attempt %zu HTTP %d", p_idx, status);
                 break; // try next fallback payload shape
             }
             out_err = "ChatGPT Realtime client_secrets HTTP " + std::to_string(status);
-            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d): %.200s", status, resp_body.c_str());
+            LOGW("ChatGptOAuth", "client_secrets rejected (HTTP %d)", status);
             if (status == 403 || status == 404 || status == 400 || status == 422) {
                 mark_realtime_unavailable(out_err);
             }
@@ -1477,9 +1560,8 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
         // Automatic self-healing when OpenAI retires a Codex model slug or restricts a tier:
         // fetch the account's live /backend-api/codex/models catalog and retry transparently.
         if (status == 400 || status == 404 || status == 422) {
-            const std::string first_detail = extract_codex_http_error(resp_body);
-            LOGW("ChatGptOAuth", "codex/responses HTTP %d for model '%s': %s (raw=%.200s)",
-                 status, active_model.c_str(), first_detail.c_str(), resp_body.c_str());
+            LOGW("ChatGptOAuth", "codex/responses HTTP %d for model '%s'",
+                 status, active_model.c_str());
 
             std::vector<std::string> fallbacks = fetch_available_models(proxy_mode, abort_req);
             for (const char* builtin : {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna"}) {
@@ -1527,7 +1609,7 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
             const std::string detail = extract_codex_http_error(resp_body);
             out_err = "ChatGPT вернул ошибку HTTP " + std::to_string(status) +
                       (detail.empty() ? "." : (": " + detail));
-            LOGW("ChatGptOAuth", "codex/responses HTTP %d: %.240s", status, resp_body.c_str());
+            LOGW("ChatGptOAuth", "codex/responses HTTP %d", status);
             return false;
         }
 

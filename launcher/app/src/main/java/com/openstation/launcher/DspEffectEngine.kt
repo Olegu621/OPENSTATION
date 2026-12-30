@@ -305,6 +305,22 @@ internal object DspEffectMapper {
 
     private val lastAppliedByEffect = WeakHashMap<Any, Triple<DspCommand, Boolean, Float>>()
 
+    fun invalidate(effect: Any?) {
+        if (effect != null) synchronized(lastAppliedByEffect) { lastAppliedByEffect.remove(effect) }
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    fun verifyEffect(dp: DynamicsProcessing, cmd: DspCommand, full: Boolean, headroom: Float): Boolean {
+        if (!dp.enabled || !dp.hasControl()) return false
+        for (channel in 0..1) {
+            val input = dp.getInputGainByChannelIndex(channel)
+            val eq = if (full) dp.getPostEqByChannelIndex(channel) else null
+            val gains = if (eq == null) FloatArray(0) else FloatArray(eq.bandCount) { eq.getBand(it).gain }
+            if (!DspReceipt.matches(cmd, headroom, input, full, eq?.isEnabled == true, gains)) return false
+        }
+        return true
+    }
+
     @TargetApi(Build.VERSION_CODES.P)
     fun applyToDynamicsProcessing(
         dp: DynamicsProcessing,

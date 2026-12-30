@@ -76,9 +76,11 @@ static void check_pinned_player_after_radio() {
 
 static void check_voice_player_launch() {
     for (auto source : {"my_wave", "playlist", "search", "search_single", "likes", "track", "track_then_wave",
-                        "podcast_episode", "podcast", "audiobook", "album", "artist", "yandex"})
+                        "podcast_episode", "podcast", "audiobook", "album", "artist", "yandex",
+                        "recent_then_wave", "chart", "playlist_of_the_day"})
         assert(voice_intent::yandex_source(source));
-    for (auto source : {"radio", "spotify", "tidal", "qobuz", "navidrome", "external", "local", "idle", ""})
+    for (auto source : {"radio", "spotify", "tidal", "qobuz", "navidrome", "soundcloud", "external",
+                        "local", "local_library", "plugin:music-assistant", "idle", ""})
         assert(!voice_intent::yandex_source(source));
 
     auto args = Value::make_obj();

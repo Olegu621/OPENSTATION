@@ -13,6 +13,20 @@
 #include <set>
 #include <sstream>
 
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+extern "C" {
+void* os_a11y_new(const char*);
+void os_a11y_free(void*);
+void os_a11y_config(void*, const char*, bool);
+uint8_t os_a11y_due(const void*, uint64_t, bool);
+int64_t os_a11y_observe(void*, uint64_t, bool, int8_t, const char*);
+void os_a11y_wrote(void*, uint64_t, bool);
+void os_a11y_reply(void*, uint64_t, uint64_t, const char*);
+const char* os_a11y_status(void*);
+bool os_a11y_snapshot_valid(const char*, const char*);
+}
+#endif
+
 #ifdef __linux__
 #include <poll.h>
 #include <sys/inotify.h>
@@ -251,15 +265,25 @@ std::vector<A11yServiceInfo> parse_query_services_output(const std::string& raw)
     return out;
 }
 
+AccessibilityGuard::AccessibilityGuard() {
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+    const auto& profile = platform::current_profile();
+    verification_ = os_a11y_new(profile.has_android ? profile.data_dir : "");
+#endif
+}
+
 AccessibilityGuard::~AccessibilityGuard() {
     stop();
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+    os_a11y_free(verification_);
+#endif
 }
 
 void AccessibilityGuard::start(const AccessibilityConfig& cfg) {
     stop();
+    update_config(cfg, false);
     {
         std::lock_guard<std::mutex> lk(mu_);
-        cfg_ = cfg;
         stop_req_.store(false);
         running_ = true;
         wake_flag_ = true;
@@ -281,12 +305,13 @@ void AccessibilityGuard::stop() {
 
 void AccessibilityGuard::update_config(const AccessibilityConfig& cfg, bool apply_now) {
     {
+        std::lock_guard<std::mutex> apply_lk(apply_mu_);
         std::lock_guard<std::mutex> lk(mu_);
+        if (!cfg.keep_enabled || cfg.services != cfg_.services) last_error_.clear();
         cfg_ = cfg;
-        if (!cfg_.keep_enabled) {
-            last_error_.clear();
-            recent_restore_ms_.clear();
-        }
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+        os_a11y_config(verification_, cfg.keep_enabled ? join_a11y_services(cfg.services).c_str() : "", false);
+#endif
         wake_flag_ = true;
     }
     cv_.notify_all();
@@ -303,10 +328,13 @@ A11ySettingsSnapshot AccessibilityGuard::read_settings_via_cmd() const {
     A11ySettingsSnapshot snap;
     if (!platform::current_profile().has_android) return snap;
     const ShellResult sr_list = run_argv_with_timeout(
-        {"/system/bin/settings", "get", "secure", "enabled_accessibility_services"}, 4, 4096);
+        {"/system/bin/settings", "get", "secure", "enabled_accessibility_services"}, 4, 32768);
     const ShellResult sr_en = run_argv_with_timeout(
         {"/system/bin/settings", "get", "secure", "accessibility_enabled"}, 4, 256);
     if (sr_list.exit_code == 0 && sr_en.exit_code == 0) {
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+        if (!os_a11y_snapshot_valid(sr_list.output.c_str(), sr_en.output.c_str())) return snap;
+#endif
         snap.read_ok = true;
         snap.services_present = true;
         snap.enabled_services = parse_a11y_component_list(sr_list.output);
@@ -366,8 +394,12 @@ bool AccessibilityGuard::disable_configured_now(const std::vector<std::string>& 
         out_error = "Android runtime unavailable";
         return false;
     }
+    std::lock_guard<std::mutex> apply_lk(apply_mu_);
     A11ySettingsSnapshot snap = read_settings_via_cmd();
-    if (!snap.read_ok) snap = read_settings_from_disk();
+    if (!snap.read_ok) {
+        out_error = "Не удалось прочитать действующий список служб Android. Список не изменён.";
+        return false;
+    }
     const auto remaining = remove_a11y_services(snap.enabled_services, configured_to_remove);
     const bool keep_any = !remaining.empty();
     const bool ok = write_secure_a11y(remaining, keep_any, out_error);
@@ -397,58 +429,63 @@ bool AccessibilityGuard::check_and_restore(const std::string& reason, bool force
     }
     if (!local_cfg.keep_enabled || local_cfg.services.empty()) return false;
 
-    A11ySettingsSnapshot snap = force_cmd_read ? read_settings_via_cmd() : read_settings_from_disk();
-    if (!snap.read_ok) {
-        snap = read_settings_via_cmd();
-    }
-    if (!snap.read_ok) {
-        return false;
-    }
-
-    const auto merged = merge_a11y_services(snap.enabled_services, local_cfg.services);
-    bool missing_required = false;
-    std::set<std::string> cur_set(snap.enabled_services.begin(), snap.enabled_services.end());
-    for (const auto& req : local_cfg.services) {
-        const std::string canon = canonical_a11y_component(req);
-        if (!canon.empty() && !cur_set.count(canon)) {
-            missing_required = true;
-            break;
-        }
-    }
-    const bool disabled_flag = (snap.accessibility_enabled != "1");
-
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+    uint8_t mode;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        last_active_services_ = snap.enabled_services;
-        last_accessibility_enabled_ = snap.accessibility_enabled;
+        mode = os_a11y_due(verification_, now_ms(), force_cmd_read);
     }
-
-    if (!missing_required && !disabled_flag) return true;
-
+    if (!mode) return true;
+    A11ySettingsSnapshot snap;
+    for (;;) {
+        snap = mode == 2 ? read_settings_via_cmd() : read_settings_from_disk();
+        int64_t action;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (snap.read_ok) {
+                last_active_services_ = snap.enabled_services;
+                last_accessibility_enabled_ = snap.accessibility_enabled;
+            }
+            action = os_a11y_observe(verification_, now_ms(), mode == 2,
+                snap.read_ok ? (snap.accessibility_enabled == "1" ? 1 : 0) : -1,
+                join_a11y_services(snap.enabled_services).c_str());
+        }
+        if (action == -2) { mode = 2; continue; }
+        if (action == -1) break;
+        if (action > 0) {
+            json::Value msg = json::Value::make_obj();
+            msg["cmd"] = json::Value::make_str("refresh_a11y_services");
+            msg["probe"] = json::Value::make_int(action);
+            send_udp_json(8086, msg.dump(-1));
+        }
+        return true;
+    }
+#else
+    // Builds without the Android verifier may only apply a manual request.
+    if (!force_cmd_read || reason == "startup") return true;
+    auto snap = read_settings_via_cmd();
+    if (!snap.read_ok) return false;
+#endif
+    const auto merged = merge_a11y_services(snap.enabled_services, local_cfg.services);
     std::string err;
     const bool ok = write_secure_a11y(merged, true, err);
     const int64_t now_epoch = static_cast<int64_t>(std::time(nullptr));
-    const int64_t now_m = now_ms();
     {
         std::lock_guard<std::mutex> lk(mu_);
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+        os_a11y_wrote(verification_, now_ms(), ok);
+#endif
         if (ok) {
             ++restore_count_;
             last_restore_ts_ = now_epoch;
             last_restore_reason_ = reason;
             last_error_.clear();
-            last_active_services_ = merged;
-            last_accessibility_enabled_ = "1";
-            recent_restore_ms_.push_back(now_m);
-            while (!recent_restore_ms_.empty() && (now_m - recent_restore_ms_.front()) > 60000) {
-                recent_restore_ms_.pop_front();
-            }
         } else {
             last_error_ = err;
         }
     }
     if (ok) {
-        LOGI("A11yGuard", "Restored accessibility services (%s): %s",
-             reason.c_str(), join_a11y_services(merged).c_str());
+        LOGI("A11yGuard", "Requested accessibility services (%s), awaiting verification", reason.c_str());
     } else {
         LOGW("A11yGuard", "Failed to restore accessibility services (%s): %s",
              reason.c_str(), err.c_str());
@@ -522,15 +559,7 @@ void AccessibilityGuard::worker_loop() {
                     }
                 }
                 if (relevant) {
-                    int delay_ms = 800;
-                    {
-                        std::lock_guard<std::mutex> lk(mu_);
-                        const int64_t nm = now_ms();
-                        while (!recent_restore_ms_.empty() && (nm - recent_restore_ms_.front()) > 60000) {
-                            recent_restore_ms_.pop_front();
-                        }
-                        if (recent_restore_ms_.size() >= 12) delay_ms = 4000;
-                    }
+                    constexpr int delay_ms = 800;
                     {
                         std::unique_lock<std::mutex> lk(mu_);
                         cv_.wait_for(lk, std::chrono::milliseconds(delay_ms),
@@ -566,7 +595,15 @@ void AccessibilityGuard::worker_loop() {
 #endif
 }
 
-void AccessibilityGuard::update_launcher_cache(const json::Value& arr) {
+void AccessibilityGuard::update_launcher_cache(const json::Value& report) {
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+    if (report.is_obj() && report.get("probe") && report.get("bound") && report.get("bound")->is_arr()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        os_a11y_reply(verification_, now_ms(), report.get("probe")->as_i64(0),
+                      report.get("bound")->dump(-1).c_str());
+    }
+#endif
+    const auto& arr = report.is_obj() && report.get("installed") ? *report.get("installed") : report;
     if (!arr.is_arr()) return;
     std::vector<A11yServiceInfo> next;
     std::set<std::string> seen;
@@ -633,6 +670,22 @@ std::vector<std::string> AccessibilityGuard::read_active_services_live() {
     return {};
 }
 
+json::Value AccessibilityGuard::verification_status(bool retry) {
+    json::Value status = json::Value::make_obj();
+#ifdef OPENSTATION_RUST_ACCESSIBILITY
+    if (retry) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            os_a11y_config(verification_, cfg_.keep_enabled ? join_a11y_services(cfg_.services).c_str() : "", true);
+        }
+        enforce_now("manual_retry");
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    json::Parser::parse(os_a11y_status(verification_), status);
+#endif
+    return status;
+}
+
 json::Value AccessibilityGuard::build_status_json(bool refresh_installed) {
     using json::Value;
     A11ySettingsSnapshot snap;
@@ -667,6 +720,7 @@ json::Value AccessibilityGuard::build_status_json(bool refresh_installed) {
     out["ok"] = Value::make_bool(true);
     out["keepEnabled"] = Value::make_bool(local_cfg.keep_enabled);
     out["accessibilityEnabled"] = Value::make_bool(snap.accessibility_enabled == "1");
+    out["verification"] = verification_status();
     out["restoreCount"] = Value::make_int(rcount);
     out["lastRestoreTs"] = Value::make_int(rts);
     out["lastRestoreReason"] = Value::make_str(rreason);

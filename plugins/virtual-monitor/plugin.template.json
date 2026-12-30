@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 2,
+  "id": "virtual-monitor",
+  "name": "VirtualMonitor",
+  "version": "0.17.0-dev",
+  "author": "OpenStation",
+  "category": "Станция",
+  "description": "Смотрите экран станции в браузере и проверяйте нагрузку. Для просмотра нужен код с дисплея Max.",
+  "pluginHost": {
+    "version": 4,
+    "render": { "ttlMs": 10000 },
+    "ui": { "section": "remote", "layout": "panel", "title": "Экран станции", "view": "monitor" },
+    "service": {
+      "executable": "virtual-monitord",
+      "uid": 2000,
+      "gid": 2000,
+      "start": "on-demand",
+      "restart": "on-failure",
+      "stopTimeoutMs": 1500,
+      "http": ["system", "status"],
+      "websocket": ["video"]
+    }
+  }
+}

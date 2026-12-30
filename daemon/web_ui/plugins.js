@@ -53,9 +53,9 @@
     { id: "music", label: "Музыка" },
     { id: "cinema", label: "Кино" },
     { id: "speech", label: "Речь" },
-    { id: "studio", label: "Studio Hi-Fi" },
-    { id: "bass_punch", label: "Deep Bass" },
-    { id: "club", label: "Club Bass" },
+    { id: "studio", label: "Студия" },
+    { id: "bass_punch", label: "Глубокий бас" },
+    { id: "club", label: "Клуб" },
     { id: "vocal_clarity", label: "Вокал" },
     { id: "night", label: "Ночной" },
     { id: "stock", label: "Без коррекции" },
@@ -63,8 +63,8 @@
   ];
   const EQ16_LABELS = ["25","40","63","100","160","250","400","630","1k","1.6k","2.5k","4k","6.3k","10k","14k","18k"];
 
-  async function reqJson(url, method = "GET", body = null) {
-    const opts = { method, headers: {} };
+  async function reqJson(url, method = "GET", body = null, signal) {
+    const opts = { method, headers: {}, signal };
     if (body !== null) {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(body);
@@ -103,6 +103,11 @@
   function renderDspCurveSvg(svg, curve, roomOverlay = null) {
     if (!svg) return;
     svg.replaceChildren();
+    const plot = svg.closest(".dsp-curve-panel");
+    const hasCurve = Array.isArray(curve?.totalDb) && curve.totalDb.length >= 2;
+    const hasRoom = Array.isArray(roomOverlay?.freqsHz) && roomOverlay.freqsHz.length >= 2;
+    if (plot) plot.hidden = !hasCurve && !hasRoom;
+    if (!hasCurve && !hasRoom) return;
     const ns = "http://www.w3.org/2000/svg";
     const W = 560, H = 155, padL = 34, padR = 12, padT = 14, padB = 22;
     const plotW = W - padL - padR;
@@ -346,6 +351,119 @@
     return {roomLowDb, roomMidDb};
   }
 
+  // A settings POST only confirms persistence. The launcher reports the effect
+  // separately after its ramp. Never replay a stale settings snapshot here.
+  const dspReceipts = new WeakMap();
+
+  function paintDspOutput(card, pl, rt) {
+    const s = pl.settings || {};
+    const on = Boolean(pl.enabled) && s.preset !== "stock";
+    const state = rt.dspStatus;
+    const verified = state === "applied";
+    const local = (rt.eq16Backend || "").startsWith("Служба");
+    const swBadge = card.querySelector(".js-dsp-sw-tag");
+    const note = card.querySelector(".js-dsp-output-note");
+    const eq = card.querySelector(".js-f64-eq16");
+    const meter = card.querySelector(".js-mix-status");
+    const label = card.querySelector(".js-dsp-state-lbl");
+    const complete = verified && rt.stages === 2;
+    const partial = verified && rt.stages === 1;
+    const pending = state === "pending";
+    const disabled = pl.enabled ? "Исходный звук" : "Обработка выключена";
+    let hint = "";
+    if (!on) {
+      if (pl.enabled) hint = "Выберите профиль или измените настройки, чтобы включить обработку.";
+    } else if (pending) {
+      hint = "Проверяем настройки звука на станции…";
+    } else if (partial || state === "unavailable") {
+      hint = local && s.eq16Enabled
+        ? "Эквалайзер работает только со звуком службы OpenStation. На другие приложения он не влияет."
+        : "Автобас и коррекция комнаты в Android недоступны.";
+    } else if (state === "failed") {
+      hint = "Настройки сохранены. Android не подтвердил профиль. Проверьте, не управляет ли звуком другой эквалайзер.";
+    } else if (state === "offline") {
+      hint = "Нет связи с лаунчером. После подключения проверьте профиль ещё раз.";
+    } else if (!verified) {
+      hint = "Эта версия лаунчера не подтверждает настройки звука.";
+    } else if (rt.postEqBands === 6 && s.eq16Enabled) {
+      hint = "Android поддерживает 6 полос. Станция объединила соседние полосы эквалайзера.";
+    }
+    if (label) label.textContent = pl.enabled ? "Включён" : "Выключен";
+    if (swBadge) {
+      swBadge.textContent = on ? rt.androidBackend || "Без подтверждения" : disabled;
+      swBadge.classList.toggle("ok", on && complete);
+      swBadge.classList.toggle("warn", on && !pending && !complete);
+    }
+    if (note) {
+      if (note.textContent !== hint) note.textContent = hint;
+      note.hidden = !hint;
+    }
+    if (eq) eq.textContent = !on || !s.eq16Enabled ? "выкл"
+      : local || complete ? rt.eq16Backend || rt.studioDsp?.eq16Backend || "Нет данных"
+      : pending ? "Проверяем…" : "Нет подтверждения";
+    if (meter) meter.textContent = !on || !complete || !s.normalizeMix ? ""
+      : Number.isFinite(rt.attenuationDb) && rt.attenuationDb >= 0
+        ? "Текущее ослабление · " + fmtVal(rt.attenuationDb, "дБ").replace("+", "")
+        : "Запустите музыку, чтобы измерить уровень звука.";
+  }
+
+  function observeDspReceipt(card, pl) {
+    const rt = pl.runtime || {};
+    const id = rt.dspRevision;
+    const revision = dspRevision;
+    const previous = dspReceipts.get(card);
+    if (previous) {
+      clearTimeout(previous.timer);
+      previous.controller?.abort();
+      dspReceipts.delete(card);
+    }
+    paintDspOutput(card, pl, rt);
+    const needsCheck = status => ["pending", "failed", "offline"].includes(status);
+    if (!pl.enabled || pl.settings?.preset === "stock" || !Number.isSafeInteger(id) ||
+        id <= 0 || !needsCheck(rt.dspStatus)) return;
+    const check = { timer: null, controller: null };
+    dspReceipts.set(card, check);
+    const delays = [800, 1250, 2500, 4000, 4000];
+    const current = () => dspReceipts.get(card) === check && revision === dspRevision &&
+      card.isConnected && !document.hidden && card.getClientRects().length > 0;
+    async function read(index) {
+      if (!current()) return;
+      const controller = check.controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 2500);
+      try {
+        const response = await reqJson("/api/plugins/dsp/status", "GET", null, controller.signal);
+        if (!current() || response.dspRevision !== id || response.enabled !== pl.enabled ||
+            response.preset !== pl.settings?.preset || !response.dspStatus) return;
+        // Only update output indicators. Keep slider focus, draft values and scroll.
+        Object.assign(rt, response);
+        paintDspOutput(card, pl, rt);
+        if (!needsCheck(rt.dspStatus)) return;
+      } catch {
+        // A failed status read says nothing about the previous write.
+      } finally {
+        clearTimeout(timeout);
+        check.controller = null;
+      }
+      if (!current()) return;
+      if (index + 1 < delays.length) {
+        check.timer = setTimeout(() => read(index + 1), delays[index + 1]);
+      } else if (rt.dspStatus === "pending") {
+        paintDspOutput(card, pl, { ...rt, dspStatus: "offline", androidBackend: "Нет подтверждения" });
+      }
+    }
+    check.timer = setTimeout(() => read(0), delays[0]);
+  }
+
+  function paintEqBand(el, out) {
+    const gain = Number(el.value);
+    const text = (gain > 0 ? "+" : "") + gain.toFixed(1);
+    el.setAttribute("aria-valuetext", text + " дБ");
+    const center = 50 + gain * 50 / 12;
+    el.style.setProperty("--eq-start", Math.min(50, center) + "%");
+    el.style.setProperty("--eq-end", Math.max(50, center) + "%");
+    if (out) out.textContent = text;
+  }
+
   function syncDspDomValues(card, pl) {
     const s = pl.settings || {};
     const rt = pl.runtime || {};
@@ -354,11 +472,10 @@
 
     const sw = card.querySelector(".js-dsp-enable");
     if (sw) sw.checked = Boolean(pl.enabled);
-    const stLbl = card.querySelector(".js-dsp-state-lbl");
-    if (stLbl) stLbl.textContent = pl.enabled ? "Активен" : "Байпас";
-
     card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
-      b.classList.toggle("active", b.dataset.dspPreset === (s.preset || "studio"));
+      const chosen = b.dataset.dspPreset === (s.preset || "studio");
+      b.classList.toggle("active", chosen);
+      b.setAttribute("aria-pressed", String(chosen));
     });
 
     card.querySelectorAll("[data-dsp-key]").forEach((el) => {
@@ -381,17 +498,10 @@
       const val = Number.isFinite(Number(eq16Arr[idx])) ? Number(eq16Arr[idx]) : 0;
       if (document.activeElement !== el && el.dataset.eq16Dragging !== "1") el.value = String(val);
       const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
-      if (out) out.textContent = (Number(el.value) > 0 ? "+" : "") + Number(el.value).toFixed(1);
+      paintEqBand(el, out);
     });
 
-    const meter = card.querySelector(".js-mix-status");
-    meter.textContent = rt.stages === 0 || rt.stages === 1
-      ? "PostEQ недоступен. Автобас и коррекция комнаты не применяются."
-      : rt.stages !== 2 ? "Ожидаем данные от лаунчера 1.6.79."
-      : !pl.enabled || s.preset === "stock" ? "Звуковая обработка отключена."
-      : !s.normalizeMix ? "" : rt.attenuationDb >= 0
-      ? "Текущее ослабление · " + fmtVal(rt.attenuationDb, "дБ").replace("+", "")
-      : "Нет измерения уровня. Запустите музыку и проверьте поддержку RMS.";
+    observeDspReceipt(card, pl);
     const room = card.querySelector(".js-room-current");
     const low = Number(s.roomLowDb || 0), mid = Number(s.roomMidDb || 0);
     const precBands = Array.isArray(s.roomBands) ? s.roomBands : [];
@@ -402,46 +512,37 @@
     card.querySelector(".js-room-reset").hidden = !low && !mid && precCount <= 0;
     card.querySelector(".js-dsp-hardware").hidden = !!rt.ti;
     card.querySelector('[data-dsp-act="verify_hw"]').hidden = !!rt.ti;
-    const swBadge = card.querySelector(".js-dsp-sw-tag");
-    if (swBadge) {
-      swBadge.textContent = "Android: " + (rt.androidBackend || "Ожидание");
-      swBadge.className = "pl-tag " + (pl.enabled ? "ok" : "");
-    }
     const hwBadge = card.querySelector(".js-dsp-hw-tag");
     if (hwBadge) {
+      hwBadge.classList.remove("ok", "warn");
       if (rt.ti) {
         hwBadge.textContent = "TI TAS5825M · программный DSP";
-        hwBadge.className = "pl-tag";
       } else if (rt.pendingHw) {
         hwBadge.textContent = "Фильтры усилителя обновятся на паузе";
-        hwBadge.className = "pl-tag";
       } else if (!rt.hwSupported) {
-        hwBadge.textContent = "Амп SY6045S: не обнаружен (SW-режим)";
-        hwBadge.className = "pl-tag";
+        hwBadge.textContent = "Усилитель SY6045S не обнаружен";
       } else if (!pl.enabled || !s.hwDsp || s.preset === "stock") {
-        hwBadge.textContent = "SY6045S I2C: Байпас";
-        hwBadge.className = "pl-tag";
+        hwBadge.textContent = "Фильтры усилителя выключены";
       } else if (rt.hwVerified) {
-        hwBadge.textContent = "SY6045S 2-002a/2b: Подтверждён";
-        hwBadge.className = "pl-tag ok";
+        hwBadge.textContent = "Фильтры усилителя применены";
+        hwBadge.classList.add("ok");
       } else {
         hwBadge.textContent = "SY6045S: " + (rt.hwError || rt.hwStatus || "ошибка");
-        hwBadge.className = "pl-tag warn";
+        hwBadge.classList.add("warn");
       }
     }
     const drcBadge = card.querySelector(".js-dsp-drc-tag");
     if (drcBadge) {
-      const bothDrc = rt.wooferDrc !== false && rt.tweetersDrc !== false;
+      const bothDrc = rt.wooferDrc === true && rt.tweetersDrc === true;
+      const unknownDrc = rt.wooferDrc == null || rt.tweetersDrc == null;
       drcBadge.hidden = !!rt.ti;
-      drcBadge.textContent = bothDrc ? "HW Лимитер DRC: Защита ВКЛ" : "HW Лимитер DRC: ВЫКЛ";
-      drcBadge.className = "pl-tag " + (bothDrc ? "ok" : "err");
+      drcBadge.textContent = unknownDrc ? "Нет данных о защите динамиков" : bothDrc ? "Защита динамиков включена" : "Защита динамиков выключена";
+      drcBadge.classList.toggle("ok", bothDrc);
+      drcBadge.classList.toggle("err", !unknownDrc && !bothDrc);
     }
 
     const sd = rt.studioDsp || {};
     const setMeter = (cls, val) => { const el = card.querySelector(cls); if (el) el.textContent = val; };
-    setMeter(".js-f64-eq16", s.eq16Enabled && pl.enabled && s.preset !== "stock"
-      ? (sd.eq16Backend || "Активен")
-      : "выкл");
     setMeter(".js-f64-c2", sd.proC2Active ? `${Number(sd.proC2GrDb || 0).toFixed(1)} дБ` : "байпас");
     setMeter(".js-f64-l2", sd.proL2Active ? `${Number(sd.proL2GrDb || 0).toFixed(1)} дБ` : "байпас");
     setMeter(".js-f64-tp", Number.isFinite(sd.proL2TruePeakDbtp) ? `${Number(sd.proL2TruePeakDbtp).toFixed(2)} dBTP` : "—");
@@ -476,14 +577,14 @@
     const slider = (key, label, min, max, step, unit, isInt = false) => `
       <div class="dsp-row">
         <label><span>${label}</span><output data-dsp-out="${key}">${fmtVal(s[key] ?? 0, unit)}</output></label>
-        <input type="range" data-dsp-key="${key}" data-dsp-unit="${unit}" data-dsp-int="${isInt ? "1" : "0"}"
+        <input type="range" aria-label="${label}" data-dsp-key="${key}" data-dsp-unit="${unit}" data-dsp-int="${isInt ? "1" : "0"}"
                min="${min}" max="${max}" step="${step}" value="${s[key] ?? 0}" />
       </div>`;
 
     const toggle = (key, label) => `
       <div class="form-row toggle-row" style="margin-bottom:8px;">
         <label style="font-size:0.82rem;">${label}</label>
-        <input type="checkbox" data-dsp-key="${key}" ${s[key] ? "checked" : ""} />
+        <input type="checkbox" aria-label="${label}" data-dsp-key="${key}" ${s[key] ? "checked" : ""} />
       </div>`;
 
     card.innerHTML = `
@@ -496,9 +597,9 @@
           </div>
         </div>
         <div style="display:flex; align-items:center; gap:10px;">
-          <span class="hint js-dsp-state-lbl" style="margin:0;">${pl.enabled ? "Активен" : "Байпас"}</span>
+          <span class="hint js-dsp-state-lbl" style="margin:0;"></span>
           <label class="pl-switch" title="Включить / обойти DSP-обработку (A/B тест)">
-            <input type="checkbox" class="js-dsp-enable" ${pl.enabled ? "checked" : ""} />
+            <input type="checkbox" class="js-dsp-enable" aria-label="Обработка звука" ${pl.enabled ? "checked" : ""} />
             <span class="pl-slider"></span>
           </label>
         </div>
@@ -510,8 +611,9 @@
         <span class="pl-tag js-dsp-sw-tag">Android DSP</span>
         <span class="pl-tag js-dsp-hw-tag">SY6045S I2C</span>
         <span class="pl-tag js-dsp-drc-tag">DRC</span>
-        <span class="pl-tag tool">Голос: «Алиса, включи ночной режим DSP»</span>
       </div>
+
+      <div class="hint js-dsp-output-note" role="status" hidden></div>
 
       <div class="dsp-body">
         <div class="dsp-curve-panel">
@@ -519,9 +621,9 @@
             <strong style="font-size:0.84rem; color:#f8fafc;">Расчётная АЧХ (20 Гц — 20 кГц)</strong>
             <div class="dsp-legend">
               <span><i class="dsp-dot" style="background:#e8c686;"></i>Итоговая</span>
-              <span><i class="dsp-dot" style="background:#38bdf8;"></i>Android SW</span>
-              <span><i class="dsp-dot" style="background:#10d281;"></i>НЧ Woofer</span>
-              <span><i class="dsp-dot" style="background:#a855f7;"></i>СЧ/ВЧ Tweeters</span>
+              <span><i class="dsp-dot" style="background:#38bdf8;"></i>Android</span>
+              <span><i class="dsp-dot" style="background:#10d281;"></i>Низкие</span>
+              <span><i class="dsp-dot" style="background:#a855f7;"></i>Средние и высокие</span>
             </div>
           </div>
           <svg class="dsp-svg" viewBox="0 0 560 155" role="img" aria-label="Частотная характеристика DSP"></svg>
@@ -536,13 +638,13 @@
         <div class="dsp-subcard dsp-eq16-card js-dsp-eq16-wrap${s.eq16Enabled ? "" : " is-disabled"}" style="margin-top:12px;">
           <div class="dsp-eq16-head">
             <div>
-              <h3 style="margin:0;">16-полосный эквалайзер f64 (25 Гц — 18 кГц)</h3>
-              <span class="hint" style="margin:2px 0 0; display:block;">Точный DF2T f64 банк / DynamicsProcessing PostEQ 16 полос · <strong class="js-f64-eq16">выкл</strong></span>
+              <h3 style="margin:0;">Эквалайзер · 16 полос</h3>
+              <span class="hint" style="margin:2px 0 0; display:block;">Обработка · <strong class="js-f64-eq16">выкл</strong></span>
             </div>
             <div style="display:flex; align-items:center; gap:10px;">
-              <button type="button" class="btn btn-xs js-eq16-reset">В ноль</button>
+              <button type="button" class="btn btn-xs js-eq16-reset">Сбросить</button>
               <label class="pl-switch" title="Включить / выключить 16-полосный эквалайзер">
-                <input type="checkbox" data-dsp-key="eq16Enabled" ${s.eq16Enabled ? "checked" : ""} />
+                <input type="checkbox" aria-label="Включить эквалайзер" data-dsp-key="eq16Enabled" ${s.eq16Enabled ? "checked" : ""} />
                 <span class="pl-slider"></span>
               </label>
             </div>
@@ -552,7 +654,7 @@
               const g = Array.isArray(s.eq16Bands) && Number.isFinite(Number(s.eq16Bands[i])) ? Number(s.eq16Bands[i]) : 0;
               return `<div class="dsp-eq16-col">
                 <output class="dsp-eq16-val" data-dsp-eq16-out="${i}">${(g > 0 ? "+" : "") + g.toFixed(1)}</output>
-                <div class="dsp-eq16-track"><input type="range" class="dsp-eq16-slider" data-dsp-eq16-idx="${i}" min="-12" max="12" step="0.5" value="${g}" aria-label="${lbl} Гц" /></div>
+                <div class="dsp-eq16-track"><input type="range" class="dsp-eq16-slider" data-dsp-eq16-idx="${i}" min="-12" max="12" step="0.5" value="${g}" aria-label="${lbl.endsWith("k") ? lbl.slice(0, -1) + " кГц" : lbl + " Гц"}" /></div>
                 <span class="dsp-eq16-lbl">${lbl}</span>
               </div>`;
             }).join("")}
@@ -560,14 +662,14 @@
         </div>
 
         <div class="dsp-subcard room-panel">
-          <h3>Прецизионная калибровка комнаты · f64 Dual-Sweep</h3>
+          <h3>Калибровка комнаты</h3>
           <div class="js-room-current"></div>
-          <p class="hint">Поставьте музыку на паузу, выберите «Динамики» и установите громкость 10–35%. В точном режиме станция выполняет двойной логарифмический свип (Farina ESS f64), измеряет АЧХ, RT60, H2/H3 THD и синтезирует 6 прецизионных IIR-фильтров SY6045S (Q4.26). Аудио не сохраняется.</p>
+          <p class="hint">Поставьте музыку на паузу. Выберите «Динамики» и громкость 10–35%. Станция воспроизведёт тестовый звук и предложит коррекцию. Запись не сохраняется.</p>
           <div class="form-row" style="margin:8px 0;">
             <label style="font-size:0.82rem;">Режим калибровки</label>
             <select class="js-room-mode">
-              <option value="precision" selected>Точный f64 Dual-Sweep (6 полос SY6045S + RT60 + THD)</option>
-              <option value="quick">Быстрый (2 полосы баса PostEQ)</option>
+              <option value="precision" selected>Точный · 6 полос</option>
+              <option value="quick">Быстрый · 2 полосы</option>
             </select>
           </div>
           <div class="btn-row">
@@ -582,44 +684,44 @@
         </div>
 
         <div class="dsp-subcard" style="margin-top:12px;">
-          <h3>Pure f64 Studio Engine (Pro-C 2 · Pro-L 2 · Clarity Vx Pro)</h3>
+          <h3>Динамика и микрофон</h3>
           <div class="dsp-cols" style="margin-top:8px;">
             <div>
-              ${toggle("proC2Enabled", "Pro-C 2 f64 компрессор")}
+              ${toggle("proC2Enabled", "Компрессор")}
               <div class="form-row" style="margin-bottom:8px;">
-                <label style="font-size:0.82rem;">Характер Pro-C 2</label>
+                <label style="font-size:0.82rem;">Характер компрессии</label>
                 <select data-dsp-key="proC2Style" data-dsp-str="1">
                   ${[["clean", "Clean"], ["vocal", "Vocal"], ["mastering", "Mastering"], ["punch", "Punch"], ["bus", "Bus"], ["opto", "Opto"]]
                     .map(([v, l]) => `<option value="${v}" ${(s.proC2Style || "clean") === v ? "selected" : ""}>${l}</option>`).join("")}
                 </select>
               </div>
-              ${toggle("proL2Enabled", "Pro-L 2 f64 True-Peak лимитер")}
+              ${toggle("proL2Enabled", "Лимитер")}
               <div class="form-row" style="margin-bottom:8px;">
-                <label style="font-size:0.82rem;">Стиль Pro-L 2</label>
+                <label style="font-size:0.82rem;">Режим лимитера</label>
                 <select data-dsp-key="proL2Style" data-dsp-str="1">
                   ${[["transparent", "Transparent"], ["punchy", "Punchy"], ["dynamic", "Dynamic"], ["modern", "Modern"]]
                     .map(([v, l]) => `<option value="${v}" ${(s.proL2Style || "transparent") === v ? "selected" : ""}>${l}</option>`).join("")}
                 </select>
               </div>
-              ${toggle("proL2TruePeak", "True-Peak ISP защита (BS.1770-4)")}
+              ${toggle("proL2TruePeak", "Ограничивать межсэмпловые пики")}
               <div class="form-row" style="margin-bottom:8px;">
-                <label style="font-size:0.82rem;">Оверсемплинг True-Peak</label>
+                <label style="font-size:0.82rem;">Точность детектора пиков</label>
                 <select data-dsp-key="proL2Oversampling" data-dsp-int="1">
-                  <option value="4" ${Number(s.proL2Oversampling ?? 4) === 4 ? "selected" : ""}>4× Kaiser-Sinc f64</option>
-                  <option value="8" ${Number(s.proL2Oversampling ?? 4) === 8 ? "selected" : ""}>8× Kaiser-Sinc f64</option>
+                  <option value="4" ${Number(s.proL2Oversampling ?? 4) === 4 ? "selected" : ""}>4× Kaiser-Sinc</option>
+                  <option value="8" ${Number(s.proL2Oversampling ?? 4) === 8 ? "selected" : ""}>8× Kaiser-Sinc</option>
                 </select>
               </div>
             </div>
             <div>
-              ${toggle("clarityVxEnabled", "Clarity Vx Pro f64 (изоляция голоса микрофона)")}
-              ${slider("clarityVxStrength", "Изоляция голоса (OM-LSA + ERB)", 0, 100, 5, "%", true)}
-              ${slider("clarityVxDereverb", "Подавление реверберации (LRSV)", 0, 100, 5, "%", true)}
+              ${toggle("clarityVxEnabled", "Выделять голос с микрофона")}
+              ${slider("clarityVxStrength", "Подавление шума", 0, 100, 5, "%", true)}
+              ${slider("clarityVxDereverb", "Подавление реверберации", 0, 100, 5, "%", true)}
               <div class="dsp-f64-meters">
-                <div class="dsp-meter-pill"><span>Pro-C 2 GR</span><strong class="js-f64-c2">—</strong></div>
-                <div class="dsp-meter-pill"><span>Pro-L 2 GR</span><strong class="js-f64-l2">—</strong></div>
+                <div class="dsp-meter-pill"><span>Компрессор</span><strong class="js-f64-c2">—</strong></div>
+                <div class="dsp-meter-pill"><span>Лимитер</span><strong class="js-f64-l2">—</strong></div>
                 <div class="dsp-meter-pill"><span>True-Peak</span><strong class="js-f64-tp">—</strong></div>
                 <div class="dsp-meter-pill"><span>LUFS (M / S)</span><strong class="js-f64-lufs">—</strong></div>
-                <div class="dsp-meter-pill"><span>Clarity SNR · SPP</span><strong class="js-f64-clarity">—</strong></div>
+                <div class="dsp-meter-pill"><span>Голос · SNR и SPP</span><strong class="js-f64-clarity">—</strong></div>
               </div>
             </div>
           </div>
@@ -631,14 +733,14 @@
             ${toggle("normalizeMix", "Выровнять громкость приложений")}
             <div class="js-mix-status hint" role="status"></div>
             <p class="hint">Автобас работает ниже 45%, кроме режимов речи и ночного. Выравнивание приглушает громкие фрагменты до 6 дБ, если Android передаёт уровень звука.</p>
-            ${slider("preGainDb", "Входной гейн (Pre-Gain)", -6, 6, 0.5, "дБ")}
+            ${slider("preGainDb", "Усиление на входе", -6, 6, 0.5, "дБ")}
             ${slider("subBassDb", "Глубина баса (60 Гц)", -6, 8, 0.5, "дБ")}
-            ${slider("warmthDb", "Теплота мидбаса (110–320 Гц)", -6, 6, 0.5, "дБ")}
-            ${slider("presenceDb", "Читаемость речи (1.8 кГц)", -6, 6, 0.5, "дБ")}
-            ${slider("trebleAirDb", "Воздух ВЧ (13.5 кГц)", -6, 6, 0.5, "дБ")}
-            ${slider("loudnessPct", "Тонкомпенсация (Loudness)", 0, 100, 5, "%", true)}
-            ${slider("compAmountPct", "Компрессор 3-полосный (MBC)", 0, 100, 5, "%", true)}
-            ${slider("limiterCeilingDb", "Порог брикволл-лимитера", -6, 0, 0.5, "дБ")}
+            ${slider("warmthDb", "Верхний бас (110–320 Гц)", -6, 6, 0.5, "дБ")}
+            ${slider("presenceDb", "Разборчивость речи (1,8 кГц)", -6, 6, 0.5, "дБ")}
+            ${slider("trebleAirDb", "Высокие частоты (13,5 кГц)", -6, 6, 0.5, "дБ")}
+            ${slider("loudnessPct", "Тонкомпенсация", 0, 100, 5, "%", true)}
+            ${slider("compAmountPct", "Сжатие динамического диапазона", 0, 100, 5, "%", true)}
+            ${slider("limiterCeilingDb", "Порог лимитера", -6, 0, 0.5, "дБ")}
           </div>
 
           <div class="dsp-subcard js-dsp-hardware">
@@ -656,7 +758,7 @@
 
       <div class="pl-card-foot">
         <div class="btn-row" style="margin-top:0;">
-          <button type="button" class="btn btn-sm js-dsp-act" data-dsp-act="reset_studio"><img class="sp-ico" src="/sprites/undo.svg" alt="" aria-hidden="true" /> Сбросить в Studio</button>
+          <button type="button" class="btn btn-sm js-dsp-act" data-dsp-act="reset_studio"><img class="sp-ico" src="/sprites/undo.svg" alt="" aria-hidden="true" /> Вернуть профиль «Студия»</button>
           <button type="button" class="btn btn-sm js-dsp-act" data-dsp-act="verify_hw"><img class="sp-ico" src="/sprites/search.svg" alt="" aria-hidden="true" /> Проверить I2C</button>
         </div>
         <span class="hint" style="margin:0;">Применяется в реальном времени</span>
@@ -876,6 +978,7 @@
       });
     });
 
+    window.bindSettingSliders?.(card);
     const micOnlyRangeKeys = new Set(["clarityVxStrength", "clarityVxDereverb"]);
     const pushPartialDspRange = (el, delay = 0) => {
       const key = el.dataset.dspKey;
@@ -900,6 +1003,7 @@
         if (!isMicOnly) {
           card.querySelectorAll(".dsp-presets-bar .seg").forEach((b) => {
             b.classList.toggle("active", b.dataset.dspPreset === "custom");
+            b.setAttribute("aria-pressed", String(b.dataset.dspPreset === "custom"));
           });
         }
         if (el.dataset.touchPending === "1") return;
@@ -985,9 +1089,7 @@
       el.addEventListener("pointercancel", endEqDrag);
       el.addEventListener("touchcancel", endEqDrag);
       el.addEventListener("input", () => {
-        const val = Number(el.value || 0);
-        const out = card.querySelector(`[data-dsp-eq16-out="${idx}"]`);
-        if (out) out.textContent = (val > 0 ? "+" : "") + val.toFixed(1);
+        paintEqBand(el, card.querySelector(`[data-dsp-eq16-out="${idx}"]`));
         pushEq16Settings(220, el);
       });
       el.addEventListener("change", () => {
@@ -1000,7 +1102,7 @@
       card.querySelectorAll("[data-dsp-eq16-idx]").forEach((el) => {
         el.value = "0";
         const out = card.querySelector(`[data-dsp-eq16-out="${el.dataset.dspEq16Idx}"]`);
-        if (out) out.textContent = "0.0";
+        paintEqBand(el, out);
       });
       pushEq16Settings();
     });
@@ -1037,6 +1139,8 @@
     const card = document.createElement("div");
     card.className = "pl-card pl-generic" + (item.enabled ? " enabled" : "");
     card.dataset.pluginId = item.id;
+    if (item.id === "instant-commands") card.dataset.phrases = JSON.stringify(item.runtime || {});
+    if (item.id === "vpn-proxy") card.dataset.proxy = JSON.stringify(item.runtime || {});
     const cardActions = (Array.isArray(item.actions) ? item.actions : []).filter((a) => a && a.card);
     card.innerHTML = `
       <div class="pl-card-head">
@@ -1130,7 +1234,26 @@
     { id: "symbiote", label: "Симбиот" },
     { id: "cat", label: "Кот" },
     { id: "robot", label: "Робот" },
-    { id: "kawaii", label: "Кавай" }
+    { id: "kawaii", label: "Кавай" },
+    { id: "vector_alice", label: "Орбита" },
+    { id: "kawaii_cat", label: "Котёнок" },
+    { id: "bender_bot", label: "Стальной робот" },
+    { id: "jarvis_hud", label: "Радар" },
+    { id: "alien_ufo", label: "Летающая тарелка" },
+    { id: "skull_punk", label: "Панк" },
+    { id: "pixel_cool", label: "Тёмные очки" },
+    { id: "wall_e", label: "Бинокль" },
+    { id: "knight_kitt", label: "Сканер" },
+    { id: "fox_kitsune", label: "Лиса" },
+    { id: "cozmo_bot", label: "Роботёнок" },
+    { id: "bmo_retro", label: "Ретро" },
+    { id: "glados_eye", label: "Объектив" },
+    { id: "protogen_visor", label: "Визор" },
+    { id: "astro_helmet", label: "Космонавт" },
+    { id: "dragon_mech", label: "Дракон" },
+    { id: "anime_sparkle", label: "Искры" },
+    { id: "marshmello_dj", label: "Диджей" },
+    { id: "none", label: "Только часы" }
   ];
 
   function personaColor(p) {
@@ -1171,14 +1294,17 @@
       .filter((v) => (v.provider || "gemini") === provider);
   }
 
-  function effectivePersonaVoice(name, pl) {
+  function effectivePersonaVoice(name, pl, personaId) {
     const ctx = personaVoiceContext;
     if (!ctx.ready) return name || "";
-    if (ctx.voices.some((v) => v.id === name)) return name;
     const profile = ctx.profile;
+    if (personaId && profile.active && profile.id === personaId &&
+        ctx.voices.some((v) => v.id === profile.effectiveVoiceName)) return profile.effectiveVoiceName;
+    if (ctx.voices.some((v) => v.id === name)) return name;
     if (profile.active && profile.voiceName === name && ctx.voices.some((v) => v.id === profile.effectiveVoiceName))
       return profile.effectiveVoiceName;
     const old = (pl.runtime?.voices || []).find((v) => v.name === name);
+    if (old?.alternateVoice && ctx.voices.some((v) => v.id === old.alternateVoice)) return old.alternateVoice;
     const gender = old?.male === true ? "male" : "female";
     const preferred = ctx.provider === "openai"
       ? (gender === "male" ? "cedar" : "marin")
@@ -1201,7 +1327,7 @@
     modal.className = "pl-persona-modal";
     const female = (voices || []).filter((v) => !v.male);
     const male = (voices || []).filter((v) => v.male);
-    const selectedVoice = effectivePersonaVoice(base.voiceName, pl);
+    const selectedVoice = effectivePersonaVoice(base.voiceName, pl, base.id);
     const opt = (v) => `<option value="${esc(v.name)}" ${v.name === selectedVoice ? "selected" : ""}>${esc(v.name)} — ${esc(v.description || "")}</option>`;
     modal.innerHTML = `
       <div class="pl-persona-sheet">
@@ -1240,6 +1366,7 @@
         <div class="hint js-pb-status"></div>
       </div>`;
     document.body.appendChild(modal);
+    window.bindSettingSliders?.(modal);
     guardTouchScrollControls(modal);
     const q = (cls) => modal.querySelector(cls);
     const status = q(".js-pb-status");
@@ -1333,7 +1460,7 @@
         <div class="persona-ico" style="box-shadow:0 0 0 2px ${esc(personaColor(p))} inset">${esc(p.icon || "🙂")}</div>
         <div class="persona-name">${esc(p.name)}${p.builtin ? "" : " · свой"}</div>
         <div class="persona-sub">${esc(p.tagline || p.speechStyle || "")}</div>
-        <div class="persona-meta"><span>${esc(p.voiceName)}${personaVoiceContext.ready && effectivePersonaVoice(p.voiceName, pl) !== p.voiceName ? " → " + esc(effectivePersonaVoice(p.voiceName, pl)) : ""}</span> · <span>${esc(p.faceStyle)}</span></div>
+        <div class="persona-meta"><span>${esc(p.voiceName)}${personaVoiceContext.ready && effectivePersonaVoice(p.voiceName, pl, p.id) !== p.voiceName ? " → " + esc(effectivePersonaVoice(p.voiceName, pl, p.id)) : ""}</span> · <span>${esc(p.faceStyle)}</span></div>
         <div class="persona-actions">
           <button type="button" class="btn btn-xs js-p-select">Включить</button>
           <button type="button" class="btn btn-xs js-p-preview" title="Прослушать">🔊</button>
@@ -1356,7 +1483,11 @@
           <span class="pl-slider"></span>
         </label>
       </div>
-      <div class="persona-current">
+      <div class="persona-current" data-persona-state="${esc(JSON.stringify({
+        id: activeId, enabled: pl.enabled, name: rt.activeName, voice: effectiveVoice, adapted: profile.voiceAdapted,
+        wake: profile.effectiveWakeName, pause: rt.followUpSec,
+        broMode: rt.broMode, toxicity: rt.toxicity, aggression: rt.aggression, rudeness: rt.rudeness, darkHumor: rt.darkHumor
+      }))}">
         <span>Сейчас: <strong>${esc(rt.activeName || "Алиса")}</strong> · голос ${esc(effectiveVoice || "—")}${profile.voiceAdapted ? " (адаптирован)" : ""} · пауза ${esc(rt.followUpSec ?? 8)} с</span>
         <span class="pl-tag ${pl.enabled ? "ok" : ""}">${pl.enabled ? "Активна" : "Выключена"}</span>
       </div>
@@ -1373,7 +1504,7 @@
         ${toggleRow("keepWakeWordOnSwitch", "Не менять слово активации", s.keepWakeWordOnSwitch !== false)}
         <div class="persona-pause">
           <span>Пауза после ответа</span>
-          ${[0, 4, 10, 18].map((n) => `<button type="button" class="seg js-p-followup${Number(rt.followUpSec ?? 8) === n ? " active" : ""}" data-sec="${n}">${n} с</button>`).join("")}
+          ${[0, 4, 8, 10, 18].map((n) => `<button type="button" class="seg js-p-followup${Number(rt.followUpSec ?? 8) === n ? " active" : ""}" data-sec="${n}">${n} с</button>`).join("")}
         </div>
       </div>
       <div class="pl-card-foot">
@@ -1396,9 +1527,7 @@
 
     card.querySelectorAll("[data-toggle]").forEach((el) => {
       el.addEventListener("change", () => {
-        const out = {};
-        card.querySelectorAll("[data-toggle]").forEach((x) => { out[x.dataset.toggle] = x.checked; });
-        patch(out, false);
+        patch({ [el.dataset.toggle]: el.checked }, false);
       });
     });
 
@@ -1428,7 +1557,7 @@
       el.querySelector(".js-p-preview")?.addEventListener("click", async () => {
         try {
           await refreshPersonaVoiceContext();
-          const voice = effectivePersonaVoice(p?.voiceName, pl);
+          const voice = effectivePersonaVoice(p?.voiceName, pl, p?.id);
           await reqJson("/api/plugins/action", "POST", { id: "live-personas", actionId: "preview", args: { voice, text: p?.greeting } });
           toast("Запрошено прослушивание: " + voice + (voice !== p?.voiceName ? " (вместо " + p?.voiceName + ")" : ""));
         } catch (err) { toast(err.message, true); }
@@ -1465,6 +1594,7 @@
       } catch (err) { toast(err.message, true); }
     });
 
+    window.bindSettingSliders?.(card);
     return card;
   }
 
@@ -1675,7 +1805,20 @@
     setTxt(".js-sp-rx", String(rt.rxPackets ?? 0));
     setTxt(".js-sp-drop", String(rt.rxDropped ?? 0));
     setTxt(".js-sp-rtt", Number(rt.rttMs) >= 0 ? `${rt.rttMs} мс` : "—");
-    setTxt(".js-sp-local", (rt.captureMode === "loopback_all" ? "Весь звук (TDM 48 кГц) · " : "") +
+    let audioStatus = "";
+    if (state === "connected" && rt.effectiveRole === "master") {
+      if (rt.captureMode === "loopback_all") {
+        audioStatus = rt.hasOutputSignal === false ? "Ждём звук плеера" : "Звук станции";
+        if (rt.captureRate) audioStatus += ` · ${rt.captureRate / 1000} кГц`;
+        if (rt.hasOutputSignal && !rt.hwSplitActive && rt.effectiveChannel !== "stereo")
+          audioStatus += " · На ведущей звучат оба канала";
+      } else {
+        audioStatus = "Только звук службы. Сигнал плеера недоступен";
+      }
+    } else if (state === "connected" && rt.effectiveRole === "slave" && typeof rt.receivingAudio === "boolean") {
+      audioStatus = rt.receivingAudio ? "Получаем звук" : "Ждём звук от ведущей";
+    }
+    setTxt(".js-sp-local", (audioStatus ? audioStatus + " · " : "") +
       (rt.localIp ? `${rt.localIp} · UDP :${rt.port || 10710}` : `UDP :${rt.port || 10710}`));
 
     const peersWrap = card.querySelector(".js-sp-peers");
@@ -1825,6 +1968,7 @@
       } finally { e.target.disabled = false; }
     });
 
+    window.bindSettingSliders?.(card);
     card.querySelector('input[type="range"][data-sp-key="delayMs"]')?.addEventListener("input", (e) => {
       const out = card.querySelector(".js-sp-delay-out");
       if (out) out.textContent = `${Math.round(Number(e.target.value || 0))} мс`;
@@ -1865,200 +2009,58 @@
     const card = document.createElement("section");
     card.className = "pl-card" + (pl.enabled ? " enabled" : "");
     card.dataset.pluginId = pl.id;
-    card.setAttribute("aria-label", pl.name || "Спецвозможности (экранный диктор)");
+    card.setAttribute("aria-labelledby", "plA11yTitle");
+    card.setAttribute("data-a11y-card", "");
 
     card.innerHTML = `
       <div class="pl-card-head">
         <div class="pl-card-id">
           <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/shield.svg"))}" alt="" aria-hidden="true" /></div>
           <div>
-            <h3 class="pl-name" style="margin:0;">${esc(pl.name || "Спецвозможности (экранный диктор)")}</h3>
-            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · Доступность · TalkBack / FocusReader</div>
+            <h3 id="plA11yTitle" class="pl-name" style="margin:0;">${esc(pl.name || "Спецвозможности (экранный диктор)")}</h3>
+            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · OpenStation и Android</div>
           </div>
         </div>
-        <label class="pl-switch" for="plA11yEnabledToggle" title="Включить или выключить автовосстановление экранного диктора">
-          <input type="checkbox" id="plA11yEnabledToggle" class="js-a11y-toggle" aria-label="Удерживать выбранные службы спецвозможностей активными" ${pl.enabled ? "checked" : ""} />
-          <span class="pl-slider" aria-hidden="true"></span>
-        </label>
       </div>
-      <p class="hint" id="plA11yHint" style="margin:8px 0;">Пакет платформы Яндекса остаётся включённым, но может сбрасывать список служб спецвозможностей. Включите плагин и выберите диктор — он будет восстанавливаться автоматически после перезагрузки и при сбросе в фоне без компьютера.</p>
-      <div class="status-banner js-a11y-status" role="status" aria-live="polite">Загрузка списка служб…</div>
-      <fieldset style="border:1px solid rgba(148,163,184,.25); border-radius:12px; padding:10px 12px; margin:10px 0;">
-        <legend style="font-size:.86rem; font-weight:600; padding:0 6px;">Установленные службы AccessibilityService</legend>
-        <div class="stack js-a11y-list" style="gap:8px;"></div>
+      <fieldset>
+        <legend>Меню OpenStation</legend>
+        <div class="toggle-row">
+          <label for="plA11yNarration">Озвучивать меню OpenStation</label>
+          <input type="checkbox" id="plA11yNarration" disabled aria-describedby="plA11yNarrationHint plA11yNarrationStatus" />
+        </div>
+        <p id="plA11yNarrationHint" class="hint">Станция читает пункты меню при навигации с пульта. Переключить озвучивание можно и с пульта — быстро нажмите «Назад» пять раз. Настройки служб Android сохранятся.</p>
+        <p id="plA11yNarrationStatus" class="status-banner" role="status" aria-atomic="true">Получаем состояние озвучивания…</p>
+        <p class="hint">Для чтения пунктов меню нужен отдельный синтезатор речи. Он не входит в комплект.
+          <a href="https://k2-fsa.github.io/sherpa/onnx/tts/all/Russian/vits-piper-ru_RU-irina-medium.html" hreflang="en" target="_blank" rel="noopener noreferrer">Sherpa-ONNX с русским голосом Ирина для Android — инструкция на английском (новая вкладка)</a>
+        </p>
+        <button type="button" class="btn btn-sm" id="plA11yVoiceRefresh">Обновить состояние озвучивания</button>
       </fieldset>
-      <details class="adv-details" style="margin:8px 0;">
-        <summary style="font-size:.86rem; cursor:pointer;">Добавить службу вручную (package/service)</summary>
-        <div class="form-row" style="margin-top:8px;">
-          <div class="input-send-row">
-            <input type="text" id="plA11yManual" class="js-a11y-manual" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
-            <button type="button" class="btn btn-sm js-a11y-add">Добавить</button>
-          </div>
+      <fieldset>
+        <legend>Службы специальных возможностей Android</legend>
+        <div class="toggle-row">
+          <label for="plA11yEnabledToggle">Автоматически восстанавливать выбранные службы</label>
+          <input type="checkbox" id="plA11yEnabledToggle" disabled aria-describedby="plA11yHint plA11yVerification" />
         </div>
-      </details>
-      <div class="btn-row">
-        <button type="button" class="btn btn-sm btn-accent js-a11y-save">Сохранить и применить</button>
-        <button type="button" class="btn btn-sm js-a11y-refresh">Обновить список</button>
-        <button type="button" class="btn btn-sm btn-danger js-a11y-disable">Отключить диктор и автовосстановление</button>
-      </div>
-      <p class="hint" style="margin:8px 0 0;">При включённой службе спецвозможностей главное меню OpenStation остаётся доступным для пульта и озвучивания даже без подключённого HDMI-телевизора. Быстрый выбор: <code>ru.local.maxguide/ru.local.maxguide.FocusReader</code> или <code>com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService</code>.</p>
+        <p class="hint" id="plA11yHint">Выберите службы, например TalkBack или FocusReader. При включении автовосстановления станция сохранит выбор и проверит подключение. После нескольких неудачных попыток проверка остановится.</p>
+        <p class="status-banner" id="plA11yVerification" role="status" aria-atomic="true">Получаем состояние служб…</p>
+        <button type="button" id="plA11yRetry" class="btn btn-sm" aria-describedby="plA11yVerification" disabled>Обновить состояние служб</button>
+        <div id="plA11yList"></div>
+        <details class="adv-details">
+          <summary>Добавить службу вручную</summary>
+          <label for="plA11yManual">Компонент Android (пакет/служба)</label>
+          <div class="input-send-row">
+            <input type="text" id="plA11yManual" maxlength="220" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
+            <button type="button" id="plA11yAdd" class="btn btn-sm" disabled>Добавить</button>
+          </div>
+        </details>
+        <p id="plA11yEdit" class="hint" role="status" aria-atomic="true"></p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm btn-accent" id="plA11ySave" disabled>Сохранить выбор</button>
+          <button type="button" class="btn btn-sm" id="plA11yRefresh">Обновить список</button>
+          <button type="button" class="btn btn-sm btn-danger" id="plA11yDisable" disabled>Отключить сохранённые службы и автовосстановление</button>
+        </div>
+      </fieldset>
     `;
-
-    const toggleEl = card.querySelector(".js-a11y-toggle");
-    const statusEl = card.querySelector(".js-a11y-status");
-    const listEl = card.querySelector(".js-a11y-list");
-    const manualInp = card.querySelector(".js-a11y-manual");
-    let customComponents = [];
-    let lastData = null;
-
-    const renderList = (data) => {
-      if (!listEl) return;
-      const installed = Array.isArray(data?.installed) ? data.installed : [];
-      const configured = Array.isArray(data?.services) ? data.services : [];
-      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
-      const activeSet = new Set(active);
-      const cfgSet = new Set(configured);
-      const byComp = new Map();
-      installed.forEach((item) => byComp.set(item.component, item));
-      [...configured, ...customComponents].forEach((comp) => {
-        if (comp && !byComp.has(comp)) {
-          byComp.set(comp, { component: comp, label: comp, enabled: activeSet.has(comp), configured: cfgSet.has(comp), missing: true });
-        }
-      });
-      listEl.replaceChildren();
-      if (!byComp.size) {
-        const p = document.createElement("p");
-        p.className = "hint";
-        p.textContent = "Службы AccessibilityService не найдены. Установите TalkBack или диктор и нажмите «Обновить список», либо добавьте компонент вручную.";
-        listEl.appendChild(p);
-        return;
-      }
-      byComp.forEach((item) => {
-        const row = document.createElement("div");
-        row.className = "form-row toggle-row";
-        row.style.margin = "0";
-        const id = "pl_a11y_" + item.component.replace(/[^a-zA-Z0-9_]/g, "_");
-        const lbl = document.createElement("label");
-        lbl.htmlFor = id;
-        const title = item.label && item.label !== item.component ? `${item.label} (${item.component})` : item.component;
-        const badges = [];
-        if (item.enabled || activeSet.has(item.component)) badges.push("активна");
-        if (item.missing) badges.push("не найдена среди установленных");
-        lbl.textContent = badges.length ? `${title} — ${badges.join(", ")}` : title;
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.id = id;
-        cb.dataset.a11yComponent = item.component;
-        cb.checked = cfgSet.has(item.component) || customComponents.includes(item.component);
-        row.append(lbl, cb);
-        listEl.appendChild(row);
-      });
-    };
-
-    const applyState = (data) => {
-      lastData = data;
-      const keep = Boolean(data?.keepEnabled);
-      if (toggleEl) toggleEl.checked = keep;
-      card.classList.toggle("enabled", keep);
-      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
-      const parts = [
-        keep ? "Автовосстановление: включено" : "Автовосстановление: выключено",
-        `accessibility_enabled=${data?.accessibilityEnabled ? "1" : "0"}`,
-        active.length ? `Активны: ${active.join(", ")}` : "Активных служб нет"
-      ];
-      if ((data?.restoreCount || 0) > 0) parts.push(`Восстановлений: ${data.restoreCount}`);
-      if (data?.lastError) parts.push(`Ошибка: ${data.lastError}`);
-      if (statusEl) statusEl.textContent = parts.join(" · ");
-      renderList(data);
-    };
-
-    const collectSelected = () => {
-      const selected = [];
-      listEl?.querySelectorAll('input[type="checkbox"][data-a11y-component]').forEach((cb) => {
-        if (cb.checked) selected.push(cb.dataset.a11yComponent);
-      });
-      return selected;
-    };
-
-    const loadStatus = async () => {
-      try {
-        const data = await reqJson("/api/system/accessibility");
-        applyState(data);
-      } catch (err) {
-        if (statusEl) statusEl.textContent = "Не удалось загрузить службы: " + err.message;
-      }
-    };
-
-    toggleEl?.addEventListener("change", async (e) => {
-      const next = Boolean(e.target.checked);
-      e.target.disabled = true;
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", {
-          keepEnabled: next,
-          services: collectSelected(),
-          mergeCurrent: next,
-          applyNow: next
-        });
-        applyState(data);
-        toast(next ? "Автовосстановление диктора включено" : "Автовосстановление приостановлено");
-      } catch (err) {
-        e.target.checked = !next;
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
-    });
-
-    card.querySelector(".js-a11y-refresh")?.addEventListener("click", async () => {
-      await loadStatus();
-      setTimeout(loadStatus, 1100);
-    });
-
-    card.querySelector(".js-a11y-add")?.addEventListener("click", () => {
-      const raw = (manualInp?.value || "").trim();
-      if (!/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+\/[A-Za-z0-9_.$]+$/.test(raw)) {
-        toast("Укажите компонент в формате package/service", true);
-        manualInp?.focus();
-        return;
-      }
-      const prev = collectSelected();
-      if (!customComponents.includes(raw)) customComponents.push(raw);
-      manualInp.value = "";
-      renderList({
-        installed: lastData?.installed || [],
-        services: [...new Set([...prev, raw])],
-        activeServices: lastData?.activeServices || []
-      });
-      toast("Компонент добавлен — нажмите «Сохранить и применить»");
-    });
-
-    card.querySelector(".js-a11y-save")?.addEventListener("click", async () => {
-      const services = collectSelected();
-      const keepEnabled = Boolean(toggleEl?.checked);
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", {
-          keepEnabled,
-          services,
-          mergeCurrent: keepEnabled,
-          applyNow: keepEnabled
-        });
-        customComponents = [];
-        applyState(data);
-        toast(keepEnabled ? "Настройки диктора сохранены и применены" : "Настройки диктора сохранены");
-      } catch (err) { toast(err.message, true); }
-    });
-
-    card.querySelector(".js-a11y-disable")?.addEventListener("click", async () => {
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", { disableNow: true });
-        customComponents = [];
-        applyState(data);
-        toast("Автовосстановление и выбранные службы отключены");
-      } catch (err) { toast(err.message, true); }
-    });
-
-    if (pl.runtime && typeof pl.runtime === "object") applyState(pl.runtime);
-    loadStatus();
     return card;
   }
 
@@ -2800,12 +2802,21 @@
     document.body.classList.toggle("os-new-year", Boolean(webOn));
     document.documentElement.classList.toggle("os-new-year-garland", Boolean(webOn && garlandOn));
   }
+  // Early versions rendered 'boolean' as text and persisted the string "false".
+  function settingFlag(value, fallback = false) {
+    if (typeof value === "boolean") return value;
+    if (typeof value === "number") return value !== 0;
+    const text = String(value ?? "").trim().toLowerCase();
+    if (text === "false" || text === "0") return false;
+    if (text === "true" || text === "1") return true;
+    return fallback;
+  }
   let lastWebTheme, lastGarland;
   function updateNewYearTheme(plist) {
     const pl = (plist || []).find((p) => p.id === "new_year");
     const st = pl && pl.settings ? pl.settings : {};
-    const webOn = Boolean(pl && pl.enabled && st.webTheme !== false);
-    const garlandOn = st.garland !== false;
+    const webOn = Boolean(pl && pl.enabled && settingFlag(st.webTheme, true));
+    const garlandOn = settingFlag(st.garland, true);
     if (webOn === lastWebTheme && garlandOn === lastGarland) return;
     applyNewYearClasses(webOn, garlandOn);
     try {
@@ -2890,6 +2901,8 @@
     const extraMounts = [
       $("musicExtrasMount"),
       $("aliceExtrasMount"),
+      $("instantVoiceMount"),
+      $("serviceProxyMount"),
       $("soundExtrasMount"),
       $("screenExtrasMount"),
       $("homeExtrasMount"),
@@ -2900,6 +2913,8 @@
     const targetForPlugin = (p) => {
       if (p.uiMode === "navidrome" || p.id === "navidrome") return $("musicExtrasMount") || customGrid;
       if (p.uiMode === "personas" || p.id === "live-personas") return $("aliceExtrasMount") || customGrid;
+      if (p.id === "instant-commands") return $("instantVoiceMount") || customGrid;
+      if (p.id === "vpn-proxy") return $("serviceProxyMount") || customGrid;
       if (p.uiMode === "stereo_pair" || p.id === "stereo_pair" || p.id === "volume_curve") return $("soundExtrasMount") || customGrid;
       if (p.id === "volume_display" || p.id === "new_year") return $("screenExtrasMount") || $("soundExtrasMount") || customGrid;
       if (p.uiMode === "mqtt_broker" || p.id === "mqtt-broker") return $("homeExtrasMount") || customGrid;
@@ -2928,7 +2943,13 @@
       if (onlyUpdateSp) {
         syncStereoPairCard(existingSp, spPlugin);
       } else {
-        extraMounts.forEach((m) => m.replaceChildren());
+        // Keep the Rust accessibility form mounted across background renders.
+        // Replacing it would discard keyboard focus, edits and live regions.
+        const reader = $("systemExtrasMount")?.querySelector("[data-a11y-card]");
+        const retained = reader && customs.find(p => p.id === reader.dataset.pluginId);
+        extraMounts.forEach((m) => {
+          if (!retained || m !== reader.parentElement) m.replaceChildren();
+        });
         const expanded = new Set(Array.from(customGrid.querySelectorAll(".pl-settings-row[open]"), row => row.dataset.module));
         const activeRow = document.activeElement?.closest(".pl-settings-row > summary")?.parentElement;
         customGrid.replaceChildren();
@@ -2939,6 +2960,10 @@
         customs.forEach((p) => {
           const dest = targetForPlugin(p);
           if (!dest) return;
+          if (p === retained) {
+            modules.push({plugin:p, mount:dest});
+            return;
+          }
           const card = buildPluginCard(p);
           if (dest !== customGrid) {
             modules.push({plugin:p, mount:dest});
@@ -2972,11 +2997,13 @@
 
   function bindDetailModal(pl) {
     currentModalPluginId = pl.id;
+    $("pluginDetailModal").dataset.module = pl.id;
     $("plModalTitle").textContent = (pl.icon && !pl.icon.startsWith("/") ? pl.icon + " " : "") + (pl.name || pl.id);
     $("plModalBadge").textContent = "v" + (pl.version || "1.0.0");
-    $("plModalSub").textContent = `ID: ${pl.id} · Автор: ${pl.author || "Local"}`;
+    $("plModalSub").textContent = pl.id === "new_year" ? pl.author || "" : `ID: ${pl.id} · Автор: ${pl.author || "Local"}`;
     $("plModalDesc").textContent = pl.description || "";
     $("plModalEnabledSwitch").checked = Boolean(pl.enabled);
+    $("plModalEnabledSwitch").setAttribute("aria-label", "Включить плагин «" + (pl.name || pl.id) + "»");
     $("btnPlUninstall").style.display = pl.builtin ? "none" : "inline-flex";
 
     const toolsRow = $("plModalToolsRow");
@@ -2994,18 +3021,20 @@
     const curSettings = pl.settings || {};
     $("btnPlSaveSettings").style.display = schema.length ? "inline-flex" : "none";
     if (schema.length) {
-      schema.forEach((f) => {
+      schema.forEach((f, index) => {
         const row = document.createElement("div");
-        row.className = (f.type === "bool" || f.type === "checkbox") ? "form-row toggle-row" : "form-row";
+        const toggle = f.type === "boolean" || f.type === "bool" || f.type === "checkbox";
+        row.className = toggle ? "form-row toggle-row" : "form-row";
         const lbl = document.createElement("label");
         lbl.textContent = f.label || f.key;
         row.appendChild(lbl);
         const val = curSettings[f.key] ?? f.default ?? "";
         let inp;
-        if (f.type === "bool" || f.type === "checkbox") {
+        if (toggle) {
           inp = document.createElement("input");
           inp.type = "checkbox";
-          inp.checked = Boolean(val);
+          inp.setAttribute("role", "switch");
+          inp.checked = settingFlag(val, settingFlag(f.default));
         } else if (f.type === "select" && Array.isArray(f.options)) {
           inp = document.createElement("select");
           f.options.forEach((optVal) => {
@@ -3044,7 +3073,17 @@
         inp.addEventListener("change", () => { modalDirty = true; });
         inp.dataset.plSettingKey = f.key;
         inp.dataset.plSettingType = f.type || "string";
-        row.appendChild(inp);
+        inp.id = "plSetting" + index;
+        lbl.htmlFor = inp.id;
+        if (toggle) {
+          const control = document.createElement("label");
+          control.className = "pl-switch";
+          const slider = document.createElement("span");
+          slider.className = "pl-slider";
+          control.append(inp, slider);
+          row.appendChild(control);
+        } else row.appendChild(inp);
+        if (inp.type === "range") window.bindVolumeSlider?.(inp);
         if (f.type === "secret" && val) {
           const clrLbl = document.createElement("label");
           clrLbl.style.cssText = "display:inline-flex;align-items:center;gap:6px;margin-top:4px;font-size:0.78rem;color:var(--muted);";
@@ -3078,6 +3117,8 @@
     const actBox = $("plModalActionsBox");
     actBox.replaceChildren();
     (pl.actions || []).forEach((a) => {
+      // Saving already applies all effects, whereas preview re-applies the old settings.
+      if (pl.id === "new_year" && a.id === "preview") return;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm btn-accent";
@@ -3119,6 +3160,7 @@
           (background === true && userIsEditing())) return;
       dataState = plugins;
       setPersonaVoiceContext(status);
+      if (!background) window.openstationAcceptStatus?.(status);
       render();
       updateAlertsBanner(Array.isArray(dataState.plugins) ? dataState.plugins : []);
       updateNewYearTheme(Array.isArray(dataState.plugins) ? dataState.plugins : []);
@@ -3143,6 +3185,7 @@
     }
   }
 
+  document.addEventListener("openstation:persona-sync", () => refresh());
   $("plRetry")?.addEventListener("click", () => refresh());
   $("btnPluginImportOpen")?.addEventListener("click", () => {
     $("pluginImportModal").style.display = "flex";
@@ -3226,10 +3269,18 @@
     if (!currentModalPluginId) return;
     const settings = {};
     const box = $("plModalSettingsBox");
+    if (currentModalPluginId === "new_year") {
+      const count = box.querySelector('[data-pl-setting-key="snowCount"]');
+      if (count && (!count.value || !count.reportValidity())) {
+        count.focus();
+        toast("Укажите от 20 до 140 снежинок с шагом 5", true);
+        return;
+      }
+    }
     box.querySelectorAll("[data-pl-setting-key]").forEach((el) => {
       const k = el.dataset.plSettingKey;
       const t = el.dataset.plSettingType;
-      if (t === "bool" || t === "checkbox") settings[k] = el.checked;
+      if (el.type === "checkbox") settings[k] = el.checked;
       else if (t === "number" || t === "range") settings[k] = Number(el.value || 0);
       else if (t === "secret") {
         const clr = box.querySelector(`[data-pl-secret-clear="${k}"]`);
@@ -3461,6 +3512,15 @@
   guardTouchScrollControls(tabEl);
   guardTouchScrollControls($("pluginDetailModal"));
 
+  function resumeDspReceipt() {
+    const card = $("soundDspMount")?.querySelector('[data-plugin-id="dsp"]');
+    if (!card || document.hidden || !card.getClientRects().length || dspBusy || dspPushTimer) return;
+    const plugin = dataState?.plugins?.find(p => p.id === "dsp" || p.uiMode === "dsp");
+    if (plugin) observeDspReceipt(card, plugin);
+  }
+  $("dspStudioFold")?.addEventListener("toggle", resumeDspReceipt);
+  document.addEventListener("visibilitychange", resumeDspReceipt);
+
   window.osPlugins = { refresh, syncHoliday: (holiday) => {
     updateNewYearTheme([{ id: "new_year", enabled: holiday.enabled, settings: holiday }]);
   } };
@@ -3473,7 +3533,8 @@
   // Re-rendering the cards wipes whatever is being typed, so a live refresh is skipped
   // while the user edits a field inside any plugin card or has the persona editor open.
   function userIsEditing() {
-    if (dspBusy || dspPushTimer || activeTouchRollback || document.querySelector(".pl-persona-modal")) return true;
+    if (dspBusy || dspPushTimer || activeTouchRollback ||
+        document.querySelector(".pl-persona-modal, [data-eq16-dragging], #tab-alice.active [data-persona-editing], [data-plugin-editing]")) return true;
     const detailModal = $("pluginDetailModal");
     if (detailModal && detailModal.style.display === "flex") return true;
     const importModal = $("pluginImportModal");

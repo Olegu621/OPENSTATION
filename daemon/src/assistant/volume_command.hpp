@@ -4,11 +4,23 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
 
 namespace openstation {
+enum class VolumeOperation { None, Absolute, Relative, Clarify };
+struct VolumeCommand {
+    VolumeOperation operation = VolumeOperation::None;
+    int amount = 0;
+};
+inline constexpr int kVoiceVolumeStep = 4;
+
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_VOICE_PARITY)
+#ifdef OPENSTATION_VOICE_PARITY
+namespace legacy_voice {
+#endif
 // Reject ambiguous or out-of-range tool arguments before rounding or
 // touching Android volume. Only the local transcript path may send a delta.
 inline bool valid_volume_request(const json::Value& args, bool local) {
@@ -37,13 +49,6 @@ inline bool valid_volume_request(const json::Value& args, bool local) {
     if (action == "mute") return !steps;
     return (action == "up" || action == "down") && (!steps || integer(steps, 1, 10));
 }
-
-enum class VolumeOperation { None, Absolute, Relative, Clarify };
-struct VolumeCommand {
-    VolumeOperation operation = VolumeOperation::None;
-    int amount = 0;
-};
-inline constexpr int kVoiceVolumeStep = 4;
 
 // KWS normalization discards digits. Preserve complete numeric tokens here,
 // including unsupported signs/fractions so they cannot become a different integer.
@@ -125,10 +130,15 @@ inline bool parse_volume_number(const std::vector<std::string>& words, int& numb
 }
 inline VolumeCommand parse_volume_command(const std::string& raw,const std::string& names,int default_step=kVoiceVolumeStep) {
     if (raw.find('"')!=std::string::npos || raw.find("«")!=std::string::npos ||
-        raw.find("“")!=std::string::npos) return {};
+        raw.find("“")!=std::string::npos || raw.find("»")!=std::string::npos ||
+        raw.find("”")!=std::string::npos || raw.find("„")!=std::string::npos) return {};
     auto text=normalize_volume_phrase(raw);
     const auto name=recovery_wake_prefix(text,names);
-    if(!name.empty()) text=text.size()==name.size()?"":text.substr(name.size()+1);
+    if (!name.empty()) {
+        if (text.compare(0, name.size(), name) != 0 ||
+            (text.size() > name.size() && text[name.size()] != ' ')) return {};
+        text = text.size() == name.size() ? "" : text.substr(name.size()+1);
+    }
     std::vector<std::string> w;std::istringstream input(text);std::string word;
     while(input>>word)w.push_back(word);
     if(w.empty())return {};
@@ -239,6 +249,40 @@ inline VolumeCommand parse_volume_command(const std::string& raw,const std::stri
     if(by&&!direction&&!set)return {VolumeOperation::Clarify};
     return direction&&!to?VolumeCommand{VolumeOperation::Relative,direction*amount}:VolumeCommand{VolumeOperation::Absolute,amount};
 }
+#ifdef OPENSTATION_VOICE_PARITY
+} // namespace legacy_voice
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+namespace wake_ffi {
+struct Volume { int32_t kind, amount; };
+extern "C" Volume os_voice_volume(Bytes raw, Bytes names, int32_t step);
+extern "C" uint8_t os_voice_volume_valid(uint8_t local, uint8_t present, double percent, double delta,
+                                         double steps, Bytes target, Bytes direction);
+} // namespace wake_ffi
+
+inline bool valid_volume_request(const json::Value& args, bool local) {
+    const auto* pct = args.get("percent");
+    const auto* delta = args.get("deltaPercent");
+    const auto* target = args.get("target");
+    const auto* dir = args.get("direction");
+    const auto* steps = args.get("steps");
+    const uint8_t present = (pct ? 1 : 0) | (delta ? 2 : 0) | (target ? 4 : 0) |
+                            (dir ? 8 : 0) | (steps ? 16 : 0);
+    const auto number = [](const json::Value* v) {
+        return v && v->is_num() ? v->num_val : std::numeric_limits<double>::quiet_NaN();
+    };
+    const std::string stage = target ? target->as_str() : "";
+    const std::string action = dir ? dir->as_str() : "";
+    return wake_ffi::os_voice_volume_valid(local, present, number(pct), number(delta), number(steps),
+                                            wake_ffi::view(stage), wake_ffi::view(action)) != 0;
+}
+inline VolumeCommand parse_volume_command(const std::string& raw, const std::string& names,
+                                          int default_step=kVoiceVolumeStep) {
+    const auto result = wake_ffi::os_voice_volume(wake_ffi::view(raw), wake_ffi::view(names), default_step);
+    return {static_cast<VolumeOperation>(result.kind), result.amount};
+}
+#endif
 inline json::Value volume_command_args(const VolumeCommand& command) {
     auto args=json::Value::make_obj();
     if(command.operation==VolumeOperation::Absolute) args["percent"]=json::Value::make_int(command.amount);

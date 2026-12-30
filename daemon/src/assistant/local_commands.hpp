@@ -19,6 +19,17 @@ struct Intent {
     Intent(Kind k = Kind::Unknown, int n = 0, std::string s = {}, QuickAction q = {})
         : kind(k), number(n), text(std::move(s)), media(std::move(q)) {}
 };
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_SPOKEN_PARITY)
+#ifdef OPENSTATION_SPOKEN_PARITY
+namespace legacy {
+using legacy_quick::quick_command_from_transcript;
+using legacy_quick::quick_duration_seconds;
+using legacy_quick::quick_duration_number;
+using legacy_quick::quick_request;
+using legacy_quick::quick_single_target;
+using legacy_quick::take_prefix;
+using legacy_quick::take_suffix;
+#endif
 inline std::string_view clean(std::string_view s) {
     auto begin = s.find_first_not_of(" ,\t\r\n");
     if (begin == s.npos) return {};
@@ -137,24 +148,6 @@ inline std::string power_target(std::string_view name) {
     return std::string(name);
 }
 
-// An exact user-given name wins. A tie must never choose the first device.
-template<class Devices, class Normalize>
-inline int power_device_index(const Devices& devices, const std::string& query, Normalize normalize) {
-    if (query.empty()) return -1;
-    const auto declined = power_target(query);
-    int exact = -1, fallback = -1;
-    for (size_t i = 0; i < devices.size(); ++i) {
-        const auto name = normalize(devices[i]);
-        if (name == query) {
-            if (exact >= 0) return -2;
-            exact = static_cast<int>(i);
-        } else if (name == declined) {
-            fallback = fallback == -1 ? static_cast<int>(i) : -2;
-        }
-    }
-    return exact >= 0 ? exact : fallback;
-}
-
 // Arguments are normalized to lower case by the ASR/text entry point.
 // Only exact, bounded commands may operate hardware. No partial ASR hypotheses.
 inline Intent parse(std::string_view text, std::string_view name = {}) {
@@ -256,6 +249,52 @@ inline std::string scene_candidate_phrase(std::string_view text, std::string_vie
     return std::string(s);
 }
 
+#ifdef OPENSTATION_SPOKEN_PARITY
+} // namespace legacy
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+static_assert(int(Kind::Media)==1 && int(Kind::Scene)==13);
+inline Intent parse(std::string_view text,std::string_view name = {}) {
+    const auto r=spoken_ffi::os_parse_spoken(spoken_ffi::bytes(text),spoken_ffi::bytes(name),1);
+    if (r.kind <= 0 || r.kind > int(Kind::Scene) || r.size>sizeof(r.text)) return {};
+    if (r.kind == int(Kind::Media)) {
+        auto action=spoken_ffi::media(r);
+        if(action.command==QuickCommand::None) return {};
+        return {Kind::Media,0,{},std::move(action)};
+    }
+    return {Kind(r.kind),r.value,std::string(r.text,r.size)};
+}
+inline std::string normalized_target(std::string_view s, std::string_view name, uint8_t mode) {
+    return wake_ffi::render([&](uint8_t* dst, size_t capacity) {
+        return spoken_ffi::os_spoken_target(spoken_ffi::bytes(s),spoken_ffi::bytes(name),mode,dst,capacity);
+    });
+}
+inline std::string light_name(std::string_view name) { return normalized_target(name,{},0); }
+inline std::string power_target(std::string_view name) { return normalized_target(name,{},1); }
+inline std::string scene_candidate_phrase(std::string_view text,std::string_view name={}) {
+    return normalized_target(text,name,2);
+}
+#endif
+
+// An exact user-given name wins. A tie must never choose the first device.
+template<class Devices, class Normalize>
+inline int power_device_index(const Devices& devices, const std::string& query, Normalize normalize) {
+    if (query.empty()) return -1;
+    const auto declined = power_target(query);
+    int exact = -1, fallback = -1;
+    for (size_t i = 0; i < devices.size(); ++i) {
+        const auto name = normalize(devices[i]);
+        if (name == query) {
+            if (exact >= 0) return -2;
+            exact = static_cast<int>(i);
+        } else if (name == declined) {
+            fallback = fallback == -1 ? static_cast<int>(i) : -2;
+        }
+    }
+    return exact >= 0 ? exact : fallback;
+}
+
 inline bool uses_internet(QuickCommand command) {
     return command == QuickCommand::YouTube || command == QuickCommand::YouTubeSearch ||
         command == QuickCommand::RadioPlay || command == QuickCommand::RadioNext || command == QuickCommand::RadioPrev;
@@ -290,7 +329,7 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         body["thinking"] = std::move(thinking);
     }
     const bool openai = hosted && cfg.cloud_provider == "openai";
-    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(hosted ? 8192 : 2048);
+    body[openai ? "max_completion_tokens" : "max_tokens"]=Value::make_int(8192);
     auto messages=Value::make_arr();
     auto add=[&](const std::string& role,const std::string& content){
         auto m=Value::make_obj();
@@ -298,19 +337,46 @@ inline json::Value chat_body(const AssistantConfig& cfg, const std::string& text
         m["content"]=Value::make_str(content);
         messages.push(std::move(m));
     };
-    add("system", hosted
-        ? ("Тебя зовут " + cfg.name + ". Ты — голосовой помощник умной колонки OpenStation Max. Отвечай по-русски кратко и по делу. Если переданы инструменты (tools) — обязательно вызывай их для музыки, погоды, таймеров, громкости, поиска, Zigbee и умного дома.")
-        : ("Тебя зовут " + cfg.name + ". Ответь по-русски кратко. Ты не управляешь устройствами и не имеешь инструментов."));
+    add("system", "Тебя зовут " + cfg.name + ". Ответь по-русски кратко. Если инструменты недоступны, не утверждай, что выполнил действие.");
     add("user",text);
     body["messages"]=std::move(messages);
     return body;
 }
+
+// PC and cloud speak the same Chat Completions protocol. The validated route
+// controls the URL and credentials, not the availability of station commands.
+inline void add_chat_tools(json::Value& body, const json::Value& tools, bool final_round) {
+    if (!final_round && tools.is_arr() && !tools.arr_val.empty()) {
+        body["tools"] = tools;
+        body["tool_choice"] = json::Value::make_str("auto");
+    }
+}
+
+enum class ChatRetry { None, SmallerBudget, TextOnly };
+inline ChatRetry chat_retry(const AssistantConfig& cfg, const HttpClientResponse& response,
+                            const json::Value& body, bool with_tools) {
+    if (response.status_code != 400 && response.status_code != 422) return ChatRetry::None;
+    std::string error = response.body;
+    for (char& ch : error) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    const auto* limit = body.get("max_tokens");
+    if (cfg.routing == "pc" && limit && limit->as_int() > 2048 &&
+        (error.find("max_tokens") != error.npos || error.find("context length") != error.npos ||
+         error.find("context_length") != error.npos))
+        return ChatRetry::SmallerBudget;
+    if (with_tools && (error.find("tool") != error.npos || error.find("function") != error.npos ||
+                       (cfg.routing == "pc" && (error.find("context length") != error.npos ||
+                                               error.find("context_length") != error.npos))))
+        return ChatRetry::TextOnly;
+    return ChatRetry::None;
+}
+
 inline bool make_chat_request(const AssistantConfig& cfg, const std::string& text, HttpClientRequest& req) {
     req = HttpClientRequest{};
     if (cfg.routing == "cloud") {
         const std::string eff_base =
             cloud_chat::effective_base_url(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
         req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
+        req.gemini_assistant = cfg.cloud_provider == "gemini_openai" && cfg.cloud_base_url.empty();
         const bool need_key = cloud_chat::requires_api_key(cfg.cloud_provider, eff_base);
         const bool has_key = !cfg.cloud_api_key.empty();
         if (req.url.empty() || cloud_chat::model(cfg.cloud_provider, cfg.cloud_model).empty())

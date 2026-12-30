@@ -1,7 +1,12 @@
 #include "system/stability.hpp"
+#include "test_directory.hpp"
 #include <mbedtls/sha256.h>
 #include <cassert>
 #include <cstdio>
+#include <fstream>
+#include <filesystem>
+#include <chrono>
+#include <thread>
 
 using namespace openstation;
 using namespace openstation::stability;
@@ -14,7 +19,90 @@ static std::string digest(const void* bytes, size_t size) {
     return out;
 }
 
+static void check_settings_recovery() {
+    namespace fs = std::filesystem;
+    TestDirectory temp("settings_recovery");
+    DaemonConfig live;
+    live.path = temp.path() + "/config.json";
+    assert(!live.load_at_startup() && !live.settings_read_failed());
+    live.setup_completed = true;
+    live.location.city = "Казань";
+    live.location.auto_detect = false;
+    live.mqtt.password = "local-only";
+    live.led_ring.brightness = 61;
+    live.sanitize_and_validate();
+    assert(live.save());
+    // Simulate storage becoming available during the bounded startup retry.
+    fs::rename(live.path, live.path + ".late");
+    std::ofstream(live.path) << "{";
+    DaemonConfig delayed;
+    delayed.path = live.path;
+    const std::string source = live.path;
+    std::thread make_ready([source] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        std::filesystem::rename(source + ".late", source);
+    });
+    const bool ready = delayed.load_at_startup();
+    make_ready.join();
+    assert(ready && delayed.setup_completed && delayed.location.city == "Казань");
+    assert(delayed.mqtt.password == "local-only" && !delayed.settings_read_failed());
+    DaemonConfig preferences;
+    preferences.led_ring.brightness = 32;
+    preferences.sanitize_and_validate();
+    const auto file = backup(preferences, "test", digest);
+    auto apply = [&](bool recover) {
+        return restore_settings(file, live, digest, recover, false);
+    };
+    assert(apply(false) == RestoreStatus::Applied);
+    assert(live.location.city == "Казань" && live.setup_completed && live.mqtt.password == "local-only");
+    assert(live.led_ring.brightness == 32);
+    assert(apply(true) == RestoreStatus::RetryRead);
+
+    fs::rename(live.path, live.path + ".saved");
+    fs::create_directory(live.path);
+    assert(!live.load() && live.read_state == DaemonConfig::ReadState::Unavailable);
+    assert(backup(live, "test", digest).is_null());
+    assert(!restore(file, live, digest));
+    assert(apply(true) == RestoreStatus::RetryRead && fs::is_directory(live.path));
+    fs::remove(live.path);
+    assert(!live.load() && !live.save()); // A failed read followed by ENOENT is not a new install.
+    const std::string broken = "{\"location\":";
+    std::ofstream(live.path) << broken;
+    assert(!live.load() && live.read_state == DaemonConfig::ReadState::Malformed);
+    assert(apply(false) == RestoreStatus::RetryRead);
+    auto invalid = file;
+    invalid["settings"]["alarms"] = Value::make_str("invalid");
+    assert(restore_settings(invalid, live, digest, true, false) == RestoreStatus::BadBackup);
+    const std::string preserved = live.path + ".damaged";
+    assert(!fs::exists(preserved));
+    fs::rename(live.path + ".saved", live.path);
+    assert(apply(true) == RestoreStatus::RetryRead); // Re-read before an explicit repair.
+    assert(live.load() && live.setup_completed && live.mqtt.password == "local-only");
+    assert(live.location.city == "Казань");
+    std::ofstream(live.path) << broken;
+    assert(!live.load());
+    std::ofstream(preserved) << "previous";
+    assert(apply(true) == RestoreStatus::CannotPreserve);
+    assert(fs::file_size(preserved) == 8 && fs::file_size(live.path) == broken.size());
+    fs::remove(preserved);
+    fs::create_directory(live.path + ".tmp");
+    assert(apply(true) == RestoreStatus::WriteFailed && live.settings_read_failed());
+    assert(fs::equivalent(live.path, preserved));
+    fs::remove(live.path + ".tmp");
+    assert(apply(true) == RestoreStatus::Applied);
+    assert(!fs::equivalent(live.path, preserved));
+    assert(!live.settings_read_failed() && live.audio.mic_muted && live.led_ring.brightness == 32);
+    assert(!live.setup_completed && live.mqtt.password.empty());
+    std::string original;
+    std::getline(std::ifstream(preserved), original);
+    assert(original == broken);
+    DaemonConfig reboot;
+    reboot.path = live.path;
+    assert(reboot.load_at_startup() && reboot.audio.mic_muted && reboot.led_ring.brightness == 32);
+}
+
 int main() {
+    check_settings_recovery();
     RecoveryBudget budget;
     assert(!budget.tick(0, true, false));
     assert(!budget.tick(19, true, false));
@@ -41,6 +129,11 @@ int main() {
     assert(checks["amplifiers"].as_str() == "ok");
     assert(checks["zigbee"].as_str() == "off");
     assert(checks["ota"].as_str() == "trial");
+    assert(checks["settings"].as_str() == "ok");
+    s.settings_unavailable = true;
+    assert(report(s,"test")["checks"]["settings"].as_str() == "read_error");
+    s.settings_malformed = true;
+    assert(report(s,"test")["checks"]["settings"].as_str() == "malformed");
     s.ti_total = 2;
     s.ti_online = 1;
     s.ti_mixer_mask = 0;

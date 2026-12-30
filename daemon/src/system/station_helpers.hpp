@@ -50,6 +50,7 @@ struct MusicPlaybackState {
     std::string error;
     uint64_t seq = 0;
     uint64_t remote_seq = 0;
+    int64_t ym_request_id = -1; // absent from legacy player snapshots
     std::string remote_source;
     int64_t updated_ms = 0;
 

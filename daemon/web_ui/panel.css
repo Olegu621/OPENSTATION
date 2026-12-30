@@ -1,5 +1,16 @@
 /* Simple and full views share the same controls. */
-.simple-panel .panel details.adv-details,.simple-panel .panel .advanced-only {display:none!important}
+.simple-panel .panel details.adv-details:not(#geminiRoute),.simple-panel .panel .advanced-only {display:none!important}
+#geminiRoute p {margin:0 0 8px;line-height:1.45}
+#geminiRouteState {font-weight:600}
+#geminiRouteInfo:empty {display:none}
+#sysDnsGemini {min-width:0}
+#sysDnsGeminiMethod {width:100%;min-width:0;min-height:44px;text-overflow:ellipsis}
+#sysDnsGemini .hint {margin:6px 0 0;overflow-wrap:anywhere}
+#sysDnsGeminiStatus[data-error] {color:var(--negative)}
+#sysDnsGeminiRefresh {margin-top:8px}
+.platform-one #sysDnsSystem[data-no-auto] {display:none!important}
+#geminiFingerprint {margin-top:16px}
+#geminiFingerprintValue {display:block;overflow-wrap:anywhere;user-select:all;line-height:1.5;margin:0 0 8px}
 .tab-overview .mini-bottom,.tab-overview .mini-side {display:none!important}
 #tab-overview [hidden],.panel-sheet [hidden] {display:none!important}
 .dash-top,.dash-fader,.dash-controls,.tv-tools,.shop-head {display:flex;align-items:center;gap:10px}
@@ -80,20 +91,20 @@
   background:var(--subtle);border:0;border-radius:12px;color:var(--muted);font-size:.85rem;font-weight:500}
 #dashMute svg {width:19px;height:19px}
 #dashGrid #dashMute[aria-pressed=true] {color:var(--accent);background:var(--accent-soft)}
-:is(#dashMute,[data-key=mute])[aria-pressed=true] .sound-waves,:is(#dashMute,[data-key=mute]):not([aria-pressed=true]) .sound-off {display:none}
+:is(#dashMute,#musicMute,[data-key=mute])[aria-pressed=true] .sound-waves,:is(#dashMute,#musicMute,[data-key=mute]):not([aria-pressed=true]) .sound-off {display:none}
 #dashGrid #dashPercent {align-self:flex-start;border:0;background:none;color:inherit;padding:0;
   font-weight:550;letter-spacing:-.05em;line-height:1;min-height:44px;font-size:clamp(2.6rem,4.4vw,4.2rem);
   font-variant-numeric:tabular-nums}
 #dashGrid #dashPercent.is-muted {color:var(--muted)}
 .dash-fader {gap:14px}
 #dashGrid .dash-fader button {background:var(--subtle);line-height:0}
-#dashVol {flex:1;width:0;min-width:0;height:44px;padding:0;margin:0;box-shadow:none;
+#dashVol,#musicVol {flex:1;width:0;min-width:0;height:44px;padding:0;margin:0;box-shadow:none;
   --fill:linear-gradient(to right,var(--accent) var(--volume,0%),var(--border) var(--volume,0%));
   border:0;background:none;accent-color:var(--accent);touch-action:pan-y}
-#dashVol::-webkit-slider-runnable-track {height:7px;border-radius:7px;background:var(--fill)}
-#dashVol::-moz-range-track {height:7px;border-radius:7px;background:var(--fill)}
-#dashVol::-webkit-slider-thumb {width:21px;height:21px;margin-top:-7px;box-shadow:0 1px 6px #0006;background:var(--text)}
-#dashVol::-moz-range-thumb {width:21px;height:21px;border-radius:50%;border:0;box-shadow:0 1px 6px #0006;background:var(--text)}
+#dashVol::-webkit-slider-runnable-track,#musicVol::-webkit-slider-runnable-track {height:7px;border-radius:7px;background:var(--fill)}
+#dashVol::-moz-range-track,#musicVol::-moz-range-track {height:7px;border-radius:7px;background:var(--fill)}
+#dashVol::-webkit-slider-thumb,#musicVol::-webkit-slider-thumb {width:21px;height:21px;margin-top:-7px;box-shadow:0 1px 6px #0006;background:var(--text)}
+#dashVol::-moz-range-thumb,#musicVol::-moz-range-thumb {width:21px;height:21px;border-radius:50%;border:0;box-shadow:0 1px 6px #0006;background:var(--text)}
 /* Shortcuts and TV */
 .dash-four {grid-column:span 12;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
 #dashGrid .dash-four button {position:relative;display:grid;grid-template-columns:minmax(0,1fr);
@@ -206,6 +217,13 @@
 .vol-title h2 {margin:0;font-size:1.13rem}
 #volClose {width:40px;height:40px;padding:0;border:0;border-radius:50%;background:var(--subtle);color:inherit;font-size:24px;cursor:pointer}
 #volReadout {font-size:2.55rem;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:-.05em;line-height:1}
+.vol-adjust {display:flex;align-items:center;justify-content:space-between;width:100%;gap:8px}
+.vol-adjust button {flex:none;width:clamp(44px,14vw,54px);aspect-ratio:1;min-height:44px;
+  padding:0;border:0;border-radius:50%;background:var(--subtle);color:inherit;
+  font:500 1.8rem/1 system-ui;cursor:pointer;touch-action:manipulation}
+.vol-adjust button:disabled {opacity:.35;cursor:default}
+.vol-adjust button:focus-visible {outline:2px solid var(--accent);outline-offset:3px}
+.vol-adjust button:active:not(:disabled) {background:var(--accent);color:var(--card)}
 .vol-track {--length:clamp(128px,35vh,268px);--breadth:88px;position:relative;
   width:var(--breadth);height:var(--length);border-radius:29px;overflow:hidden;background:var(--surface-2)}
 .vol-track::before {content:"";position:absolute;inset:0;background:var(--accent);
@@ -220,6 +238,25 @@
 #volQuick::-moz-range-thumb {width:1px;height:var(--breadth)}
 #volSilence {width:100%;min-height:46px}
 #volError {color:var(--negative);text-align:center;font-size:.88rem}
+#plModalSettingsBox .toggle-row {flex-direction:row;align-items:center;gap:14px;min-height:44px}
+#plModalSettingsBox .toggle-row label {cursor:pointer}
+#plModalSettingsBox .toggle-row .pl-switch {flex:0 0 46px;display:inline-block}
+#plModalSettingsBox .pl-switch input:focus-visible + .pl-slider {outline:2px solid var(--accent);outline-offset:3px}
+#pluginDetailModal[data-module="new_year"] :is(#plModalDesc,#plModalBadge,#plModalActionsBox:empty) {display:none}
+#pluginDetailModal[data-module="new_year"] #plModalSub {font-size:.78rem;color:var(--muted)}
+#pluginDetailModal[data-module="new_year"] #plModalSettingsBox {margin-top:0 !important}
+#pluginDetailModal[data-module="new_year"] .form-row {
+  display:flex;flex-direction:row;align-items:center;justify-content:space-between;
+  min-height:50px;gap:12px;padding:8px 0;margin:0 !important;
+}
+#pluginDetailModal[data-module="new_year"] .form-row + .form-row {border-top:1px solid var(--border)}
+#pluginDetailModal[data-module="new_year"] .form-row label {margin:0;text-wrap:balance}
+#pluginDetailModal[data-module="new_year"] input[type="number"] {width:5rem;flex-shrink:0}
+@media (max-width:480px) {
+  #pluginDetailModal[data-module="new_year"] :is(.wizard-header,.wizard-footer,.pl-modal-body) {padding:12px 16px}
+  #pluginDetailModal[data-module="new_year"] #btnPlDetailCloseFoot {display:none}
+  #pluginDetailModal[data-module="new_year"] :is(.wizard-footer .btn-row,#btnPlSaveSettings) {width:100%}
+}
 @media (max-height:480px) {.vol-sheet {gap:8px;padding:8px 16px 12px} #volReadout {font-size:1.6rem}}
 /* TV, market and editor sheets */
 .tv-tools,.shop-head {flex-wrap:wrap;margin-bottom:14px}

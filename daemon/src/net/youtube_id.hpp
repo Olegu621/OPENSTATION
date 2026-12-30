@@ -1,10 +1,16 @@
 #pragma once
 
 #include <cctype>
+#include <cstddef>
 #include <string>
 #include <string_view>
 
 namespace openstation {
+
+#if !defined(OPENSTATION_RUST_YOUTUBE) || defined(OPENSTATION_YOUTUBE_PARITY)
+#ifdef OPENSTATION_YOUTUBE_PARITY
+namespace legacy_youtube {
+#endif
 
 inline std::string extract_youtube_video_id(std::string_view text) {
     auto is_id_char = [](char c) {
@@ -61,5 +67,21 @@ inline std::string extract_youtube_video_id(std::string_view text) {
     }
     return {};
 }
+
+#ifdef OPENSTATION_YOUTUBE_PARITY
+} // namespace legacy_youtube
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_YOUTUBE
+extern "C" std::size_t os_youtube_id_offset(const char* data, std::size_t size) noexcept;
+
+inline std::string extract_youtube_video_id(std::string_view text) {
+    constexpr std::size_t length = 11;
+    const auto offset = os_youtube_id_offset(text.data(), text.size());
+    if (offset > text.size() || text.size() - offset < length) return {};
+    return std::string(text.data() + offset, length);
+}
+#endif
 
 } // namespace openstation

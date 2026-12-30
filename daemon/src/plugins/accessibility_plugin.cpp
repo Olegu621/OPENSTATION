@@ -154,7 +154,7 @@ json::Value AccessibilityPlugin::on_action(const std::string& action_id,
         cfg.keep_enabled = true;
         if (host_.apply_config) host_.apply_config(cfg, true);
         res["ok"] = Value::make_bool(true);
-        res["message"] = Value::make_str("Службы восстановлены.");
+        res["message"] = Value::make_str("Настройки приняты. Проверьте подключение служб в разделе «Система».");
         return res;
     }
     if (action_id == "disable_now") {

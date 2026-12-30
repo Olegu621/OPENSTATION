@@ -1,6 +1,7 @@
 #include "plugins/new_year_plugin.hpp"
 
 #include <algorithm>
+#include <cctype>
 
 namespace openstation {
 
@@ -11,6 +12,17 @@ bool read_bool(const std::map<std::string, json::Value>& settings, const char* k
     if (it == settings.end()) return def;
     if (it->second.is_bool()) return it->second.as_bool(def);
     if (it->second.is_num()) return it->second.as_int(def ? 1 : 0) != 0;
+    if (it->second.is_str()) {
+        // The old web editor stored typed flags as text.
+        auto value = it->second.as_str();
+        const auto start = value.find_first_not_of(" \t\r\n");
+        if (start == std::string::npos) return def;
+        value = value.substr(start, value.find_last_not_of(" \t\r\n") - start + 1);
+        std::transform(value.begin(), value.end(), value.begin(),
+                       [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+        if (value == "false" || value == "0") return false;
+        if (value == "true" || value == "1") return true;
+    }
     return def;
 }
 
@@ -35,11 +47,11 @@ json::Value NewYearPlugin::manifest_json() const {
         "builtin": true,
         "description": "Тёплая новогодняя тема «Уютный вечер» для веб-панели, падающий снег и гирлянда на экране ТВ и праздничная подсветка станции. Включается и выключается одним переключателем.",
         "settingsSchema": [
-            {"key": "webTheme", "label": "Новогодняя тема и снег в веб-панели", "type": "boolean", "default": true},
-            {"key": "tvOverlay", "label": "Снег и гирлянда на экране ТВ", "type": "boolean", "default": true},
-            {"key": "garland", "label": "Гирлянда вверху экрана и веб-панели", "type": "boolean", "default": true},
-            {"key": "snowCount", "label": "Количество снежинок на ТВ (20–140)", "type": "number", "default": 70, "min": 20, "max": 140, "step": 5},
-            {"key": "ledMood", "label": "Новогодняя подсветка кольца и экрана", "type": "boolean", "default": true}
+            {"key": "webTheme", "label": "Новогодняя тема и снег в панели", "type": "boolean", "default": true},
+            {"key": "tvOverlay", "label": "Украшения на ТВ", "type": "boolean", "default": true},
+            {"key": "garland", "label": "Гирлянда в панели и на ТВ", "type": "boolean", "default": true},
+            {"key": "ledMood", "label": "Подсветка кольца и ёлка на станции", "type": "boolean", "default": true},
+            {"key": "snowCount", "label": "Снежинки на ТВ (20–140)", "type": "number", "default": 70, "min": 20, "max": 140, "step": 5}
         ],
         "actions": [
             {"id": "preview", "label": "Обновить эффект на ТВ", "runner": {"type": "native"}}
@@ -98,6 +110,10 @@ bool NewYearPlugin::on_settings_changed(std::map<std::string, json::Value>& io_s
     {
         std::lock_guard<std::mutex> lock(mu_);
         state_ = parse_settings(io_settings, state_.enabled);
+        io_settings["webTheme"] = json::Value::make_bool(state_.web_theme);
+        io_settings["tvOverlay"] = json::Value::make_bool(state_.tv_overlay);
+        io_settings["garland"] = json::Value::make_bool(state_.garland);
+        io_settings["ledMood"] = json::Value::make_bool(state_.led_mood);
         io_settings["snowCount"] = json::Value::make_int(state_.snow_count);
         snap = state_;
     }

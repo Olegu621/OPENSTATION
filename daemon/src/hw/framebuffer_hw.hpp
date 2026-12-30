@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -60,6 +61,9 @@ public:
     void trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_ms = 600);
     // Returns the effective duration: a scrolling text is never shown shorter than one full pass.
     int trigger_screen_text(const std::string& text, uint8_t r = 0, uint8_t g = 212, uint8_t b = 255, int duration_ms = 3500);
+#ifdef OPENSTATION_RUST_WAKE
+    void set_wyoming_line(const char* line);
+#endif
     void trigger_music_track_banner(const std::string& title, uint8_t r = 110, uint8_t g = 231, uint8_t b = 255);
     static int measure_text_pixel_width(const std::string& text);
     static int compute_full_scroll_duration_ms(const std::string& text, double px_per_sec = 18.0, int screen_w = 25);
@@ -172,6 +176,7 @@ private:
     Rgb scr_override_color_{0, 212, 255};
     std::chrono::steady_clock::time_point scr_override_start_{};
     bool scr_override_one_shot_ = false;
+    std::shared_ptr<const std::vector<uint32_t>> scr_wyoming_;
     double scr_override_speed_ = 22.0;
 
     bool music_playing_ = false;
@@ -230,6 +235,7 @@ private:
     double scene_trans_dur_sec_ = 0.45;
     std::vector<FloatRgb> scr_prev_frame_;
     std::vector<FloatRgb> scr_curr_frame_;
+    std::vector<MatrixRgb> scr_face_frame_;
     std::vector<FloatRgb> scr_trail_buf_;
     std::vector<LedParticle> scr_particles_;
     float prev_bass_energy_ = 0.0f;

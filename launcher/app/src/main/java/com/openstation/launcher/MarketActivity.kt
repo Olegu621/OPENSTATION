@@ -63,6 +63,8 @@ class MarketActivity : Activity() {
 
     companion object {
         private const val REQ_STORAGE_PERM = 4021
+        internal const val VPN_CATALOG = "com.openstation.launcher.VPN_CATALOG"
+        private const val VPN_CATEGORY = "VPN и сеть"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -96,6 +98,7 @@ class MarketActivity : Activity() {
     private var currentTab = MarketTab.CATALOG
     private var lastRenderedTab: MarketTab? = null
     private var selectedCategory = "Все"
+    private var fromVpnSettings = false
     private var showSystemInstalled = false
     private var daemonRootAlive = false
     private var catalog: MarketCatalog? = null
@@ -127,8 +130,15 @@ class MarketActivity : Activity() {
         window.setBackgroundDrawable(null)
         StationAudioService.ensureStarted(this)
         buildRootUi()
+        fromVpnSettings = intent.action == VPN_CATALOG
+        if (fromVpnSettings) selectedCategory = VPN_CATEGORY
         switchTab(MarketTab.CATALOG)
-        tabButtons[currentTab]?.requestFocus()
+        activeHeader()?.requestFocus()
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.action == VPN_CATALOG) filterCatalog(category = VPN_CATEGORY, fromVpn = true)
     }
 
     override fun onResume() {
@@ -231,7 +241,7 @@ class MarketActivity : Activity() {
             }
             return true
         }
-        if (currentTab == MarketTab.CATALOG && (catalogQuery.isNotBlank() || selectedCategory != "Все")) {
+        if (!fromVpnSettings && currentTab == MarketTab.CATALOG && (catalogQuery.isNotBlank() || selectedCategory != "Все")) {
             filterCatalog()
             return true
         }
@@ -495,8 +505,9 @@ class MarketActivity : Activity() {
         field.post { if (field.isAttachedToWindow) field.requestFocus() }
     }
 
-    private fun filterCatalog(category: String = "Все", query: String = "") {
-        if (category != selectedCategory || query != catalogQuery) catalogSelection = null
+    private fun filterCatalog(category: String = "Все", query: String = "", fromVpn: Boolean = false) {
+        if (category != selectedCategory || query != catalogQuery || fromVpn != fromVpnSettings) catalogSelection = null
+        fromVpnSettings = fromVpn
         selectedCategory = category
         catalogQuery = query
         switchTab(MarketTab.CATALOG)
@@ -669,6 +680,7 @@ class MarketActivity : Activity() {
         )
         if (selectedCategory != "Все" && cat.apps.none { it.category == selectedCategory }) {
             selectedCategory = "Все"
+            fromVpnSettings = false
             paintTabs()
         }
         val visibleApps = when {
@@ -677,6 +689,13 @@ class MarketActivity : Activity() {
                     app.description.contains(catalogQuery, ignoreCase = true) ||
                     app.packageName.contains(catalogQuery, ignoreCase = true)
             }
+            fromVpnSettings && selectedCategory == VPN_CATEGORY -> cat.apps
+                .filter { it.category == VPN_CATEGORY }
+                .sortedBy { when (it.packageName) {
+                    "llc.itdev.incy" -> 0
+                    "su.happ.proxyutility" -> 1
+                    else -> 2
+                } }
             selectedCategory != "Все" -> cat.apps.filter { it.category == selectedCategory }
             else -> cat.apps
         }

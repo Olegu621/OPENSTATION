@@ -45,7 +45,7 @@ internal fun Activity.tvOptionPicker(
                     cornerRadius = dp(10).toFloat()
                 }
             layoutParams =
-                FrameLayout.LayoutParams(minOf(dp(520), resources.displayMetrics.widthPixels - dp(72)), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER)
+                FrameLayout.LayoutParams(minOf(dp(520), resources.displayMetrics.widthPixels - dp(72)), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
         }
 
     card.addView(
@@ -70,7 +70,7 @@ internal fun Activity.tvOptionPicker(
             isFocusable = false
             isVerticalScrollBarEnabled = true
             overScrollMode = View.OVER_SCROLL_NEVER
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
     val listBox =
         LinearLayout(this).apply {

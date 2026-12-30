@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "plugins/plugin_manager.hpp"
+#include "test_directory.hpp"
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -49,10 +50,11 @@ static bool wait_file(const fs::path& p) {
     return false;
 }
 int main(int argc,char** argv) {
-    fs::path base = argc >= 2 ? argv[1] : (std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp");
-    fs::create_directories(base);
-    std::string temporary = (base / "plugin-install-regression-XXXXXX").string();
-    assert(::mkdtemp(temporary.data())); fs::path root = temporary;
+    // Keep the command-line scratch directory override used by the package tests.
+    if (argc >= 2 && ::setenv("TMPDIR", argv[1], 1) != 0) return 1;
+    if (const char* parent = std::getenv("TMPDIR"); parent && *parent) fs::create_directories(parent);
+    TestDirectory dir("plugin_install");
+    const fs::path root = dir.path();
     const std::string script="#!/bin/sh\nprintf '{\"ok\":true,\"pair\":\"'; cat a.txt; touch reading.marker; sleep 0.1; cat b.txt; printf '\"}'\n";
     std::map<std::string,std::string> old_files{{"a.txt","old"},{"b.txt","old"},{"run.sh",script}};
     auto old=manifest(old_files); std::string err;

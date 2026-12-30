@@ -27,6 +27,8 @@ struct HttpClientRequest {
     // Alternate TCP destination only. Host header, TLS SNI and certificate identity
     // remain those of url. Cleared on a cross-origin redirect.
     std::string connect_host_override;
+    // Only the assistant's built-in Gemini API calls opt in. Never inherited on redirects.
+    bool gemini_assistant = false;
 };
 
 struct HttpClientResponse {
@@ -39,6 +41,7 @@ struct HttpClientResponse {
     std::string body;
     bool truncated = false;
     std::string error;
+    bool via_opengemini = false;
 };
 
 HttpClientResponse http_perform(const HttpClientRequest& req);

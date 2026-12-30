@@ -7,8 +7,10 @@ package com.openstation.launcher
 internal class WizardChanges {
     private var revision = 0L
     private var pending = 0
-    var hasFailure = false
-        private set
+    // A successful retry clears only the fields it actually saved. Unknown
+    // writes stay visible until acknowledged, as with the original writer.
+    private val failed = mutableSetOf<String>()
+    val hasFailure get() = failed.isNotEmpty()
     val saving get() = pending > 0
 
     fun begin() {
@@ -16,14 +18,18 @@ internal class WizardChanges {
         pending++
     }
 
-    fun complete(success: Boolean) {
+    fun complete(success: Boolean, fields: Set<String> = emptySet()) {
         check(pending > 0)
         pending--
-        if (!success) hasFailure = true
+        when {
+            success -> failed.removeAll(fields)
+            fields.isEmpty() -> failed.add("")
+            else -> failed.addAll(fields)
+        }
     }
 
     fun acknowledgeFailure() {
-        if (!saving) hasFailure = false
+        if (!saving) failed.clear()
     }
 
     fun pollRevision(): Long? = if (saving) null else revision

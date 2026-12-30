@@ -99,7 +99,7 @@
   familyHeading.classList.add("settings-secondary");
 
   const response = fold("Отклик и команды без имени", $("astWakeEn").closest(".grid-2-tight"),
-    row("astQuickMusic"), row("astWakeGuard"), row("astQuietWhisper"));
+    row("astVoiceBargeIn"), row("astQuickMusic"), row("astAnnounceMusic"), $("instantVoiceMount"), row("astWakeGuard"), row("astQuietWhisper"));
   row("micSensitivity").after($("followUpControl"), response);
   fold("Шумоподавление и эхо", row("captureMode"),
     $("nsEnable").closest(".grid-2-tight"), $("pdmGain").closest(".grid-2-tight"));
@@ -271,7 +271,7 @@
     panel.prepend(nav);
   }
   addSections($("tab-system"), [
-    ["Сеть", network], ["DNS", $("sysDnsChoice"), "desktop-link midi-hide"],
+    ["Сеть", network], ["DNS", $("sysAutoDns"), "desktop-link midi-hide"],
     ["HDMI", hdmi, "one-hide midi-hide"], ["Время", $("stationTimeCard")],
     ["Обновления", ota], ["Сервис", health], ["Резервная копия", backup, "desktop-link"],
   ]);
@@ -359,13 +359,15 @@
     ["tmKind", "Таймер", "поставить создать запустить добавить время отсчет"],
     ["tmKind", "Будильник", "поставить завести добавить создать пробуждение разбуди утро расписание", "alarm"],
     ["astName", "Имя ассистента", "алиса имя поменять изменить сменить переименовать слово активации джарвис пятница макс"],
-    ["btnOtaCheck", "Обновление прошивки", "проверить обновления обновить скачать версию ota установить переустановка"],
+    ["btnOtaCheck", "Обновление прошивки", "проверить обновления проверка обновлений обновить скачать версию ota установить переустановка"],
     ["logDownload", "Скачать лог · 1 МБ", "лог логи загрузить выгрузить журнал событий сохранить файл log поддержка"],
     ["healthDownload", "Скачать отчёт о станции", "диагностика проверить состояние поддержка отчет"],
     ["settingsDownload", "Копия настроек", "резервная копия восстановить перенос сохранить файл бэкап backup"],
     ["stationTimeCard", "Время и часовой пояс", "часы настроить изменить время синхронизация дата ntp часовой пояс timezone"],
     ["devHost", "Адрес и имя станции в сети", "wi-fi wifi вай фай вайфай адрес ip телефон подключение ethernet интернет локальная сеть имя станции сетью"],
-    ["sysDnsChoice", "Настройки DNS", "защищенный dns днс сеть интернет автоподбор"],
+    ["serviceProxyMount", "Прокси для сервисов", "сеть система подключение прокси vpn vless xray socks5 http connect gemini telegram openai"],
+    ["sysAutoDns", "Автоподбор DNS", "настройки dns днс сеть интернет подобрать автоматически"],
+    ["sysDnsChoice", "Защищённый DNS", "настройки днс выбрать сервер вручную ручной выбор провайдер"],
     ["btnSmartOpenWizard", "Мастер настройки", "первая настройка начать сначала как настроить колонку пошагово"],
     ["btnRebootStation", "Перезагрузить станцию", "рестарт перезагрузка перезапуск"],
     ["wifiAdbEnabled", "Отладка по сети", "wifi adb вайфай команды"],
@@ -391,7 +393,10 @@
     ["aliceHistory", "История общения", "разговор переписка ответы диалог алиса"],
     ["micSensitivity", "Чувствительность микрофонов", "голос плохо слышит меня речь микрофон микрофоны дальность чувствительность настройка микрофонов"],
     ["astWakeEn", "Отклик на имя", "голос пробуждение вызов алиса активация"],
-    ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса"],
+    ["astVoiceBargeIn", "Как прервать ответ голосом", "перебивание перебивать прерывание отключить не прерывать стоп голос речь ассистента"],
+    ["instantVoiceMount", "Быстрые фразы", "команды без имени ассистента свои добавить настроить музыка офлайн без интернета"],
+    ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса bluetooth блютуз офлайн без интернета тише громче пауза"],
+    ["astAnnounceMusic", "Называть музыку при запуске", "озвучка объявления голос яндекс музыка треки плейлист что включаешь артист исполнитель"],
     ["astWakeGuard", "Защита от ложных срабатываний", "ложное пробуждение включается сама kws защита"],
     ["astQuietWhisper", "Тихий ответ на шёпот", "шепотом тихо алиса"],
     ["astFollowUp", "Пауза после ответа", "продолжение диалога слушать сколько секунд ждать ожидание следующей фразы тишина не приглушать звук алиса"],
@@ -437,9 +442,34 @@
     ["houseReadings", "Датчики", "показания история график умный дом"],
     ["houseHA", "Устройства Home Assistant", "умный дом home assistant подключить автоматизации ха"],
     ["yandexIotCard", "Дом с Алисой", "яндекс умный дом устройства приборы управление голосом доступ токен"],
+    ["haResponses", "Ответы сервисов Home Assistant", "esphome сервис скрипт датчик статистика разрешения return_response"],
     ["haLocalCard", "Home Assistant на колонке", "установить переустановить обновить удалить home assistant ха ha"],
     ["zigbeeCard", "Устройства Zigbee", "подключить zigbee зигби датчик лампа лента rgb цвет подсветка розетка умный дом"],
     ["btnPluginImportOpen", "Добавить плагин", "установить расширения плагины модули"],
+    ["themeSwitch", "Оформление панели", "тема светлая темная цвет"],
+    ["tvCompanion", "Персонажи на телевизоре", "алиса анимация агенты скрыть отключить"],
+    ["agentProfilesDetails", "Помощники и статистика", "агенты список роли"],
+    ["astWakePhrasePresets", "Слово активации", "отклик алиса яндекс"],
+    ["astFreeLive", "Модель Gemini Live", "голос сервис бесплатная"],
+    ["astFreeAgent", "Модель агента Gemini", "агенты сервис бесплатная"],
+    ["captureMode", "Режим захвата микрофона", "звук запись голос"],
+    ["touchSensitivity", "Чувствительность курсора", "пульт тачпад скорость указатель"],
+    ["remoteLeftLong", "Удержание кнопки «Влево»", "пульт назначение"],
+    ["remoteRightLong", "Удержание кнопки «Вправо»", "пульт назначение"],
+    ["musicSource", "Основной плеер", "музыка закрепить по умолчанию"],
+    ["chkAlwaysShuffle", "Перемешивать треки", "плеер музыка случайный порядок"],
+    ["chkMusicAdaptiveVol", "Выравнивать громкость треков", "плеер музыка уровень"],
+    ["musicNavidrome", "Navidrome", "плеер subsonic сервер музыка"],
+    ["fkPanel", "Замена недоступных треков", "музыка восстановить"],
+    ["alarmVolume", "Громкость будильника", "звук утром"],
+    ["timerVolume", "Громкость таймера", "звук сигнала"],
+    ["otaTrackChoices", "Канал обновлений", "прошивка стабильный бета beta ota"],
+    ["sysDnsHost", "Адрес своего DNS-сервера", "сеть защищенный dns"],
+    ["customBgCard", "Обои телевизора", "заставка свой фон"],
+    ["dspStudioFold", "Студия звука", "dsp обработка"],
+    ["houseAssistant", "Подключить Home Assistant", "умный дом сервер адрес токен"],
+    ["tuyaCard", "Tuya и Smart Life", "умный дом устройства локальное управление"],
+    ["intercomCard", "Интерком", "связь комнаты объявление станции"],
     ["hdmiDisplayCard", "Экран ТВ · разрешение HDMI", "hdmi разрешение частота 30fps 60fps 30hz 60hz fps экран тв 4k 4к 2160p 1080p uhd"],
     ["resetCard", "Сброс настроек", "сброс сбросить настройки по умолчанию заводские ассистент звук подсветка экран музыка пульт умный дом плагины"]
   ];
@@ -502,20 +532,40 @@
   dialog.id = "settingsFinder";
   dialog.setAttribute("aria-labelledby", "settingsTitle");
   launcher.setAttribute("aria-controls", dialog.id);
-  const title = el("h2", "", "Найти настройку");
+  // Capture static field captions once. Do not index live inputs, option text,
+  // messages, plugin contents, file names or values shown next to a range.
+  const known = new Set(entries.map(entry => entry[0]));
+  for (const field of document.querySelectorAll(".panel input[id], .panel select[id], .panel textarea[id]")) {
+    if (known.has(field.id) || field.readOnly || field.matches('[type="hidden"],[type="file"],[type="search"]') ||
+        field.closest("#timersCard, #ruleEditor, .plugin-card") ||
+        /^(dashVol|musicVol|soundMicSensitivity|soundNsEnable|soundAecEnable|hdmiDisplayMode|radioAdd|radioSearch|musicSearch|intercomMsg|rule)/.test(field.id)) continue;
+    const label = field.labels?.[0] || field.closest(".form-row")?.querySelector("label");
+    const caption = label && Array.from(label.childNodes).filter(node => node.nodeType === Node.TEXT_NODE)
+      .map(node => node.textContent).join(" ").replace(/\s+/g, " ").trim().replace(/:$/, "");
+    if (!caption) continue;
+    const context = /^(mqtt|tuya|intercom|yiot|wyo)/i.exec(field.id)?.[1];
+    const prefix = {mqtt:"MQTT", tuya:"Tuya", intercom:"Интерком", yiot:"Яндекс", wyo:"Wyoming"}[context];
+    const text = prefix && !caption.toLowerCase().includes(prefix.toLowerCase()) ? prefix + " · " + caption : caption;
+    entries.push([field.id, text, "", undefined, true]);
+  }
+  const title = el("h2", "", "Все настройки");
   title.id = "settingsTitle";
+  title.tabIndex = -1;
   const close = el("button", "", "×");
   close.type = "button";
   close.setAttribute("aria-label", "Закрыть");
   const head = el("header");
-  head.append(title, close);
+  const back = el("button", "settings-back", "‹");
+  back.type = "button";
+  back.setAttribute("aria-label", "Все разделы");
+  back.hidden = true;
+  head.append(back, title, close);
   const query = el("input");
   query.id = "settingsQuery";
   query.type = "search";
-  query.placeholder = "Например, будильник или Bluetooth";
+  query.placeholder = "Поиск по всем настройкам";
   query.autocomplete = "off";
   query.spellcheck = false;
-  query.autofocus = true;
   query.setAttribute("aria-label", "Что хотите настроить?");
   const results = el("div");
   results.id = "settingsResults";
@@ -523,6 +573,15 @@
   status.setAttribute("role", "status");
   dialog.append(head, query, status, results);
   document.body.append(dialog);
+
+  const categories = [
+    ["alice", "Ассистент и микрофоны"], ["remote", "Пульт и ТВ"],
+    ["sound", "Звук и экран"], ["music", "Музыка"],
+    ["timers", "Таймеры и будильники"], ["home", "Умный дом"],
+    ["network", "Сеть и подключения"], ["system", "Система"],
+    ["overview", "Станция и панель"], ["plugins", "Дополнения"]
+  ];
+  let category = "";
 
   function normalize(value) {
     return value.toLowerCase().replace(/ё/g, "е").replace(/wi[\s-]*fi/g, "wifi")
@@ -539,77 +598,145 @@
     }
     return score;
   }
-  function findSettings(q) {
+  function findSettings(q, all = false) {
     const terms = q.split(" ").filter(word => !["как", "у", "на", "и", "для", "с", "в", "где", "по"].includes(word));
     const hits = [];
-    for (const [id, label, aliases, kind] of entries) {
+    for (const [id, label, aliases, kind, fromForm] of entries) {
       const target = $(id);
-      if (!target || target.closest(".midi-hide") || target.closest(".platform-one .one-hide") || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
+      if (!target || target.closest(".platform-midi .midi-hide") || target.closest(".platform-one .one-hide") || (id !== "haLocalCard" && target.closest("[hidden]"))) continue;
+      if (target.closest('[style*="display: none"], [style*="display:none"]')) continue;
       const panel = target.closest(".panel");
       const section = panel ? document.querySelector('#tabNav [data-tab="' + panel.id.slice(4) + '"]')?.dataset.title : "Управление";
+      const group = target.closest("#timersCard") ? "timers" : id.startsWith("remote") ? "remote" :
+        /^(mqtt|wyo|wifiAdb|sysDns|sysAutoDns|serviceProxyMount|devHost|osmOpenWifiBtn|btnQuickBt)/.test(id) ? "network" :
+        panel?.id?.slice(4) || "overview";
       const rank = q ? matches(terms, normalize(label), normalize(aliases), normalize(section || "")) : 1;
-      if (rank) hits.push({id, label, kind, section, rank});
+      if (rank) hits.push({id, label, kind, section, group, rank:rank - (fromForm ? .25 : 0)});
     }
-    if (!q) hits.splice(8);
-    else hits.sort((a, b) => b.rank - a.rank);
+    if (!q && !all) hits.splice(8);
+    if (q) hits.sort((a, b) => b.rank - a.rank);
     return hits;
   }
   function render() {
     const q = normalize(query.value);
-    const hits = findSettings(q);
-    status.textContent = !q ? "Часто ищут" : hits.length ? "Найдено " + hits.length :
+    const group = !q && categories.find(([key]) => key === category);
+    const all = findSettings(q, true);
+    const hits = group ? all.filter(hit => hit.group === category) : all;
+    const root = !q && !group;
+    back.hidden = !group;
+    title.textContent = group ? group[1] : "Все настройки";
+    status.textContent = root ? "Разделы" : hits.length ? (group ? "Параметров " : "Найдено ") + hits.length :
       "Ничего не найдено. Попробуйте другое слово, например «звук».";
-    results.replaceChildren();
+    results.textContent = "";
+    results.classList.toggle("settings-groups", root);
+    results.scrollTop = 0;
+    if (root) {
+      for (const [key,label] of categories) {
+        const n = hits.filter(hit => hit.group === key).length;
+        if (!n) continue;
+        const button = el("button");
+        button.type = "button";
+        button.dataset.group = key;
+        const icon = document.querySelector(key === "network" ? "#panelWifi svg" :
+          '#tabNav [data-tab="' + key + '"] svg')?.cloneNode(true);
+        if (icon) button.append(icon);
+        button.append(el("span", "", label), el("small", "", String(n)));
+        button.addEventListener("click", () => {
+          category = key;
+          render();
+          back.focus({preventScroll:true});
+        });
+        results.append(button);
+      }
+      return;
+    }
     for (const {id, label, kind, section} of hits) {
       const item = el("button");
       item.type = "button";
       item.dataset.setting = id;
       const caption = el("span", "", label);
-      caption.append(el("small", "", section));
+      if (!group) caption.append(el("small", "", section));
       item.append(caption);
       item.addEventListener("click", () => {
-        dialog.close();
+        closeCatalog();
         requestAnimationFrame(() => revealSetting(id, kind));
       });
       results.append(item);
     }
-    results.scrollTop = 0;
   }
   function fitKeyboard() {
     if (!window.visualViewport) return;
     dialog.style.setProperty("--finder-space", Math.max(200, window.visualViewport.height - 24) + "px");
   }
-  dialog.addEventListener("close", () => window.visualViewport?.removeEventListener("resize", fitKeyboard));
-  launcher.addEventListener("click", () => {
+  function afterClose() {
+    window.visualViewport?.removeEventListener("resize", fitKeyboard);
+    if (location.hash === "#settings") {
+      try { history.replaceState(history.state, "", location.pathname + location.search); } catch {}
+    }
+  }
+  function closeCatalog() {
+    if (typeof dialog.close === "function" && dialog.open) dialog.close();
+    else {
+      dialog.removeAttribute("open");
+      afterClose();
+      launcher.focus();
+    }
+  }
+  dialog.addEventListener("close", afterClose);
+  function openCatalog(fromLink = false) {
+    if (dialog.hasAttribute("open")) return;
     fitKeyboard();
     window.visualViewport?.addEventListener("resize", fitKeyboard);
     closeMenu();
+    category = "";
     query.value = "";
     render();
-    dialog.showModal();
-    query.focus();
+    if (typeof dialog.showModal === "function") dialog.showModal();
+    else {
+      dialog.setAttribute("role", "dialog");
+      dialog.classList.add("settings-fallback");
+      dialog.setAttribute("open", "");
+      close.focus();
+    }
+    if (!fromLink && window.matchMedia("(pointer:fine)").matches) query.focus();
+    else title.focus({preventScroll:true});
+  }
+  window.openStationSettings = () => openCatalog(true);
+  window.addEventListener("hashchange", () => {
+    if (location.hash === "#settings") openCatalog(true);
+    else if (dialog.hasAttribute("open")) closeCatalog();
+  });
+  if (window.settingsLinkPending && location.hash === "#settings") openCatalog(true);
+  launcher.addEventListener("click", () => openCatalog());
+  $("openSettingsCatalog")?.addEventListener("click", () => openCatalog());
+  back.addEventListener("click", () => {
+    const key = category;
+    category = "";
+    render();
+    results.querySelector('[data-group="' + key + '"]')?.focus();
   });
   query.addEventListener("input", render);
-  close.addEventListener("click", () => dialog.close());
+  close.addEventListener("click", closeCatalog);
   dialog.addEventListener("click", event => {
     if (event.target !== dialog) return;
     const rect = dialog.getBoundingClientRect();
     if (event.clientX < rect.left || event.clientX > rect.right ||
-        event.clientY < rect.top || event.clientY > rect.bottom) dialog.close();
+        event.clientY < rect.top || event.clientY > rect.bottom) closeCatalog();
   });
   dialog.addEventListener("keydown", event => {
     if (event.isComposing) return;
     const current = event.target;
     if (event.key === "Escape") {
       event.preventDefault();
-      dialog.close();
+      if (!back.hidden) back.click();
+      else closeCatalog();
     } else if (event.key === "Enter" && current === query) {
       event.preventDefault();
       results.firstElementChild?.click();
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       const down = event.key === "ArrowDown";
-      const next = current === query ? (down ? results.firstElementChild : results.lastElementChild) :
+      const next = !results.contains(current) ? (down ? results.firstElementChild : results.lastElementChild) :
         (down ? current.nextElementSibling : current.previousElementSibling);
       (next || query).focus();
     }

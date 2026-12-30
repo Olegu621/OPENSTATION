@@ -41,6 +41,8 @@ struct WakeGraphDiagnostics {
     bool loaded = false;
     bool idle_guard = false;
     bool has_stop = false;
+    bool has_music = false;
+    bool music_active = false;
     const char* name = "inactive";
     WakeKeywordTuning effective;
 
@@ -51,6 +53,7 @@ struct WakeGraphDiagnostics {
         result.loaded = true;
         result.idle_guard = guard;
         result.has_stop = with_stop;
+        result.has_music = music.find("@music_") != std::string::npos;
         const auto primary = first_keyword_tuning(base, defaults);
         if (with_stop) result.stop = primary;
         result.reply = with_stop && !normal.empty() ? first_keyword_tuning(normal, defaults) : primary;
@@ -60,6 +63,7 @@ struct WakeGraphDiagnostics {
     }
 
     void select(bool during_reply, bool playing_music, bool fallback) {
+        music_active = has_music && !during_reply && playing_music && !fallback;
         name = fallback ? "fallback" : during_reply ? "reply" : playing_music ? "music" : "idle";
         effective = fallback || during_reply ? reply : playing_music ? music : idle;
     }
@@ -67,6 +71,8 @@ struct WakeGraphDiagnostics {
     void write(json::Value& obj) const {
         using json::Value;
         obj["kwsGraph"] = Value::make_str(name);
+        obj["musicKeywords"] = Value::make_bool(has_music);
+        obj["stopKeywords"] = Value::make_bool(has_stop);
         obj["effectiveThreshold"] = Value::make_num(effective.threshold);
         obj["effectiveScore"] = Value::make_num(effective.score);
         obj["idleThreshold"] = Value::make_num(idle.threshold);

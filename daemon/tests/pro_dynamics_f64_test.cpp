@@ -49,7 +49,20 @@ static void test_polyphase_sinc_resampler_continuity() {
     PolyphaseSincResamplerF64 r44;
     std::vector<double> l44, r44_out;
     r44.process_to_48k(pcm44.data(), pcm44.size(), 44100, 1, l44, r44_out, false);
-    assert(l44.size() >= 4798 && l44.size() <= 4802);
+    assert(l44.size() == 4800 && r44_out == l44);
+    std::vector<double> pieces, left, right;
+    for (size_t pos = 0; pos < pcm44.size();) {
+        const size_t n = std::min<size_t>(pcm44.size() - pos, 137);
+        r44.process_to_48k(pcm44.data() + pos, n, 44100, 1, left, right, pos != 0);
+        assert(left == right);
+        pieces.insert(pieces.end(), left.begin(), left.end());
+        pos += n;
+    }
+    assert(pieces == l44);
+    // A stereo packet must not inherit the previous mono history.
+    r44.process_to_48k(pcm44.data(), pcm44.size() / 2, 44100, 2, left, right);
+    r44.process_to_48k(pcm44.data(), pcm44.size() / 2, 44100, 2, pieces, r44_out, false);
+    assert(left == pieces && right == r44_out);
     for (double v : l44) assert(std::isfinite(v) && std::abs(v) < 0.7);
 }
 

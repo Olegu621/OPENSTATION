@@ -1,4 +1,5 @@
 #include "net/timezone_db.hpp"
+#include "test_directory.hpp"
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -6,7 +7,6 @@
 #include <fstream>
 #include <string>
 #include <vector>
-#include <unistd.h>
 
 namespace {
 
@@ -17,13 +17,7 @@ void write_be32(std::vector<unsigned char>& buf, size_t off, uint32_t val) {
     buf[off + 3] = static_cast<unsigned char>(val & 0xFFu);
 }
 
-std::string write_synthetic_tzdata(const std::vector<std::string>& zones) {
-    const char* base = (::access("/tmp", W_OK | X_OK) == 0) ? "/tmp" : "/data/local/tmp";
-    std::string tmpl = std::string(base) + "/openstation_tzdata_test_XXXXXX";
-    int fd = ::mkstemp(&tmpl[0]);
-    assert(fd >= 0);
-    ::close(fd);
-
+void write_synthetic_tzdata(const std::string& path, const std::vector<std::string>& zones) {
     const uint32_t index_off = 24u;
     const uint32_t data_off = index_off + static_cast<uint32_t>(zones.size() * 52u);
     std::vector<unsigned char> blob(data_off, 0u);
@@ -36,12 +30,11 @@ std::string write_synthetic_tzdata(const std::vector<std::string>& zones) {
         std::memcpy(blob.data() + index_off + i * 52u, zones[i].data(), zones[i].size());
     }
 
-    std::ofstream out(tmpl, std::ios::binary | std::ios::trunc);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
     assert(out.is_open());
     out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
     out.close();
     assert(out.good());
-    return tmpl;
 }
 
 void run_common_checks(const char* db) {
@@ -54,13 +47,7 @@ void run_common_checks(const char* db) {
     assert(!timezone_in_db("Europe/Moscow", "/does/not/exist"));
 }
 
-void run_stale_almaty_check() {
-    const char* base = (::access("/tmp", W_OK | X_OK) == 0) ? "/tmp" : "/data/local/tmp";
-    std::string tmpl = std::string(base) + "/openstation_tzdata_kz_XXXXXX";
-    int fd = ::mkstemp(&tmpl[0]);
-    assert(fd >= 0);
-    ::close(fd);
-
+void run_stale_almaty_check(const std::string& path) {
     // Build a minimal TZif v1 blob with fixed UTC+6 offset (21600s) for Asia/Almaty and UTC+5 (18000s) for Etc/GMT-5.
     auto make_tzif_fixed = [](int32_t gmt_off) {
         std::vector<unsigned char> t(44 + 6 + 1, 0u);
@@ -89,23 +76,25 @@ void run_stale_almaty_check() {
     std::memcpy(blob.data() + data_off, almaty_blob.data(), almaty_blob.size());
     std::memcpy(blob.data() + data_off + almaty_blob.size(), gmt5_blob.data(), gmt5_blob.size());
 
-    std::ofstream out(tmpl, std::ios::binary | std::ios::trunc);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    assert(out.is_open());
     out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
     out.close();
+    assert(out.good());
 
-    assert(openstation::canonical_system_timezone_for_db("Asia/Almaty", tmpl, 1797647000LL) == "Etc/GMT-5");
-    assert(openstation::canonical_system_timezone_for_db("Etc/GMT-5", tmpl, 1797647000LL) == "Etc/GMT-5");
-    ::unlink(tmpl.c_str());
+    assert(openstation::canonical_system_timezone_for_db("Asia/Almaty", path, 1797647000LL) == "Etc/GMT-5");
+    assert(openstation::canonical_system_timezone_for_db("Etc/GMT-5", path, 1797647000LL) == "Etc/GMT-5");
 }
 
 }  // namespace
 
 int main() {
-    const std::string synth_db = write_synthetic_tzdata({"America/New_York", "Europe/Kiev", "Europe/Moscow"});
+    TestDirectory dir("timezone_db");
+    const std::string synth_db = dir.path() + "/tzdata";
+    write_synthetic_tzdata(synth_db, {"America/New_York", "Europe/Kiev", "Europe/Moscow"});
     run_common_checks(synth_db.c_str());
     assert(openstation::canonical_system_timezone_for_db("Europe/Kyiv", synth_db, 1797647000LL) == "Europe/Kiev");
-    ::unlink(synth_db.c_str());
-    run_stale_almaty_check();
+    run_stale_almaty_check(dir.path() + "/tzdata_kz");
 
     const char* android_db = "/system/usr/share/zoneinfo/tzdata";
     if (std::ifstream(android_db, std::ios::binary).good()) {

@@ -12,6 +12,10 @@
 #include <string_view>
 #include <vector>
 
+#ifdef OPENSTATION_RUST_WIFI
+#include "net/wifi_scan_rust.hpp"
+#endif
+
 namespace openstation {
 
 struct WifiScanNetwork {
@@ -27,6 +31,10 @@ struct WifiScanNetwork {
     bool connected = false;
 };
 
+#if !defined(OPENSTATION_RUST_WIFI) || defined(OPENSTATION_WIFI_PARITY)
+#ifdef OPENSTATION_WIFI_PARITY
+namespace legacy_wifi {
+#endif
 inline std::string decode_wifi_hex_escapes(std::string_view raw) {
     std::string out;
     out.reserve(raw.size());
@@ -255,6 +263,57 @@ inline void parse_dumpsys_wifi_scan_results(const std::string& text,
         upsert_wifi_scan_network(by_ssid, rest, rssi, freq, classify_wifi_security_flags(flags_s));
     }
 }
+
+#ifdef OPENSTATION_WIFI_PARITY
+} // namespace legacy_wifi
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WIFI
+inline std::string decode_wifi_hex_escapes(std::string_view raw) {
+    return wifi_rust::decode(raw, false);
+}
+
+inline int wifi_rssi_to_pct(int rssi) {
+    return wifi_rust::os_wifi_signal_percent(rssi);
+}
+
+inline void upsert_wifi_scan_network(std::map<std::string, WifiScanNetwork>& networks,
+                                     std::string_view raw, int rssi, int freq, std::string_view security) {
+    auto key = wifi_rust::decode(raw, true);
+    if (key.empty()) return;
+    auto [it, inserted] = networks.try_emplace(std::move(key));
+    auto& e = it->second;
+    const auto merged = wifi_rust::os_wifi_merge({e.rssi, e.frequency, uint8_t(e.has24),
+                                                   uint8_t(e.has5), 0, 0}, !inserted, rssi, freq);
+    if (inserted) e.ssid = it->first;
+    e.rssi = merged.rssi;
+    e.frequency = merged.frequency;
+    e.has24 = merged.has_24 != 0;
+    e.has5 = merged.has_5 != 0;
+    if (merged.replace_security && (inserted || !security.empty())) {
+        e.security = security.empty() ? std::string_view("OPEN") : security;
+        e.open = e.security == "OPEN";
+    }
+}
+
+inline void parse_rust_scan(const std::string& text, std::map<std::string, WifiScanNetwork>& networks,
+                            wifi_rust::Format format) {
+    wifi_rust::parse(text, format, [&](std::string_view ssid, int rssi, int freq, const char* security) {
+        upsert_wifi_scan_network(networks, ssid, rssi, freq, security);
+    });
+}
+
+inline void parse_wpa_cli_scan_results(const std::string& text, std::map<std::string, WifiScanNetwork>& networks) {
+    parse_rust_scan(text, networks, wifi_rust::Format::WpaCli);
+}
+inline void parse_iw_scan_output(const std::string& text, std::map<std::string, WifiScanNetwork>& networks) {
+    parse_rust_scan(text, networks, wifi_rust::Format::Iw);
+}
+inline void parse_dumpsys_wifi_scan_results(const std::string& text, std::map<std::string, WifiScanNetwork>& networks) {
+    parse_rust_scan(text, networks, wifi_rust::Format::Dumpsys);
+}
+#endif
 
 inline json::Value build_wifi_scan_networks_json(std::map<std::string, WifiScanNetwork>& by_ssid,
                                                  const json::Value* status_json) {

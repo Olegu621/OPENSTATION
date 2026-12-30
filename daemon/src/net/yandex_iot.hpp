@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 #include "net/http_client.hpp"
+#include "net/yandex_policy.hpp"
 #include "utils/json_min.hpp"
 
 #include <algorithm>
@@ -16,6 +17,16 @@ struct YandexIotResult {
     int http_status = 200;
     json::Value body;
 };
+
+// Context is assembled on every cold or warm session. No network request,
+// token, device names or cached state needed to describe this integration.
+inline std::string yandex_iot_assistant_summary(const YandexIotConfig& cfg) {
+    if (cfg.token.empty()) return "- Дом с Алисой (Яндекс) не подключён.\n";
+    if (!cfg.enabled) return "- Дом с Алисой (Яндекс) выключен. Для включения открой «Умный дом» в пульте. Повторный вход не нужен.\n";
+    return "- Дом с Алисой (Яндекс) включён. Доступ настроен отдельно от Home Assistant и Zigbee. "
+           "Проверяй приборы и сценарии через yandex_iot_devices, управляй ими через yandex_iot_control по полученному ID. "
+           "Не запрашивай токен. Перед ответом, что устройства нет, проверь список Яндекса.\n";
+}
 
 namespace yandex_iot_detail {
 
@@ -39,6 +50,47 @@ inline json::Value err_result_body(const std::string& msg) {
     out["ok"] = json::Value::make_bool(false);
     out["error"] = json::Value::make_str(msg);
     return out;
+}
+
+inline YandexIotResult disconnected(const YandexIotConfig& cfg) {
+    auto out = err_result_body(cfg.token.empty() ? "Подключите «Дом с Алисой» в разделе «Умный дом»."
+                                                : "Включите «Дом с Алисой» в разделе «Умный дом». Токен уже сохранён.");
+    out["configured"] = json::Value::make_bool(!cfg.token.empty());
+    out["enabled"] = json::Value::make_bool(cfg.enabled);
+    return {400, std::move(out)};
+}
+
+inline YandexIotResult api_error(const HttpClientResponse& r) {
+    if (!r.ok || r.status_code == 0 || r.truncated)
+        return {502, err_result_body("Нет полного ответа от «Дома с Алисой». Проверьте сеть станции.")};
+    if (r.status_code == 401)
+        return {401, err_result_body("Яндекс отклонил токен «Дома с Алисой». Войдите заново в разделе «Умный дом».")};
+    if (r.status_code == 403)
+        return {403, err_result_body("Яндекс запретил доступ. Проверьте права iot:view и iot:control в Яндекс OAuth.")};
+    if (r.status_code == 429)
+        return {429, err_result_body("Яндекс временно ограничил число команд. Повторите попытку позже.")};
+    return {r.status_code >= 400 && r.status_code < 600 ? r.status_code : 502,
+            err_result_body("Дом с Алисой недоступен (HTTP " + std::to_string(r.status_code) + ").")};
+}
+
+inline bool action_done(const json::Value& response, const std::string& id,
+                        const std::string& type, const std::string& instance) {
+    if (str_field(response, "status") != "ok") return false;
+    const auto* devices = response.get("devices");
+    if (!devices || !devices->is_arr()) return false;
+    for (const auto& device : devices->arr_val) {
+        if (str_field(device, "id") != id) continue;
+        const auto* caps = device.get("capabilities");
+        if (!caps || !caps->is_arr()) return false;
+        for (const auto& cap : caps->arr_val) {
+            if (str_field(cap, "type") != type) continue;
+            const auto* state = cap.get("state");
+            if (!state || str_field(*state, "instance") != instance) continue;
+            const auto* action = state->get("action_result");
+            return action && str_field(*action, "status") == "DONE";
+        }
+    }
+    return false;
 }
 
 inline json::Value normalize_user_info(const json::Value& raw, const YandexIotConfig& cfg, bool manage) {
@@ -191,12 +243,7 @@ inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
                                                   const std::atomic<bool>* abort_req = nullptr,
                                                   bool manage = false) {
     YandexIotResult res;
-    if (!cfg.enabled || cfg.token.empty()) {
-        res.http_status = 400;
-        res.body = yandex_iot_detail::err_result_body("API-токен Яндекс Умного дома не настроен.");
-        res.body["configured"] = json::Value::make_bool(false);
-        return res;
-    }
+    if (!cfg.enabled || cfg.token.empty()) return yandex_iot_detail::disconnected(cfg);
     HttpClientRequest req;
     req.method = "GET";
     req.url = "https://api.iot.yandex.net/v1.0/user/info";
@@ -205,28 +252,17 @@ inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
     req.timeout_ms = 10000;
     req.max_body_bytes = 2 * 1024 * 1024;
     req.verify_tls = true;
+    req.max_redirects = 0;
     req.abort_req = abort_req;
 
     HttpClientResponse resp = http_fn(req);
-    if (!resp.ok || resp.status_code == 0) {
-        res.http_status = 502;
-        res.body = yandex_iot_detail::err_result_body(resp.error.empty() ? "Ошибка сети при обращении к api.iot.yandex.net" : resp.error);
-        return res;
-    }
-    if (resp.status_code == 401 || resp.status_code == 403) {
-        res.http_status = resp.status_code;
-        res.body = yandex_iot_detail::err_result_body("Недействительный или истёкший OAuth-токен Яндекс Умного дома.");
-        return res;
-    }
-    if (resp.status_code < 200 || resp.status_code >= 300) {
-        res.http_status = resp.status_code;
-        res.body = yandex_iot_detail::err_result_body("Яндекс IoT API вернул HTTP " + std::to_string(resp.status_code));
-        return res;
-    }
+    if (!resp.ok || resp.truncated || resp.status_code != 200) return yandex_iot_detail::api_error(resp);
     json::Value parsed;
-    if (!json::Parser::parse(resp.body, parsed) || !parsed.is_obj()) {
+    if (!json::Parser::parse(resp.body, parsed) || !parsed.is_obj() ||
+        (parsed.get("status") && yandex_iot_detail::str_field(parsed, "status") != "ok") ||
+        !parsed.get("devices") || !parsed.get("devices")->is_arr()) {
         res.http_status = 502;
-        res.body = yandex_iot_detail::err_result_body("Некорректный JSON-ответ от api.iot.yandex.net");
+        res.body = yandex_iot_detail::err_result_body("Яндекс не вернул список устройств. Попробуйте обновить его позже.");
         return res;
     }
     res.http_status = 200;
@@ -243,11 +279,7 @@ inline YandexIotResult yandex_iot_control_with(const YandexIotConfig& cfg,
                                                const json::Value& value,
                                                const std::atomic<bool>* abort_req = nullptr) {
     YandexIotResult res;
-    if (!cfg.enabled || cfg.token.empty()) {
-        res.http_status = 400;
-        res.body = yandex_iot_detail::err_result_body("API-токен Яндекс Умного дома не настроен.");
-        return res;
-    }
+    if (!cfg.enabled || cfg.token.empty()) return yandex_iot_detail::disconnected(cfg);
     if (!YandexIotConfig::valid_id(device_id) || capability_type.empty() || instance.empty()) {
         res.http_status = 400;
         res.body = yandex_iot_detail::err_result_body("Некорректные параметры команды Яндекс IoT.");
@@ -291,28 +323,40 @@ inline YandexIotResult yandex_iot_control_with(const YandexIotConfig& cfg,
     req.timeout_ms = 10000;
     req.max_body_bytes = 512 * 1024;
     req.verify_tls = true;
+    req.max_redirects = 0;
     req.abort_req = abort_req;
 
     HttpClientResponse resp = http_fn(req);
-    if (!resp.ok || resp.status_code == 0) {
-        res.http_status = 502;
-        res.body = yandex_iot_detail::err_result_body(resp.error.empty() ? "Ошибка сети при команде Яндекс IoT" : resp.error);
-        return res;
-    }
-    if (resp.status_code < 200 || resp.status_code >= 300) {
-        res.http_status = resp.status_code;
-        res.body = yandex_iot_detail::err_result_body("Яндекс IoT API вернул HTTP " + std::to_string(resp.status_code));
-        return res;
+    if (!resp.ok || resp.truncated || resp.status_code != 200) return yandex_iot_detail::api_error(resp);
+    Value parsed;
+    if (!json::Parser::parse(resp.body, parsed) ||
+        !yandex_iot_detail::action_done(parsed, device_id, capability_type, instance)) {
+        return {502, yandex_iot_detail::err_result_body("Прибор не подтвердил команду. Проверьте его состояние в «Доме с Алисой».")};
     }
     Value out = Value::make_obj();
     out["ok"] = Value::make_bool(true);
-    Value parsed;
-    if (json::Parser::parse(resp.body, parsed) && parsed.is_obj()) {
-        out["response"] = std::move(parsed);
-    }
+    out["response"] = std::move(parsed);
     res.http_status = 200;
     res.body = std::move(out);
     return res;
+}
+
+// Do not accept capabilities or HTTP parameters from a rule. The operation
+// determines both the wire type and the value. The lower layer checks the
+// current account and device permission before each request.
+template <typename HttpFn>
+inline bool yandex_iot_rule_action(const YandexIotConfig& cfg, HttpFn http_fn,
+                                   const std::string& id, const std::string& op,
+                                   int percent, const std::atomic<bool>* abort_req = nullptr) {
+    using json::Value;
+    const auto action = yiot_policy::action(op, percent);
+    const bool dim = action == yiot_policy::Brightness;
+    if (!dim && action != yiot_policy::On && action != yiot_policy::Off) return false;
+    const std::string type = dim ? "devices.capabilities.range" : "devices.capabilities.on_off";
+    const std::string instance = dim ? "brightness" : "on";
+    const auto result = yandex_iot_control_with(cfg, http_fn, id, type, instance,
+        dim ? Value::make_int(percent) : Value::make_bool(op == "on"), abort_req);
+    return result.http_status == 200;
 }
 
 template <typename HttpFn>
@@ -321,11 +365,7 @@ inline YandexIotResult yandex_iot_run_scenario_with(const YandexIotConfig& cfg,
                                                     const std::string& scenario_id,
                                                     const std::atomic<bool>* abort_req = nullptr) {
     YandexIotResult res;
-    if (!cfg.enabled || cfg.token.empty()) {
-        res.http_status = 400;
-        res.body = yandex_iot_detail::err_result_body("API-токен Яндекс Умного дома не настроен.");
-        return res;
-    }
+    if (!cfg.enabled || cfg.token.empty()) return yandex_iot_detail::disconnected(cfg);
     if (!YandexIotConfig::valid_id(scenario_id)) {
         res.http_status = 400;
         res.body = yandex_iot_detail::err_result_body("Некорректный ID сценария Яндекс IoT.");
@@ -339,19 +379,12 @@ inline YandexIotResult yandex_iot_run_scenario_with(const YandexIotConfig& cfg,
     req.timeout_ms = 10000;
     req.max_body_bytes = 256 * 1024;
     req.verify_tls = true;
+    req.max_redirects = 0;
     req.abort_req = abort_req;
 
     HttpClientResponse resp = http_fn(req);
-    if (!resp.ok || resp.status_code == 0) {
-        res.http_status = 502;
-        res.body = yandex_iot_detail::err_result_body(resp.error.empty() ? "Ошибка сети при запуске сценария Яндекс IoT" : resp.error);
-        return res;
-    }
-    if (resp.status_code < 200 || resp.status_code >= 300) {
-        res.http_status = resp.status_code;
-        res.body = yandex_iot_detail::err_result_body("Яндекс IoT API вернул HTTP " + std::to_string(resp.status_code));
-        return res;
-    }
+    if (!resp.ok || resp.truncated || resp.status_code < 200 || resp.status_code >= 300)
+        return yandex_iot_detail::api_error(resp);
     json::Value out = json::Value::make_obj();
     out["ok"] = json::Value::make_bool(true);
     res.http_status = 200;

@@ -31,7 +31,15 @@
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
 
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+        <intent><action android:name="android.net.VpnService" /></intent>
+        <intent><action android:name="android.settings.VPN_SETTINGS" /></intent>
+        <intent><action android:name="android.settings.DISPLAY_SETTINGS" /></intent>
+    </queries>
+
     <application
+        android:name=".StationApplication"
         android:allowBackup="false"
         android:banner="@drawable/banner_tv"
         android:icon="@mipmap/ic_launcher"
@@ -45,6 +53,7 @@
 
         <activity
             android:name=".MainActivity"
+            android:theme="@style/Theme.OpenStationLauncher.Home"
             android:clearTaskOnLaunch="true"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:excludeFromRecents="true"
@@ -59,6 +68,11 @@
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".DisplaySettingsActivity"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:exported="false" />
 
         <activity
             android:name=".MusicTvActivity"

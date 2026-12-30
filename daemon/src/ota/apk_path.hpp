@@ -1,9 +1,14 @@
 #pragma once
+
+#include "ota/ota_rust.hpp"
 #include <string>
 
 namespace openstation {
 // `pm path` prints the base APK first and may also list split APKs.
 inline std::string base_apk_path_from_pm(const std::string& output) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_base_apk(output).read(output);
+#else
     std::string first;
     size_t start = 0;
     while (start < output.size()) {
@@ -11,7 +16,7 @@ inline std::string base_apk_path_from_pm(const std::string& output) {
         if (end == std::string::npos) end = output.size();
         std::string line = output.substr(start, end - start);
         if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.rfind("package:/", 0) == 0) {
+        if (line.rfind("package:/", 0) == 0 && line.find('\0') == std::string::npos) {
             std::string path = line.substr(8);
             if (first.empty()) first = path;
             if (path.size() >= 9 && path.compare(path.size() - 9, 9, "/base.apk") == 0)
@@ -20,6 +25,7 @@ inline std::string base_apk_path_from_pm(const std::string& output) {
         start = end + 1;
     }
     return first;
+#endif
 }
 
 inline bool dumpsys_declares_component(const std::string& dumpsys_output,
@@ -41,6 +47,9 @@ inline std::string trim_ascii_ws(const std::string& s) {
 
 // Matches a newline- or colon-separated IME list (e.g. `ime list -a -s` or `enabled_input_methods`).
 inline bool ime_list_contains(const std::string& list_output, const std::string& ime_id) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_has_ime(list_output, ime_id) != 0;
+#else
     const std::string target = trim_ascii_ws(ime_id);
     if (target.empty() || list_output.empty()) return false;
     size_t start = 0;
@@ -56,10 +65,14 @@ inline bool ime_list_contains(const std::string& list_output, const std::string&
         start = end + 1;
     }
     return false;
+#endif
 }
 
 inline bool should_select_openstation_ime(const std::string& cur_default_ime,
                                           const std::string& all_imes_output) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_select_ime(cur_default_ime, all_imes_output, kOpenStationImeId) != 0;
+#else
     const std::string cur = trim_ascii_ws(cur_default_ime);
     if (cur == kOpenStationImeId) return false;
     if (cur.empty() || cur == "null") return true;
@@ -68,5 +81,6 @@ inline bool should_select_openstation_ime(const std::string& cur_default_ime,
     // If another IME is set but is missing from the system IME registry, switch to OpenStationIME
     if (!all_imes_output.empty() && !ime_list_contains(all_imes_output, cur)) return true;
     return false;
+#endif
 }
 }
