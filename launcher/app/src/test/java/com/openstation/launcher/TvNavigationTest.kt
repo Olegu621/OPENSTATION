@@ -86,7 +86,19 @@ class TvNavigationTest {
 
     @Test fun listeningPersistsAcrossMediaEvents(){
         listOf(0,85,86,87,88,126,127).forEach { assertTrue(TvNavigation.keepListening(true,it)) }
-        listOf(4,19,20,21,22,111).forEach { assertFalse(TvNavigation.keepListening(true,it)) }
+        listOf(4,19,20,111).forEach { assertFalse(TvNavigation.keepListening(true,it)) }
+    }
+
+    @Test fun onlyMusicSaverTurnsArrowsIntoTrackControls() {
+        assertEquals(88, TvNavigation.listeningTransport(true, 21))
+        assertEquals(87, TvNavigation.listeningTransport(true, 22))
+        listOf(21,22).forEach {
+            assertTrue(TvNavigation.keepListening(true,it))
+            assertEquals(it, TvNavigation.listeningTransport(false,it))
+        }
+        listOf(4,19,20,23,85,86,87,88,126,127).forEach {
+            assertEquals(it, TvNavigation.listeningTransport(true,it))
+        }
     }
 
     @Test fun queueEditsKeepPlayingIndex(){

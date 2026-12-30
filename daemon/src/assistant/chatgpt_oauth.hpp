@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assistant/conversation_context.hpp"
+#include "assistant/catalog_rust.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -56,7 +57,12 @@ struct CodexTurnResult {
 bool model_allowed(const std::string& model);
 bool is_retired_codex_model(const std::string& model);
 std::string canonical_model(const std::string& model);
+#ifdef OPENSTATION_RUST_CATALOG
+std::vector<std::string> parse_codex_models_catalog(const std::string& body,
+                                                    std::vector<std::string>* selectable = nullptr);
+#else
 std::vector<std::string> parse_codex_models_catalog(const std::string& body);
+#endif
 std::string extract_codex_http_error(const std::string& body);
 bool realtime_model_allowed(const std::string& model);
 std::string canonical_realtime_model(const std::string& model);
@@ -95,6 +101,9 @@ public:
 
     bool is_logged_in() const;
     json::Value status_json() const;
+#ifdef OPENSTATION_RUST_CATALOG
+    std::vector<std::string> selectable_models(const std::string& proxy_mode, uint64_t* generation = nullptr);
+#endif
 
     bool start_device_login(const std::string& proxy_mode, json::Value& out_info, std::string& out_err);
     void cancel_device_login();
@@ -189,8 +198,14 @@ private:
                      int& out_status,
                      std::string& out_body,
                      std::string& out_err);
+#ifdef OPENSTATION_RUST_CATALOG
+    std::vector<std::string> fetch_available_models(const std::string& proxy_mode,
+                                                    const std::atomic<bool>* abort_req,
+                                                    bool picker = false, uint64_t* generation = nullptr);
+#else
     std::vector<std::string> fetch_available_models(const std::string& proxy_mode,
                                                     const std::atomic<bool>* abort_req);
+#endif
     void remember_good_proxy(const std::string& target_host, const std::string& ip);
     bool apply_token_response(const json::Value& tok_json, uint64_t expected_epoch, std::string& out_err);
 
@@ -222,8 +237,13 @@ private:
     std::string realtime_hint_;
     int64_t realtime_unavail_until_ = 0;
     std::string learned_codex_model_;
+#ifdef OPENSTATION_RUST_CATALOG
+    std::unique_ptr<catalog::Cache, decltype(&catalog::os_catalog_free)>
+        catalog_{catalog::os_catalog_new(), catalog::os_catalog_free};
+#else
     std::vector<std::string> cached_catalog_models_;
     int64_t cached_catalog_until_ = 0;
+#endif
 };
 
 } // namespace chatgpt_oauth

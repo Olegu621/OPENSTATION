@@ -1,6 +1,7 @@
 #include "assistant/custom_speech.hpp"
 #include "assistant/tts_probe.hpp"
 #include "assistant/fish_tts_wire.hpp"
+#include "assistant/tls_ws_client.hpp"
 #include "assistant/status_cues.hpp"
 #include "fish_mp3_fixture.hpp"
 #include "net/http_client.hpp"
@@ -1252,6 +1253,30 @@ int main() {
         assert(!speech::valid_tts_model("saved\r\nmodel"));
         assert(!speech::valid_tts_model(std::string(129, 'm')));
         assert(speech::valid_tts_model("tts-1"));
+    }
+
+    // Plain ws:// upgrade reads must honor probe_cancel without waiting for the full timeout.
+    {
+        std::atomic<bool> probe_cancel{false};
+        TcpOnce silent([&](int fd) {
+            (void)read_headers(fd);
+            char drain[64];
+            while (::recv(fd, drain, sizeof(drain), 0) > 0) {}
+        });
+        TlsWsClient ws;
+        std::string err;
+        std::thread canceller([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            probe_cancel = true;
+        });
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ws.connect("127.0.0.1", silent.port, "/v1/listen", "", err, 5000,
+                                   "", false, {}, nullptr, false, &probe_cancel, false);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        canceller.join();
+        assert(!ok && err == "aborted" && ms < 1000);
+        silent.th.join();
     }
 
     std::cout << "custom_speech_test OK\n";

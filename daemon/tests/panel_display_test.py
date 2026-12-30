@@ -1,5 +1,7 @@
 """Offline Chrome tests for the Max display, companion and holiday controls."""
+import json
 import os
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from playwright.sync_api import sync_playwright
@@ -19,12 +21,21 @@ class DisplayPanel(Panel):
         req = route.request
         url = urlsplit(req.url)
         if (url.hostname != HOST or req.method != "POST" or
-                url.path not in ("/api/assistant/tv_companion", "/api/assistant/new_year")):
+                url.path not in ("/api/assistant/tv_companion", "/api/assistant/new_year",
+                                 "/api/audio/volume", "/api/plugins/settings")):
             return super().route(route)
         payload = req.post_data_json
         self.calls.append((url.path, payload))
         if self.reject:
             return route.fulfill(status=503, json={"error": "Ошибка записи"})
+        if url.path == "/api/audio/volume":
+            self.status["audio"]["volumePercent"] = payload["percent"]
+            return route.fulfill(json=self.status["audio"])
+        if url.path == "/api/plugins/settings":
+            assert payload["id"] == "new_year"
+            self.status["newYear"].update(payload["settings"])
+            self.status["plugins"][0]["settings"].update(payload["settings"])
+            return route.fulfill(json={"ok": True})
         if url.path.endswith("tv_companion"):
             self.status["config"]["ledScreen"]["tvCompanion"] = payload["mode"]
             return route.fulfill(json={"ok": True, "mode": payload["mode"]})
@@ -45,7 +56,8 @@ def check(browser, width):
     select = p.locator("#tvCompanion")
     assert select.is_visible() and select.input_value() == "active"
     assert select.evaluate("e => e.offsetWidth <= e.parentElement.clientWidth")
-    for mode, failed in [("off", True), ("off", False), ("always", False)]:
+    for mode, failed in [("off", True), ("off", False), ("alice", False),
+                         ("alice_active", False), ("always", False)]:
         ui.reject = failed
         select.select_option(mode)
         p.wait_for_function("() => !tvCompanion.disabled")
@@ -96,6 +108,61 @@ def check(browser, width):
     print("PASS companion, holiday and stock bars", width)
 
 
+def controls(browser, width):
+    ui = DisplayPanel(browser, width, 700)
+    ui.status["config"]["audio"]["uiVolumeStep"] = 7
+    ui.status["audio"]["volumePercent"] = 3
+    ui.holiday(True)
+    source = (Path(__file__).resolve().parents[1] / "src/plugins/new_year_plugin.cpp").read_text("utf8")
+    manifest = json.loads(source.split('R"JSON(')[1].split(')JSON"')[0])
+    ui.status["plugins"][0].update(manifest)
+    ui.status["newYear"].update(webTheme="True", garland="false", ledMood="false", tvOverlay=True)
+    p = ui.page
+    p.reload()
+    ui.navigate("overview")
+    p.locator("#dashPercent").click()
+    p.wait_for_function("() => volQuick.value === '3'")
+    assert p.locator("#volumeDialog").evaluate("e => e.scrollWidth <= e.clientWidth")
+    for name in ("volLess", "volMore"):
+        assert p.locator("#" + name).bounding_box()["width"] >= 44
+    for name, result in [("volLess", 0), ("volMore", 7), ("volMore", 14)]:
+        p.locator("#" + name).click()
+        p.wait_for_function("v => Number(volQuick.value) === v", arg=result)
+        assert ui.writes("audio/volume")[-1] == {"percent": result}
+        assert p.locator("#volLess").is_disabled() == (result == 0)
+    p.locator("#volQuick").press("End")
+    p.wait_for_function("() => volMore.disabled")
+    p.wait_for_timeout(150)
+    assert ui.writes("audio/volume")[-1] == {"percent": 100}
+    p.locator("#volClose").click()
+    assert not p.locator("html.os-new-year-garland").count()
+    ui.navigate("plugins")
+    p.locator('#plModuleLinks [data-module="new_year"]').click()
+    p.locator('[data-plugin-id="new_year"] .js-pl-open').click()
+    box = p.locator("#plModalSettingsBox")
+    assert box.locator('[role="switch"]').count() == 4
+    assert box.evaluate("e => e.scrollWidth <= e.clientWidth")
+    assert box.evaluate("e => e.parentNode.scrollHeight <= e.parentNode.clientHeight + 1")
+    save = p.locator("#btnPlSaveSettings")
+    save.hover()
+    assert save.evaluate("e => getComputedStyle(e).backgroundImage !== 'none'")
+    count = box.locator('[data-pl-setting-key="snowCount"]')
+    for bad in ("15", "145", "", "22"):
+        count.fill(bad)
+        p.locator("#btnPlSaveSettings").click()
+        assert not ui.writes("plugins/settings")
+    count.fill("140")
+    assert not box.locator('[data-pl-setting-key="ledMood"]').is_checked()
+    assert not box.locator('[data-pl-setting-key="garland"]').is_checked()
+    box.locator('label[for]').filter(has_text="Новогодняя тема").click()
+    p.locator("#btnPlSaveSettings").click()
+    p.wait_for_function("() => !document.body.classList.contains('os-new-year')")
+    assert ui.writes("plugins/settings")[-1]["settings"] == {
+        "webTheme": False, "tvOverlay": True, "garland": False, "ledMood": False, "snowCount": 140}
+    ui.close()
+    print("PASS volume step, boundaries and holiday switches", width)
+
+
 if __name__ == "__main__":
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
@@ -103,5 +170,7 @@ if __name__ == "__main__":
         try:
             for width in (360, 1280):
                 check(browser, width)
+            for width in (320, 1280):
+                controls(browser, width)
         finally:
             browser.close()

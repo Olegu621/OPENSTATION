@@ -29,6 +29,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+extern "C" bool os_host_validate(const char*);
+extern "C" void os_host_root(const char*);
+extern "C" void os_host_shutdown();
+extern "C" void os_host_event(uint32_t, const char*, const char*, bool);
+#endif
 namespace openstation {
 namespace {
 
@@ -138,6 +144,18 @@ std::string json_scalar_to_str(const json::Value& v) {
     return "";
 }
 
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+using RunnerWrite = void (*)(void*, const char*, size_t);
+using RunnerRead = const char* (*)(void*, bool, const char*, size_t, size_t*);
+extern "C" bool os_runner_text(const char*, size_t, int, void*, RunnerRead, void*, RunnerWrite);
+extern "C" bool os_runner_flag(uint32_t, const char*, size_t, bool);
+extern "C" bool os_runner_wol(const char*, size_t, const char*, size_t, int, void*, RunnerWrite);
+extern "C" bool os_package_sha256(const uint8_t*, size_t, char*);
+
+void runner_string(void* output, const char* data, size_t len) {
+    static_cast<std::string*>(output)->assign(data, len);
+}
+#else
 std::string json_escape_raw(const std::string& s) {
     std::string esc = json::Value::escape(s);
     if (esc.size() >= 2 && esc.front() == '"' && esc.back() == '"') {
@@ -248,8 +266,11 @@ bool parse_mac_bytes(const std::string& raw, std::array<uint8_t, 6>& mac) {
     }
     return true;
 }
-
+#endif
 bool send_wol_magic_packet(const std::string& mac_str, const std::string& bcast_ip, int port, std::string& out_err) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_runner_wol(mac_str.data(), mac_str.size(), bcast_ip.data(), bcast_ip.size(), port, &out_err, runner_string);
+#else
     std::array<uint8_t, 6> mac{};
     if (!parse_mac_bytes(mac_str, mac)) {
         out_err = "Invalid MAC address (expected AA:BB:CC:DD:EE:FF)";
@@ -286,9 +307,13 @@ bool send_wol_magic_packet(const std::string& mac_str, const std::string& bcast_
     }
     ::close(fd);
     return sent_ok;
+#endif
 }
 
 bool is_safe_station_tool(const std::string& tool_name) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_runner_flag(0, tool_name.data(), tool_name.size(), false);
+#else
     return tool_name == "set_led_ring" ||
            tool_name == "set_led_screen" ||
            tool_name == "show_screen_banner" ||
@@ -304,6 +329,7 @@ bool is_safe_station_tool(const std::string& tool_name) {
            tool_name == "tv_hdmi_cec" ||
            tool_name == "remote_control" ||
            tool_name == "bluetooth_control";
+#endif
 }
 
 bool is_secret_setting(const json::Value& manifest, const std::string& key) {
@@ -338,15 +364,45 @@ std::map<std::string, json::Value> default_settings_from_manifest(const json::Va
 constexpr size_t kPluginManifestLimit = 256 * 1024;
 constexpr size_t kPluginFileLimit = 16 * 1024 * 1024;
 constexpr size_t kPluginPackageLimit = 64 * 1024 * 1024;
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+extern "C" bool os_package_field(uint32_t, const char*, size_t);
+using PluginFileSink = void (*)(void*, const char*, size_t, const char*, size_t);
+extern "C" bool os_package_check(const char*, size_t, bool, const char*, size_t, void*, PluginFileSink);
+
+bool check_document(const json::Value& manifest, std::string& error,
+                    std::map<std::string,std::string>* files = nullptr,
+                    const std::string* installed = nullptr) {
+    struct Output {
+        std::string& error;
+        std::map<std::string,std::string>* files;
+    } output{error, files};
+    const auto json = manifest.dump(-1);
+    return os_package_check(json.data(), json.size(), files != nullptr,
+        installed ? installed->data() : nullptr, installed ? installed->size() : 0, &output,
+        [](void* ctx, const char* path, size_t n, const char* value, size_t len) {
+            auto& out = *static_cast<Output*>(ctx);
+            if (!path) out.error.assign(value, len);
+            else if (out.files) out.files->emplace(std::string(path, n), std::string(value, len));
+        });
+}
+#else
 constexpr size_t kPluginFileCountLimit = 64;
+#endif
 
 bool valid_sha256(const std::string& value) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(6, value.data(), value.size());
+#else
     return value.size() == 64 && std::all_of(value.begin(), value.end(), [](unsigned char ch) {
         return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
     });
+#endif
 }
 
 bool valid_package_path(const std::string& path) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(7, path.data(), path.size());
+#else
     if (!PluginManager::is_valid_rel_path(path) || path == "plugin.json" ||
         path.rfind("plugin.json/", 0) == 0 || path.back() == '/') return false;
     size_t start = 0;
@@ -358,10 +414,14 @@ bool valid_package_path(const std::string& path) {
         start = end + 1;
     }
     return true;
+#endif
 }
 
 bool package_declarations(const json::Value& manifest, std::map<std::string,std::string>& expected,
                           std::string& error) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return check_document(manifest,error,&expected);
+#else
     if (manifest.dump(-1).size() > kPluginManifestLimit) { error = "Plugin manifest exceeds 256 KiB"; return false; }
     const auto* files = manifest.get("files");
     if (!files) return true;
@@ -382,14 +442,19 @@ bool package_declarations(const json::Value& manifest, std::map<std::string,std:
         }
     }
     return true;
+#endif
 }
 
 bool plugin_http_url(const std::string& url) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_runner_flag(1, url.data(), url.size(), false);
+#else
     const size_t start = url.rfind("https://", 0) == 0 ? 8 : url.rfind("http://", 0) == 0 ? 7 : 0;
     if (!start || url.size() <= start || url.find_first_of("\r\n\t #") != std::string::npos) return false;
     const auto slash = url.find('/', start);
     const auto authority = url.substr(start, slash == std::string::npos ? slash : slash - start);
     return !authority.empty() && authority.find('@') == std::string::npos && slash != std::string::npos && slash + 1 < url.size();
+#endif
 }
 
 int exchange_directories(const std::string& first, const std::string& second) {
@@ -581,6 +646,9 @@ json::Value run_shell_capture(const std::string& cmd,
 } // namespace
 
 bool PluginManager::is_valid_plugin_id(const std::string& id) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(0, id.data(), id.size());
+#else
     if (id.size() < 2 || id.size() > 48) return false;
     if (!std::isalnum(static_cast<unsigned char>(id[0])) || std::isupper(static_cast<unsigned char>(id[0]))) {
         return false;
@@ -590,9 +658,13 @@ bool PluginManager::is_valid_plugin_id(const std::string& id) {
         return false;
     }
     return true;
+#endif
 }
 
 bool PluginManager::is_valid_rel_path(const std::string& rel) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(1, rel.data(), rel.size());
+#else
     if (rel.empty() || rel.size() > 160) return false;
     if (rel[0] == '/' || rel.find('\\') != std::string::npos || rel.find("..") != std::string::npos) {
         return false;
@@ -602,9 +674,13 @@ bool PluginManager::is_valid_rel_path(const std::string& rel) {
         return false;
     }
     return true;
+#endif
 }
 
 bool PluginManager::is_valid_tool_name(const std::string& name) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(2, name.data(), name.size());
+#else
     if (name.size() < 3 || name.size() > 48) return false;
     if (!(name[0] >= 'a' && name[0] <= 'z')) return false;
     for (unsigned char c : name) {
@@ -612,20 +688,31 @@ bool PluginManager::is_valid_tool_name(const std::string& name) {
         return false;
     }
     return true;
+#endif
 }
 
 bool PluginManager::is_legacy_removed_plugin_id(const std::string& id) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(3, id.data(), id.size());
+#else
     return id == "cinema-ambilight" ||
            id == "crypto-rates" ||
            id == "telegram-notifier" ||
            id == "webhook-automations" ||
            id == "wol-pc";
+#endif
 }
 
 std::string PluginManager::sha256_hex(const uint8_t* data, size_t len) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    std::string hex(64, '0');
+    if (!os_package_sha256(data, len, hex.data())) return {};
+    return hex;
+#else
     MiniSha256 ctx;
     if (data && len > 0) ctx.update(data, len);
     return ctx.finish();
+#endif
 }
 
 std::string PluginManager::sha256_hex_str(const std::string& s) {
@@ -637,6 +724,26 @@ std::string PluginManager::render_template(const std::string& tmpl,
                                            const std::map<std::string, json::Value>& settings,
                                            int mode) {
     std::string out;
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    struct Sources {
+        const json::Value& args;
+        const std::map<std::string, json::Value>& settings;
+        std::string scalar;
+    } sources{args, settings, {}};
+    os_runner_text(tmpl.data(), tmpl.size(), mode, &sources,
+        [](void* ctx, bool arg, const char* name, size_t n, size_t* len) -> const char* {
+            auto& src = *static_cast<Sources*>(ctx);
+            const std::string key(name, n);
+            const json::Value* value = nullptr;
+            if (arg) value = src.args.get(key);
+            else if (auto it = src.settings.find(key); it != src.settings.end()) value = &it->second;
+            if (!value) return nullptr;
+            if (!value->is_str()) src.scalar = json_scalar_to_str(*value);
+            const auto& text = value->is_str() ? value->str_val : src.scalar;
+            *len = text.size();
+            return text.data();
+        }, &out, runner_string);
+#else
     out.reserve(tmpl.size() + 32);
     size_t i = 0;
     while (i < tmpl.size()) {
@@ -686,6 +793,7 @@ std::string PluginManager::render_template(const std::string& tmpl,
         }
         out.push_back(tmpl[i++]);
     }
+#endif
     return out;
 }
 
@@ -730,6 +838,9 @@ bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
         base_dir_ = base_dir;
         while (base_dir_.size() > 1 && base_dir_.back() == '/') base_dir_.pop_back();
         installed_dir_ = base_dir_ + "/installed";
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        os_host_root(base_dir_.c_str());
+#endif
         state_path_ = base_dir_ + "/state.json";
 
         if (!ensure_dir_p(installed_dir_)) return false;
@@ -809,6 +920,10 @@ bool PluginManager::init(const std::string& base_dir, PluginCallbacks cb) {
     {
         std::lock_guard<std::mutex> lk(mu_);
         save_state_locked();
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        for (const auto& rec : installed_) if (!rec.builtin && rec.manifest.get("pluginHost"))
+            os_host_event(0, rec.id.c_str(), rec.manifest.dump(-1).c_str(), rec.enabled);
+#endif
     }
     return true;
 }
@@ -837,10 +952,17 @@ void PluginManager::stop() {
     std::vector<std::shared_ptr<INativePlugin>> natives;
     {
         std::lock_guard<std::mutex> lk(mu_);
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        for (const auto& rec : installed_) if (!rec.builtin && rec.manifest.get("pluginHost"))
+            os_host_event(5, rec.id.c_str(), nullptr, false);
+#endif
         for (const auto& np : registered_natives_) {
             if (np) natives.push_back(np);
         }
     }
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    os_host_shutdown();
+#endif
     for (const auto& np : natives) {
         np->on_stop();
     }
@@ -889,7 +1011,7 @@ bool PluginManager::load_state_locked() {
         InstalledPluginRecord rec;
         rec.id = pid;
         if (const auto* v = item.get("sourceUrl")) rec.source_url = v->as_str();
-        if (const auto* v = item.get("builtin")) rec.builtin = v->as_bool(false);
+
         if (const auto* v = item.get("enabled")) rec.enabled = v->as_bool(false);
         if (const auto* v = item.get("installedAt")) rec.installed_at = v->as_i64(0);
         if (const auto* v = item.get("updatedAt")) rec.updated_at = v->as_i64(0);
@@ -916,7 +1038,11 @@ bool PluginManager::load_state_locked() {
                 continue;
             }
             std::string err;
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+            if (!check_document(rec.manifest, err, nullptr, &pid)) {
+#else
             if (!validate_manifest(rec.manifest, err)) {
+#endif
                 LOGW("Plugins", "Skipping invalid local plugin %s: %s", rec.id.c_str(), err.c_str());
                 continue;
             }
@@ -960,6 +1086,13 @@ bool PluginManager::save_state_locked() const {
 }
 
 bool PluginManager::validate_manifest(const json::Value& m, std::string& out_error) const {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    if (m.get("pluginHost") && !os_host_validate(m.dump(-1).c_str())) {
+        out_error = "Invalid Plugin Host v4 declaration";
+        return false;
+    }
+    return check_document(m, out_error);
+#else
     if (!m.is_obj()) {
         out_error = "Manifest must be a JSON object";
         return false;
@@ -1106,13 +1239,18 @@ bool PluginManager::validate_manifest(const json::Value& m, std::string& out_err
         }
     }
     return true;
+#endif
 }
 
-std::shared_ptr<std::recursive_mutex> PluginManager::lifecycle_mutex(const std::string& id) {
+std::shared_ptr<PluginLifecycle> PluginManager::lifecycle_mutex(const std::string& id) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return std::make_shared<PluginLifecycle>(this, id);
+#else
     std::lock_guard<std::mutex> registry_lock(lifecycle_registry_mu_);
     auto& mutex = lifecycle_mutexes_[id];
     if (!mutex) mutex = std::make_shared<std::recursive_mutex>();
     return mutex;
+#endif
 }
 
 bool PluginManager::install_from_url(const std::string& manifest_url, std::string& out_error,
@@ -1144,7 +1282,11 @@ bool PluginManager::install_from_url(const std::string& manifest_url, std::strin
         out_error = "Plugin manifest SHA-256 mismatch"; return false;
     }
     json::Value manifest;
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    if (!json::Parser::parse(raw, manifest)) {
+#else
     if (!json::Parser::parse(raw, manifest) || !validate_manifest(manifest, out_error)) {
+#endif
         if (out_error.empty()) out_error = "Invalid plugin manifest JSON";
         return false;
     }
@@ -1172,6 +1314,11 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
                                           bool preserve_enabled,
                                           std::string& out_error) {
     out_error.clear();
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    std::map<std::string,std::string> expected;
+    if (!package_declarations(manifest_obj, expected, out_error)) return false;
+    const std::string id = manifest_obj.get("id")->as_str();
+#else
     if (const auto* bi = manifest_obj.get("builtin"); bi && bi->as_bool(false)) {
         out_error = "Third-party plugin manifest cannot claim builtin=true";
         return false;
@@ -1184,14 +1331,17 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
             if (!is_json_plugin_permission(permission.as_str())) { out_error = "Permission requires a built-in plugin"; return false; }
         }
     }
+#endif
     {
         std::lock_guard<std::mutex> lock(mu_);
         for (const auto& native : registered_natives_) if (native->id() == id) {
             out_error = "Built-in plugin is managed by firmware"; return false;
         }
     }
+#ifndef OPENSTATION_RUST_PLUGIN_HOST
     std::map<std::string,std::string> expected;
     if (!package_declarations(manifest_obj, expected, out_error)) return false;
+#endif
     if (expected.size() != preloaded_files.size()) { out_error = "Missing or unexpected plugin payload files"; return false; }
     size_t total = 0;
     for (const auto& file : preloaded_files) {
@@ -1218,7 +1368,7 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
     // Keep a complete package for every action/hook/scheduled job. Other plugin
     // ids and native v3 callbacks remain independent of this lifecycle lock.
     auto lifecycle = lifecycle_mutex(id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
     const std::string target = installed_dir_ + "/" + id;
     struct stat target_stat{};
     const bool replacing = ::lstat(target.c_str(), &target_stat) == 0;
@@ -1270,6 +1420,12 @@ bool PluginManager::install_from_manifest(const json::Value& manifest_obj,
             } else out_error = "Plugin state write failed; previous installation restored";
             return false;
         }
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        const auto& current = *std::find_if(installed_.begin(), installed_.end(),
+            [&](const auto& record) { return record.id == id; });
+        os_host_event(replacing ? 2 : 1, id.c_str(),
+            current.manifest.get("pluginHost") ? current.manifest.dump(-1).c_str() : nullptr, current.enabled);
+#endif
         changed = cb_.on_plugins_changed;
     }
     if (!replacing) stage.path.clear(); // Its directory is now target.
@@ -1284,7 +1440,7 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
         return false;
     }
     auto lifecycle = lifecycle_mutex(plugin_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
     std::function<void()> on_changed;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1298,6 +1454,9 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
             out_error = "Built-in system plugin cannot be uninstalled";
             return false;
         }
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        os_host_event(6, plugin_id.c_str(), nullptr, false);
+#endif
         installed_.erase(it);
         remove_tree(installed_dir_ + "/" + plugin_id);
         save_state_locked();
@@ -1317,9 +1476,15 @@ bool PluginManager::uninstall(const std::string& plugin_id, std::string& out_err
     return true;
 }
 
-bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error) {
+bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error,
+                                const json::Value* base_revision) {
     auto lifecycle = lifecycle_mutex(plugin_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
+#ifdef OPENSTATION_RUST_WAKE
+    if (base_revision && !RustBuiltin(plugin_id).check_revision(*base_revision, out_error)) return false;
+#else
+    (void)base_revision;
+#endif
     std::shared_ptr<INativePlugin> native_ptr;
     json::Value hook_runner;
     bool has_hook = false;
@@ -1354,11 +1519,14 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
             }
         }
         save_state_locked();
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        if (!native_ptr && manifest.get("pluginHost"))
+            os_host_event(enabled ? 3 : 4, plugin_id.c_str(), nullptr, enabled);
+#endif
         on_changed = cb_.on_plugins_changed;
     }
 
     if (native_ptr) {
-        package_lock.unlock();
         std::string nerr;
         if (!native_ptr->on_set_enabled(enabled, nerr)) {
             out_error = nerr.empty() ? "Native plugin rejected toggle" : nerr;
@@ -1385,7 +1553,7 @@ bool PluginManager::set_enabled(const std::string& plugin_id, bool enabled, std:
         HookWorker w;
         w.done = done_flag;
         w.th = std::thread([this, plugin_id, enabled, lifecycle, manifest, settings, hook_runner, done_flag]() mutable {
-            std::unique_lock<std::recursive_mutex> execution_lock(*lifecycle);
+            std::unique_lock<PluginLifecycle> execution_lock(*lifecycle);
             {
                 std::lock_guard<std::mutex> state_lock(mu_);
                 const auto rec = std::find_if(installed_.begin(), installed_.end(), [&](const auto& item) { return item.id == plugin_id; });
@@ -1416,8 +1584,9 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         out_error = "Settings must be a JSON object";
         return false;
     }
+    auto lifecycle = lifecycle_mutex(plugin_id);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
     std::shared_ptr<INativePlugin> native_ptr;
-    std::map<std::string, json::Value> prev_settings;
     std::map<std::string, json::Value> updated_settings;
     std::function<void()> on_changed;
     {
@@ -1428,13 +1597,13 @@ bool PluginManager::update_settings(const std::string& plugin_id,
             out_error = "Plugin not installed";
             return false;
         }
-        prev_settings = it->settings;
+        updated_settings = it->settings;
         for (const auto& kv : settings_obj.obj_val) {
             if (is_secret_setting(it->manifest, kv.first)) {
                 // "" and the "••••" mask keep the stored secret (the UI never sees it);
                 // an explicit null clears it, otherwise a secret could never be removed.
                 if (kv.second.is_null()) {
-                    it->settings[kv.first] = json::Value::make_str("");
+                    updated_settings[kv.first] = json::Value::make_str("");
                     continue;
                 }
                 const std::string sv = kv.second.as_str();
@@ -1442,12 +1611,12 @@ bool PluginManager::update_settings(const std::string& plugin_id,
                     continue;
                 }
             }
-            it->settings[kv.first] = kv.second;
+            updated_settings[kv.first] = kv.second;
         }
-        it->updated_at = static_cast<int64_t>(std::time(nullptr));
         native_ptr = it->native;
-        updated_settings = it->settings;
         if (!native_ptr) {
+            it->settings = std::move(updated_settings);
+            it->updated_at = static_cast<int64_t>(std::time(nullptr));
             save_state_locked();
         }
         on_changed = cb_.on_plugins_changed;
@@ -1461,7 +1630,6 @@ bool PluginManager::update_settings(const std::string& plugin_id,
                 std::lock_guard<std::mutex> lk(mu_);
                 for (auto& rec : installed_) {
                     if (rec.id == plugin_id) {
-                        rec.settings = std::move(prev_settings);
                         rec.last_status = "error";
                         rec.last_error = out_error;
                         save_state_locked();
@@ -1475,7 +1643,7 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         for (auto& rec : installed_) {
             if (rec.id == plugin_id) {
                 rec.settings = std::move(updated_settings);
-                rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
+                rec.updated_at = rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
                 rec.last_status = "ok";
                 rec.last_error.clear();
                 save_state_locked();
@@ -1484,6 +1652,7 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         }
     }
 
+    package_lock.unlock();
     if (on_changed) on_changed();
     return true;
 }
@@ -1738,7 +1907,7 @@ json::Value PluginManager::run_action(const std::string& plugin_id,
                                       const json::Value& args_obj,
                                       const std::atomic<bool>* abort_req) {
     auto lifecycle = lifecycle_mutex(plugin_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
     using json::Value;
     std::shared_ptr<INativePlugin> native_ptr;
     json::Value manifest;
@@ -1818,7 +1987,7 @@ json::Value PluginManager::get_music_services() const {
     std::lock_guard<std::mutex> lk(mu_);json::Value out=json::Value::make_arr();
     for(const auto& rec:installed_){
         const auto* c=rec.manifest.get("musicService");std::string error;
-        if(!rec.enabled||!c||!validate_manifest(rec.manifest,error))continue;
+        if(!rec.enabled||!c||(rec.builtin&&!validate_manifest(rec.manifest,error)))continue;
         json::Value v=*c;v["id"]=json::Value::make_str("plugin:"+rec.id);v["pluginId"]=json::Value::make_str(rec.id);
         if(const auto* shuffle=c->get("shuffleTool"))v["actions"]["shuffle"]=*shuffle;
         v["revision"]=json::Value::make_str(std::to_string(rec.updated_at));
@@ -1857,9 +2026,14 @@ bool PluginManager::get_bool_setting(const std::string& plugin_id, const std::st
         if (it->second.is_bool()) return it->second.as_bool(def);
         if (it->second.is_num()) return it->second.as_int(def ? 1 : 0) != 0;
         if (it->second.is_str()) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+            const auto& value = it->second.str_val;
+            return os_runner_flag(3, value.data(), value.size(), def);
+#else
             const std::string s = lower_copy(trim_copy(it->second.as_str()));
             if (s == "true" || s == "1" || s == "yes" || s == "on") return true;
             if (s == "false" || s == "0" || s == "no" || s == "off") return false;
+#endif
         }
         return def;
     }
@@ -1960,7 +2134,7 @@ json::Value PluginManager::execute_tool(const std::string& tool_name,
         return out;
     }
     auto lifecycle = lifecycle_mutex(lifecycle_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
     using json::Value;
     std::string plugin_id;
     std::shared_ptr<INativePlugin> native_ptr;
@@ -2083,7 +2257,7 @@ void PluginManager::tick_schedules(const std::atomic<bool>* abort_req) {
     for (auto j : jobs) {
         if (abort_req && abort_req->load()) break;
         auto lifecycle = lifecycle_mutex(j.id);
-        std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+        std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
         {
             std::lock_guard<std::mutex> state_lock(mu_);
             const auto rec = std::find_if(installed_.begin(), installed_.end(), [&](const auto& item) { return item.id == j.id; });
@@ -2247,18 +2421,31 @@ json::Value PluginManager::get_summary_json() const {
 }
 
 bool PluginManager::is_known_permission(const std::string& perm) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(4, perm.data(), perm.size());
+#else
     return perm == plugin_perm::kAssistantAnnounce || perm == plugin_perm::kAssistantProfile ||
            perm == plugin_perm::kAssistantPreview || perm == plugin_perm::kLedAnimation ||
            perm == plugin_perm::kLedIndicator || perm == plugin_perm::kStorageKv ||
            perm == plugin_perm::kNetOutbound || perm == plugin_perm::kNetLocal ||
            perm == plugin_perm::kHttpRoute || perm == plugin_perm::kSystemShell;
+#endif
 }
 
 bool PluginManager::is_json_plugin_permission(const std::string& perm) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_package_field(5, perm.data(), perm.size());
+#else
     return perm == plugin_perm::kStorageKv || perm == plugin_perm::kNetOutbound;
+#endif
 }
 
 std::string PluginManager::normalize_voice_phrase(const std::string& text) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    std::string out;
+    os_runner_text(text.data(), text.size(), 3, nullptr, nullptr, &out, runner_string);
+    return out;
+#else
     // ASCII + Russian lower-case (А..П, Р..Я, Ё/ё -> е). Р..Я live in the D1 block, so a
     // byte "+0x20" there would produce invalid UTF-8 and phrases like "Смени..." never match.
     std::string s = ascii_and_ru_lower(trim_copy(text));
@@ -2282,6 +2469,7 @@ std::string PluginManager::normalize_voice_phrase(const std::string& text) {
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out;
+#endif
 }
 
 bool PluginManager::has_permission(const std::string& plugin_id, const char* perm) const {
@@ -2299,6 +2487,9 @@ bool PluginManager::has_permission(const std::string& plugin_id, const char* per
 }
 
 bool PluginManager::url_targets_local(const std::string& url) {
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+    return os_runner_flag(2, url.data(), url.size(), true);
+#else
     size_t scheme = url.find("://");
     if (scheme == std::string::npos) return true;
     size_t start = scheme + 3;
@@ -2332,6 +2523,7 @@ bool PluginManager::url_targets_local(const std::string& url) {
         if (host.rfind("fe80", 0) == 0 || host.rfind("fc", 0) == 0 || host.rfind("fd", 0) == 0) return true;
     }
     return false;
+#endif
 }
 
 PluginHost PluginManager::make_host(const std::string& plugin_id) {
@@ -2793,7 +2985,7 @@ void PluginManager::dispatch_event(const std::string& event, const json::Value& 
 bool PluginManager::reset_plugin_to_defaults(const std::string& plugin_id, bool keep_secrets) {
     if (!is_valid_plugin_id(plugin_id)) return false;
     auto lifecycle = lifecycle_mutex(plugin_id);
-    std::unique_lock<std::recursive_mutex> package_lock(*lifecycle);
+    std::unique_lock<PluginLifecycle> package_lock(*lifecycle);
 
     std::shared_ptr<INativePlugin> native_ptr;
     bool target_enabled = false;
@@ -2822,18 +3014,21 @@ bool PluginManager::reset_plugin_to_defaults(const std::string& plugin_id, bool 
         it->updated_at = static_cast<int64_t>(std::time(nullptr));
         it->last_error.clear();
         it->last_status = target_enabled ? "ok" : "bypass";
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+        if (!native_ptr && it->manifest.get("pluginHost"))
+            os_host_event(target_enabled ? 3 : 4, plugin_id.c_str(), nullptr, target_enabled);
+#endif
         save_state_locked();
         on_changed = cb_.on_plugins_changed;
     }
 
-    package_lock.unlock();
     if (native_ptr) {
         std::string nerr;
         if (prev_enabled != target_enabled) {
             native_ptr->on_set_enabled(target_enabled, nerr);
         }
         std::string serr;
-        native_ptr->on_settings_changed(next_settings, serr);
+        native_ptr->on_defaults(next_settings, serr);
         if (plugin_id == "live-personas" && !keep_secrets) {
             native_ptr->on_action("reset", json::Value::make_obj(), next_settings);
         }
@@ -2846,6 +3041,7 @@ bool PluginManager::reset_plugin_to_defaults(const std::string& plugin_id, bool 
             }
         }
     }
+    package_lock.unlock();
     if (on_changed) on_changed();
     return true;
 }

@@ -12,6 +12,7 @@ class PairingPanel(fixture.Panel):
         fixture.BASE = "http://" + host
         self.started = self.polls = 0
         self.cancelled = []
+        self.manual = []
         self.connected = False
         self.hold_start = None
         super().__init__(browser, width, 820)
@@ -22,10 +23,18 @@ class PairingPanel(fixture.Panel):
     def route(self, route):
         path = urlsplit(route.request.url).path
         if path == "/api/yandex-iot/status":
-            return route.fulfill(json={"ok": True, "enabled": self.connected, "tokenSet": self.connected})
+            return route.fulfill(json={"ok": True, "enabled": self.connected, "tokenSet": self.connected,
+                                       "devices": [], "rooms": [], "scenarios": []})
         if not path.startswith("/api/yandex-iot/auth/"):
             return super().route(route)
         body = route.request.post_data_json
+        if path.endswith("/token"):
+            self.manual.append(body)
+            if body == {"token": "expired-token"}:
+                return route.fulfill(status=401, json={"error": "Яндекс отклонил токен"})
+            assert body == {"token": "manual-token"}
+            self.connected = True
+            return route.fulfill(json={"ok": True, "enabled": True, "tokenSet": True})
         if path.endswith("/start"):
             assert body == {"clientId": "a" * 32, "secret": "fixture-only-secret"}
             self.started += 1
@@ -37,6 +46,9 @@ class PairingPanel(fixture.Panel):
                 return
             if self.started == 3:
                 start["expiresIn"] = 6
+                start["verificationUrl"] = "https://ya.ru/device"
+            if self.started == 4:
+                start["verificationUrl"] = "https://unexpected.invalid/"
             return route.fulfill(json=start)
         assert set(body) == {"session"}
         if path.endswith("/cancel"):
@@ -84,12 +96,14 @@ def check(browser, width):
     p.clock.install()
     ui.start()
     p.locator("#yiotQrBox").wait_for()
+    assert p.locator("#yiotVerification").get_attribute("href") == "https://ya.ru/device"
     with p.expect_response("**/api/yandex-iot/auth/cancel"):
         p.clock.fast_forward(6100)
     assert "истёк" in p.locator("#yiotPairStatus").inner_text()
     assert ui.polls == 0
     ui.start()
     p.locator("#yiotQrBox").wait_for()
+    assert p.locator("#yiotVerification").get_attribute("href") == "https://oauth.yandex.ru/device"
     p.clock.fast_forward(5100)
     p.wait_for_function("() => yiotPairStatus.textContent === 'Яндекс отменил вход'")
     assert p.locator("#btnYiotStart").is_enabled()
@@ -102,11 +116,55 @@ def check(browser, width):
     p.clock.fast_forward(6000)
     assert ui.polls == 1
     p.clock.fast_forward(4300)
-    p.locator("#yiotConnection").wait_for()
-    assert ui.polls == 2 and p.locator("#yiotEnabled").is_checked()
+    p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+    assert ui.polls == 2 and p.locator("#yiotSettings").is_hidden()
     assert p.locator("#yiotQrBox").is_hidden()
+    p.locator("#btnYiotSettings").click()
+    p.locator("#yiotConnection").wait_for()
+    assert p.locator("#yiotEnabled").is_checked() and p.locator("#yiotToken").is_hidden()
     ui.close()
     print("PASS", width, "validation, stale start, cancel, expiry, denial, slow_down, success")
+
+
+def manual(browser, width):
+    ui = PairingPanel(browser, "openstation.local", width)
+    p = ui.page
+    app_id = "1" * 32
+    p.locator("#yiotClientId").fill(app_id)
+    p.locator("#yiotSecret").fill("never-in-link")
+    p.locator("#yiotGuide > summary").click()
+    link = p.locator("#yiotAuthorize")
+    p.wait_for_function("() => yiotAuthorize.hasAttribute('href')")
+    href = link.get_attribute("href")
+    assert href.startswith("https://oauth.yandex.ru/authorize?response_type=token&client_id=" + app_id)
+    assert "never-in-link" not in href and "verification_code" in href
+    assert p.locator("#yiotGuide").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    p.locator("#yiotGuideId").fill(app_id + "&extra=1")
+    assert not link.get_attribute("href")
+    field, save = p.locator("#yiotToken"), p.locator("#btnYiotSave")
+    for bad in ["bad token", "https://invalid.local/verification_code#access_token=other",
+                "https://oauth.yandex.ru/verification_code#access_token=one&access_token=two"]:
+        field.fill(bad)
+        save.click()
+        assert not ui.manual
+    field.fill("OAuth expired-token")
+    save.click()
+    p.wait_for_function("() => yiotStatusMsg.textContent.includes('отклонил токен')")
+    assert not field.input_value() and not ui.connected
+    field.fill("https://oauth.yandex.ru/verification_code#access_token=manual-token&expires_in=123")
+    save.click()
+    p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+    assert p.locator("#yiotSettings").is_hidden()
+    p.locator("#btnYiotSettings").click()
+    p.locator("#yiotConnection").wait_for()
+    assert ui.connected and p.locator("#yiotEnabled").is_checked()
+    assert p.locator("#yiotCredentials").is_visible() and field.is_hidden()
+    assert not p.locator("#yiotGuideId").input_value() and not p.locator("#yiotAuthorize").get_attribute("href")
+    assert not field.input_value() and not p.locator("#yiotSecret").input_value()
+    assert ui.manual == [{"token": "expired-token"}, {"token": "manual-token"}]
+    assert "manual-token" not in p.content() and not ui.errors
+    ui.close()
+    print("PASS", width, "manual guide, input filtering, errors, token-only request, clearing secrets")
 
 
 if __name__ == "__main__":
@@ -121,4 +179,5 @@ if __name__ == "__main__":
         print("PASS no client secret on external HTTP")
         for width in (360, 1280):
             check(browser, width)
+            manual(browser, width)
         browser.close()

@@ -82,6 +82,25 @@ internal object TvMusicServices {
     fun target(request: String?, playing: String?, preferred: String): String =
         supported(request) ?: supported(playing) ?: supported(preferred) ?: "yandex"
 
+    // Owner selection and rendering share one reading. Query Yandex separately
+    // only when another local player owns the service and Yandex was requested.
+    inline fun displayed(
+        service: String, local: YmPlayerSnapshot?, spotify: YmPlayerSnapshot?,
+        external: YmPlayerSnapshot?, readYandex: () -> YmPlayerSnapshot
+    ): YmPlayerSnapshot {
+        if (service == "yandex") {
+            if (local != null && (supported(local.sourceType) ?: "yandex") == "yandex") return local
+            return readYandex()
+        }
+        val state = when {
+            service == "spotify" -> spotify
+            service.startsWith("plugin:") -> external
+            else -> local
+        }
+        return state?.takeIf { supported(it.sourceType) == service }
+            ?: YmPlayerSnapshot(sourceType = service, sourceLabel = title(service))
+    }
+
     fun acceptsChoice(response: JSONObject, provider: String): Boolean =
         response.optBoolean("ok") && response.optString("error").isBlank() &&
             response.optString("provider") == provider && response.optBoolean("locked")

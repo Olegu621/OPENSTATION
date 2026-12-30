@@ -14,22 +14,31 @@ object HomePageOrder {
     internal enum class DockTarget { BAR, HOME_BUTTON, HOME_PAGE, STAY }
 
     // The dock sits outside the page's scroll container. At the outer screen edge stop here.
+    private val targets = DockTarget.values()
+
     internal fun dockTarget(page: Int, homeButton: Boolean, right: Boolean) = when {
+        NativeNavigation.enabled -> targets[NativeNavigation.dockTarget(page, homeButton, right)]
         right && !homeButton -> DockTarget.HOME_BUTTON
         !right && homeButton -> DockTarget.BAR
         adjacent(page, if (right) 1 else -1) == 0 -> DockTarget.HOME_PAGE
         else -> DockTarget.STAY
     }
 
-    fun position(page: Int): Int = pages.indexOf(page).also { require(it >= 0) }
+    fun position(page: Int): Int =
+        (if (NativeNavigation.enabled) NativeNavigation.position(page) else pages.indexOf(page))
+            .also { require(it >= 0) }
 
     fun adjacent(page: Int, direction: Int): Int? {
         require(direction == -1 || direction == 1)
+        require(page in 0..2)
+        if (NativeNavigation.enabled) return NativeNavigation.step(page, direction, false).takeIf { it >= 0 }
         return pages.getOrNull(position(page) + direction)
     }
 
     fun cycle(page: Int, direction: Int = 1): Int {
         require(direction == -1 || direction == 1)
+        require(page in 0..2)
+        if (NativeNavigation.enabled) return NativeNavigation.step(page, direction, true)
         val idx = (position(page) + direction + pages.size) % pages.size
         return pages[idx]
     }

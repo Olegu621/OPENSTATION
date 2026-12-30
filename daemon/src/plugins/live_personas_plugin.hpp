@@ -57,6 +57,9 @@ private:
     bool affective_ = true;
     bool session_memory_ = true;
     bool keep_wake_ = true;
+#ifdef OPENSTATION_RUST_PERSONA
+    personas::ffi::Levels tone_{};
+#endif
     int follow_up_ = 8;
     std::string active_id_ = "alice_live";
     std::string name_override_;

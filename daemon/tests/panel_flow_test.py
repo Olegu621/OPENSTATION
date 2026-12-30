@@ -21,6 +21,7 @@ class Panel:
         self.fail_config = False
         self.ignore_config = False
         self.yiot = None
+        self.yiot_error = None
         self.reject_device = False
         self.hdmi = {"ok": True, "current": "1080p50hz", "modes": ["480i60hz", "1080p50hz", "1080p60hz"]}
         self.status = {
@@ -76,6 +77,8 @@ class Panel:
             if path.startswith("/api/yandex-iot/") and self.yiot is not None:
                 if path.endswith("/status"):
                     assert url.query == "manage=1"
+                    if self.yiot_error:
+                        return route.fulfill(status=self.yiot_error, json={"ok": False, "error": "Ошибка проверки"})
                     return route.fulfill(json=self.yiot)
                 if path.endswith("/config"):
                     self.yiot["enabled"] = body["enabled"]
@@ -86,6 +89,13 @@ class Panel:
                     item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
                     item["enabledForStation"] = body["enabledForStation"]
                     return route.fulfill(json={"ok": True, **body})
+                if path.endswith("/action") and "deviceId" in body:
+                    item = next(d for d in self.yiot["devices"] if d["id"] == body["deviceId"])
+                    item[body["instance"]] = body["value"]
+                    return route.fulfill(json={"ok": True})
+            if path == "/api/audio/volume" and post:
+                self.status["audio"]["volumePercent"] = body["percent"]
+                return route.fulfill(json={"ok": True, **self.status["audio"]})
             if path == "/api/music/provider":
                 names = ["yandex", "radio", "spotify", "soundcloud", "tidal"]
                 return route.fulfill(json={"provider": body.get("provider", "yandex"),
@@ -197,7 +207,7 @@ def desktop_navigation(browser):
     for width, height in [(1920, 1080), (1280, 720), (768, 720)]:
         p.set_viewport_size(dict(width=width, height=height))
         for tab, controls in [
-            ("system", ("sysDnsChoice", "settingsBackup")),
+            ("system", ("sysAutoDns", "settingsBackup")),
             ("alice", ("captureMode", "newMemoryNote")),
             ("home", ("haLocalCard", "tuyaCard")),
             ("sound", ("eqPreset",))
@@ -222,7 +232,7 @@ def desktop_navigation(browser):
     ui.close()
 
     ui = Panel(browser, 1280, 720, "midi")
-    for tab, target in [("system", "sysDnsChoice"), ("alice", "captureMode"), ("home", "haLocalCard")]:
+    for tab, target in [("system", "sysAutoDns"), ("alice", "captureMode"), ("home", "haLocalCard")]:
         ui.navigate(tab)
         assert not ui.page.locator(f'.panel.active button[aria-controls="{target}"]').is_visible()
     ui.close()
@@ -237,10 +247,14 @@ def phone_entry(browser):
         # still have to reflect the saved settings, including a non-default pause.
         del ui.status["config"]["ledRing"]
         ui.status["config"]["assistant"]["followUpSec"] = 20
+        if model == "max":
+            ui.status["ota"] = {"state": "checking", "busy": True}
         p.goto(BASE + "/?from=tv#wizard/2")
         p.locator("#wizStep2").wait_for()
         assert p.locator("#wizJump").input_value() == "2"
         ui.wizard(7)
+        assert p.locator("#wizReview3").inner_text() == (
+            "Проверка обновлений" if model == "max" else "Версия 2.0.40")
         p.locator("#wizReview1").click()
         p.locator("#wizStep1").wait_for()
         p.locator("#btnWizUsePhone").click()
@@ -416,6 +430,15 @@ def settings_flow(browser):
         assert not p.locator("#btnResetFactory").is_visible()
         assert "другая сборка" in p.locator("#otaStatusBanner").inner_text().lower()
         assert p.locator("#sysDnsChoice").evaluate("e=>e.closest('details').getBoundingClientRect().height>0") == (model != "midi")
+        if model != "midi":
+            p.locator("#sysAutoDns").evaluate("e=>e.closest('details').open=true")
+            assert p.locator("#sysAutoDns").is_visible()
+            assert p.locator("#btnTestDns").is_visible()
+            assert p.locator("#sysDnsChoice").is_visible() == (model == "max")
+            assert p.locator("#btnApplyDns").is_visible() == (model == "max")
+            if model == "one":
+                assert "Станция 1" in p.locator("#dnsCurrent").inner_text()
+            p.locator("#sysAutoDns").evaluate("e=>e.closest('details').open=false")
         def decline(dialog):
             assert "Заменить сборку" in dialog.message, dialog.message
             dialog.dismiss()
@@ -436,6 +459,125 @@ def settings_flow(browser):
         assert not ui.writes("config/reset")
         ui.close()
         print("OK settings and follow-up", w, h, model)
+
+
+def voice_barge_in(browser):
+    for w, h, model in [(320, 568, "one"), (390, 844, "max"), (1280, 800, "midi"), (1366, 768, "max")]:
+        ui = Panel(browser, w, h, model)
+        p = ui.page
+        mode = p.locator("#astVoiceBargeIn")
+        hint = p.locator("#astVoiceBargeInHint")
+        for level, value in [("simple", "full"), ("full", "commands"), ("simple", "off")]:
+            p.locator("#quickMenu summary").click()
+            p.locator(f'#quickMenu button[data-level="{level}"]').click()
+            if p.locator("#quickMenu[open]").count():
+                p.locator("#quickMenu summary").click()
+            ui.navigate("alice")
+            p.locator('#tab-alice .section-links button').filter(has_text="Отклик").click()
+            mode.wait_for()
+            assert mode.count() == 1 and mode.evaluate("e=> e.getBoundingClientRect().right <= innerWidth+1")
+            with p.expect_response(lambda r: r.url.endswith("/api/config") and r.request.method == "POST"):
+                mode.select_option(value)
+            assert ui.writes("config")[-1] == {"assistant": {"voiceBargeInMode": value}}
+            assert mode.input_value() == value
+        p.reload()
+        p.wait_for_function("() => document.body.classList.contains('no-track')")
+        p.locator("#findSettings").click()
+        p.locator("#settingsQuery").fill("перебивание")
+        p.locator("#settingsResults button").filter(has_text="Как прервать ответ голосом").click()
+        mode.wait_for()
+        assert mode.input_value() == "off" and "не реагирует" in hint.inner_text()
+        # A stale status with HTTP 200 must not leave the wrong choice visible.
+        ui.ignore_config = True
+        mode.select_option("full")
+        hint.filter(has_text="не сохранено").wait_for()
+        assert mode.input_value() == "off"
+        assert len(ui.writes("config")) == 4
+        ui.close()
+        print("OK voice interruption", w, h, model)
+
+
+def music_volume(browser):
+    for w, h, model in ((320, 568, "one"), (390, 844, "max"), (1280, 800, "midi"), (1440, 900, "max")):
+        ui = Panel(browser, w, h, model)
+        p = ui.page
+        dash = p.locator("#dashVol")
+        dash.scroll_into_view_if_needed()
+        rect = dash.bounding_box()
+        p.touchscreen.tap(rect["x"] + rect["width"] - 3, rect["y"] + rect["height"] / 2)
+        p.wait_for_timeout(140)
+        assert not ui.writes("audio/volume") and dash.input_value() == "35"
+        ui.navigate("music")
+        if model != "midi":
+            ui.status["music"].update(sourceType="yandex", title="Трек", artist="Артист",
+                                      playing=True, hasAuth=True, positionMs=15000, durationMs=60000)
+            p.evaluate("""data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})""", ui.status)
+            p.locator("#musicMain .player #musicVol").wait_for()
+        else:
+            p.locator("#musicRadio #musicVol").wait_for()
+        slider = p.locator("#musicVol")
+        slider.scroll_into_view_if_needed()
+        box = slider.bounding_box()
+        row = p.locator("#musicVolumeBar")
+        assert row.count() == 1 and row.evaluate("e => e.scrollWidth <= e.clientWidth+1")
+        assert box["width"] >= 56 and 0 <= box["x"] < w, (w, box)
+        assert slider.input_value() == "35"
+        # A tap on the far end of the track must not send a volume change.
+        p.touchscreen.tap(box["x"] + box["width"] - 3, box["y"] + box["height"] / 2)
+        p.wait_for_timeout(140)
+        assert not ui.writes("audio/volume")
+        assert slider.input_value() == "35"
+        # A vertical swipe starting on the thumb scrolls. A horizontal drag
+        # starting there changes the volume without jumping to the first tap.
+        touch = p.context.new_cdp_session(p)
+        def swipe(dx, dy):
+            slider.scroll_into_view_if_needed()
+            bounds = slider.bounding_box()
+            x = bounds["x"] + 10.5 + (bounds["width"] - 21) * 0.35
+            y = bounds["y"] + bounds["height"] / 2
+            for kind, step in (("touchStart", 0), ("touchMove", .55), ("touchMove", 1), ("touchEnd", 1)):
+                points = [] if kind == "touchEnd" else [{"x":x+dx*step,"y":y+dy*step}]
+                # Model a drag ending at rest. Back-to-back CDP events simulate
+                # a fling and Chrome can consume the next tap to cancel it.
+                if kind == "touchEnd":
+                    p.wait_for_timeout(120)
+                elif kind == "touchMove":
+                    p.wait_for_timeout(55)
+                touch.send("Input.dispatchTouchEvent", {"type":kind, "touchPoints":points})
+            p.wait_for_timeout(200)
+        swipe(3, -62)
+        assert not ui.writes("audio/volume") and slider.input_value() == "35"
+        swipe(29, -2)
+        dragged = int(slider.input_value())
+        assert 35 < dragged < 90 and ui.writes("audio/volume")[-1] == {"percent": dragged}
+        assert p.locator("#dashVol").input_value() == str(dragged)
+        with p.expect_response("**/api/audio/volume"):
+            slider.evaluate("""e=>{ e.value='35'; e.dispatchEvent(new Event('input',{bubbles:true})); }""")
+        touch.detach()
+        for control, expected in (("musicLouder", 40), ("musicQuieter", 35),
+                                  ("musicMute", 0), ("musicMute", 35)):
+            with p.expect_response("**/api/audio/volume"):
+                p.locator("#" + control).tap()
+            assert ui.writes("audio/volume")[-1] == {"percent": expected}
+            for other in ("musicVol", "sysVol", "dashVol", "volQuick"):
+                assert p.locator("#" + other).input_value() == str(expected)
+            assert p.locator("#musicPercent").text_content() == str(expected) + "%"
+        with p.expect_response("**/api/audio/volume"):
+            slider.press("ArrowRight")
+        assert ui.writes("audio/volume")[-1] == {"percent": 36}
+        p.locator("#musicPercent").click()
+        p.locator("#volumeDialog").wait_for()
+        p.keyboard.press("Escape")
+        if model != "midi":
+            if w < 700:
+                p.select_option("#musicSource", "radio")
+            else:
+                p.locator('#musicProvider [data-provider="radio"]').click()
+            p.locator("#musicRadio #musicVol").wait_for()
+            assert slider.input_value() == "36"
+            assert row.count() == 1
+        ui.close()
+        print("OK music volume, touch guard, steps, mute and sync", w, model)
 
 
 def dashboard_playback(browser):
@@ -505,6 +647,34 @@ def track_wave_from_search(browser):
     assert len(requests)==4
     ui.close()
     print("OK search continuation for songs only")
+
+
+def gemini_connection_status(browser):
+    for w, h in [(320, 568), (390, 844), (1280, 800)]:
+        ui = Panel(browser, w, h)
+        ui.status["config"]["assistant"].update(
+            mode="gemini", routing="live", enabled=True, geminiApiKeySet=True)
+        ast = ui.status["assistant"]
+        ast.update(lastRoute="live", diag=dict(provider="gemini", attempts=2, expiredSessions=1,
+                                              readyMs=400, responses=1))
+        p = ui.page
+        p.reload()
+        ui.navigate("alice")
+        line = p.locator("#astRouteStatus")
+        p.wait_for_function("() => document.querySelector('#astRouteStatus').textContent.includes('Сеанс восстановлен')")
+        assert "Gemini Live" in line.text_content()
+        ast["diag"].update(attempts=1, readyMs=2895, expiredSessions=0)
+        p.evaluate("""data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})""", ui.status)
+        p.wait_for_function("() => document.querySelector('#astRouteStatus').textContent.includes('2,9 с')")
+        assert "Сеанс восстановлен" not in line.text_content()
+        assert line.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        ast["diag"]["readyMs"] = 0
+        p.evaluate("""data => testSocket.onmessage({data:JSON.stringify({type:"telemetry",data})})""", ui.status)
+        p.wait_for_function("() => !document.querySelector('#astRouteStatus').textContent.includes('2,9 с')")
+        assert line.text_content().endswith("Gemini Live")
+        assert not ui.errors and not ui.writes("config")
+        ui.close()
+        print("OK Gemini retry, recovery and latency", w, h)
 
 
 def gemini_free_tier(browser):
@@ -609,17 +779,85 @@ def assistant_connection(browser):
         print("OK assistant retry, key, subscription, wizard and reload", w, h)
 
 
+def response_services(browser):
+    for w, h, model in ((320, 568, "one"), (390, 844, "max"), (1280, 800, "max")):
+        ui = Panel(browser, w, h, model)
+        p = ui.page
+        endpoint = "http://ha.local:8123"
+        cfg = {"url": endpoint, "tokenSet": True, "responseServices": []}
+        ui.status["config"]["homeAssistant"] = cfg
+        service = "esphome.eso_p1_voltage_statistics"
+        reads = []
+        def catalog(route):
+            reads.append(route.request.method)
+            route.fulfill(json={"ok": True, "services": [
+                {"id": service, "name": "Показания", "fields": {"phase": {"required": True}},
+                 "description": "<img src=bad onerror=alert(1)>", "advertised": True},
+                {"id": "bad.*", "name": "Запрещено"}]})
+        p.route("**/api/ha/services", catalog)
+        p.route("**/api/ha/states", lambda route: route.fulfill(json={"ok": True, "entities": []}))
+        p.reload()
+        ui.navigate("home")
+        if not p.locator("#houseAssistant").evaluate("e => e.open"):
+            p.locator("#houseAssistant > summary").click()
+        p.locator("#haResponses > summary").click()
+        entry = p.locator("#haResponseId")
+        add = p.locator("#haResponseAdd")
+        status = p.locator("#haResponseStatus")
+        assert not reads
+        entry.fill("esphome.*")
+        add.click()
+        status.filter(has_text="Введите точное имя").wait_for()
+        assert not ui.writes("config")
+        p.locator("#haResponseFind").click()
+        pick = p.locator("#haResponsePick")
+        pick.wait_for()
+        assert pick.locator("option").count() == 2 and reads == ["GET"]
+        pick.select_option(service)
+        assert entry.input_value() == service
+        assert "phase" in p.locator("#haResponseDetail").inner_text()
+        assert not p.locator("#haResponseDetail img").count()
+        add.click()
+        status.filter(has_text="Сервис разрешён").wait_for()
+        assert ui.writes("config") == [{"homeAssistant": {
+            "responseServices": [service], "expectedUrl": endpoint, "expectedResponseServices": []
+        }}]
+        p.reload()
+        ui.navigate("home")
+        if not p.locator("#houseAssistant").evaluate("e => e.open"):
+            p.locator("#houseAssistant > summary").click()
+        p.locator("#haResponses > summary").click()
+        remove = p.locator("#haResponseList button")
+        remove.wait_for()
+        assert reads == ["GET"]
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+        ui.ignore_config = True
+        remove.click()
+        status.filter(has_text="не подтвердила").wait_for()
+        assert remove.is_visible()
+        ui.ignore_config = False
+        remove.click()
+        status.filter(has_text="отозвано").wait_for()
+        assert remove.count() == 0
+        assert ui.writes("config")[-1]["homeAssistant"]["responseServices"] == []
+        assert not ui.writes("ha/service")
+        ui.close()
+        print("OK HA permission, discovery, retry, revoke", w, h, model)
+
+
 def yandex_devices(browser):
     for w, h in [(320, 568), (390, 844), (1280, 800)]:
         ui = Panel(browser, w, h)
         ui.yiot = {
             "ok": True, "enabled": True, "tokenSet": True,
             "devices": [
-                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "on":True,
+                {"id":"lamp", "name":"Торшер у кресла", "room":"Гостиная", "type":"devices.types.light", "on":True,
                  "supportsOnOff":True, "supportsBrightness":True, "brightness":49, "enabledForStation":True},
                 {"id":"fan", "name":"Вентилятор", "room":"Спальня", "on":False,
                  "supportsOnOff":True, "enabledForStation":True},
-                {"id":"temp", "name":"Датчик температуры", "room":"Кухня", "enabledForStation":False}
+                {"id":"temp", "name":"Датчик температуры", "enabledForStation":False},
+                {"id":"ac", "name":"Кондиционер", "room":"Спальня", "type":"devices.types.thermostat.ac",
+                 "supportsTemp":True, "targetTemp":22, "enabledForStation":False}
             ],
             "scenarios":[{"id":"evening", "name":"Вечер"}]
         }
@@ -629,10 +867,19 @@ def yandex_devices(browser):
         p.locator('[aria-controls="yandexIotCard"]').first.click()
         rows = p.locator(".yiot-device")
         rows.first.wait_for()
-        assert rows.count() == 3 and p.locator("#yiotScenesGroup").is_visible()
+        assert rows.count() == 4 and p.locator("#yiotScenesGroup").is_visible()
+        assert p.locator("#yiotState").inner_text() == "Подключено"
+        assert p.locator("#yiotCredentials").is_hidden() and p.locator("#yiotToken").is_hidden()
+        assert p.locator(".yiot-room > summary").all_text_contents() == ["Гостиная", "Спальня", "Без комнаты"]
+        assert p.locator(".yiot-room").nth(1).locator("h3").all_text_contents() == ["Вентилятор", "Кондиционер"]
+        assert rows.first.locator(".yiot-power").get_attribute("aria-pressed") == "true"
+        assert rows.last.locator(".yiot-power").count() == 0
         assert rows.first.locator('input[type="range"]').is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 2 из 4"
         lamp = rows.first.locator('input[type="checkbox"]')
+        assert lamp.is_hidden()
+        p.locator("#btnYiotSettings").click()
+        assert lamp.is_visible() and p.locator("#yiotToken").is_hidden()
         ui.reject_device = True
         lamp.click()
         p.wait_for_function("() => yiotStatusMsg.textContent.includes('Ошибка записи')")
@@ -642,11 +889,14 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for(state="hidden")
         assert not lamp.is_checked() and rows.first.locator("input[type=range]").is_hidden()
         assert rows.nth(1).locator("button").is_visible()
-        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 3"
+        assert p.locator("#yiotBadge").inner_text() == "Доступно 1 из 4"
+        assert p.locator("#yiotState").inner_text() == "Подключено"
         assert not ui.writes("yandex-iot/action") and not ui.writes("yandex-iot/config")
         assert ui.writes("yandex-iot/device") == [{"deviceId":"lamp","enabledForStation":False}] * 2
         p.locator("#yiotEnabled").click()
         rows.first.wait_for(state="hidden")
+        assert p.locator("#yiotState").inner_text() == "Отключено"
+        assert "сохранён" in p.locator("#yiotDetail").inner_text()
         p.locator("#yiotEnabled").click()
         rows.first.wait_for()
         assert not lamp.is_checked()
@@ -654,6 +904,35 @@ def yandex_devices(browser):
         rows.first.locator("button").wait_for()
         assert ui.writes("yandex-iot/device")[-1] == {"deviceId":"lamp","enabledForStation":True}
         assert not ui.writes("yandex-iot/action")
+        p.locator("#btnYiotSettings").click()
+        p.locator(".yiot-room > summary").nth(1).click()
+        rows.first.locator(".yiot-power").evaluate("el => { el.click(); el.click(); }")
+        p.wait_for_function("() => document.querySelector('.yiot-power')?.getAttribute('aria-pressed') === 'false'")
+        assert ui.writes("yandex-iot/action") == [{"deviceId":"lamp", "type":"devices.capabilities.on_off", "instance":"on", "value":False}]
+        assert not p.locator(".yiot-room").nth(1).evaluate("el => el.open")
+        # A partial response is not evidence that an account has zero devices.
+        original = ui.yiot.pop("devices")
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Нет связи'")
+        assert not rows.count()
+        ui.yiot["devices"] = []
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+        assert "нет устройств" in p.locator("#yiotStatusMsg").inner_text()
+        ui.yiot["devices"] = original
+        for code, text in [(502, "Нет связи"), (401, "Нужен вход")]:
+            ui.yiot_error = code
+            p.locator("#btnYiotRefresh").click()
+            p.wait_for_function("s => yiotState.textContent === s", arg=text)
+            assert p.locator("#yiotError").is_visible() and not rows.count()
+            assert p.locator("#btnYiotRefresh span").is_visible()
+            assert p.locator("#yiotToken").is_visible() == (code == 401)
+        ui.yiot_error = None
+        ui.yiot["devices"] = []
+        p.locator("#btnYiotRefresh").click()
+        p.wait_for_function("() => yiotState.textContent === 'Подключено'")
+        assert p.locator("#yiotToken").is_hidden() and p.locator("#yiotError").is_hidden()
+        assert "нет устройств" in p.locator("#yiotStatusMsg").inner_text()
         assert p.locator("#yandexIotCard").evaluate("el => el.scrollWidth <= el.clientWidth + 1")
         ui.close()
         print("OK Yandex device access, retry and restore", w, h)
@@ -716,6 +995,113 @@ def hdmi_modes(browser):
     print("OK HDMI reconnect, refresh, explicit mode, exact 4:2:0, fallback and unplug")
 
 
+def dsp_output(browser):
+    for width in (320, 390, 1280):
+        ui = Panel(browser, width, 820)
+        p = ui.page
+        dsp = {
+            "id": "dsp", "uiMode": "dsp", "enabled": True, "name": "DSP Audio Studio",
+            "settings": {"preset": "stock", "eq16Enabled": True, "eq16Bands": [0] * 16},
+            "runtime": {"ti": True, "stages": 2, "dspStatus": "applied", "dspRevision": 30,
+                        "androidBackend": "DynamicsProcessing · 16 полос", "postEqBands": 16,
+                        "eq16Backend": "Android · 16 полос"}
+        }
+        rt = dsp["runtime"]
+        reads, writes = [], []
+
+        def response(route):
+            path = urlsplit(route.request.url).path
+            if path == "/api/plugins":
+                return route.fulfill(json={"plugins": [dsp]})
+            if path == "/api/plugins/settings":
+                edits = route.request.post_data_json["settings"]
+                writes.append(edits)
+                dsp["settings"].update(edits)
+                rt.update(dspRevision=rt["dspRevision"] + 1, dspStatus="pending",
+                          androidBackend="Применяем профиль", eq16Backend="Нет подтверждения")
+                return route.fulfill(json={"ok": True, "plugin": dsp})
+            if path == "/api/plugins/dsp/status":
+                assert route.request.method == "GET"
+                reads.append(rt["dspRevision"])
+                # A stale receipt must not overwrite the edit still in focus.
+                version = rt["dspRevision"]
+                return route.fulfill(json={
+                    "enabled": True, "preset": "custom", "dspStatus": "applied",
+                    "dspRevision": version - 1 if version <= 31 else version,
+                    "stages": 2, "postEqBands": 6, "eq16Backend": "Android · сведено в 6 полос",
+                    "androidBackend": "DynamicsProcessing · 6 полос"})
+            return route.fallback()
+
+        p.route(BASE + "/api/plugins**", response)
+        p.locator("#quickMenu summary").click()
+        p.locator('#quickMenu button[data-level="full"]').click()
+        if p.locator("#quickMenu[open]").count():
+            p.locator("#quickMenu summary").click()
+        ui.navigate("sound")
+        p.evaluate("window.osPlugins.refresh()")
+        fold = p.locator("#dspStudioFold")
+        if not fold.evaluate("el => el.open"):
+            fold.locator("summary").click()
+        card = fold.locator(".dsp-studio-card")
+        tag = card.locator(".js-dsp-sw-tag")
+        eq = card.locator(".js-f64-eq16")
+        note = card.locator(".js-dsp-output-note")
+        tag.wait_for()
+        assert "Исходный" in tag.inner_text() and "ok" not in tag.get_attribute("class").split()
+        assert eq.text_content() == "выкл"
+        dsp["settings"]["preset"] = "custom"
+        p.evaluate("window.osPlugins.refresh()")
+        assert card.locator('[data-dsp-preset="custom"][aria-pressed=true]').count() == 1
+        assert "16 полос" in eq.text_content() and "ok" in tag.get_attribute("class").split()
+        assert note.is_hidden()
+        assert card.locator(".dsp-curve-panel").is_hidden()
+        dsp["settings"]["hwDsp"] = True
+        rt.update(ti=False, hwSupported=True, hwVerified=True, wooferDrc=False, tweetersDrc=True,
+                  stages=1, postEqBands=0, eq16Backend="Служба · 16 полос",
+                  androidBackend="Только PreEQ и лимитер")
+        p.evaluate("window.osPlugins.refresh()")
+        assert "Служба" in eq.text_content() and "другие приложения" in note.inner_text()
+        assert "warn" in tag.get_attribute("class").split()
+        assert "ok" in card.locator(".js-dsp-hw-tag").get_attribute("class").split()
+        assert "err" in card.locator(".js-dsp-drc-tag").get_attribute("class").split()
+        rt.update(wooferDrc=True, hwVerified=False, pendingHw=True,
+                  stages=2, dspStatus="failed", eq16Backend="Нет подтверждения",
+                  androidBackend="Профиль не подтверждён")
+        p.evaluate("window.osPlugins.refresh()")
+        assert "на паузе" in card.locator(".js-dsp-hw-tag").inner_text()
+        assert "ok" in card.locator(".js-dsp-drc-tag").get_attribute("class").split()
+        assert "не подтвердил" in note.inner_text() and "warn" in tag.get_attribute("class").split()
+        assert card.evaluate("e => e.scrollWidth <= e.clientWidth+1"), width
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1"), width
+        slider = card.locator('[data-dsp-eq16-idx="0"]')
+        slider.scroll_into_view_if_needed()
+        box = slider.bounding_box()
+        p.touchscreen.tap(box["x"] + box["width"] / 2, box["y"] + 12)
+        p.wait_for_timeout(270)
+        assert not writes and slider.input_value() == "0"
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        p.mouse.move(x, y)
+        p.mouse.down()
+        assert slider.get_attribute("data-eq16-dragging") == "1"
+        p.mouse.move(x, y - 7)
+        p.mouse.up()
+        assert slider.get_attribute("data-eq16-dragging") is None
+        p.wait_for_function("() => document.querySelector('.js-dsp-sw-tag').textContent.includes('Применяем')")
+        with p.expect_response("**/api/plugins/dsp/status"):
+            slider.evaluate("e => {e.focus(); e.value='3'; e.dataset.eq16Dragging='1';}")
+        p.wait_for_timeout(60)
+        assert "Применяем" in tag.text_content() and slider.input_value() == "3"
+        slider.evaluate("e => e.dispatchEvent(new Event('change',{bubbles:true}))")
+        p.wait_for_function("() => document.querySelector('.js-dsp-sw-tag').textContent.includes('6 полос')")
+        assert slider.get_attribute("aria-valuetext") == "+3.0 дБ"
+        assert "6 полос" in note.text_content() and "6 полос" in eq.text_content()
+        assert slider.evaluate("e => document.activeElement===e && e.value==='3'")
+        assert [x["eq16Bands"][0] for x in writes] == [2, 3], writes
+        assert reads[-2:] == [31, 32], reads
+        ui.close()
+        print("OK DSP output", width)
+
+
 def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv("PLAYWRIGHT_CHROMIUM_EXECUTABLE"), args=["--mute-audio"])
@@ -727,10 +1113,15 @@ def main():
             changes_and_login(browser)
             remote(browser)
             settings_flow(browser)
+            dsp_output(browser)
+            voice_barge_in(browser)
             assistant_connection(browser)
             gemini_free_tier(browser)
+            gemini_connection_status(browser)
             dashboard_playback(browser)
+            music_volume(browser)
             track_wave_from_search(browser)
+            response_services(browser)
             yandex_devices(browser)
             ring_and_volume(browser)
             hdmi_modes(browser)

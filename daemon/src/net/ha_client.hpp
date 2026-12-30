@@ -24,32 +24,7 @@ struct HaResult {
 };
 
 inline bool ha_is_supported_domain(const std::string& domain, bool include_assistant_domains) {
-    static const char* kUiDomains[] = {
-        "light", "switch", "fan", "cover", "climate", "vacuum",
-        "media_player", "scene", "script", "sensor", "binary_sensor"
-    };
-    for (const char* d : kUiDomains) {
-        if (domain == d) return true;
-    }
-    if (include_assistant_domains) {
-        static const char* kExtraDomains[] = {
-            "automation", "input_boolean", "button", "lock", "humidifier", "water_heater"
-        };
-        for (const char* d : kExtraDomains) {
-            if (domain == d) return true;
-        }
-    }
-    return false;
-}
-
-inline bool ha_charset_ok(const std::string& s, bool allow_dot) {
-    if (s.empty() || s.size() > 128) return false;
-    for (char ch : s) {
-        bool ok = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' ||
-                  (allow_dot && ch == '.');
-        if (!ok) return false;
-    }
-    return true;
+    return ha_policy::field(include_assistant_domains ? ha_policy::VoiceDomain : ha_policy::UiDomain, domain);
 }
 
 inline std::string ha_utf8_lower(const std::string& s) {
@@ -95,16 +70,7 @@ inline std::string ha_trim_copy(const std::string& s) {
 }
 
 inline bool ha_assistant_sensor_allowed(const std::string& domain, const std::string& dc, bool has_explicit_filter) {
-    if (has_explicit_filter) return true;
-    if (domain == "sensor") {
-        return dc == "temperature" || dc == "humidity" || dc == "illuminance" ||
-               dc == "battery" || dc == "power" || dc == "energy";
-    }
-    if (domain == "binary_sensor") {
-        return dc == "door" || dc == "window" || dc == "motion" ||
-               dc == "occupancy" || dc == "presence" || dc == "smoke" || dc == "gas" || dc == "moisture";
-    }
-    return true;
+    return ha_policy::sensor(domain, dc, has_explicit_filter);
 }
 
 inline bool ha_parse_entities(const std::string& raw_body,
@@ -276,6 +242,13 @@ inline HaResult ha_fetch_states_with(const HomeAssistantConfig& ha,
     return r;
 }
 
+inline HaResult ha_response_error(const std::string& code, int status = 502) {
+    auto result = ha_make_error(code, "", status);
+    // A service may have already run even if a response was truncated or lost.
+    result.body["do_not_repeat"] = json::Value::make_bool(true);
+    return result;
+}
+
 template <typename HttpFn>
 inline HaResult ha_call_service_with(const HomeAssistantConfig& ha,
                                      HttpFn&& http_fn,
@@ -284,50 +257,188 @@ inline HaResult ha_call_service_with(const HomeAssistantConfig& ha,
                                      const std::string& entity_id,
                                      const json::Value* data_obj = nullptr,
                                      bool allow_assistant_domains = false,
-                                     const std::atomic<bool>* abort_req = nullptr) {
+                                     const std::atomic<bool>* abort_req = nullptr,
+                                     bool return_response = false) {
     HaResult cfg_err;
     if (!ha_validate_config(ha, cfg_err)) return cfg_err;
-
-    if (!(ha_is_supported_domain(domain, allow_assistant_domains) || domain == "homeassistant")) {
-        return ha_make_error("domain not allowed", "", 400);
+    const bool listed = return_response && domain.size() <= 128 && service.size() <= 128 &&
+                        ha.response_services.count(domain + "." + service) != 0;
+    const uint8_t flags = (allow_assistant_domains ? 1 : 0) | (return_response ? 2 : 0) | (listed ? 4 : 0);
+    switch (ha_policy::decide(domain, service, entity_id, flags)) {
+        case ha_policy::Allow: break;
+        case ha_policy::InvalidEntity: return ha_make_error("invalid entity_id", "", 400);
+        case ha_policy::InvalidService: return ha_make_error("invalid service", "", 400);
+        case ha_policy::ResponseDenied: return ha_make_error("service not in responseServices", "", 403);
+        default: return ha_make_error("domain not allowed", "", 400);
     }
-    if (!ha_charset_ok(service, false)) {
-        return ha_make_error("invalid service", "", 400);
-    }
-    if (!ha_charset_ok(entity_id, true) || entity_id.find('.') == std::string::npos) {
-        return ha_make_error("invalid entity_id", "", 400);
-    }
-
     json::Value body = json::Value::make_obj();
-    if (data_obj && data_obj->is_obj()) body = *data_obj;
-    body["entity_id"] = json::Value::make_str(entity_id);
+    if (data_obj) {
+        if (!data_obj->is_obj()) return ha_make_error("invalid service data", "", 400);
+        if (return_response) {
+            for (const char* reserved : {"entity_id","target","area_id","device_id","label_id","floor_id","return_response"})
+                if (data_obj->get(reserved)) return ha_make_error("invalid target in data_json", "", 400);
+        }
+        body = *data_obj;
+    }
+    if (!entity_id.empty()) body["entity_id"] = json::Value::make_str(entity_id);
 
     HttpClientRequest hreq;
     hreq.method = "POST";
     hreq.url = ha_normalized_base_url(ha.url) + "/api/services/" + domain + "/" + service;
+    if (return_response) hreq.url += "?return_response";
     hreq.body = body.dump(-1);
+    if (return_response && hreq.body.size() > 8192) return ha_make_error("service data too large", "", 400);
     hreq.timeout_ms = 5000;
-    hreq.max_redirects = 0; // never forward the bearer token elsewhere
+    hreq.max_redirects = 0;
     hreq.max_body_bytes = 512 * 1024;
     hreq.abort_req = abort_req;
     hreq.headers["Authorization"] = "Bearer " + ha.token;
     hreq.headers["Accept"] = "application/json";
     hreq.headers["Content-Type"] = "application/json";
+    if (abort_req && abort_req->load()) return ha_make_error("cancelled", "", 409);
 
     HttpClientResponse hres = http_fn(hreq);
-    if (!hres.ok) return ha_make_error("network", hres.error, 502);
+    if (!hres.ok) return return_response ? ha_response_error("network") : ha_make_error("network", hres.error, 502);
     if (hres.status_code == 401 || hres.status_code == 403) return ha_make_error("unauthorized", "", 502);
     if (hres.status_code < 200 || hres.status_code >= 300) {
-        return ha_make_error("http_" + std::to_string(hres.status_code), utf8_prefix(hres.body, 200), 502);
+        const auto code = "http_" + std::to_string(hres.status_code);
+        return return_response ? ha_response_error(code) : ha_make_error(code, utf8_prefix(hres.body, 200), 502);
     }
 
     HaResult r;
-    r.http_status = 200;
     r.body["ok"] = json::Value::make_bool(true);
     r.body["status"] = json::Value::make_int(hres.status_code);
     r.body["domain"] = json::Value::make_str(domain);
     r.body["service"] = json::Value::make_str(service);
-    r.body["entity_id"] = json::Value::make_str(entity_id);
+    if (!entity_id.empty()) r.body["entity_id"] = json::Value::make_str(entity_id);
+    if (return_response) {
+        json::Value payload;
+        if (hres.truncated || hres.body.size() > hreq.max_body_bytes)
+            return ha_response_error("response too large");
+        if (!json::Parser::parse(hres.body,payload) || !payload.is_obj())
+            return ha_response_error("invalid service response");
+        const auto* value = payload.get("service_response");
+        if (!value || value->is_null()) return ha_response_error("missing service_response");
+        const auto encoded = value->dump(-1);
+        if (encoded.size() > ha_policy::MaxResponse) return ha_response_error("service_response too large");
+        if (encoded.find(ha.token) != std::string::npos) return ha_response_error("private service_response");
+        r.body["service_response"] = std::move(payload["service_response"]);
+    }
+    return r;
+}
+
+// Shared by the assistant and its delegated home agent. Never retry a POST
+// to infer support for return_response, even after an uncertain network error.
+template <typename HttpFn>
+inline HaResult ha_execute_service_with(const HomeAssistantConfig& ha, HttpFn&& http_fn,
+                                        const json::Value& args, const std::atomic<bool>* abort_req = nullptr) {
+    const auto* response = args.get("return_response");
+    if (response && !response->is_bool()) return ha_make_error("return_response must be boolean", "", 400);
+    const bool expect = response && response->as_bool();
+    const auto* target = args.get("entity_id");
+    if (target && !target->is_str()) return ha_make_error("invalid entity_id", "", 400);
+    json::Value extra = json::Value::make_obj();
+    if (const auto* data = args.get("data_json")) {
+        if (!data->is_str() || data->as_str().size() > 8192 ||
+            (!data->as_str().empty() && (!json::Parser::parse(data->as_str(), extra) || !extra.is_obj())))
+            return ha_make_error("data_json must be a JSON object string up to 8192 bytes", "", 400);
+    }
+    if (const auto* b = args.get("brightness_pct"); b && b->is_num())
+        extra["brightness_pct"] = json::Value::make_int(std::clamp(b->as_int(100), 0, 100));
+    if (const auto* t = args.get("temperature"); t && t->is_num())
+        extra["temperature"] = json::Value::make_num(t->as_double(22.0));
+    const auto domain = args.get("domain") ? args.get("domain")->as_str() : "";
+    const auto service = args.get("service") ? args.get("service")->as_str() : "";
+    auto r = ha_call_service_with(ha, http_fn, domain, service, target ? target->as_str() : "",
+                                  &extra, true, abort_req, expect);
+    if (!expect && r.body.get("ok") && r.body.get("ok")->as_bool() &&
+        (domain == "scene" || domain == "script" || domain == "automation"))
+        r.body["stopSession"] = json::Value::make_bool(true);
+    return r;
+}
+
+// Read metadata only on demand. A saved name grants no general access to
+// /api/services. Assistants see only services explicitly selected by the owner.
+template <typename HttpFn>
+inline HaResult ha_fetch_services_with(const HomeAssistantConfig& ha, HttpFn&& http_fn,
+                                        bool for_assistant, const std::atomic<bool>* abort_req = nullptr) {
+    HaResult cfg_err;
+    if (!ha_validate_config(ha, cfg_err)) return cfg_err;
+    HaResult r;
+    r.body["ok"] = json::Value::make_bool(true);
+    r.body["services"] = json::Value::make_arr();
+    if (for_assistant && ha.response_services.empty()) return r;
+    if (abort_req && abort_req->load()) return ha_make_error("cancelled", "", 409);
+    HttpClientRequest request;
+    request.method = "GET";
+    request.url = ha_normalized_base_url(ha.url) + "/api/services";
+    request.headers["Authorization"] = "Bearer " + ha.token;
+    request.headers["Accept"] = "application/json";
+    request.timeout_ms = 5000;
+    request.max_redirects = 0;
+    request.max_body_bytes = 2 * 1024 * 1024;
+    request.abort_req = abort_req;
+    auto reply = http_fn(request);
+    if (!reply.ok) return ha_make_error("network", "", 502);
+    if (reply.status_code == 401 || reply.status_code == 403) return ha_make_error("unauthorized", "", 502);
+    if (reply.status_code != 200) return ha_make_error("http_" + std::to_string(reply.status_code), "", 502);
+    if (reply.truncated || reply.body.size() > request.max_body_bytes) return ha_make_error("response too large", "", 502);
+    json::Value domains;
+    if (!json::Parser::parse(reply.body, domains) || !domains.is_arr())
+        return ha_make_error("invalid service catalog", "", 502);
+    const auto text = [&](const json::Value* v, size_t limit) {
+        if (!v || !v->is_str()) return std::string();
+        auto value = v->as_str();
+        if (value.find(ha.token) != std::string::npos) return std::string();
+        for (auto& ch : value) if (static_cast<unsigned char>(ch) < 32) ch = ' ';
+        return utf8_prefix(value, limit);
+    };
+    auto& services = r.body["services"];
+    size_t left = for_assistant ? ha_policy::MaxResponse - 128 : 64 * 1024;
+    bool truncated = false;
+    for (const auto& group : domains.arr_val) {
+        const auto* dom = group.get("domain");
+        const auto* entries = group.get("services");
+        if (!dom || !dom->is_str() || !entries || !entries->is_obj()) continue;
+        const auto domain = dom->as_str();
+        if (!ha_policy::field(ha_policy::Name, domain)) continue;
+        for (const auto& [service, meta] : entries->obj_val) {
+            if (!ha_policy::field(ha_policy::Name, service) || !meta.is_obj()) continue;
+            const auto id = domain + "." + service;
+            const bool listed = ha.response_services.count(id) != 0;
+            const auto* response = meta.get("response");
+            const bool advertised = response && response->is_obj();
+            if (for_assistant && !listed) continue;
+            // Some HA versions omit response metadata for scripts and ESPHome.
+            if (!listed && !advertised && domain != "esphome" && domain != "script") continue;
+            auto item = json::Value::make_obj();
+            item["id"] = json::Value::make_str(id);
+            item["advertised"] = json::Value::make_bool(advertised);
+            item["name"] = json::Value::make_str(text(meta.get("name"), 96));
+            item["description"] = json::Value::make_str(text(meta.get("description"), 160));
+            auto fields = json::Value::make_obj();
+            if (const auto* props = meta.get("fields"); props && props->is_obj()) {
+                for (const auto& [key, spec] : props->obj_val) {
+                    if (!ha_policy::field(ha_policy::Name, key) || !spec.is_obj()) continue;
+                    auto field = json::Value::make_obj();
+                    const auto* required = spec.get("required");
+                    field["required"] = json::Value::make_bool(required && required->as_bool(false));
+                    field["description"] = json::Value::make_str(text(spec.get("description"), 96));
+                    fields[key] = std::move(field);
+                    if (fields.obj_val.size() == 12) break;
+                }
+            }
+            item["fields"] = std::move(fields);
+            const size_t size = item.dump(-1).size() + 1;
+            if (size > left || services.arr_val.size() >= 128) {
+                truncated = true;
+                continue;
+            }
+            left -= size;
+            services.push(std::move(item));
+        }
+    }
+    r.body["truncated"] = json::Value::make_bool(truncated);
     return r;
 }
 
@@ -348,7 +459,7 @@ inline std::string ha_url_encode(const std::string& s) {
 }
 
 inline bool ha_valid_entity_id(const std::string& id) {
-    return !id.empty() && id.size() <= 160 && ha_charset_ok(id, true) && id.find('.') != std::string::npos;
+    return ha_policy::field(ha_policy::Entity, id);
 }
 
 inline std::string ha_iso_utc_offset(int64_t delta_sec) {

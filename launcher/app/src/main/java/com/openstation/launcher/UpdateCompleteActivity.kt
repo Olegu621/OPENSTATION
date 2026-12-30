@@ -1,7 +1,6 @@
 package com.openstation.launcher
 
 import android.app.Activity
-import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RadialGradient
@@ -31,7 +30,6 @@ class UpdateCompleteActivity : Activity() {
     private lateinit var speakBtn: TextView
     private var closing = false
     private val prefs by lazy { getSharedPreferences("openstation_update_intro", MODE_PRIVATE) }
-    private val launcherPrefs by lazy { getSharedPreferences(SetupWizardActivity.PREFS_NAME, MODE_PRIVATE) }
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(this).apply {
@@ -136,28 +134,11 @@ class UpdateCompleteActivity : Activity() {
             voiceHint.text = "Завершаем обновление…"
         }
         thread(isDaemon = true) {
+            // MainActivity polls again on resume. Only its fresh status can
+            // decide whether a first-run or a newer wizard is still needed.
             post("/api/setup/dismiss_ota_wizard", "{}")
-            val dismissed = launcherPrefs.getInt(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER, 0)
-            val openWizard = WizardLaunchPolicy.shouldOpenWizard(
-                dismissed,
-                SetupWizardActivity.CURRENT_WIZARD_VER,
-                postOtaPending = false
-            )
-            if (openWizard) {
-                post("/api/setup/reset", "{}")
-                launcherPrefs.edit().remove(SetupWizardActivity.KEY_WIZARD_DISMISSED_VER).apply()
-            }
             runOnUiThread {
-                if (!isFinishing) {
-                    if (openWizard) {
-                        startActivity(Intent(this, SetupWizardActivity::class.java).apply {
-                            putExtra(SetupWizardActivity.EXTRA_MANUAL, false)
-                            putExtra(SetupWizardActivity.EXTRA_POST_OTA_VER, version)
-                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        })
-                    }
-                    finish()
-                }
+                if (!isFinishing && !isDestroyed) finish()
             }
         }
     }

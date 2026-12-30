@@ -14,7 +14,7 @@
 
 #include "assistant/live_event.hpp"
 #include "assistant/conversation_context.hpp"
-#include "assistant/resampler_16_24.hpp"
+#include "assistant/realtime_audio.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "config.hpp"
 #include "utils/json_min.hpp"
@@ -123,6 +123,10 @@ public:
     // 16 kHz mono PCM in -> exactly one input_audio_buffer.append frame appended
     // to tx (nothing when the chunk yields no samples). Marks the buffer non-empty.
     void on_audio_16k(const int16_t* pcm, size_t n, std::vector<std::string>& tx);
+    // Session worker can reuse its string for each synchronous send.
+    bool encode_audio_16k(const int16_t* pcm, size_t n, std::string& frame) {
+        return input_.append(pcm, n, frame);
+    }
     // Client end of the user turn: input_audio_buffer.commit, then response.create
     // (or defer_create while a response is active). Appends nothing when the buffer is empty
     // or holds under 100 ms (the server refuses such a commit).
@@ -161,14 +165,14 @@ public:
     bool response_active() const { return response_active_; }
     bool cancel_pending() const { return cancel_pending_; }
     bool tools_pending() const { return !pending_calls_.empty() || tools_running_; }
-    bool appended() const { return appended_; }
-    int64_t appended_ms() const { return appended_ms_; }
+    bool appended() const { return input_.samples() != 0; }
+    int64_t appended_ms() const { return static_cast<int64_t>(input_.samples() / 24); }
     bool transcript_gate_pending() const { return transcript_gate_; }
     void mark_tools_running(bool on) { tools_running_ = on; }
     int64_t expires_at() const { return expires_at_; }
     const std::string& last_error_detail() const { return last_error_detail_; }
     const Diag& diag() const { return diag_; }
-    void reset_resampler() { resampler_.reset(); }
+    void reset_resampler() { input_.reset_filter(); }
 
 private:
     struct PendingCall {
@@ -196,15 +200,13 @@ private:
     void discard_gated_input(std::vector<std::string>& tx);
 
     SessionParams params_;
-    Resampler16kTo24k resampler_;
+    realtime_audio::OpenAIStream input_;
 
     bool ready_ = false;
     bool context_restored_ = false;
     bool response_active_ = false;
     bool cancel_pending_ = false;
     bool defer_create_ = false;
-    bool appended_ = false;
-    int64_t appended_ms_ = 0;   // audio appended since the last commit/clear
     bool tools_running_ = false;
     bool awaiting_created_ = false;   // response.create sent, response.created not seen yet
     std::string response_id_;

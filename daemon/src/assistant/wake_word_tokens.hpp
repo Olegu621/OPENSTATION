@@ -2,14 +2,25 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include "assistant/wake_word_policy.hpp"
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_set>
 #include <vector>
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/wake_ffi.hpp"
+#endif
 
 namespace openstation {
+
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_WAKE_PARITY)
+#ifdef OPENSTATION_WAKE_PARITY
+namespace legacy_wake {
+#endif
 
 /**
  * SentencePiece greedy longest-match tokenizer for Sherpa-ONNX keyword spotting
@@ -47,6 +58,98 @@ public:
             max_tok_bytes_ = std::max(max_tok_bytes_, tok.size());
         }
         return !vocab_.empty();
+    }
+
+    std::string neutral_graph() const { return {}; }
+    std::string idle_graph(const std::string& normal_keywords, int sensitivity, float name_score) const {
+        std::string idle_keywords;
+        std::istringstream input(normal_keywords);
+        std::string line;
+        while (std::getline(input,line)) {
+            if (line.empty()) continue;
+            if (line.find_first_of(":#") == std::string::npos) {
+                const bool is_stock_alisa = (line.find("@алиса") != std::string::npos) ||
+                                            (line.find("▁а ли са") == 0);
+                const float kw_score = is_stock_alisa ? std::max(name_score, 0.35f) : 1.25f;
+                const float kw_thr = is_stock_alisa
+                    ? wake_threshold(0.24f, sensitivity)
+                    : wake_threshold(0.20f, sensitivity);
+                char modifiers[64];
+                std::snprintf(modifiers,sizeof(modifiers)," :%.2f #%.4f",kw_score,kw_thr);
+                auto label = line.find(" @");
+                line.insert(label == std::string::npos ? line.size() : label,modifiers);
+            }
+            idle_keywords += line + "\n";
+        }
+        return idle_keywords;
+    }
+
+    std::string music_graph(int sensitivity, bool include_stop = false) const {
+        if (empty()) return {};
+        std::string music_keywords;
+        // Keep a modest sensitivity bump on music quick-commands so high gain doesn't
+        // trigger on TV/speaker bleed, without penalizing commands over AEC3-cleaned music.
+        const double sens_bump = (sensitivity >= 75)
+            ? std::clamp((sensitivity - 70) * 0.0006, 0.0, 0.015)
+            : 0.0;
+        auto add_music_kw = [&](const char* phrase, double boost, double base_thr, const char* tag) {
+            char mod[96];
+            std::snprintf(mod, sizeof(mod), ":%.2f #%.2f %s", boost, base_thr + sens_bump, tag);
+            const auto enc = encode_phrase_line(std::string(phrase) + " " + mod);
+            if (!enc.empty()) music_keywords += enc + "\n";
+        };
+        if (include_stop) add_music_kw("стоп", 1.50, 0.16, "@music_stop");
+        add_music_kw("дальше", 1.10, 0.19, "@music_next");
+        add_music_kw("следующая", 1.05, 0.18, "@music_next_s");
+        add_music_kw("следующее", 1.05, 0.18, "@music_next_s");
+        add_music_kw("следующий", 1.05, 0.18, "@music_next_s");
+        add_music_kw("предыдущая", 1.05, 0.18, "@music_prev");
+        add_music_kw("предыдущее", 1.05, 0.18, "@music_prev");
+        add_music_kw("предыдущий", 1.05, 0.18, "@music_prev");
+        add_music_kw("пауза", 1.10, 0.19, "@music_pause");
+        add_music_kw("поставь на паузу", 1.20, 0.17, "@music_pause_long");
+        add_music_kw("громче", 1.15, 0.19, "@music_louder");
+        add_music_kw("погромче", 1.15, 0.18, "@music_louder_long");
+        add_music_kw("сделай громче", 1.20, 0.17, "@music_louder_long");
+        add_music_kw("сделай погромче", 1.20, 0.17, "@music_louder_long");
+        add_music_kw("прибавь звук", 1.20, 0.17, "@music_louder_long");
+        add_music_kw("прибавь громкость", 1.20, 0.17, "@music_louder_long");
+        add_music_kw("увеличь громкость", 1.20, 0.17, "@music_louder_long");
+        // ru-vosk-small/tokens.txt lacks "▁ти", so greedy encoding splits "тише" as
+        // "▁т + и + ше" (rare bare onset). Add fused-syllable variant "ти + ше" (and
+        // "ти + ш + е") while keeping thresholds high enough to resist TV/movie speech.
+        add_music_kw("тише", 1.35, 0.16, "@music_quieter");
+        add_music_kw("потише", 1.25, 0.16, "@music_quieter_long");
+        add_music_kw("сделай тише", 1.20, 0.16, "@music_quieter_long");
+        add_music_kw("сделай потише", 1.20, 0.16, "@music_quieter_long");
+        add_music_kw("убавь звук", 1.20, 0.17, "@music_quieter_long");
+        add_music_kw("убавь громкость", 1.20, 0.17, "@music_quieter_long");
+        add_music_kw("уменьши громкость", 1.20, 0.17, "@music_quieter_long");
+        if (has_token("▁у") && has_token("м") && has_token("ень") && has_token("ши") &&
+            has_token("▁гр") && has_token("ом") && has_token("ко") && has_token("сть")) {
+            char mod[96];
+            std::snprintf(mod, sizeof(mod), ":1.20 #%.2f @music_quieter_long\n", 0.17 + sens_bump);
+            music_keywords += std::string("▁у м ень ши ▁гр ом ко сть ") + mod;
+        }
+        {
+            char mod[96];
+            std::snprintf(mod, sizeof(mod), ":1.35 #%.2f @music_quieter\n", 0.16 + sens_bump);
+            if (has_token("\xD1\x82\xD0\xB8") && has_token("\xD1\x88\xD0\xB5")) {
+                music_keywords += std::string("\xD1\x82\xD0\xB8 \xD1\x88\xD0\xB5 ") + mod;
+            }
+            if (has_token("\xD1\x82\xD0\xB8") && has_token("\xD1\x88") &&
+                has_token("\xD0\xB5")) {
+                music_keywords += std::string("\xD1\x82\xD0\xB8 \xD1\x88 \xD0\xB5 ") + mod;
+            }
+            if (has_token("\xE2\x96\x81\xD1\x82") && has_token("\xD0\xB8") &&
+                has_token("\xD1\x88") && has_token("\xD0\xB5")) {
+                music_keywords += std::string("\xE2\x96\x81\xD1\x82 \xD0\xB8 \xD1\x88 \xD0\xB5 ") + mod;
+            }
+            if (has_token("▁") && has_token("ти") && has_token("ше")) {
+                music_keywords += std::string("▁ ти ше ") + mod;
+            }
+        }
+        return music_keywords;
     }
 
     bool empty() const { return vocab_.empty(); }
@@ -364,4 +467,98 @@ private:
     }
 };
 
+#ifdef OPENSTATION_WAKE_PARITY
+} // namespace legacy_wake
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+namespace wake_ffi {
+struct Lexicon;
+extern "C" size_t os_wake_graph(const Lexicon*, Bytes names, uint8_t mode, int32_t sensitivity,
+                                 float name_score, uint8_t* out, size_t capacity);
+extern "C" Lexicon* os_wake_lexicon_new(Bytes text);
+extern "C" void os_instant_graph(const Lexicon*, Bytes names, Bytes graph, uint32_t revision,
+                                  bool playing, void* ctx, Write write);
+extern "C" void os_wake_lexicon_free(Lexicon* value);
+extern "C" uint8_t os_wake_lexicon_has(const Lexicon* value, Bytes token);
+extern "C" size_t os_wake_keywords(const Lexicon* value, Bytes input, uint8_t mode,
+                                    uint8_t* out, size_t capacity);
+} // namespace wake_ffi
+
+// The Rust index stores no borrowed C++ data. Copies can read the original
+// dictionary even after a new list has been loaded by another instance.
+class SentencePieceTokenizer {
+    std::shared_ptr<wake_ffi::Lexicon> lexicon_;
+    enum Mode : uint8_t { Tokens, Line, List, Spoken };
+    std::string encode(const std::string& value, Mode mode) const {
+        return wake_ffi::render([&](uint8_t* buffer, size_t size) {
+            return wake_ffi::os_wake_keywords(lexicon_.get(), wake_ffi::view(value), mode, buffer, size);
+        });
+    }
+
+public:
+    bool load_tokens_file(const std::string& path) {
+        std::ifstream input(path);
+        if (!input) return false;
+        std::ostringstream text;
+        text << input.rdbuf();
+        return parse_tokens_text(text.str());
+    }
+    bool parse_tokens_text(const std::string& text) {
+        lexicon_.reset(wake_ffi::os_wake_lexicon_new(wake_ffi::view(text)), wake_ffi::os_wake_lexicon_free);
+        return !empty();
+    }
+    std::string neutral_graph() const {
+        return wake_ffi::render([&](uint8_t* data, size_t n) {
+            return wake_ffi::os_wake_graph(lexicon_.get(), {}, 2, 0, 0, data, n);
+        });
+    }
+    std::string idle_graph(const std::string& names, int sensitivity, float score) const {
+        return wake_ffi::render([&](uint8_t* data, size_t n) {
+            return wake_ffi::os_wake_graph(lexicon_.get(), wake_ffi::view(names), 0, sensitivity, score, data, n);
+        });
+    }
+    std::string music_graph(int sensitivity, bool include_stop = false) const {
+        // The small bundled vocabulary fits in one pass. Retry only for a
+        // replacement vocabulary with longer split spellings.
+        std::string result(1536, '\0');
+        auto render = [&] {
+            return wake_ffi::os_wake_graph(lexicon_.get(), {}, include_stop ? 3 : 1, sensitivity, 0,
+                reinterpret_cast<uint8_t*>(result.data()), result.size());
+        };
+        const auto size = render();
+        const bool repeat = size > result.size();
+        result.resize(size);
+        if (repeat) render();
+        return result;
+    }
+    void extend_graph(std::string& graph, const std::string& names, uint32_t revision, bool playing) const {
+        std::string next;
+        wake_ffi::os_instant_graph(lexicon_.get(), wake_ffi::view(names), wake_ffi::view(graph),
+            revision, playing, &next, [](void* ctx, wake_ffi::Bytes data) {
+                *static_cast<std::string*>(ctx) = wake_ffi::copy(data);
+            });
+        if (!next.empty()) graph.swap(next);
+    }
+    bool empty() const { return !lexicon_; }
+    bool has_token(const std::string& token) const {
+        return wake_ffi::os_wake_lexicon_has(lexicon_.get(), wake_ffi::view(token)) != 0;
+    }
+    std::string normalize_spoken_phrase(const std::string& text) const { return encode(text, Spoken); }
+    std::string encode_phrase_line(const std::string& text) const { return encode(text, Line); }
+    std::string format_keywords_buf(const std::string& text) const { return encode(text, List); }
+    std::vector<std::string> tokenize_phrase(const std::string& phrase) const {
+        const auto tokens = encode(phrase, Tokens);
+        std::vector<std::string> out;
+        for (size_t start = 0; start < tokens.size();) {
+            const size_t end = tokens.find('\0', start);
+            out.emplace_back(tokens, start, end - start);
+            if (end == std::string::npos) break;
+            start = end + 1;
+        }
+        return out;
+    }
+};
+#endif
 } // namespace openstation

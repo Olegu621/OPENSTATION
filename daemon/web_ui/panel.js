@@ -28,9 +28,34 @@ window.createStationPanel = function({api, switchTab, showToast, pushSystemVolum
   document.querySelectorAll("[data-fire]").forEach(b=>b.onclick=()=>{
     $(b.dataset.fire==="btnMusicPlayPause"&&!hasTrack?"btnQuickMusic":b.dataset.fire).click();
   });
-  document.querySelectorAll(".dash-fader [data-step]").forEach(b=>b.onclick=()=>
-    pushSystemVolume(+$("dashVol").value+Number(b.dataset.step)));
-  $("dashVol").oninput=e=>pushSystemVolume(+e.target.value);
+  document.querySelectorAll(".dash-fader").forEach(row=>{
+    const slider = row.querySelector('input[type="range"]');
+    if (!slider) return;
+    // Mobile Chrome can retarget the end of the slider to the nearest button
+    // and even change click.clientX. The initial pointer coordinates are exact.
+    let redirected = null;
+    row.addEventListener("pointerdown",e=>{
+      redirected = null;
+      if (!e.isPrimary || e.pointerType !== "touch") return;
+      const button = e.target.closest("button");
+      if (!button || !row.contains(button)) return;
+      const box = button.getBoundingClientRect();
+      if (e.clientX < box.left || e.clientX >= box.right || e.clientY < box.top || e.clientY >= box.bottom) {
+        redirected = button;
+      }
+    },true);
+    row.addEventListener("click",e=>{
+      const button = redirected;
+      redirected = null;
+      if (button && e.detail && button.contains(e.target)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+      }
+    },true);
+    row.querySelectorAll("[data-step]").forEach(b=>b.onclick=()=>
+      pushSystemVolume(+slider.value+Number(b.dataset.step)));
+    slider.oninput=e=>pushSystemVolume(+e.target.value);
+  });
   const go=(tab,target)=>{
     switchTab(tab);
     if(!target || !$(target))return;

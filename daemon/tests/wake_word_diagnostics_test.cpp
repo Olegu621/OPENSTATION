@@ -19,6 +19,8 @@ int main() {
         {.1305f, 1.5f}, true, true, stop, normal, idle, idle + "▁пауза :1.10 #0.20 @music_pause\n");
     graph.select(false, false, false);
     auto status = json_status(graph);
+    assert(status["stopKeywords"].as_bool() && status["musicKeywords"].as_bool());
+    assert(!graph.music_active);
     assert(status["kwsGraph"].as_str() == "idle");
     assert(status["effectiveThreshold"].as_double() == .1566f);
     assert(status["idleScore"].as_double() == .35f);
@@ -30,7 +32,13 @@ int main() {
     assert(status["effectiveScore"].as_double() == 1.5f);
     assert(status["idleThreshold"].as_double() == .1566f);
     graph.select(false, true, false);
+    assert(graph.music_active);
     assert(json_status(graph)["effectiveThreshold"].as_double() == .1566f);
+    auto copy = graph;
+    copy.select(false, true, true);
+    assert(!copy.music_active);
+    copy.select(true, true, false);
+    assert(!copy.music_active);
     graph.select(false, false, true);
     assert(json_status(graph)["effectiveThreshold"].as_double() == .1305f);
 

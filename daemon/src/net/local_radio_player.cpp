@@ -1,5 +1,6 @@
 #include "net/local_radio_player.hpp"
 #include "assistant/ca_roots_fallback.hpp"
+#include "net/bounded_resolver.hpp"
 #include "utils/logger.hpp"
 
 #define ARDUINO 1
@@ -302,12 +303,20 @@ struct Conn {
 };
 
 bool tcp_connect(Conn& conn, const std::string& host, int port, int timeout_ms, std::string& err) {
+#ifdef OPENSTATION_TCP_RUST_ABI
+    const auto result = resolver::os_tcp_connect(host.c_str(), port, timeout_ms, resolver::TcpProfile::Radio,
+            {conn.stop, conn.shutdown, nullptr, resolver::openstation_read_stop});
+    conn.fd = result.fd;
+    err = result.error;
+    return result.fd >= 0;
+#else
     struct addrinfo hints {};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = nullptr;
     const std::string port_s = std::to_string(port);
-    int gai = ::getaddrinfo(host.c_str(), port_s.c_str(), &hints, &res);
+    int gai = resolver::resolve(host.c_str(), port_s.c_str(), hints, &res, std::min(timeout_ms, 3000),
+                                conn.stop, ::getaddrinfo, resolver::Purpose::Normal, conn.shutdown);
     if (gai != 0 || !res) {
         err = std::string("dns: ") + gai_strerror(gai);
         return false;
@@ -353,6 +362,7 @@ bool tcp_connect(Conn& conn, const std::string& host, int port, int timeout_ms, 
     ::freeaddrinfo(res);
     err = std::string("connect: ") + strerror(last_errno);
     return false;
+#endif
 }
 
 bool tls_handshake(Conn& conn, const std::string& host, std::string& err) {

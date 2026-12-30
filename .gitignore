@@ -21,7 +21,9 @@ local.properties
 */local.properties
 
 # Downloaded portable tools & release archives
-/tools/
+/tools/*
+!/tools/market/
+!/tools/opengemini/
 platform-tools/
 *.zip
 !firmware/bootanimation.zip

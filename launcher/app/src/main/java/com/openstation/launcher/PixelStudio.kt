@@ -95,7 +95,7 @@ internal class PixelStudio {
         stroke(amber,-5,-3,5,-3)
     }
 
-    fun draw(c: Canvas, cast: PixelCast, action: StationStep, elapsed: Long, still: Boolean, leave: Float) {
+    fun draw(c: Canvas, cast: PixelCast?, action: StationStep, elapsed: Long, still: Boolean, leave: Float) {
         val matrix = action.tool.startsWith("draw_led")
         val t = if(still) 1f else ((elapsed-750L)/3400f).coerceIn(0f,1f)
         val show = if(still) 1f else ease((elapsed-250L)/390f)*(1f-leave)
@@ -138,7 +138,7 @@ internal class PixelStudio {
         }
         val entry = if (still) 1f else ease((elapsed-270L)/480f)
         if (entry < 1f) c.clipRect(-260f,-180f,310f,169f)
-        cast.draw(c,(bx+31)*entry,217f+(by+49-217f)*entry,86f,false,PixelCast.Role.ARTIST,
+        cast?.draw(c,(bx+31)*entry,217f+(by+49-217f)*entry,86f,false,PixelCast.Role.ARTIST,
             when {
                 entry < 1f -> PixelCast.Pose.JUMP
                 t < 1f -> PixelCast.Pose.DRAW

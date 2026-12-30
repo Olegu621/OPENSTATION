@@ -75,10 +75,10 @@ function pcPanel() {
   const dirtySections = new Set();
   let failNext = false;
   const ctx = {
-    $, state, dirtySections, document: { activeElement: null, createElement: () => ({}) }, currentMemoryNotes: [],
+    $, state, dirtySections, pendingCity: null, document: { activeElement: null, createElement: () => ({}) }, currentMemoryNotes: [],
     GEMINI_MODEL: "gemini-default", configPushInFlight: 0, configPushPending: false, configPushPendingNotify: false,
     saveTimer: null, switchingListener: false, clearTimeout, setTimeout,
-    uiProviderMode: () => ["pc", "cloud", "chatgpt_oauth"].includes($("astMode").value) ? "gemini" : $("astMode").value,
+    defaultHostLabel: () => "fixture-host", uiProviderMode: () => ["pc", "cloud", "chatgpt_oauth"].includes($("astMode").value) ? "gemini" : $("astMode").value,
     providerEntry: () => ({ id: "gemini", defaultVoice: "Aoede", models: [] }),
     providerOf: ({ mode } = {}) => mode === "openai" ? "openai" : "gemini",
     voicesForProvider: () => [],
@@ -374,7 +374,7 @@ test("queued explicit cloud Save retains explicitAssistant intent through pushCo
     p.hold();
     let blocker;
     if (blockerKind === "pushConfig") {
-      p.dirtySections.add("location");
+      p.dirtySections.add("device");
       blocker = p.pushConfig(false);
     } else {
       blocker = p.pushPartialConfig({ deviceHostname: "blocker" });
@@ -383,7 +383,7 @@ test("queued explicit cloud Save retains explicitAssistant intent through pushCo
 
     await p.click("btnSaveAlice"); // queued while blocker is in flight
     // Another non-explicit request joins the queue; it must not downgrade the explicit Save intent.
-    p.dirtySections.add("location");
+    p.dirtySections.add("device");
     await p.pushConfig(false);
     assert.equal(p.posts.length, 1, "Save stays queued behind " + blockerKind);
 
@@ -427,7 +427,7 @@ test("PC Save (direct and queued) never clears an unsent cloud speech draft", as
   const draft2 = "http://unsent-cloud-draft-2.local/v1";
   p.$("astSttUrl").value = draft2;
   p.fire("astSttUrl", "input");
-  p.dirtySections.add("location");
+  p.dirtySections.add("device");
   p.hold();
   const blocker = p.pushConfig(false);
   await p.click("btnSaveAlice");

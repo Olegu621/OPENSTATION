@@ -1,4 +1,5 @@
 #include "system/smart_home.hpp"
+#include "config.hpp"
 #include "utils/text.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -67,6 +68,12 @@ bool valid_step(const V& a) {
     if(op=="read")return sensor_key(target);
     if(op=="animation")return one(target,{"face_cat","face_robot","face_classic","face_kawaii","wind","sea_storm"});
     if(target.size()>=4 && target.compare(target.size()-4,4,".all")==0)return false;
+    // Keep saved rules readable when an account is detached. Live permissions
+    // are checked separately, including when a scheduled job is executed.
+    if(target.rfind("yiot:",0)==0) {
+        return YandexIotConfig::valid_id(target.substr(5)) &&
+            (op=="on" || op=="off" || (op=="brightness" && percent() && n.as_int()>0));
+    }
     if(op=="scene")return domain(target)=="scene";
     if(op=="brightness")return percent() && (zb_id(target)||domain(target)=="light");
     if(op=="color")return zb_id(target) && n.is_num() && n.num_val>=0 && n.num_val<=0xffffff && n.num_val==n.as_int();

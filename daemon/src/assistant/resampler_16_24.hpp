@@ -52,6 +52,10 @@ inline constexpr int32_t kResampler16kTo24kTaps[3][48] = {
 };
 // RESAMPLER_TAPS_END
 
+#if !defined(OPENSTATION_RUST_RESAMPLER) || defined(OPENSTATION_RESAMPLER_PARITY)
+#ifdef OPENSTATION_RESAMPLER_PARITY
+namespace legacy_resampler {
+#endif
 class Resampler16kTo24k {
 public:
     static constexpr int kInRate = 16000;
@@ -132,5 +136,55 @@ private:
     int16_t pending_ = 0;
     bool has_pending_ = false;
 };
+#ifdef OPENSTATION_RESAMPLER_PARITY
+} // namespace legacy_resampler
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_RESAMPLER
+namespace resampler_ffi {
+// Shared by value with rust/src/resampler.rs. The caller owns all buffers.
+struct State {
+    int16_t history[96]{};
+    size_t pos = 47;
+    int16_t pending = 0;
+    uint8_t has_pending = 0;
+};
+static_assert(offsetof(State, pos) == 96 * sizeof(int16_t));
+static_assert(offsetof(State, pending) == offsetof(State, pos) + sizeof(size_t));
+static_assert(offsetof(State, has_pending) == offsetof(State, pending) + sizeof(int16_t));
+
+extern "C" uint32_t os_resample_pcm16(State* state, const int16_t* input, size_t count,
+                                    int16_t* output, size_t capacity) noexcept;
+} // namespace resampler_ffi
+
+class Resampler16kTo24k {
+public:
+    static constexpr int kInRate = 16000;
+    static constexpr int kOutRate = 24000;
+    static constexpr size_t kPhases = 3;
+    static constexpr size_t kTapsPerPhase = 48;
+
+    void reset() { state_ = {}; }
+    size_t pending() const { return state_.has_pending; }
+
+    // Append into the caller's reserved vector. Each complete pair yields
+    // three samples. A single trailing input must reach Rust even with no output.
+    void process(const int16_t* in, size_t n, std::vector<int16_t>& out) {
+        if (!in || !n) return;
+        const size_t pairs = n / 2 + (n % 2) * pending();
+        const size_t start = out.size();
+        if (pairs > (out.max_size() - start) / 3) return;
+        const size_t count = pairs * 3;
+        out.resize(start + count);
+        if (!resampler_ffi::os_resample_pcm16(&state_, in, n,
+                                              count ? out.data() + start : nullptr, count))
+            out.resize(start);
+    }
+
+private:
+    resampler_ffi::State state_;
+};
+#endif
 
 } // namespace openstation

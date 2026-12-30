@@ -2,7 +2,9 @@
 
 #include "plugins/plugin_manager.hpp"
 
+#include <functional>
 #include <mutex>
+#include <utility>
 
 namespace openstation {
 
@@ -10,7 +12,9 @@ namespace openstation {
 // Disabled by default until configured; ships with no hardcoded MAC/IP/token.
 class PcPowerPlugin : public INativePlugin {
 public:
-    PcPowerPlugin() = default;
+    enum class Check { Checking, Online, Offline, Error };
+    using CheckCallback = std::function<void(Check)>;
+    explicit PcPowerPlugin(CheckCallback callback = {}) : on_check_(std::move(callback)) {}
 
     std::string id() const override { return "pc-power"; }
     bool default_enabled() const override { return false; }
@@ -33,7 +37,9 @@ private:
                        bool is_query,
                        const std::map<std::string, json::Value>& settings);
 
+    const CheckCallback on_check_;
     mutable std::mutex mu_;
+    uint64_t check_generation_ = 0;
     bool enabled_ = false;
     bool last_online_ = false;
     bool status_known_ = false;
