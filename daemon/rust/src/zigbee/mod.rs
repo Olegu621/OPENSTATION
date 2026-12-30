@@ -12,13 +12,21 @@ use frames::{Frame, Wire, Write};
 use std::ops::RangeInclusive;
 
 const ON_OFF: u16 = 0x0006;
-const MAX_CHANNELS: u32 = 3;
+const MAX_CHANNELS: u32 = 4;
 
+// Tuya puts the number of outputs into the model: TS000x have a neutral wire,
+// TS001x don't. Endpoints 1..n are standard OnOff servers in the _TZ3000_ series.
 fn count(model: &[u8], manufacturer: &[u8]) -> u32 {
-    match (model, manufacturer) {
-        (b"TS0012", b"_TZ3000_jl7qyupf") => 2,
-        (m, v) if hobeian::profile(m, v) == 2 => 2,
-        (b"TS0013", b"_TZ3000_teuxbx4c") => 3,
+    if hobeian::profile(model, manufacturer) == 2 {
+        return 2;
+    }
+    let tuya = manufacturer
+        .strip_prefix(b"_TZ3000_")
+        .is_some_and(|id| id.len() == 8 && id.iter().all(u8::is_ascii_alphanumeric));
+    match model {
+        b"TS0002" | b"TS0012" if tuya => 2,
+        b"TS0003" | b"TS0013" if tuya => 3,
+        b"TS0004" | b"TS0014" if tuya => 4,
         _ => 1,
     }
 }
@@ -31,7 +39,7 @@ fn local_id(ieee: u64, ep: u32) -> u64 {
 }
 
 /// A real address always wins. Inverting the identifier transformation costs
-/// at most two further lookups even when listing hundreds of switches.
+/// at most three further lookups even when listing hundreds of switches.
 fn resolve(id: u64, mut channels: impl FnMut(u64) -> u32) -> u32 {
     if channels(id) != 0 {
         return 1;

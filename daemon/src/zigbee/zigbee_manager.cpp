@@ -24,14 +24,14 @@ namespace openstation {
 
 #ifdef OPENSTATION_RUST_ZIGBEE
 struct RelayLane { bool known, on, pending; };
-struct RelayBank { RelayLane lanes[3]; uint8_t primary; };
+struct RelayBank { RelayLane lanes[4]; uint8_t primary; };
 struct RelayRequest {
     unsigned count, endpoint, event;
     uint16_t short_addr;
     bool zbhci, value;
     RelayBank state;
 };
-static_assert(sizeof(RelayRequest) == 28 && offsetof(RelayRequest, state) == 16);
+static_assert(sizeof(RelayRequest) == 32 && offsetof(RelayRequest, state) == 16);
 using RelaySend = bool(*)(void*, uint16_t, uint16_t, uint8_t, uint8_t, uint8_t, const uint8_t*, size_t);
 extern "C" int os_relay_process(RelayRequest*, const char*, size_t, void*, RelaySend);
 extern "C" unsigned os_relay_resolve(uint64_t, const void*, unsigned(*)(const void*, uint64_t));
@@ -46,12 +46,12 @@ unsigned ZigbeeManager::relay_route_locked(uint64_t id) const {
 
 int ZigbeeManager::relay_locked(ZigbeeDevice& d, unsigned ep, RelayEvent event, bool value, const std::string& cmd) {
     // The Rust handler borrows a snapshot, never a pointer into the device map.
-    auto& b = d.gangs[2];
-    auto& c = d.gangs[3];
     RelayRequest req{d.gang_count(), ep, static_cast<unsigned>(event), d.short_addr,
         transport_.load() == TransportMode::Zbhci, value,
-        {{{d.has_on, d.on_state, d.on_reporting_pending}, {b.known, b.on, b.pending},
-          {c.known, c.on, c.pending}}, d.on_ep}};
+        {{{d.has_on, d.on_state, d.on_reporting_pending}, {}, {}, {}}, d.on_ep}};
+    auto& lanes = req.state.lanes;
+    for (size_t i = 1; i < std::size(lanes); ++i)
+        lanes[i] = {d.gangs[i + 1].known, d.gangs[i + 1].on, d.gangs[i + 1].pending};
     struct Link { ZigbeeManager* manager; ZigbeeDevice* device; } link{this, &d};
     int result = os_relay_process(&req, cmd.data(), cmd.size(), &link,
         [](void* ctx, uint16_t mux, uint16_t cluster, uint8_t dst, uint8_t fc, uint8_t op,
@@ -63,11 +63,12 @@ int ZigbeeManager::relay_locked(ZigbeeDevice& d, unsigned ep, RelayEvent event, 
             out.manager->send_zcl_frame(*out.device, dst, cluster, fc, op, data);
             return true;
         });
-    const auto& a = req.state.lanes;
     d.on_ep = req.state.primary;
-    std::tie(d.has_on, d.on_state, d.on_reporting_pending) = std::tie(a[0].known, a[0].on, a[0].pending);
-    std::tie(b.known, b.on, b.pending) = std::tie(a[1].known, a[1].on, a[1].pending);
-    std::tie(c.known, c.on, c.pending) = std::tie(a[2].known, a[2].on, a[2].pending);
+    std::tie(d.has_on, d.on_state, d.on_reporting_pending) = std::tie(lanes[0].known, lanes[0].on, lanes[0].pending);
+    for (size_t i = 1; i < std::size(lanes); ++i) {
+        auto& g = d.gangs[i + 1];
+        std::tie(g.known, g.on, g.pending) = std::tie(lanes[i].known, lanes[i].on, lanes[i].pending);
+    }
     return result;
 }
 #endif
@@ -3270,6 +3271,10 @@ json::Value ZigbeeManager::get_status_json() const {
 #ifdef OPENSTATION_RUST_ZIGBEE
         if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
 #endif
+        if (d.multi_gang()) {
+            o["channel"] = Value::make_int(d.on_ep);
+            o["channels"] = Value::make_int(d.gang_count());
+        }
         // A newly paired dimmable lamp may not have reported its current level yet.
         o["supportsBrightness"] = Value::make_bool(d.has_cluster(0x0008) || d.has_brightness);
         o["supportsColor"] = Value::make_bool(d.supports_color());

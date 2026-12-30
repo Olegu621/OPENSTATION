@@ -66,7 +66,8 @@ struct ZigbeeDevice {
         std::string name, room;
         bool known = false, on = false, pending = false;
     };
-    std::array<Gang, 4> gangs{};
+    std::array<Gang, 5> gangs{}; // by endpoint, 2..4 are used
+    uint64_t physical = 0; // in views of the second and further channels: the switch itself
     RelayObservation relay_observation{};
     unsigned hobeian_switch() const {
 #ifdef OPENSTATION_RUST_ZIGBEE
@@ -109,12 +110,15 @@ struct ZigbeeDevice {
         v.on_ep = ep;
         if (ep > 1) {
             v.ieee = logical_id(ep);
+            v.physical = ieee;
             v.name = gangs[ep].name.empty() ? model + " " + std::to_string(ep) : gangs[ep].name;
             v.room = gangs[ep].room;
             v.has_on = gangs[ep].known;
             v.on_state = gangs[ep].on;
             // Motion belongs to the physical device, not a second MQTT entity.
             v.has_occupancy = v.occupancy = false;
+            // The meter, if there is one, counts all channels together
+            v.has_power = v.has_voltage = false;
             v.relay_observation = {};
         }
         return v;

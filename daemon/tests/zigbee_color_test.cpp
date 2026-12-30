@@ -1,7 +1,10 @@
+#include "net/zigbee_mqtt.hpp"
 #include "zigbee/zigbee_manager.hpp"
 #include "test_directory.hpp"
 
 #include <cassert>
+#include <fcntl.h>
+#include <set>
 #include <poll.h>
 #include <unistd.h>
 
@@ -86,6 +89,133 @@ struct ZigbeeColorTest {
         assert(!mgr.control_device(id2, "on"));
         assert(!mgr.control_device(id3, "off"));
     }
+
+#ifdef OPENSTATION_RUST_ZIGBEE
+    // Every channel is a switch in Home Assistant. The first one keeps its id.
+    static void tuya_channels() {
+        using namespace zigbee;
+        TestDirectory files("tuya_channels");
+        for (const auto& [model, count] : {std::pair{"TS0002", 2u}, {"TS0012", 2u}, {"TS0003", 3u}, {"TS0004", 4u}}) {
+            // The database of an older version, where only the first channel was known
+            ZigbeeManager old;
+            old.db_path_ = files.path() + "/" + model + ".json";
+            auto& before = old.devices_[0x1234];
+            before.ieee = 0x1234;
+            before.short_addr = 0x5F22;
+            before.model = before.name = model;
+            before.category = "plug";
+            before.interviewed = before.rx_on_when_idle = true;
+            before.endpoints = {1, 2, 3, 4};
+            before.in_clusters = {6, 0x0702};
+            before.on_ep = 1;
+            before.manufacturer = "_TZ3210_5gey1ohx"; // an unsupported series stays as it was
+            assert(old.list_devices().size() == 1);
+            before.has_on = before.on_state = true;
+            MqttConfig cfg;
+            cfg.enabled = cfg.discovery = true;
+            cfg.base_topic = "test";
+            const std::string id = "openstation_zb_" + ieee_to_hex(0x1234);
+            const std::string prefix = "homeassistant/switch/" + id;
+            const auto single = make_topics(cfg, old.list_devices(), false);
+            before.manufacturer = "_TZ3000_5gey1ohx";
+            assert(old.save_network_db(true));
+
+            ZigbeeManager mgr;
+            mgr.db_path_ = old.db_path_;
+            mgr.coord_ieee_ = 0x00124B0000000001ULL;
+            mgr.hw_present_ = true;
+            mgr.uart_fd_ = open("/dev/null", O_WRONLY | O_CLOEXEC);
+            mgr.ready_ = true;
+            assert(mgr.load_network_db());
+            auto& d = mgr.devices_.at(0x1234);
+            struct Out { uint16_t cluster; uint8_t ep; std::vector<uint8_t> zcl; };
+            const auto sent = [&] {
+                std::vector<Out> out;
+                for (const auto& tx : mgr.tx_queue_) {
+                    if (tx.psdu.empty()) continue;
+                    MacFrame mac;
+                    NwkFrame nwk;
+                    ApsFrame aps;
+                    assert(parse_mac_frame(tx.psdu, mac) && parse_nwk_frame(mac.payload, mgr.nwk_key_, mgr.coord_ieee_, nwk));
+                    assert(parse_aps_frame(nwk.payload, d.link_key, mgr.coord_ieee_, aps) && nwk.dst_short == 0x5F22);
+                    out.push_back({aps.cluster_id, aps.dst_ep, aps.payload});
+                }
+                mgr.tx_queue_.clear();
+                return out;
+            };
+            // After the start the state of every channel is read
+            mgr.restore_reporting_locked(d);
+            auto frames = sent();
+            assert(frames.size() == count + 1 && frames[0].cluster == 0);
+            for (unsigned ep = 1; ep <= count; ++ep) assert(frames[ep].cluster == 6 && frames[ep].ep == ep);
+
+            for (unsigned on = 1; on <= count; ++on) {
+                for (unsigned ep = 1; ep <= count; ++ep)
+                    mgr.handle_zcl_message(d, 6, ep, {0x18, 1, 0x0A, 0, 0, 0x10, uint8_t(ep == on)});
+                d.has_power = true;
+                const auto views = mgr.list_devices();
+                assert(views.size() == count);
+                const auto topics = make_topics(cfg, views, false);
+                std::set<std::string> ids, states;
+                for (unsigned ep = 1; ep <= count; ++ep) {
+                    const auto suffix = ep == 1 ? std::string() : "_l" + std::to_string(ep);
+                    json::Value info, state;
+                    assert(json::Parser::parse(topics.at(prefix + suffix + "/config"), info));
+                    assert(info["uniq_id"].as_str() == id + suffix && ids.insert(id + suffix).second);
+                    assert(info["device"]["identifiers"].arr_val.at(0).as_str() == id); // one device
+                    if (ep > 1) assert(info["name"].as_str() == "Channel " + std::to_string(ep));
+                    const auto topic = info["stat_t"].as_str();
+                    assert(states.insert(topic).second && json::Parser::parse(topics.at(topic), state));
+                    assert(state["state"].as_str() == (ep == on ? "ON" : "OFF"));
+                    // One meter for the whole switch
+                    assert(topics.count("homeassistant/sensor/" + id + suffix + "_power/config") == (ep == 1));
+                }
+                sent();
+            }
+            // Nothing has changed for the entity that exists already
+            for (const char* key : {"uniq_id", "stat_t", "cmd_t", "name", "val_tpl", "availability"}) {
+                json::Value was, now;
+                assert(json::Parser::parse(single.at(prefix + "/config"), was));
+                assert(json::Parser::parse(make_topics(cfg, mgr.list_devices(), false).at(prefix + "/config"), now));
+                assert(was[key].dump() == now[key].dump());
+            }
+
+            // Commands from Home Assistant reach the right output, and only it
+            const auto topics = make_topics(cfg, mgr.list_devices(), false);
+            for (unsigned ep = 1; ep <= count; ++ep) {
+                json::Value info;
+                assert(json::Parser::parse(topics.at(prefix + (ep == 1 ? "" : "_l" + std::to_string(ep)) + "/config"), info));
+                const auto topic = info["cmd_t"].as_str().substr(std::string("test/").size());
+                for (const bool on : {true, false}) {
+                    handle_mqtt_command(topic, on ? "ON" : "OFF", mgr);
+                    frames = sent();
+                    assert(frames.size() == 2 && frames[0].cluster == 6 && frames[0].ep == ep && frames[1].ep == ep);
+                    assert(frames[0].zcl[0] == 1 && frames[0].zcl[2] == (on ? 1 : 0));
+                    assert(frames[1].zcl[2] == 0); // then the real state is read back
+                }
+            }
+            // A name given by the user is used, the ids stay
+            assert(mgr.rename_device(ieee_to_hex(d.logical_id(2)), "Fan", nullptr));
+            json::Value info;
+            assert(json::Parser::parse(make_topics(cfg, mgr.list_devices(), false).at(prefix + "_l2/config"), info));
+            assert(info["name"].as_str() == "Fan" && info["uniq_id"].as_str() == id + "_l2");
+
+            auto status = mgr.get_status_json();
+            for (const auto& v : status["devices"].arr_val)
+                assert(v.get("channels")->as_int() == int(count) && v.get("channel")->as_int() >= 1);
+        }
+
+        // The switches supported earlier keep the ids of all their channels
+        ZigbeeDevice d;
+        d.ieee = 0x1234;
+        for (const auto& [model, vendor] : {std::pair{"TS0013", "_TZ3000_teuxbx4c"}, {"TS0012", "_TZ3000_jl7qyupf"},
+                                            {"ZG-302Z2", "HOBEIAN"}}) {
+            d.model = model;
+            d.manufacturer = vendor;
+            assert(mqtt_id(d.view(2)) == "openstation_zb_" + ieee_to_hex(d.logical_id(2)));
+        }
+    }
+#endif
 
     static void channel_confirmation() {
         TestDirectory files("channel");
@@ -389,6 +519,9 @@ struct ZigbeeColorTest {
 
 int main() {
     openstation::ZigbeeColorTest::ts0013();
+#ifdef OPENSTATION_RUST_ZIGBEE
+    openstation::ZigbeeColorTest::tuya_channels();
+#endif
     openstation::ZigbeeColorTest::channel_confirmation();
     openstation::ZigbeeColorTest::hobeian_restart();
     openstation::ZigbeeColorTest::tuya_restart();

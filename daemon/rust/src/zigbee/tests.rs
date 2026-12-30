@@ -8,6 +8,7 @@ const THREE: (&[u8], &[u8]) = (b"TS0013", b"_TZ3000_teuxbx4c");
 const SWITCH: u64 = 0x1234;
 const SECOND: u64 = 0x0200_0000_0000_1236;
 const THIRD: u64 = 0x0200_0000_0000_1237;
+const FOURTH: u64 = 0x0200_0000_0000_1230;
 
 #[test]
 fn profiles_are_exact_and_unlisted_switches_stay_single() {
@@ -29,23 +30,44 @@ fn profiles_are_exact_and_unlisted_switches_stay_single() {
             1
         );
     }
-    assert_eq!(count(TWO.0, THREE.1), 1);
-    assert_eq!(count(THREE.0, TWO.1), 1);
+}
+
+#[test]
+fn the_model_of_a_tuya_switch_tells_the_number_of_outputs() {
+    for vendor in [&b"_TZ3000_5gey1ohx"[..], b"_TZ3000_nPGIPl5D"] {
+        for (model, expected) in [
+            (&b"TS0001"[..], 1),
+            (b"TS0002", 2),
+            (b"TS0003", 3),
+            (b"TS0004", 4),
+            (b"TS0011", 1),
+            (b"TS0012", 2),
+            (b"TS0013", 3),
+            (b"TS0014", 4),
+            (b"TS0044", 1), // a remote
+            (b"TS0002 ", 1),
+        ] {
+            assert_eq!(count(model, vendor), expected);
+        }
+    }
+    for other in [&b"_TZ3000_"[..], b"_TZ3000_5gey1oh", b"_TZ3000_5gey1oh ", b"_TZE200_5gey1ohx", b""] {
+        assert_eq!(count(b"TS0002", other), 1);
+    }
 }
 
 #[test]
 fn physical_and_virtual_ids_are_stable_across_upgrade() {
-    for (ep, id) in [(1, SWITCH), (2, SECOND), (3, THIRD)] {
+    for (ep, id) in [(1, SWITCH), (2, SECOND), (3, THIRD), (4, FOURTH)] {
         assert_eq!(os_relay_id(SWITCH, ep), id);
         assert_eq!(os_relay_id(id, ep), SWITCH);
-        for n in 1..=3 {
+        for n in 1..=4 {
             let mut reads = 0;
             let resolved = resolve(id, |i| {
                 reads += 1;
                 if i == SWITCH { n } else { 0 }
             });
             assert_eq!(resolved, if n >= ep { ep } else { 0 });
-            assert!(reads <= 3);
+            assert!(reads <= 4);
         }
     }
 }
@@ -87,7 +109,7 @@ fn real_device_wins_and_ambiguous_secondaries_are_not_addressable() {
 #[test]
 fn reports_cannot_invent_a_third_output_or_redirect_unrelated_clusters() {
     for src in 0..=u8::MAX {
-        for n in [2, 3] {
+        for n in [2, 3, 4] {
             let ok = src >= 1 && u32::from(src) <= n;
             assert_eq!(
                 os_relay_report(n, 6, src),
@@ -120,7 +142,7 @@ fn run(wire: Wire, count: u32, bank: &mut Bank, ep: u32, event: Event<'_>) -> Ve
 
 #[test]
 fn spinel_interview_reads_actual_lanes_and_configures_once_after_confirmation() {
-    for n in [2, 3] {
+    for n in [2, 3, 4] {
         let mut b = Bank::default();
         let init = run(Wire::Spinel, n, &mut b, 0, Event::Start);
         assert_eq!(init.len(), n as usize + 1);
@@ -143,7 +165,7 @@ fn spinel_interview_reads_actual_lanes_and_configures_once_after_confirmation() 
 
 #[test]
 fn zbhci_uses_big_endian_attributes_and_does_not_emit_spinel_commands() {
-    for n in [2, 3] {
+    for n in [2, 3, 4] {
         let mut b = Bank::default();
         let w = Wire::Zbhci(0x2010);
         let init = run(w, n, &mut b, 0, Event::Start);
@@ -180,7 +202,7 @@ fn zbhci_uses_big_endian_attributes_and_does_not_emit_spinel_commands() {
 
 #[test]
 fn commands_do_not_mutate_confirmed_state_and_only_read_the_requested_channel() {
-    for n in [2, 3] {
+    for n in [2, 3, 4] {
         for wire in [Wire::Spinel, Wire::Zbhci(0x2010)] {
             let mut b = Bank::default();
             let init = run(wire, n, &mut b, 0, Event::Start);
@@ -215,7 +237,7 @@ fn commands_do_not_mutate_confirmed_state_and_only_read_the_requested_channel() 
 
 #[test]
 fn all_independent_relay_states_survive_reverse_order_reports() {
-    for n in [2, 3] {
+    for n in [2, 3, 4] {
         for wire in [Wire::Spinel, Wire::Zbhci(0x2010)] {
             let mut b = Bank::default();
             run(wire, n, &mut b, 0, Event::Start);
@@ -254,7 +276,7 @@ fn discovery_after_an_early_report_does_not_inherit_ep_two_on_the_main_light() {
     for prior in [2, 3, 200] {
         let mut b = Bank {
             primary: prior,
-            lanes: [second, Lane::default(), Lane::default()],
+            lanes: [second, Lane::default(), Lane::default(), Lane::default()],
         };
         run(Wire::Zbhci(1), 2, &mut b, 0, Event::Start);
         assert_eq!(b.primary, 1);

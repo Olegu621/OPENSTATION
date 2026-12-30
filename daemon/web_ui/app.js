@@ -9182,8 +9182,8 @@
         }
       }
       if (typeof st.on === "boolean" && !st.hvacMode && parts.length <= 1) parts.push(st.on ? "Вкл" : "Выкл");
-      const gang = d.model === "TS0013" && d.manufacturer === "_TZ3000_teuxbx4c" && d.endpoints?.length === 1 ? d.endpoints[0] : 0;
-      if (gang) parts.push("Канал " + gang + " из 3");
+      const gang = d.channels > 1 ? d.channel : 0;
+      if (gang) parts.push("Канал " + gang + " из " + d.channels);
       sub.textContent = parts.join(" · ");
 
       const act = document.createElement("div");
@@ -9357,7 +9357,7 @@
       del.className = "btn btn-sm";
       del.textContent = gang ? "Удалить весь выключатель" : "Удалить";
       del.addEventListener("click", () => {
-        if (!confirm(gang ? "Удалить все три канала TS0013 из Zigbee? Потребуется повторное сопряжение." : "Удалить «" + (d.name || d.ieee) + "» из Zigbee? Для повторного подключения потребуется сопряжение.")) return;
+        if (!confirm(gang ? "Удалить все каналы выключателя из Zigbee? Потребуется повторное сопряжение." : "Удалить «" + (d.name || d.ieee) + "» из Zigbee? Для повторного подключения потребуется сопряжение.")) return;
         api("/api/zigbee/device/remove", "POST", { ieee: d.ieee })
           .then((r) => { lastZigbeeSig = ""; applyZigbeeState(r); })
           .catch((e) => showToast("Zigbee: " + e.message, true));
