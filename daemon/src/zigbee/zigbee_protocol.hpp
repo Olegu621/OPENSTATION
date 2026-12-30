@@ -798,8 +798,10 @@ inline std::vector<uint8_t> build_nwk_frame(uint8_t frame_type,
                                             bool include_src_ext = false,
                                             uint64_t dst_ext = 0,
                                             bool include_dst_ext = false,
-                                            uint8_t radius = 30) {
-    uint16_t fcf = static_cast<uint16_t>((frame_type & 0x03) | (2u << 2) | (1u << 6)); // ver=2, disc_route=1
+                                            uint8_t radius = 30,
+                                            bool discover_route = true) {
+    uint16_t fcf = static_cast<uint16_t>((frame_type & 0x03) | (2u << 2)); // ver=2
+    if (discover_route) fcf |= (1u << 6);
     if (secure) fcf |= (1u << 9);
     if (include_dst_ext) fcf |= (1u << 11);
     if (include_src_ext || secure) {
@@ -1031,6 +1033,106 @@ inline std::vector<uint8_t> build_aps_transport_link_key(uint8_t aps_counter,
     hdr.insert(hdr.end(), cipher.begin(), cipher.end());
     hdr.insert(hdr.end(), mic.begin(), mic.end());
     return hdr;
+}
+
+// APS Update Device (0x06): a router tells the Trust Center about its child.
+struct ApsUpdateDevice {
+    enum Status : uint8_t {
+        SecuredRejoin = 0x00,
+        UnsecuredJoin = 0x01,
+        Left = 0x02,
+        TrustCenterRejoin = 0x03, // unsecured, the device has lost the network key
+        HighSecuredRejoin = 0x04,
+        HighUnsecuredJoin = 0x05,
+        HighTrustCenterRejoin = 0x07,
+    };
+    uint64_t ieee = 0;
+    uint16_t short_addr = 0xFFFF;
+    uint8_t status = 0xFF;
+
+    bool secured_rejoin() const { return status == SecuredRejoin || status == HighSecuredRejoin; }
+    bool unsecured_join() const { return status == UnsecuredJoin || status == HighUnsecuredJoin; }
+    bool trust_center_rejoin() const { return status == TrustCenterRejoin || status == HighTrustCenterRejoin; }
+};
+
+inline bool parse_aps_update_device(const std::vector<uint8_t>& cmd, ApsUpdateDevice& out) {
+    if (cmd.size() < 12 || cmd[0] != 0x06) return false; // newer revisions append TLVs
+    out.ieee = read_le64(cmd.data() + 1);
+    out.short_addr = read_le16(cmd.data() + 9);
+    out.status = cmd[11];
+    return true;
+}
+
+// APS Tunnel (0x0E): the router removes the wrapping and hands the inner frame,
+// already encrypted for the child, to it without NWK security.
+inline std::vector<uint8_t> build_aps_tunnel(uint8_t aps_counter, uint64_t dst_ieee_le,
+                                             const std::vector<uint8_t>& secured_aps) {
+    std::vector<uint8_t> out{0x01, aps_counter, 0x0E};
+    write_le64(out, dst_ieee_le);
+    out.insert(out.end(), secured_aps.begin(), secured_aps.end());
+    return out;
+}
+
+// ---------------- NWK routing commands ----------------
+
+struct NwkRouteRequest {
+    uint8_t id = 0;
+    uint8_t cost = 0;
+    uint16_t target = 0xFFFF;
+    bool to_unicast = false; // neither many-to-one nor multicast
+};
+
+inline bool parse_nwk_route_request(const std::vector<uint8_t>& cmd, NwkRouteRequest& out) {
+    if (cmd.size() < 6 || cmd[0] != 0x01) return false;
+    out.to_unicast = (cmd[1] & 0x58) == 0;
+    out.id = cmd[2];
+    out.target = read_le16(cmd.data() + 3);
+    out.cost = cmd[5];
+    return true;
+}
+
+inline std::vector<uint8_t> build_nwk_route_reply(uint8_t id, uint16_t originator, uint16_t responder,
+                                                  uint64_t responder_ieee) {
+    std::vector<uint8_t> out{0x02, 0x20, id}; // responder IEEE included
+    write_le16(out, originator);
+    write_le16(out, responder);
+    out.push_back(0); // the path cost grows on the way back
+    write_le64(out, responder_ieee);
+    return out;
+}
+
+struct NwkLink {
+    uint16_t addr = 0;
+    uint8_t incoming = 0; // cost 1 (best) to 7, 0 is unknown
+    uint8_t outgoing = 0;
+};
+
+inline uint8_t link_cost(int rssi) {
+    return rssi >= -75 ? 1 : rssi >= -80 ? 2 : rssi >= -85 ? 3 : rssi >= -90 ? 5 : 7;
+}
+
+inline std::vector<uint8_t> build_nwk_link_status(std::vector<NwkLink> links) {
+    constexpr size_t kMax = 25; // fits one frame
+    if (links.size() > kMax) {
+        std::sort(links.begin(), links.end(), [](const auto& a, const auto& b) { return a.incoming < b.incoming; });
+        links.resize(kMax);
+    }
+    std::sort(links.begin(), links.end(), [](const auto& a, const auto& b) { return a.addr < b.addr; });
+    std::vector<uint8_t> out{0x08, static_cast<uint8_t>(0x60 | links.size())}; // first and last frame
+    for (const auto& l : links) {
+        write_le16(out, l.addr);
+        out.push_back(static_cast<uint8_t>((l.incoming & 7) | ((l.outgoing & 7) << 4)));
+    }
+    return out;
+}
+
+// How well the sender of a Link Status hears `addr`, 0 if it doesn't.
+inline uint8_t link_status_cost_of(const std::vector<uint8_t>& cmd, uint16_t addr) {
+    if (cmd.size() < 2) return 0;
+    const size_t count = cmd[1] & 0x1F;
+    for (size_t i = 0, off = 2; i < count && off + 3 <= cmd.size(); ++i, off += 3)
+        if (read_le16(cmd.data() + off) == addr) return cmd[off + 2] & 7;
+    return 0;
 }
 
 inline bool verify_aps_key_hash(const std::array<uint8_t, 16>& key, const uint8_t* expected16) {

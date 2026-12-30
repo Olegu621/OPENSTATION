@@ -58,6 +58,12 @@ struct ZigbeeDevice {
     bool has_pending_link_key = false;
     uint8_t nwk_seq = 1;
     uint32_t last_nwk_fc = 0;
+    // Set for a device behind a router, 0 means direct radio contact. `via` is the
+    // neighbour that gets our frames, `parent` has reported the device to us.
+    uint64_t via = 0;
+    uint64_t parent = 0;
+    int64_t network_key_ms = -1;
+    int64_t route_logged_ms = -1;
 
     // Live state is read from the device after startup.
     bool has_on = false;
@@ -381,6 +387,17 @@ private:
     void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
     void read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure);
     void restore_reporting_locked(ZigbeeDevice& dev);
+    void handle_nwk_command_locked(ZigbeeDevice& sender, const zigbee::MacFrame& mac, const zigbee::NwkFrame& nwk, int8_t rssi);
+    void handle_update_device_locked(ZigbeeDevice& router, const zigbee::ApsUpdateDevice& update);
+    void send_network_key_via_locked(ZigbeeDevice& router, ZigbeeDevice& dev);
+    uint16_t next_hop_locked(const ZigbeeDevice& dev) const;
+    bool waits_for_poll_locked(const ZigbeeDevice& dev) const;
+    void set_route_locked(ZigbeeDevice& dev, uint64_t via);
+    uint32_t take_nwk_counter_locked();
+    void send_nwk_broadcast_locked(uint8_t frame_type, uint8_t seq, const std::vector<uint8_t>& payload, uint8_t radius);
+    void start_permit_round_locked(int seconds);
+    void send_permit_join_locked();
+    void maintain_mesh_locked(int64_t now);
     bool repeated_broadcast_locked(uint16_t src_short, uint8_t seq);
     void forget_broadcasts_locked(uint16_t src_short);
     friend struct ZigbeeRouteTest;
@@ -493,6 +510,32 @@ private:
     uint8_t zcl_tsn_ = 1;
 
     int64_t permit_join_until_ms_ = 0;
+    // Opening the network: a broadcast repeated like any Zigbee broadcast, and a
+    // request to every known router, which has to answer.
+    struct PermitRound {
+        uint8_t seconds = 0;
+        uint8_t nwk_seq = 0;
+        uint8_t aps_seq = 0;
+        uint8_t zdo_tsn = 0;
+        int repeats = 0;
+        int64_t next_ms = 0;
+        int64_t check_ms = 0;
+        int64_t refresh_ms = 0;
+        std::unordered_map<uint64_t, bool> relayed;
+        std::unordered_map<uint64_t, bool> waiting;
+    } permit_;
+    struct Neighbor {
+        uint8_t incoming = 0, outgoing = 0;
+        int64_t seen_ms = 0;
+    };
+    std::unordered_map<uint64_t, Neighbor> neighbors_; // routers in direct contact
+    struct RouteReply {
+        uint8_t id = 0, cost = 0;
+        int64_t sent_ms = 0;
+    };
+    std::unordered_map<uint16_t, RouteReply> route_replies_;
+    int64_t next_link_status_ms_ = 0;
+    bool device_joined_ = false;
     bool db_dirty_ = false;
     int64_t last_db_save_ms_ = 0;
     uint32_t tx_since_save_ = 0;

@@ -842,6 +842,7 @@ void ZigbeeManager::worker_loop() {
                         permit_join_until_ms_ = 0;
                         pj_expired = true;
                     }
+                    if (!using_zbhci) maintain_mesh_locked(now_ms);
                     // Expire stale indirect frames anywhere in queue & clear hardware SrcMatch when empty
                     for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
                         if (qit->expires_steady_ms < now_ms) {
@@ -1158,6 +1159,7 @@ void ZigbeeManager::handle_mac_frame(const zigbee::MacFrame& mac, int8_t rssi, u
                         it->second.last_nwk_fc = 0;
                         it->second.has_pending_link_key = false;
                     }
+                    it->second.via = it->second.parent = 0;
                     assigned = it->second.short_addr;
                     status = 0x00;
                     pending_transport_key_[mac.src_ext] = true;
@@ -1261,6 +1263,7 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                     it->second.rssi = rssi;
                     it->second.last_seen_epoch = epoch_sec_now();
                     it->second.last_nwk_fc = 0;
+                    it->second.via = it->second.parent = 0;
                     if (nwk.payload.size() >= 2) {
                         it->second.rx_on_when_idle = (nwk.payload[1] & 0x08) != 0;
                     }
@@ -1295,7 +1298,14 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         return;
     }
 
-    if (nwk.frame_type != 0) return; // Other NWK cmds (link status/route req) ignored for single-hop coordinator
+    if (nwk.frame_type == 1) {
+        if (!nwk.security || nwk.payload.empty()) return;
+        std::lock_guard<std::mutex> lk(state_mu_);
+        if (const auto it = devices_.find(nwk.sec_src_ext); it != devices_.end())
+            handle_nwk_command_locked(it->second, mac, nwk, rssi);
+        return;
+    }
+    if (nwk.frame_type != 0) return;
 
     // NWK security is hop by hop: the auxiliary header names the router that sent
     // this copy, the NWK header names the author. They differ in a relayed frame.
@@ -1336,7 +1346,11 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         sender->second.online = true;
         sender->second.last_seen_epoch = epoch_sec_now();
         if (relayed) {
-            if (nwk.src_short == 0x0000) return; // our own broadcast, repeated by a router
+            if (nwk.src_short == 0x0000) { // our own broadcast, repeated by a router
+                if (permit_.seconds && nwk.seq == permit_.nwk_seq && permit_.relayed.emplace(sender_ieee, true).second)
+                    LOGI("Zigbee", "Permit Join broadcast repeated by %s", zigbee::ieee_to_hex(sender_ieee).c_str());
+                return;
+            }
             dev_ieee = nwk.has_src_ext ? nwk.src_ext : 0;
             if (!dev_ieee) {
                 if (const auto* d = find_device_by_short_locked(nwk.src_short)) dev_ieee = d->ieee;
@@ -1364,6 +1378,9 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         }
         it->second.online = true;
         it->second.last_seen_epoch = epoch_sec_now();
+        // Answer the way the device has reached us. A broadcast says little: it may
+        // be heard directly once from far away.
+        if (nwk.dst_short == 0x0000) set_route_locked(it->second, relayed ? sender_ieee : 0);
         pending_transport_key_.erase(dev_ieee);
         dev_tclk = it->second.link_key;
         pending_tclk = it->second.pending_link_key;
@@ -1379,6 +1396,21 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
                  zigbee::ieee_to_hex(dev_ieee).c_str(), nwk.src_short);
             return;
         }
+    }
+
+    if (aps.frame_type == 1 && !aps.payload.empty() && aps.payload[0] == 0x06) {
+        bool joined = false;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            const auto it = devices_.find(dev_ieee_for_update);
+            zigbee::ApsUpdateDevice update;
+            // Only a member of the network may introduce a device
+            if (it == devices_.end() || !nwk.security || !zigbee::parse_aps_update_device(aps.payload, update)) return;
+            handle_update_device_locked(it->second, update);
+            joined = std::exchange(device_joined_, false);
+        }
+        if (joined) emit_zigbee_event("device_joined");
+        return;
     }
 
     ZigbeeDevice dev_copy;
@@ -1448,14 +1480,15 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
 
             LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> sending %s TCLK (%s)",
                  zigbee::ieee_to_hex(dev.ieee).c_str(), repeated ? "the same" : "new",
-                 dev.rx_on_when_idle ? "direct" : "direct + on next poll");
+                 next_hop_locked(dev) != dev.short_addr ? "through a router"
+                     : waits_for_poll_locked(dev) ? "direct + on next poll" : "direct");
 
             auto hdr = zigbee::build_aps_transport_link_key(
                 aps_seq_++, dev.ieee, coord_ieee_, dev.pending_link_key, zigbee::kDefaultTrustCenterLinkKey,
                 aps_frame_counter_++);
             // Some sleepy devices keep the receiver on after RequestKey
             send_nwk_aps_to_device(dev.ieee, hdr, true, false, false, 10, false, true, false);
-            if (!dev.rx_on_when_idle) {
+            if (waits_for_poll_locked(dev)) {
                 // The others only listen after a poll. Queue the copy behind older
                 // frames: overtaking them would make them look like replays.
                 zigbee::replace_pending_write(indirect_queue_, dev.ieee, zigbee::PendingWrite::LinkKey);
@@ -1491,7 +1524,7 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
             auto confirm = zigbee::build_aps_verify_key_confirm(
                 aps_seq_++, dev.ieee, confirmed_key, confirmed_key, aps_frame_counter_++, status, 0x04);
             send_nwk_aps_to_device(dev.ieee, confirm, true, false, false, 0, false, true, true);
-            if (!dev.rx_on_when_idle) {
+            if (waits_for_poll_locked(dev)) {
                 send_nwk_aps_to_device(dev.ieee, confirm, true, true, false, 0, false, false, true);
             }
             if (status == 0x00) {
@@ -1610,8 +1643,14 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
         db_dirty_ = true;
         LOGI("Zigbee", "Device_annce %s short=0x%04X (rx_on=%d)",
              zigbee::ieee_to_hex(dev.ieee).c_str(), dev.short_addr, dev.rx_on_when_idle ? 1 : 0);
+        // A router that has just joined doesn't know that the network is open
+        if (const int64_t left = permit_join_until_ms_ - steady_ms_now(); left > 5000 && dev.is_ffd && dev.rx_on_when_idle)
+            send_zdo_request(dev.ieee, 0x0036, {static_cast<uint8_t>(left / 1000), 0x01});
         configure_button_locked(dev);
         queue_interview_steps(dev.ieee);
+    } else if (cluster_id == 0x8036 && zdo_pay.size() >= 2) { // Mgmt_Permit_Joining_rsp
+        permit_.waiting.erase(dev.ieee);
+        LOGI("Zigbee", "Permit Join answer from %s status=0x%02X", zigbee::ieee_to_hex(dev.ieee).c_str(), zdo_pay[1]);
     } else if (cluster_id == 0x8005 && zdo_pay.size() >= 6) { // Active_EP_rsp
         if (zdo_pay[1] == 0x00) {
             const uint8_t cnt = zdo_pay[4];
@@ -2303,7 +2342,11 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
     auto it = devices_.find(ieee);
     if (it == devices_.end()) return;
     const uint16_t dst_short = it->second.short_addr;
-    const bool indirect = !force_direct && (force_indirect || !it->second.rx_on_when_idle);
+    // The router holds frames for its sleepy children itself
+    const uint16_t hop = next_hop_locked(it->second);
+    const bool routed = hop != dst_short;
+    if (routed) prioritize = false; // keep the order of counters on the router
+    const bool indirect = !routed && !force_direct && (force_indirect || !it->second.rx_on_when_idle);
 
     auto nwk_pkt = zigbee::build_nwk_frame(
         0, dst_short, 0x0000, nwk_seq_++, aps_payload, nwk_secure, nwk_key_,
@@ -2312,7 +2355,7 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
         tx_since_save_ = 0;
         db_dirty_ = true;
     }
-    auto mac_psdu = zigbee::build_mac_data_short(mac_seq_++, pan_id_, dst_short, 0x0000, true, nwk_pkt);
+    auto mac_psdu = zigbee::build_mac_data_short(mac_seq_++, pan_id_, hop, 0x0000, true, nwk_pkt);
     if (indirect) {
         const int64_t now_ms = steady_ms_now();
         for (auto qit = indirect_queue_.begin(); qit != indirect_queue_.end();) {
@@ -2566,6 +2609,229 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
     }
 }
 
+uint16_t ZigbeeManager::next_hop_locked(const ZigbeeDevice& dev) const {
+    const ZigbeeDevice* d = &dev;
+    for (int hops = 0; d->via && hops < 4; ++hops) {
+        const auto it = devices_.find(d->via);
+        if (it == devices_.end() || !zigbee::is_valid_device_short_addr(it->second.short_addr)) break;
+        d = &it->second;
+    }
+    // The router is gone or the chain is a loop: try the device itself
+    return d->via ? dev.short_addr : d->short_addr;
+}
+
+bool ZigbeeManager::waits_for_poll_locked(const ZigbeeDevice& dev) const {
+    return !dev.rx_on_when_idle && next_hop_locked(dev) == dev.short_addr;
+}
+
+void ZigbeeManager::set_route_locked(ZigbeeDevice& dev, uint64_t via) {
+    if (via == dev.ieee) via = 0;
+    if (dev.via == via) return;
+    dev.via = via;
+    db_dirty_ = true;
+    // Queued frames wait for a poll that the router will get now
+    if (via) purge_indirect_for_locked(dev.ieee, false);
+    const int64_t now = steady_ms_now();
+    if (dev.route_logged_ms >= 0 && now - dev.route_logged_ms < 600000) return; // on the edge of the range
+    dev.route_logged_ms = now;
+    LOGI("Zigbee", "Route to %s: %s", zigbee::ieee_to_hex(dev.ieee).c_str(),
+         via ? ("through " + zigbee::ieee_to_hex(via)).c_str() : "direct");
+}
+
+uint32_t ZigbeeManager::take_nwk_counter_locked() {
+    if (++tx_since_save_ >= 200) {
+        tx_since_save_ = 0;
+        db_dirty_ = true;
+    }
+    return nwk_frame_counter_++;
+}
+
+void ZigbeeManager::send_nwk_broadcast_locked(uint8_t frame_type, uint8_t seq, const std::vector<uint8_t>& payload,
+                                              uint8_t radius) {
+    const auto nwk = zigbee::build_nwk_frame(frame_type, 0xFFFC, 0x0000, seq, payload, true, nwk_key_,
+                                             take_nwk_counter_locked(), coord_ieee_, true, 0, false, radius, false);
+    send_raw_mac_frame(zigbee::build_mac_data_short(mac_seq_++, pan_id_, 0xFFFF, 0x0000, false, nwk), true, 0);
+}
+
+void ZigbeeManager::handle_nwk_command_locked(ZigbeeDevice& sender, const zigbee::MacFrame& mac,
+                                              const zigbee::NwkFrame& nwk, int8_t rssi) {
+    const auto& cmd = nwk.payload;
+    const int64_t now = steady_ms_now();
+    if (cmd[0] == 0x01) { // Route Request
+        zigbee::NwkRouteRequest req;
+        if (!zigbee::parse_nwk_route_request(cmd, req) || !req.to_unicast || req.target != 0x0000 ||
+            !zigbee::is_valid_device_short_addr(nwk.src_short) || mac.src_mode != 2) return;
+        // Copies arrive over several paths. Answer the first and any better one.
+        const uint8_t cost = static_cast<uint8_t>(std::min(255, req.cost + zigbee::link_cost(rssi)));
+        for (auto it = route_replies_.begin(); it != route_replies_.end();)
+            it = now - it->second.sent_ms > 10000 ? route_replies_.erase(it) : std::next(it);
+        const auto known = route_replies_.find(nwk.src_short);
+        if (known != route_replies_.end() && known->second.id == req.id && known->second.cost <= cost) return;
+        route_replies_[nwk.src_short] = {req.id, cost, now};
+        const auto reply = zigbee::build_nwk_frame(
+            1, mac.src_short, 0x0000, nwk_seq_++,
+            zigbee::build_nwk_route_reply(req.id, nwk.src_short, 0x0000, coord_ieee_), true, nwk_key_,
+            take_nwk_counter_locked(), coord_ieee_, true, 0, false, 30, false);
+        send_raw_mac_frame(zigbee::build_mac_data_short(mac_seq_++, pan_id_, mac.src_short, 0x0000, true, reply), true, 3);
+        LOGI("Zigbee", "Route Request from 0x%04X through %s cost=%u -> Route Reply",
+             nwk.src_short, zigbee::ieee_to_hex(sender.ieee).c_str(), cost);
+    } else if (cmd[0] == 0x03 && cmd.size() >= 4) { // Network Status
+        LOGW("Zigbee", "Network Status 0x%02X for 0x%04X from 0x%04X (through %s)", cmd[1],
+             zigbee::read_le16(cmd.data() + 2), nwk.src_short, zigbee::ieee_to_hex(sender.ieee).c_str());
+    } else if (cmd[0] == 0x08 && mac.src_mode == 2 && mac.src_short == nwk.src_short) { // Link Status
+        if (sender.short_addr != nwk.src_short) return;
+        auto& n = neighbors_[sender.ieee];
+        if (!n.seen_ms) LOGI("Zigbee", "Router %s is in range (rssi=%d)", zigbee::ieee_to_hex(sender.ieee).c_str(), rssi);
+        n = {zigbee::link_cost(rssi), zigbee::link_status_cost_of(cmd, 0x0000), now};
+        sender.is_ffd = sender.online = true;
+        sender.lqi = static_cast<uint8_t>(std::clamp((static_cast<int>(rssi) + 100) * 4, 0, 255));
+        sender.rssi = rssi;
+        sender.last_seen_epoch = epoch_sec_now();
+    }
+}
+
+// Trust Center side of a join through a router. The new device can't talk to us
+// before it has the network key, so the router reports it and passes the key on.
+void ZigbeeManager::handle_update_device_locked(ZigbeeDevice& router, const zigbee::ApsUpdateDevice& u) {
+    const auto ieee = zigbee::ieee_to_hex(u.ieee);
+    LOGI("Zigbee", "APS Update Device from %s: %s short=0x%04X status=0x%02X",
+         zigbee::ieee_to_hex(router.ieee).c_str(), ieee.c_str(), u.short_addr, u.status);
+    if (!u.ieee || u.ieee == coord_ieee_ || u.ieee == router.ieee) return;
+    auto it = devices_.find(u.ieee);
+    const bool known = it != devices_.end();
+    if (u.status == zigbee::ApsUpdateDevice::Left) {
+        // It may have moved to another parent already
+        if (known && it->second.parent == router.ieee) {
+            it->second.online = false;
+            it->second.parent = 0;
+            set_route_locked(it->second, 0);
+        }
+        return;
+    }
+    if (!zigbee::is_valid_device_short_addr(u.short_addr)) return;
+    const int64_t now = steady_ms_now();
+    const bool open = permit_join_until_ms_ > now;
+    const bool own_key = known && it->second.link_key != zigbee::kDefaultTrustCenterLinkKey;
+    // The default link key is public. It may only protect the network key while
+    // the user is adding devices.
+    const bool allowed = u.secured_rejoin() ? known || open
+                       : u.unsecured_join() ? open
+                       : u.trust_center_rejoin() && (own_key || open);
+    if (!allowed) {
+        LOGW("Zigbee", "%s is not allowed to join through %s (permit join %s)", ieee.c_str(),
+             zigbee::ieee_to_hex(router.ieee).c_str(), open ? "open" : "closed");
+        return;
+    }
+    if (const auto* owner = find_device_by_short_locked(u.short_addr); owner && owner->ieee != u.ieee) {
+        // Without the key the device gives up and comes back with another address
+        LOGW("Zigbee", "Short addr 0x%04X of %s belongs to %s, waiting for another one", u.short_addr,
+             ieee.c_str(), zigbee::ieee_to_hex(owner->ieee).c_str());
+        return;
+    }
+    if (!known) {
+        ZigbeeDevice d;
+        d.ieee = u.ieee;
+        d.name = "Zigbee " + ieee.substr(12);
+        it = devices_.emplace(u.ieee, std::move(d)).first; // `router` stays valid
+    }
+    auto& dev = it->second;
+    purge_indirect_for_locked(dev.ieee, false);
+    const bool repeated = u.short_addr == dev.short_addr && router.ieee == dev.parent &&
+                          dev.network_key_ms >= 0 && now - dev.network_key_ms < 500;
+    dev.short_addr = u.short_addr;
+    dev.parent = router.ieee;
+    set_route_locked(dev, router.via ? router.via : router.ieee);
+    dev.online = true;
+    dev.last_seen_epoch = epoch_sec_now();
+    router.is_ffd = true;
+    db_dirty_ = true;
+    device_joined_ = true;
+    if (u.secured_rejoin() || repeated) return;
+
+    pending_transport_key_.erase(dev.ieee);
+    tclk_pending_.erase(dev.ieee);
+    last_interview_ms_.erase(dev.ieee);
+    forget_broadcasts_locked(dev.short_addr);
+    dev.last_nwk_fc = 0;
+    dev.has_pending_link_key = false;
+    // A device that joins from scratch has forgotten its own link key
+    if (u.unsecured_join()) dev.link_key = zigbee::kDefaultTrustCenterLinkKey;
+    dev.network_key_ms = now;
+    send_network_key_via_locked(router, dev);
+}
+
+void ZigbeeManager::send_network_key_via_locked(ZigbeeDevice& router, ZigbeeDevice& dev) {
+    const auto key = zigbee::build_aps_transport_network_key(
+        aps_seq_++, dev.ieee, coord_ieee_, nwk_key_, dev.link_key, aps_frame_counter_++, 0);
+    send_nwk_aps_to_device(router.ieee, zigbee::build_aps_tunnel(aps_seq_++, dev.ieee, key), true, false, false, 0,
+                           false, true);
+    LOGI("Zigbee", "Network key for %s sent through %s (APS Tunnel)", zigbee::ieee_to_hex(dev.ieee).c_str(),
+         zigbee::ieee_to_hex(router.ieee).c_str());
+}
+
+void ZigbeeManager::send_permit_join_locked() {
+    const auto aps = zigbee::build_aps_data(0, 0x0036, 0x0000, 0, permit_.aps_seq, false,
+                                            {permit_.zdo_tsn, permit_.seconds, 0x01}); // TC_Significance
+    send_nwk_broadcast_locked(0, permit_.nwk_seq, aps, 30);
+}
+
+void ZigbeeManager::start_permit_round_locked(int seconds) {
+    const int64_t now = steady_ms_now();
+    permit_ = PermitRound{};
+    permit_.seconds = static_cast<uint8_t>(seconds);
+    permit_.nwk_seq = nwk_seq_++;
+    permit_.aps_seq = aps_seq_++;
+    permit_.zdo_tsn = zdo_tsn_++;
+    permit_.repeats = 2;
+    permit_.next_ms = now + 500;
+    permit_.check_ms = now + 5000;
+    // Routers may forget it or restart. Remind them while the network is open.
+    if (seconds > 60) permit_.refresh_ms = now + 45000;
+    send_permit_join_locked();
+    for (auto& [ieee, d] : devices_) {
+        if (!d.rx_on_when_idle || !d.online || permit_.waiting.size() >= 16) continue;
+        send_zdo_request(ieee, 0x0036, {permit_.seconds, 0x01});
+        permit_.waiting[ieee] = true;
+    }
+    LOGI("Zigbee", "Permit Join %ds sent: broadcast and %zu routers", seconds, permit_.waiting.size());
+}
+
+// Called twice a second. Only what neighbours need to use us as a router's peer.
+void ZigbeeManager::maintain_mesh_locked(int64_t now) {
+    if (permit_.repeats > 0 && now >= permit_.next_ms) {
+        --permit_.repeats;
+        permit_.next_ms = now + 500;
+        send_permit_join_locked();
+    }
+    if (permit_.check_ms && now >= permit_.check_ms) {
+        permit_.check_ms = 0;
+        for (const auto& kv : permit_.waiting)
+            LOGW("Zigbee", "Permit Join: no answer from %s%s", zigbee::ieee_to_hex(kv.first).c_str(),
+                 permit_.relayed.count(kv.first) ? ", but it repeated the broadcast" : "");
+    }
+    if (permit_.refresh_ms && now >= permit_.refresh_ms) {
+        const int left = static_cast<int>((permit_join_until_ms_ - now) / 1000);
+        permit_.refresh_ms = 0;
+        if (left > 5) start_permit_round_locked(left);
+    }
+    if (now >= next_link_status_ms_) {
+        // Without it routers consider the link to us dead: they don't use it for
+        // routes and drop route discovery that comes over it.
+        next_link_status_ms_ = now + 15000;
+        std::vector<zigbee::NwkLink> links;
+        for (auto it = neighbors_.begin(); it != neighbors_.end();) {
+            const auto dev = devices_.find(it->first);
+            if (dev == devices_.end() || now - it->second.seen_ms > 60000) {
+                it = neighbors_.erase(it);
+                continue;
+            }
+            links.push_back({dev->second.short_addr, it->second.incoming, it->second.outgoing});
+            ++it;
+        }
+        send_nwk_broadcast_locked(1, nwk_seq_++, zigbee::build_nwk_link_status(std::move(links)), 1);
+    }
+}
+
 // Broadcast transaction table: true if this broadcast has been handled already.
 bool ZigbeeManager::repeated_broadcast_locked(uint16_t src_short, uint8_t seq) {
     const int64_t now = steady_ms_now();
@@ -2695,22 +2961,11 @@ int ZigbeeManager::permit_join_remaining_sec() const {
 bool ZigbeeManager::set_permit_join(int seconds) {
     if (!hw_present_.load() || !ready_.load()) return false;
     const int clamped = std::clamp(seconds, 0, 254);
-    uint16_t pid = 0x1A62;
-    uint64_t cie = 0;
-    uint8_t mseq = 1, nseq = 1, aseq = 1, ztsn = 1;
-    uint32_t fc = 1;
-    std::array<uint8_t, 16> nk{};
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         permit_join_until_ms_ = (clamped > 0) ? (steady_ms_now() + static_cast<int64_t>(clamped) * 1000) : 0;
-        pid = pan_id_;
-        cie = coord_ieee_;
-        mseq = mac_seq_++;
-        nseq = nwk_seq_++;
-        aseq = aps_seq_++;
-        ztsn = zdo_tsn_++;
-        fc = nwk_frame_counter_++;
-        nk = nwk_key_;
+        // Mgmt_Permit_Joining_req (ZDO 0x0036): devices also join through routers
+        if (transport_.load() != TransportMode::Zbhci) start_permit_round_locked(clamped);
     }
     if (transport_.load() == TransportMode::Zbhci) {
         send_zbhci_raw(zigbee::zbhci::build_permit_join(static_cast<uint8_t>(clamped)));
@@ -2718,12 +2973,6 @@ bool ZigbeeManager::set_permit_join(int seconds) {
         emit_zigbee_event("permit_join_changed");
         return true;
     }
-    // Broadcast Mgmt_Permit_Joining_req (ZDO 0x0036) to 0xFFFC
-    std::vector<uint8_t> zdo{ztsn, static_cast<uint8_t>(clamped), 0x01};
-    auto aps = zigbee::build_aps_data(0, 0x0036, 0x0000, 0, aseq, false, zdo);
-    auto nwk = zigbee::build_nwk_frame(0, 0xFFFC, 0x0000, nseq, aps, true, nk, fc, cie, true);
-    auto mac = zigbee::build_mac_data_short(mseq, pid, 0xFFFF, 0x0000, false, nwk);
-    send_raw_mac_frame(mac, true, 0);
     LOGI("Zigbee", "Permit Join set to %ds", clamped);
     emit_zigbee_event("permit_join_changed");
     return true;
@@ -3259,6 +3508,9 @@ bool ZigbeeManager::reset_network() {
         tclk_pending_.clear();
         last_interview_ms_.clear();
         broadcasts_.clear();
+        neighbors_.clear();
+        route_replies_.clear();
+        permit_ = PermitRound{};
         src_matched_exts_.clear();
         src_matched_shorts_.clear();
         if (!read_urandom(nwk_key_.data(), nwk_key_.size())) {
@@ -3340,6 +3592,8 @@ json::Value ZigbeeManager::get_status_json() const {
         o["lqi"] = Value::make_int(d.lqi);
         o["rssi"] = Value::make_int(d.rssi);
         o["lastSeen"] = Value::make_int(d.last_seen_epoch);
+        if (d.via) o["via"] = Value::make_str(zigbee::ieee_to_hex(d.via));
+        if (d.parent) o["parent"] = Value::make_str(zigbee::ieee_to_hex(d.parent));
 
         Value st = Value::make_obj();
         if (d.has_on) st["on"] = Value::make_bool(d.on_state);
@@ -3515,6 +3769,8 @@ bool ZigbeeManager::load_network_db() {
                 d.color_capabilities = x->as_int();
             if (auto* x = item.get("rxOnWhenIdle"); x && x->is_bool()) d.rx_on_when_idle = x->as_bool();
             if (auto* x = item.get("interviewed"); x && x->is_bool()) d.interviewed = x->as_bool();
+            for (auto [key, field] : {std::pair{"via", &d.via}, std::pair{"parent", &d.parent}})
+                if (auto* x = item.get(key); x && x->is_str()) *field = zigbee::hex_to_ieee(x->as_str()).value_or(0);
             if (auto* x = item.get("linkKey"); x && x->is_str()) {
                 hex_to_bytes(x->as_str(), d.link_key.data(), 16);
             }
@@ -3617,6 +3873,8 @@ bool ZigbeeManager::save_network_db(bool force) {
             o["rxOnWhenIdle"] = Value::make_bool(d.rx_on_when_idle);
             o["interviewed"] = Value::make_bool(d.interviewed);
             o["linkKey"] = Value::make_str(bytes_to_hex(d.link_key.data(), 16));
+            if (d.via) o["via"] = Value::make_str(zigbee::ieee_to_hex(d.via));
+            if (d.parent) o["parent"] = Value::make_str(zigbee::ieee_to_hex(d.parent));
             Value eps = Value::make_arr();
             for (uint8_t ep : d.endpoints) eps.push(Value::make_int(ep));
             o["endpoints"] = std::move(eps);
