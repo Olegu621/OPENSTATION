@@ -9,8 +9,11 @@ import unittest
 
 HEADER = (Path(__file__).parents[1] / "src/ota/ota_launcher.hpp").read_text(encoding="utf-8")
 INSTALL = re.search(r'R"SH\((.*?)\)SH"', HEADER, re.DOTALL)[1].replace("/system/bin/pm", "fake_pm")
+# Never use the host's Android staging location, even when running against a real SDK.
+INSTALL = INSTALL.replace("/data/local/tmp/", "./")
 MOCK = r"""
 LAUNCHER_APK="$PWD/new file.apk"
+getprop() { echo "${sdk:-28}"; }
 timeout() { shift; "$@"; }
 sleep() { :; }
 fake_pm() {
@@ -46,6 +49,54 @@ fake_pm() {
 
 
 class LauncherInstallTest(unittest.TestCase):
+    def test_api23_private_source(self):
+        stub = r"""
+sdk=23
+IME_APK=$LAUNCHER_APK
+fake_pm() {
+  case "$1" in
+    path)
+      [ "$#" = 2 ] || exit 5
+      [ "$2" = "com.openstation.$pkg" ] || exit 6
+      printf 'package:%s/base.apk\n' "$PWD"
+      return 0 ;;
+    install)
+      [ "$2 $3 $4" = "--user 0 -r" ] || exit 7
+      if [ "$pkg" = ime ]; then
+        [ "$5" = -d ] && [ "$#" = 6 ] || exit 8
+        target=$6
+      else
+        [ "$#" = 5 ] || exit 9
+        target=$5
+      fi ;;
+    *) touch forbidden; exit 10 ;;
+  esac
+  case "$target" in ./openstation-pm-*/verified.apk) ;; *) exit 11 ;; esac
+  cmp -s "$LAUNCHER_APK" "$target" || exit 12
+  echo "$target" >> calls
+  if [ "$scenario" = reject ]; then echo "Failure [INSTALL_FAILED_INVALID_URI]"; return 1; fi
+  if [ "$scenario" != stale ]; then cp "$target" base.apk || return 1; fi
+  echo Success
+}
+if [ "$scenario" = copy_error ]; then cp() { return 1; }; fi
+if [ "$pkg" = ime ]; then install_legacy_ime; else install_launcher; fi
+"""
+        for pkg in ("ime", "launcher"):
+            for scenario in ("success", "reject", "copy_error", "stale"):
+                with self.subTest(pkg=pkg, scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "base.apk").write_bytes(b"old")
+                    (root / "new file.apk").write_bytes(b"candidate")
+                    result = subprocess.run([os.environ.get("OPENSTATION_TEST_BASH", "bash"), "-c", MOCK + INSTALL + stub],
+                                            cwd=tmp, env=dict(os.environ, scenario=scenario, pkg=pkg),
+                                            capture_output=True, encoding="utf-8", timeout=15)
+                    self.assertEqual(result.returncode == 0, scenario == "success", (result.stdout, result.stderr))
+                    self.assertEqual((root / "calls").exists(), scenario != "copy_error")
+                    self.assertFalse((root / "forbidden").exists())
+                    self.assertFalse(list(root.glob("openstation-pm-*")))
+                    self.assertEqual((root / "new file.apk").read_bytes(), b"candidate")
+                    self.assertEqual((root / "base.apk").read_bytes(), b"candidate" if scenario == "success" else b"old")
+
     def run_case(self, scenario, ok, reason="", attempts=1):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

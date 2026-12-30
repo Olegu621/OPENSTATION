@@ -3,6 +3,11 @@
 #include <cstddef>
 
 namespace openstation {
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_GATE_PARITY)
+#ifdef OPENSTATION_GATE_PARITY
+namespace legacy_gate {
+#endif
+
 // Android's MIC preset may already include vendor noise reduction. Keep
 // WebRTC VAD and echo cancellation, but avoid stacking very-high NS on it.
 inline int capture_ns_level(bool vendor_input, bool clarity) {
@@ -57,4 +62,36 @@ inline float dialogue_activity_threshold(float processed_noise) {
 inline float vqe_raw_activity_threshold(float raw_noise) {
     return std::max(44.0f, raw_noise * 1.65f + 10.0f);
 }
+
+#ifdef OPENSTATION_GATE_PARITY
+} // namespace legacy_gate
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+struct VqeFloorGuard;
+namespace gate_ffi {
+extern "C" int os_ns_level(bool, bool);
+extern "C" float os_voice_level(unsigned, float, float);
+extern "C" float os_floor_observe(VqeFloorGuard*, float, float, float, size_t, bool);
+} // namespace gate_ffi
+
+inline int capture_ns_level(bool vendor, bool clarity) { return gate_ffi::os_ns_level(vendor, clarity); }
+inline float vqe_target_rms(float s) { return gate_ffi::os_voice_level(0, s, 0); }
+inline float vqe_max_speech_gain(float s) { return gate_ffi::os_voice_level(1, s, 0); }
+inline float vqe_idle_gain_cap(float s) { return gate_ffi::os_voice_level(2, s, 0); }
+inline float vqe_speech_trigger(float floor, float s) { return gate_ffi::os_voice_level(3, s, floor); }
+inline float dialogue_activity_threshold(float noise) { return gate_ffi::os_voice_level(4, 0, noise); }
+inline float vqe_raw_activity_threshold(float noise) { return gate_ffi::os_voice_level(5, 0, noise); }
+
+struct VqeFloorGuard {
+    static constexpr size_t kWindow = 480 * 16;
+    size_t samples = 0;
+    float minimum = 0.0f, previous = 0.0f;
+
+    float observe(float rms, float floor, float sensitivity, size_t count, bool eligible) {
+        return gate_ffi::os_floor_observe(this, rms, floor, sensitivity, count, eligible);
+    }
+};
+#endif
+
 } // namespace openstation

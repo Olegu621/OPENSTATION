@@ -4,10 +4,13 @@
 #include <charconv>
 #include <string>
 #include <string_view>
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/wake_ffi.hpp"
+#endif
 
 namespace openstation {
 
-enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, AlarmStop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop };
+enum class QuickCommand { None, Louder, Quieter, Next, Previous, Play, Pause, Stop, AlarmStop, VideoNext, VideoPrevious, VideoStop, Seek, Home, YouTube, YouTubeSearch, RadioPlay, RadioNext, RadioPrev, RadioStop, LocalPhrase };
 
 struct QuickAction {
     QuickCommand command = QuickCommand::None;
@@ -16,6 +19,10 @@ struct QuickAction {
     AlarmTarget alarm_target = AlarmTarget::Any;
 };
 
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_SPOKEN_PARITY)
+#ifdef OPENSTATION_SPOKEN_PARITY
+namespace legacy_quick {
+#endif
 struct QuickPhrase {
     std::string_view text;
     QuickCommand command;
@@ -244,12 +251,14 @@ inline std::string_view quick_request(std::string_view s) {
 }
 
 inline bool quick_single_target(std::string_view query, size_t max_bytes) {
-    if (query.empty() || query.size() > max_bytes || query.find_first_of("\r\n") != query.npos ||
+    if (query.empty() || query.size() > max_bytes || query.find('\0') != query.npos || query.find_first_of("\r\n") != query.npos ||
         query.find_first_not_of(" ,\t.?!") == query.npos) return false;
     for (auto clause : {"если ", "когда ", "не надо", "не включай", "не сейчас", "не нужно",
                         "и выключи ", "и включи ", "и поставь ", "и сделай ", "и запусти "}) {
-        auto pos = query.find(clause);
-        if (pos == 0 || (pos != query.npos && query[pos-1] == ' ')) return false;
+        for (auto pos = query.find(clause); pos != query.npos; pos = query.find(clause, pos+1)) {
+            if (pos == 0 || query[pos-1] == ' ' || query[pos-1] == '\t' ||
+                query[pos-1] == '\v' || query[pos-1] == '\f') return false;
+        }
     }
     return true;
 }
@@ -297,4 +306,39 @@ inline QuickAction quick_command_from_transcript(std::string_view transcript) {
     return {};
 }
 
+#ifdef OPENSTATION_SPOKEN_PARITY
+} // namespace legacy_quick
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+namespace spoken_ffi {
+using wake_ffi::Bytes;
+inline Bytes bytes(std::string_view text) {
+    return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
+}
+struct Reply {
+    int32_t kind, value, command, target;
+    size_t size;
+    char text[240];
+};
+static_assert(offsetof(Reply, text) == 16 + sizeof(size_t));
+static_assert(int(QuickCommand::RadioStop)==19 && int(AlarmTarget::Alarm)==2);
+extern "C" Reply os_parse_spoken(Bytes, Bytes, uint8_t);
+extern "C" int32_t os_quick_duration(Bytes, int32_t);
+extern "C" size_t os_spoken_target(Bytes, Bytes, uint8_t, uint8_t*, size_t);
+inline QuickAction media(const Reply& r) {
+    if (r.command <= 0 || r.command > int(QuickCommand::RadioStop) ||
+        r.target < 0 || r.target > int(AlarmTarget::Alarm) || r.size>sizeof(r.text)) return {};
+    return {QuickCommand(r.command), r.value, std::string(r.text,r.size), AlarmTarget(r.target)};
+}
+} // namespace spoken_ffi
+
+inline QuickAction quick_command_from_transcript(std::string_view transcript) {
+    return spoken_ffi::media(spoken_ffi::os_parse_spoken(spoken_ffi::bytes(transcript),{},0));
+}
+inline int quick_duration_seconds(std::string_view text, int limit) {
+    return spoken_ffi::os_quick_duration(spoken_ffi::bytes(text),limit);
+}
+#endif
 } // namespace openstation

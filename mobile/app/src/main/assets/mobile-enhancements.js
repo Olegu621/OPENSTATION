@@ -43,6 +43,7 @@
   };
 
   window.__osmCloseTopLayer = () => {
+    if ($('osFirstRun')) return $('osFirstRun').dispatchEvent(new Event('openstation:setup-back'));
     const dialog = document.querySelector('dialog[open]');
     if (dialog) { dialog.close(); return true; }
     if ($('wizardModal')?.getClientRects().length) {

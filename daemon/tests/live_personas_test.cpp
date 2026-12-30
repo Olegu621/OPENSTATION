@@ -169,6 +169,13 @@ int main() {
     assert(prompt.find("Джарвис") != std::string::npos);
     assert(prompt.find("user: привет") != std::string::npos);
     assert(prompt.find("Юмор") != std::string::npos);
+    for (const auto& persona : builtins) {
+        const auto renamed = personas::profile_prompt(persona, "user: Привет, Кибер-Демон", " Серёга ");
+        assert(renamed.find("Ты — " + persona.name) == std::string::npos);
+        assert(renamed.find("Представляйся именем «Серёга»") != std::string::npos);
+        assert(renamed.find("user: Привет, Кибер-Демон") != std::string::npos);
+        assert(personas::profile_prompt(persona, "", "  ") == personas::profile_prompt(persona, ""));
+    }
 
     std::printf("ALL_LIVE_PERSONAS_TESTS_PASSED\n");
     return 0;

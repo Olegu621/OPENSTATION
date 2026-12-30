@@ -9,6 +9,11 @@
 #include <string_view>
 
 namespace openstation {
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_GATE_PARITY)
+#ifdef OPENSTATION_GATE_PARITY
+namespace legacy_gate {
+#endif
+
 
 // Computes RMS and peak magnitude (in int16 scale 0..32768) for a normalized [-1, 1] window.
 inline void compute_window_rms_and_peak_i16(const float* samples, size_t count,
@@ -129,7 +134,7 @@ inline size_t wake_vad_reset_windows(bool quick_commands, size_t window_samples)
 // A rolling history of 32 ms energy/VAD decisions. No additional PCM.
 struct WakeAddressHistory {
     enum class Decision { Accept, NoSpeech, Mention };
-    struct Frame { float level; bool audible, voiced, sibilant; };
+    struct Frame { float level; bool audible, voiced, sibilant, above_music_floor; };
     static constexpr int capacity = 96;
     std::array<Frame,capacity> frames{};
     int head = 0, count = 0;
@@ -142,7 +147,8 @@ struct WakeAddressHistory {
         return crossings * 3 > count;
     }
     void push(float rms, float floor, bool voiced, bool sibilant = false) {
-        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced, sibilant};
+        frames[head] = {rms, rms >= std::max(32.f, floor * 1.65f), voiced, sibilant,
+                        rms >= std::max(40.f, floor * 1.25f)};
         head = (head + 1) % capacity;
         count = std::min(capacity, count + 1);
     }
@@ -152,7 +158,8 @@ struct WakeAddressHistory {
     // Transport & volume commands have no wake name. Require a short isolated speech
     // burst even over music. Each frame is 32 ms, and one encoder chunk can
     // defer the hit by ~640 ms. Do not treat continuous vocals as commands.
-    float music_foreground_threshold() const {
+    float music_foreground_threshold(bool& adaptive_bed) const {
+        adaptive_bed = false;
         const int win_n = std::min(count, 56);
         if (win_n <= 0) return 0.0f;
         float peak = 0.0f;
@@ -172,6 +179,7 @@ struct WakeAddressHistory {
             // Avoid a cliff at 1.95x where normal-volume commands ("тише", "пауза", "дальше")
             // at 1.45x..1.9x over the music bed dropped fg_thr to 0.07*peak and failed 100%.
             if (peak >= bed * 1.45f) {
+                adaptive_bed = win_n >= 16 && bed >= 40.f;
                 const float adaptive = bed + (peak - bed) * 0.38f;
                 fg_thr = std::max(fg_thr, std::min(0.82f * peak, std::max(bed * 1.25f, adaptive)));
             }
@@ -179,17 +187,28 @@ struct WakeAddressHistory {
         return fg_thr;
     }
 
-    bool isolated_music_word(bool require_s_onset, int max_frames,
-                             int min_gap = 5, bool allow_sibilant_only = false) const {
-        if (count <= 0) return false;
-        const float fg_thr = music_foreground_threshold();
-        const auto foreground = [fg_thr](const Frame& f) {
-            return f.audible && f.level >= fg_thr;
+    // The global floor can climb with playback. Only relax the fixed floor for
+    // a detected music command with a measured local bed and a clear peak.
+    // Include the entire burst when checking duration and surrounding gaps.
+    auto music_foreground() const {
+        bool adaptive_bed;
+        const float threshold = music_foreground_threshold(adaptive_bed);
+        return [threshold, adaptive_bed](const Frame& f) {
+            return f.level >= threshold && (f.audible || (adaptive_bed && f.above_music_floor));
         };
+    }
+
+    bool isolated_music_word(bool require_s_onset, int max_frames,
+                             int min_gap = 5, bool allow_sibilant_only = false,
+                             bool guard_dialogue = false) const {
+        if (count <= 0) return false;
+        const auto foreground = music_foreground();
         int begin = 0;
         while (begin < count && !foreground(ago(begin))) ++begin;
         if (begin < (allow_sibilant_only ? 2 : 3) || begin > (allow_sibilant_only ? 32 : 30) || begin == count) return false;
-        int voiced = 0, sibilant_fg = 0, gap = 0;
+        int voiced = 0, unvoiced_sibilants = 0, gap = 0, foreground_frames = 0;
+        bool strong = false;
+        float word_peak = 0.f;
         for (int i = begin; i < count; ++i) {
             const auto& f = ago(i);
             if (!foreground(f)) {
@@ -198,13 +217,25 @@ struct WakeAddressHistory {
                 // ("тише", "стоп") may retain only 1-2 Silero-voiced vowel frames alongside
                 // strong sibilance, whereas pure unvoiced music thumps have voiced == 0.
                 const bool voice_ok = (voiced >= 2) ||
-                                      (voiced >= 1 && sibilant_fg >= 1) ||
-                                      (allow_sibilant_only && (voiced >= 1 || sibilant_fg >= 2));
-                if (!voice_ok) return false;
+                                      (voiced == 1 && unvoiced_sibilants >= 1) ||
+                                      (allow_sibilant_only && (voiced >= 1 || unvoiced_sibilants >= 2));
+                if (!voice_ok || foreground_frames < (strong ? 2 : 3)) return false;
                 // Both forms of "следующая" start with /s/. A vowel lasting
                 // >=96 ms before that consonant suggests a connected phrase.
                 // A band-limited microphone may miss /s/ altogether.
                 const int onset = i - gap;
+                // A louder syllable in continuous speech can clear the adaptive
+                // music threshold. Inspect the 384 ms *before* the word. VAD
+                // hangs over after speech, so the trailing frames cannot tell.
+                if (guard_dialogue && count > onset + 12) {
+                    int conversation = 0;
+                    for (int j = 1; j <= 12; ++j) {
+                        const auto& prior = ago(onset + j);
+                        if (prior.voiced && prior.audible && prior.level >= word_peak * .5f)
+                            ++conversation;
+                    }
+                    if (conversation >= 10) return false;
+                }
                 if (require_s_onset && onset - begin >= 6) {
                     for (int j = 0; j < 6; ++j) {
                         const auto& frame = ago(onset - j);
@@ -215,8 +246,12 @@ struct WakeAddressHistory {
             } else {
                 if (i - begin >= max_frames) return false;
                 gap = 0;
+                ++foreground_frames;
+                word_peak = std::max(word_peak, f.level);
+                strong |= f.audible;
                 voiced += f.voiced;
-                sibilant_fg += f.sibilant;
+                // A noisy 32 ms window cannot corroborate its own voice detection.
+                unvoiced_sibilants += f.sibilant && !f.voiced;
             }
         }
         return false;
@@ -227,10 +262,7 @@ struct WakeAddressHistory {
     // to confirm trailing silence instead of immediately discarding the command.
     bool music_word_still_trailing(int max_frames, int min_gap = 5) const {
         if (count <= 0) return false;
-        const float fg_thr = music_foreground_threshold();
-        const auto foreground = [fg_thr](const Frame& f) {
-            return f.audible && f.level >= fg_thr;
-        };
+        const auto foreground = music_foreground();
         int begin = 0;
         while (begin < count && !foreground(ago(begin))) ++begin;
         if (begin >= 3 || begin == count) return false;
@@ -245,6 +277,15 @@ struct WakeAddressHistory {
         }
         return false;
     }
+    enum class MusicDecision { Reject, Wait, Accept };
+    MusicDecision music_decision(bool require_s_onset, int max_frames, int min_gap = 5,
+                                 bool allow_sibilant_only = false, bool guard_dialogue = false) const {
+        if (isolated_music_word(require_s_onset, max_frames, min_gap, allow_sibilant_only, guard_dialogue))
+            return MusicDecision::Accept;
+        // Once the quiet tail has closed, a later burst cannot confirm this hit.
+        return music_word_still_trailing(max_frames, min_gap) ? MusicDecision::Wait : MusicDecision::Reject;
+    }
+
     bool isolated_music_word(bool next) const {
         return isolated_music_word(next, next ? 35 : 17);
     }
@@ -359,5 +400,121 @@ inline float idle_name_score(std::string_view keywords, int sensitivity) {
 inline bool use_idle_calibration(bool guard, float threshold, float score) {
     return guard && std::abs(threshold - .20f) < 1e-4f && std::abs(score - 1.5f) < 1e-4f;
 }
+
+
+#ifdef OPENSTATION_GATE_PARITY
+} // namespace legacy_gate
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+struct WakeIdleGate;
+struct WakeAddressHistory;
+namespace gate_ffi {
+extern "C" {
+void os_window_energy(const float*, size_t, float*, float*);
+bool os_window_sibilance(const float*, size_t);
+float os_gate_threshold(const WakeIdleGate*, int, float, unsigned);
+bool os_gate_skip(WakeIdleGate*, float, float, float, int, bool, bool, int, bool);
+float os_vad_seconds(bool);
+size_t os_vad_windows(bool, size_t);
+float os_gate_confidence(float, int);
+bool os_gate_calibrate(bool, float, float);
+float os_gate_bias(const char*, size_t, int);
+void os_history_push(WakeAddressHistory*, float, float, bool, bool);
+float os_history_foreground(const WakeAddressHistory*, bool*);
+bool os_history_delayed(const WakeAddressHistory*);
+unsigned char os_history_music(const WakeAddressHistory*, bool, int, int, bool, bool);
+int os_history_address(const WakeAddressHistory*, int, bool, int, bool);
+}
+} // namespace gate_ffi
+
+inline void compute_window_rms_and_peak_i16(const float* pcm, size_t n, float& rms, float& peak) {
+    // Separate storage even for a caller passing the same reference twice.
+    float level = 0, maximum = 0;
+    gate_ffi::os_window_energy(pcm,n,&level,&maximum);
+    rms = level;
+    peak = maximum;
+}
+
+struct WakeIdleGate {
+    static constexpr int kDefaultWakeHoldWins = 22;
+    float stationary_rms = 0.0f;
+    bool initialized = false;
+    int hold_wins = 0;
+
+    void reset() { *this = {}; }
+    float rms_wake_threshold(int s, float noise) const {
+        return gate_ffi::os_gate_threshold(this,s,noise,0);
+    }
+    float fallback_energy_rms(int s, float noise) const {
+        return gate_ffi::os_gate_threshold(this,s,noise,1);
+    }
+    float whisper_energy_rms(int s, float noise) const {
+        return gate_ffi::os_gate_threshold(this,s,noise,2);
+    }
+    bool should_bypass_vad(float rms,float peak,float noise,int sensitivity,
+                           bool playing,bool active,int hangover,bool open) {
+        return gate_ffi::os_gate_skip(this,rms,peak,noise,sensitivity,playing,active,hangover,open);
+    }
+};
+static_assert(sizeof(WakeIdleGate)==12);
+
+inline float wake_vad_buffer_seconds(bool quick) { return gate_ffi::os_vad_seconds(quick); }
+inline size_t wake_vad_reset_windows(bool quick, size_t n) { return gate_ffi::os_vad_windows(quick,n); }
+
+// A single copy of the ring stays in the audio engine. No PCM or object
+// addresses survive the call, and no allocation is needed in the detector.
+struct WakeAddressHistory {
+    enum class Decision { Accept, NoSpeech, Mention };
+    enum class MusicDecision { Reject, Wait, Accept };
+    struct Frame { float level; bool audible, voiced, sibilant, above_music_floor; };
+    static_assert(sizeof(Frame)==8);
+    static constexpr int capacity = 96;
+    std::array<Frame,capacity> frames{};
+    int head = 0, count = 0;
+    void reset() { head = count = 0; }
+    static bool has_sibilance(const float* pcm, size_t n) {
+        return gate_ffi::os_window_sibilance(pcm,n);
+    }
+    void push(float rms,float floor,bool voiced,bool hiss=false) {
+        gate_ffi::os_history_push(this,rms,floor,voiced,hiss);
+    }
+    const Frame& ago(int index) const { return frames[(head + capacity - 1 - index) % capacity]; }
+    float music_foreground_threshold(bool& adaptive) const {
+        return gate_ffi::os_history_foreground(this,&adaptive);
+    }
+    auto music_foreground() const {
+        bool adaptive;
+        const float threshold=music_foreground_threshold(adaptive);
+        return [threshold,adaptive](const Frame& f) {
+            return f.level>=threshold && (f.audible || (adaptive && f.above_music_floor));
+        };
+    }
+    bool isolated_music_word(bool require_s,int limit,int gap=5,bool weak=false,bool guard=false) const {
+        return (gate_ffi::os_history_music(this,require_s,limit,gap,weak,guard) & 1)!=0;
+    }
+    bool isolated_music_word(bool next) const { return isolated_music_word(next,next?35:17); }
+    bool music_word_still_trailing(int limit,int gap=5) const {
+        return (gate_ffi::os_history_music(this,false,limit,gap,false,false) & 2)!=0;
+    }
+    MusicDecision music_decision(bool require_s,int limit,int gap=5,bool weak=false,bool guard=false) const {
+        const auto flags=gate_ffi::os_history_music(this,require_s,limit,gap,weak,guard);
+        return (flags&1) ? MusicDecision::Accept : (flags&2) ? MusicDecision::Wait : MusicDecision::Reject;
+    }
+    bool delayed_foreground_call() const { return gate_ffi::os_history_delayed(this); }
+    Decision check(int start,bool playback,int sensitivity=0,bool music=false) const {
+        return static_cast<Decision>(gate_ffi::os_history_address(this,start,playback,sensitivity,music));
+    }
+};
+static_assert(sizeof(WakeAddressHistory)==776);
+
+inline float wake_threshold(float value,int sensitivity) { return gate_ffi::os_gate_confidence(value,sensitivity); }
+inline float idle_name_score(std::string_view names,int sensitivity) {
+    return gate_ffi::os_gate_bias(names.data(),names.size(),sensitivity);
+}
+inline bool use_idle_calibration(bool guard,float threshold,float score) {
+    return gate_ffi::os_gate_calibrate(guard,threshold,score);
+}
+#endif
 
 } // namespace openstation

@@ -123,13 +123,6 @@ object LiveOrbState {
         }
     }
 
-    @Volatile var weatherTemp: Int = 0
-    @Volatile var weatherCondition: String = ""
-    @Volatile var weatherConditionText: String = ""
-    @Volatile var weatherCity: String = ""
-    @Volatile var weatherValid: Boolean = false
-    @Volatile var weatherTimestampMs: Long = 0L
-
     val rawBands = FloatArray(24)
 
     fun addListener(l: StateListener) {
@@ -159,16 +152,6 @@ object LiveOrbState {
             changed = true
         }
         if (changed) notifyListenersDebounced()
-    }
-
-    fun updateWeather(valid: Boolean, temp: Int, cond: String, text: String, city: String) {
-        weatherValid = valid
-        weatherTemp = temp
-        weatherCondition = cond
-        weatherConditionText = ScreensaverScenes.localizeWeatherRu(cond, text)
-        weatherCity = city
-        weatherTimestampMs = android.os.SystemClock.elapsedRealtime()
-        notifyListenersDebounced()
     }
 
     fun notifyListenersDebounced() {

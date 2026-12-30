@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <memory>
 #include <unordered_set>
 #include <string>
 #include <vector>
@@ -28,14 +29,24 @@ std::vector<live::LiveEvent> parse_gemini_server_json(const std::string& raw);
 // A call can be resent in the same or a later batch. Keep identities for one
 // Live session, including calls still waiting for the transcript to settle.
 class GeminiSessionEvents {
+#ifdef OPENSTATION_RUST_GEMINI
+    struct Drop { void operator()(void*) const noexcept; };
+    std::unique_ptr<void, Drop> session_;
+#else
     std::unordered_set<std::string> seen_;
+#endif
 public:
+    void connect(bool resume) {
+        if (!resume) *this = GeminiSessionEvents{};
+    }
     std::vector<live::LiveEvent> parse(const std::string& raw, std::deque<live::LiveEvent>& held);
 };
 
-// Classifies a clean WebSocket close like the legacy retry logic did:
-// 1007/1006/0 or a geo reason -> GeoBlocked (try the alternate route),
-// 1011 or a billing reason -> Quota (retry without googleSearch), else None.
+// Explicit provider reasons take precedence over generic transport errors.
 live::ErrorKind classify_gemini_close(uint16_t code, const std::string& reason);
+
+#ifdef OPENSTATION_GEMINI_PARITY
+std::vector<live::LiveEvent> reference_gemini_server_json(const std::string& raw);
+#endif
 
 } // namespace openstation

@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cstddef>
+#include <tuple>
 #include <ctime>
 #include <fcntl.h>
 #include <poll.h>
@@ -19,6 +21,56 @@
 #include <unistd.h>
 
 namespace openstation {
+
+#ifdef OPENSTATION_RUST_ZIGBEE
+struct RelayLane { bool known, on, pending; };
+struct RelayBank { RelayLane lanes[3]; uint8_t primary; };
+struct RelayRequest {
+    unsigned count, endpoint, event;
+    uint16_t short_addr;
+    bool zbhci, value;
+    RelayBank state;
+};
+static_assert(sizeof(RelayRequest) == 28 && offsetof(RelayRequest, state) == 16);
+using RelaySend = bool(*)(void*, uint16_t, uint16_t, uint8_t, uint8_t, uint8_t, const uint8_t*, size_t);
+extern "C" int os_relay_process(RelayRequest*, const char*, size_t, void*, RelaySend);
+extern "C" unsigned os_relay_resolve(uint64_t, const void*, unsigned(*)(const void*, uint64_t));
+
+unsigned ZigbeeManager::relay_route_locked(uint64_t id) const {
+    return os_relay_resolve(id, this, [](const void* ctx, uint64_t key) {
+        const auto& nodes = static_cast<const ZigbeeManager*>(ctx)->devices_;
+        const auto it = nodes.find(key);
+        return it == nodes.end() ? 0u : it->second.gang_count();
+    });
+}
+
+int ZigbeeManager::relay_locked(ZigbeeDevice& d, unsigned ep, RelayEvent event, bool value, const std::string& cmd) {
+    // The Rust handler borrows a snapshot, never a pointer into the device map.
+    auto& b = d.gangs[2];
+    auto& c = d.gangs[3];
+    RelayRequest req{d.gang_count(), ep, static_cast<unsigned>(event), d.short_addr,
+        transport_.load() == TransportMode::Zbhci, value,
+        {{{d.has_on, d.on_state, d.on_reporting_pending}, {b.known, b.on, b.pending},
+          {c.known, c.on, c.pending}}, d.on_ep}};
+    struct Link { ZigbeeManager* manager; ZigbeeDevice* device; } link{this, &d};
+    int result = os_relay_process(&req, cmd.data(), cmd.size(), &link,
+        [](void* ctx, uint16_t mux, uint16_t cluster, uint8_t dst, uint8_t fc, uint8_t op,
+           const uint8_t* bytes, size_t size) {
+            auto& out = *static_cast<Link*>(ctx);
+            std::vector<uint8_t> data;
+            if (size) data.assign(bytes, bytes + size);
+            if (mux) return out.manager->send_zbhci_raw(zigbee::zbhci::encode(mux, data));
+            out.manager->send_zcl_frame(*out.device, dst, cluster, fc, op, data);
+            return true;
+        });
+    const auto& a = req.state.lanes;
+    d.on_ep = req.state.primary;
+    std::tie(d.has_on, d.on_state, d.on_reporting_pending) = std::tie(a[0].known, a[0].on, a[0].pending);
+    std::tie(b.known, b.on, b.pending) = std::tie(a[1].known, a[1].on, a[1].pending);
+    std::tie(c.known, c.on, c.pending) = std::tie(a[2].known, a[2].on, a[2].pending);
+    return result;
+}
+#endif
 
 namespace {
 
@@ -766,9 +818,15 @@ void ZigbeeManager::worker_loop() {
             }
             emit_zigbee_event("ready");
 
-            if (!using_zbhci) {
+            {
                 std::lock_guard<std::mutex> lk(state_mu_);
-                for (auto& kv : devices_) restore_reporting_locked(kv.second);
+                for (auto& kv : devices_) {
+                    if (!using_zbhci
+#ifdef OPENSTATION_RUST_ZIGBEE
+                        || kv.second.multi_gang()
+#endif
+                    ) restore_reporting_locked(kv.second);
+                }
             }
 
             // Periodic maintenance loop (DB flush, permit join expiry, offline detection)
@@ -955,9 +1013,9 @@ void ZigbeeManager::handle_zbhci_frame(const zigbee::MuxFrame& mf) {
                     d->online = true;
                     d->last_seen_epoch = epoch_sec_now();
                     handle_zcl_message(*d, msg->cluster_id, msg->src_ep, msg->zcl_frame);
-                    const unsigned ep = msg->cluster_id == 6 && (msg->src_ep == 2 || msg->src_ep == 3)
-                        ? msg->src_ep : 1;
-                    if (ep != 1 && d->is_ts0013() && !unique_gang_locked(d->logical_id(ep))) {
+                    const unsigned ep = d->report_channel(msg->cluster_id, msg->src_ep);
+
+                    if (!ep || (ep != 1 && d->multi_gang() && !unique_gang_locked(d->logical_id(ep)))) {
                         d->reported.clear();
                         return;
                     }
@@ -1308,8 +1366,8 @@ void ZigbeeManager::handle_nwk_frame(const zigbee::MacFrame& mac, uint8_t lqi, i
         if (it == devices_.end()) return;
         const bool was_interviewed = it->second.interviewed;
         handle_aps_frame(it->second, nwk, aps);
-        const unsigned ep = aps.cluster_id == 6 && (aps.src_ep == 2 || aps.src_ep == 3) ? aps.src_ep : 1;
-        if (ep != 1 && it->second.is_ts0013() && !unique_gang_locked(it->second.logical_id(ep))) {
+        const unsigned ep = it->second.report_channel(aps.cluster_id, aps.src_ep);
+        if (!ep || (ep != 1 && it->second.multi_gang() && !unique_gang_locked(it->second.logical_id(ep)))) {
             it->second.reported.clear();
             return;
         }
@@ -1612,7 +1670,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     }
                 }
                 if (dev.category == "light" || dev.category == "switch" || dev.category == "plug") {
-                    if (dev.is_ts0013() && (ep == 2 || ep == 3) && serves(6)) {
+                    if (ep >= 2 && ep <= dev.gang_count() && serves(6)) {
                         dev.gangs[ep].pending = true;
                         send_zcl_frame(dev, ep, 6, 0, 0, {0, 0});
                     } else if (dev.on_ep == ep && serves(0x0006)) read_light_locked(dev, 0x0006, true);
@@ -1640,6 +1698,9 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     std::vector<uint8_t> cie_w{0x10, 0x00, 0xF0}; // WriteAttributes CIE addr (0x0010, type=IEEE 0xF0)
                     zigbee::write_le64(cie_w, coord_ieee_);
                     send_zcl_frame(dev, ep, 0x0500, 0x00, 0x02, cie_w);
+#ifdef OPENSTATION_RUST_ZIGBEE
+                    read_zone_locked(dev, ep);
+#endif
                 }
             }
         }
@@ -1651,11 +1712,18 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
         if (!dev.button_event_mode) configure_button_locked(dev, true);
         return;
     }
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (dev.multi_gang()) {
+        relay_locked(dev, 0, RelayEvent::Start);
+        return;
+    }
+#else
     // Tuya TS0013 needs this exact Basic read to enable independent outputs.
     // See zigbee-herdsman-converters configureMagicPacket.
     if (dev.is_ts0013()) {
         send_zcl_frame(dev, 1, 0, 0x10, 0, {4, 0, 0, 0, 1, 0, 5, 0, 7, 0, 0xfe, 0xff});
     }
+#endif
     // Older databases only stored the union of clusters. One interview
     // recovers all missing endpoint mappings.
     const bool light = dev.category == "light" || dev.category == "switch" || dev.category == "plug";
@@ -1664,6 +1732,7 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
                             (!dev.tuya_ep && dev.has_cluster(0xEF00));
     if ((dev.endpoints.size() > 1 && unknown_ep) || (!dev.color_ep && dev.has_cluster(0x0300)))
         queue_interview_steps(dev.ieee);
+#ifndef OPENSTATION_RUST_ZIGBEE
     if (dev.is_ts0013()) {
         dev.on_ep = 1;
         read_light_locked(dev, 0x0006, true);
@@ -1671,7 +1740,9 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
             dev.gangs[ep].pending = true;
             send_zcl_frame(dev, ep, 6, 0, 0, {0, 0});
         }
-    } else if (light && dev.has_cluster(0x0006)) {
+    } else
+#endif
+    if (light && dev.has_cluster(0x0006)) {
         read_light_locked(dev, 0x0006, true);
     }
     if (light && dev.has_cluster(0x0008)) read_light_locked(dev, 0x0008, true);
@@ -1753,14 +1824,14 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     const bool button = zigbee::is_aqara_t1_button(dev.model);
     const bool ts0044 = zigbee::is_tuya_ts0044_button(dev.model, dev.manufacturer);
     const bool any_button = button || ts0044;
-    const bool was_ts0013 = dev.is_ts0013();
+    const bool was_multi_gang = dev.multi_gang();
     const bool tuya_dimmer = zigbee::is_tuya_dimmer_nero8pii(dev.model, dev.manufacturer);
     const bool tuya_soil = zigbee::is_tuya_soil_sensor_npj9bug3(dev.model, dev.manufacturer);
     const bool tuya_brt100 = zigbee::is_tuya_brt100_trv(dev.model, dev.manufacturer);
     auto updates = zigbee::decode_zcl_frame(cluster_id, src_ep, zcl_pay, cmd_id, tsn, cluster_spec,
                                            button, tuya_dimmer, tuya_soil, ts0044, tuya_brt100);
 
-    if (!src_ep || src_ep > 240) return;
+    if (!src_ep || src_ep > 240 || !dev.report_channel(cluster_id, src_ep)) return;
     if (std::find(dev.endpoints.begin(), dev.endpoints.end(), src_ep) == dev.endpoints.end()) {
         dev.endpoints.push_back(src_ep);
     }
@@ -1878,6 +1949,22 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                                true, !dev.rx_on_when_idle, false);
     }
 
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (cluster_id == 0xEF00 && dev.hobeian_switch() == 2) {
+        updates.clear();
+        const auto& b = dev.gangs[2];
+        const int occupied = os_relay_observe(&dev.relay_observation, zcl_pay.data(), zcl_pay.size(),
+            dev.has_on, dev.on_state, b.known, b.on);
+        if (occupied >= 0)
+            updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, occupied != 0, 0.0, ""});
+    }
+    // Apply ZoneType to the whole response even when ZoneStatus arrived first.
+    if (cluster_id == 0x0500) {
+        for (const auto& u : updates)
+            if (u.key == "zone_type") dev.zone_type = static_cast<int32_t>(u.num_val);
+    }
+    const auto zone = dev.sensor();
+#endif
     if (cluster_id == 0x0300) {
         apply_color_report(dev, src_ep, updates);
         if (dev.color_reporting_pending && dev.color_ep == src_ep && cmd_id == 0x01 &&
@@ -1886,10 +1973,25 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             send_zcl_frame(dev, src_ep, 0x0300, 0x00, 0x06,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
-    } else for (const auto& u : updates) {
-        if (dev.hobeian_switch() && cluster_id == 0xEF00 && u.key != "on") continue;
+    } else for (auto& u : updates) {
+        if (cluster_id == 0xEF00 && dev.hobeian_switch() && u.key != "on" && u.key != "occupancy") continue;
+#ifdef OPENSTATION_RUST_ZIGBEE
+        const auto change = zigbee::os_zb_change(zone, cluster_id, dev.rx_on_when_idle,
+                                                  u.key.data(), u.key.size(), u.bool_val);
+        if (change.drop) continue;
+        if (change.rename) {
+            u.key = change.rename;
+            u.bool_val = change.value;
+        }
+#endif
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (cluster_id == 6 && dev.multi_gang()) {
+                if (relay_locked(dev, src_ep, RelayEvent::Report, u.bool_val) == 0) dev.reported.push_back("on");
+                continue;
+            }
+#else
             if (cluster_id == 6 && dev.is_ts0013() && src_ep != 1) {
                 if (src_ep == 2 || src_ep == 3) {
                     auto& g = dev.gangs[src_ep];
@@ -1904,6 +2006,7 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                 continue;
             }
             if (cluster_id == 6 && dev.is_ts0013()) dev.on_ep = 1;
+#endif
             const bool level = cluster_id == 0x0008;
             auto& ep = level ? dev.level_ep : dev.on_ep;
             if (ep && ep != src_ep) continue;
@@ -2069,10 +2172,27 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         dev.has_brightness = true;
     }
     update_device_category_locked(dev);
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (dev.zone_type < 0 && dev.has_cluster(0x0500))
+        read_zone_locked(dev, cluster_id == 0x0500 ? src_ep : 0);
+#endif
     configure_button_locked(dev);
-    if (!was_ts0013 && dev.is_ts0013()) restore_reporting_locked(dev);
+    if (!was_multi_gang && dev.multi_gang()) restore_reporting_locked(dev);
     db_dirty_ = true;
 }
+
+#ifdef OPENSTATION_RUST_ZIGBEE
+void ZigbeeManager::read_zone_locked(ZigbeeDevice& dev, uint8_t ep) {
+    const bool pending = dev.has_pending_link_key || (tclk_pending_.count(dev.ieee) && tclk_pending_.at(dev.ieee));
+    const auto probe = zigbee::os_zb_probe({dev.next_zone_read_ms, dev.zone_reads, dev.zone_ep, 0},
+        steady_ms_now(), dev.zone_type >= 0, dev.has_cluster(0x0500), pending, ep,
+        dev.endpoints.empty() ? 0 : dev.endpoints.front());
+    dev.next_zone_read_ms = probe.due_ms;
+    dev.zone_reads = probe.attempts;
+    dev.zone_ep = probe.endpoint;
+    if (probe.request) send_zcl_frame(dev, probe.request, 0x0500, 0x00, 0x00, {1, 0, 2, 0});
+}
+#endif
 
 void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
     if (!zigbee::is_aqara_t1_button(dev.model) || !zigbee::is_valid_device_short_addr(dev.short_addr)) return;
@@ -2090,6 +2210,24 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
+#ifdef OPENSTATION_RUST_ZIGBEE
+    const auto zone = d.sensor();
+    if (zone.sensor) {
+        const auto s = zigbee::os_zb_signals(zone, {d.has_contact, d.contact, d.has_occupancy, d.occupancy,
+            d.has_on, d.on_state}, d.has_cluster(0x0006));
+        d.has_contact = s.has_contact;
+        d.contact = s.contact;
+        d.has_occupancy = s.has_motion;
+        d.occupancy = s.motion;
+        d.has_on = s.has_on;
+        d.on_state = s.on;
+        d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
+        if (zone.info) {
+            d.category = zone.motion ? "motion" : "contact";
+            return;
+        }
+    }
+#endif
     if (d.hobeian_switch()) {
         d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
         d.category = "switch";
@@ -2409,6 +2547,9 @@ ZigbeeDevice* ZigbeeManager::find_device_by_short_locked(uint16_t short_addr) {
 // Never publish two relays under the same ID. Adjacent IEEE addresses
 // can otherwise produce the same alias for EP2 and EP3.
 bool ZigbeeManager::unique_gang_locked(uint64_t id) const {
+#ifdef OPENSTATION_RUST_ZIGBEE
+    return relay_route_locked(id) > 1;
+#else
     if (devices_.count(id)) return false;
     unsigned matches = 0;
     for (const auto& kv : devices_) {
@@ -2416,6 +2557,7 @@ bool ZigbeeManager::unique_gang_locked(uint64_t id) const {
         if (d.is_ts0013() && (id == d.logical_id(2) || id == d.logical_id(3))) ++matches;
     }
     return matches == 1;
+#endif
 }
 
 std::vector<ZigbeeDevice> ZigbeeManager::views_locked() const {
@@ -2423,8 +2565,12 @@ std::vector<ZigbeeDevice> ZigbeeManager::views_locked() const {
     for (const auto& kv : devices_) {
         const auto& d = kv.second;
         out.push_back(d.view(1));
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (d.multi_gang()) {
+#else
         if (d.is_ts0013() && transport_.load() == TransportMode::Spinel) {
-            for (unsigned ep : {2, 3}) {
+#endif
+            for (unsigned ep = 2, count = d.gang_count(); ep <= count; ++ep) {
                 if (unique_gang_locked(d.logical_id(ep))) out.push_back(d.view(ep));
             }
         }
@@ -2436,6 +2582,13 @@ ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q, u
     endpoint = 1;
     if (q.find_first_not_of(" \t\r\n") == std::string::npos) return nullptr;
     if (auto hex = zigbee::hex_to_ieee(q)) {
+#ifdef OPENSTATION_RUST_ZIGBEE
+        endpoint = relay_route_locked(*hex);
+        if (endpoint) {
+            const auto it = devices_.find(os_relay_id(*hex, endpoint));
+            return it == devices_.end() ? nullptr : &it->second;
+        }
+#else
         auto it = devices_.find(*hex);
         if (it != devices_.end()) return &it->second;
         if (transport_.load() == TransportMode::Spinel && unique_gang_locked(*hex)) {
@@ -2448,6 +2601,7 @@ ZigbeeDevice* ZigbeeManager::find_device_by_query_locked(const std::string& q, u
                 }
             }
         }
+#endif
         if (q.size() >= 16 || q.rfind("0x", 0) == 0 || q.rfind("0X", 0) == 0) return nullptr;
     }
     const auto lq = ascii_and_ru_lower(q);
@@ -2580,17 +2734,29 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             return false;
         }
         const uint8_t ep = d->light_endpoint(0x0300);
-        const uint8_t on_ep = d->is_ts0013() ? channel : d->light_endpoint(0x0006);
+        const uint8_t on_ep = d->multi_gang() ? channel : d->light_endpoint(0x0006);
         auto turn_on_for_color = [&] {
             if (!d->has_on || !d->on_state) send_zcl_frame(*d, on_ep, 0x0006, 0x01, 0x01, {});
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
-        if (d->hobeian_switch() && (cmd == "target_temp" || cmd == "setpoint" ||
+        if ((d->hobeian_switch()
+#ifdef OPENSTATION_RUST_ZIGBEE
+             || d->sensor().sensor
+#endif
+            ) && (cmd == "target_temp" || cmd == "setpoint" ||
             cmd == "temperature" || cmd == "hvac_mode")) {
             if (error_out) *error_out = "unsupported_command";
             return false;
         }
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (d->multi_gang()) {
+            const auto result = relay_locked(*d, channel, RelayEvent::Command, false, cmd);
+            if (result) {
+                if (error_out) *error_out = result == 1 ? "unsupported_command" : "transport_error";
+                return false;
+            }
+#else
         if (d->is_ts0013() && transport_.load() == TransportMode::Spinel) {
             if (cmd != "refresh") {
                 uint8_t op;
@@ -2605,6 +2771,7 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             }
             // Only a report or read response changes the displayed relay state.
             send_zcl_frame(*d, on_ep, 6, 0, 0, {0, 0});
+#endif
         } else if (transport_.load() == TransportMode::Zbhci) {
             if (cmd == "on" || cmd == "turn_on") {
                 send_zbhci_raw(zigbee::zbhci::build_zcl_onoff(zigbee::zbhci::kCmdZclOnOffOn, d->short_addr, on_ep));
@@ -2978,6 +3145,9 @@ bool ZigbeeManager::interview_device(const std::string& ieee_hex) {
     std::lock_guard<std::mutex> lk(state_mu_);
     auto it = devices_.find(*parsed);
     if (it == devices_.end()) return false;
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (it->second.multi_gang()) return relay_locked(it->second, 0, RelayEvent::Start) == 0;
+#endif
     last_interview_ms_.erase(*parsed);
     configure_button_locked(it->second, true);
     queue_interview_steps(*parsed);
@@ -3097,6 +3267,9 @@ json::Value ZigbeeManager::get_status_json() const {
         o["manufacturer"] = Value::make_str(d.manufacturer);
         o["model"] = Value::make_str(d.model);
         o["category"] = Value::make_str(d.category);
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
+#endif
         // A newly paired dimmable lamp may not have reported its current level yet.
         o["supportsBrightness"] = Value::make_bool(d.has_cluster(0x0008) || d.has_brightness);
         o["supportsColor"] = Value::make_bool(d.supports_color());
@@ -3139,6 +3312,15 @@ json::Value ZigbeeManager::get_status_json() const {
         if (d.has_pressure) st["pressure"] = Value::make_num(d.pressure_hpa);
         if (d.has_illuminance) st["illuminance"] = Value::make_num(d.illuminance_lux);
         if (d.has_occupancy) st["occupancy"] = Value::make_bool(d.occupancy);
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (d.relay_observation.seen) {
+            auto values = Value::make_obj();
+            os_relay_observed(&d.relay_observation, &values, [](void* ctx, const char* key, uint32_t value) {
+                (*static_cast<Value*>(ctx))[key] = Value::make_int(value);
+            });
+            o["tuyaObserved"] = std::move(values);
+        }
+#endif
         if (d.has_alarm) st["alarm"] = Value::make_bool(d.alarm);
         if (d.has_contact) st["contact"] = Value::make_bool(d.contact);
         if (d.has_battery) st["battery"] = Value::make_int(d.battery_pct);
@@ -3285,6 +3467,11 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (const auto* zone = item.get("zoneType"); zone && zone->is_num())
+                d.zone_type = zigbee::os_zb_zone_type(zone->as_int(-1));
+            if (d.sensor().sensor) update_device_category_locked(d);
+#endif
             if (d.hobeian_switch()) update_device_category_locked(d);
             if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
                 d.has_on = false;
@@ -3302,9 +3489,9 @@ bool ZigbeeManager::load_network_db() {
                 d.has_brightness = true;
                 update_device_category_locked(d);
             }
-            if (d.is_ts0013()) {
+            if (d.multi_gang()) {
                 d.on_ep = 1;
-                for (unsigned ep : {2, 3}) {
+                for (unsigned ep = 2, count = d.gang_count(); ep <= count; ++ep) {
                     auto key = "gang" + std::to_string(ep);
                     if (auto* x = item.get(key + "Name"); x && x->is_str()) d.gangs[ep].name = sanitize_device_text(x->as_str());
                     if (auto* x = item.get(key + "Room"); x && x->is_str()) d.gangs[ep].room = sanitize_device_text(x->as_str());
@@ -3347,14 +3534,17 @@ bool ZigbeeManager::save_network_db(bool force) {
             o["manufacturer"] = Value::make_str(d.manufacturer);
             o["model"] = Value::make_str(d.model);
             o["category"] = Value::make_str(d.category);
-            if (d.is_ts0013()) {
-                for (unsigned ep : {2, 3}) {
+            if (d.multi_gang()) {
+                for (unsigned ep = 2, count = d.gang_count(); ep <= count; ++ep) {
                     const auto key = "gang" + std::to_string(ep);
                     o[key + "Name"] = Value::make_str(d.gangs[ep].name);
                     o[key + "Room"] = Value::make_str(d.gangs[ep].room);
                 }
             }
             if (d.tuya_ep) o["tuyaEp"] = Value::make_int(d.tuya_ep);
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
+#endif
             if (d.tuya_setpoint_known) {
                 o["tuyaSetpointDp"] = Value::make_int(d.tuya_setpoint_dp);
                 o["tuyaSetpointScale"] = Value::make_int(d.tuya_setpoint_scale);

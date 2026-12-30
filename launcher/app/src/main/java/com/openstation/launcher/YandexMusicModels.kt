@@ -217,7 +217,8 @@ data class YmPlayerSnapshot(
     val lastError: String = "",
     val seq: Long = 0L,
     val spotifyLinked: Boolean = false,
-    val externalPackage: String = ""
+    val externalPackage: String = "",
+    val ymRequestId: Long = 0L
 ) {
     fun toJson(): JSONObject {
         val o = JSONObject()
@@ -244,6 +245,7 @@ data class YmPlayerSnapshot(
             .put("hasPlus", account.hasPlus)
             .put("error", lastError)
             .put("seq", seq)
+            .put("ymRequestId", ymRequestId)
             .put("spotifyLinked", spotifyLinked)
             .apply { if (externalPackage.isNotBlank()) put("externalPackage", externalPackage) }
         if (currentTrack != null) {
@@ -347,6 +349,7 @@ data class YmPlayerSnapshot(
                 account = acct,
                 lastError = o.optString("error", ""),
                 seq = o.optLong("seq", 0L),
+                ymRequestId = o.optLong("ymRequestId", 0L),
                 spotifyLinked = o.optBoolean("spotifyLinked", false),
                 externalPackage = o.optString("externalPackage", "")
             )

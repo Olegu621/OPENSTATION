@@ -1,20 +1,25 @@
 #include "config.hpp"
+#include "ota/ota_release_track.hpp"
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
 #include "assistant/assistant_voices.hpp"
+#include "assistant/catalog_rust.hpp"
 #include "hw/face_styles.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <set>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace openstation {
@@ -170,6 +175,59 @@ bool DaemonConfig::change_listener(const std::string& action, const std::string&
     return true;
 }
 
+void LocationConfig::apply_patch(const json::Value& patch) {
+    const auto* name = patch.get("city");
+    const auto* mode = patch.get("autoDetect");
+    const auto* latitude = patch.get("lat");
+    const auto* longitude = patch.get("lon");
+    const bool coords = latitude && latitude->is_num() && longitude && longitude->is_num();
+    const bool explicit_mode = mode && mode->is_bool();
+    const bool coordinates_only = coords && !patch.get("resolvedEpoch") &&
+        (!name || (name->is_str() && name->as_str().empty()));
+    const bool old_auto = auto_detect;
+    const std::string old_city = city;
+    if (explicit_mode) auto_detect = mode->as_bool();
+    if (name && name->is_str()) {
+        city = name->as_str();
+        city.erase(0, city.find_first_not_of(" \t\r\n"));
+        city.erase(city.find_last_not_of(" \t\r\n") + 1);
+        // Old panels sent only city, including an empty string to resume IP lookup.
+        if (!explicit_mode && city.empty() && !old_city.empty()) auto_detect = true;
+    }
+    if (coordinates_only) {
+        city.clear();
+        if (!explicit_mode) auto_detect = false;
+    }
+    if (!city.empty()) auto_detect = false;
+    if (coordinates_only || city != old_city || (!old_auto && auto_detect)) {
+        lat = lon = 0.0;
+        resolved_city.clear();
+        resolved_country.clear();
+        resolved_epoch = 0;
+    }
+    if (coords) {
+        lat = latitude->as_double();
+        lon = longitude->as_double();
+    }
+    if (auto* x = patch.get("resolvedCity"); x && x->is_str()) resolved_city = x->as_str();
+    if (auto* x = patch.get("resolvedCountry"); x && x->is_str()) resolved_country = x->as_str();
+    if (auto* x = patch.get("resolvedEpoch"); x && x->is_num()) resolved_epoch = x->as_i64();
+    if (!city.empty()) {
+        // Legacy files may contain both a manual city and another city's IP cache.
+        resolved_city = city;
+        resolved_country.clear();
+        resolved_epoch = 0;
+        lat = lon = 0.0;
+    }
+}
+
+std::string LocationConfig::weather_key() const {
+    // Keep the key stable across refreshes of the same place. Never include a timestamp.
+    const auto key = std::string(uses_ip() ? "auto:" : "manual:") + effective_city() +
+                     "|" + std::to_string(lat) + "|" + std::to_string(lon);
+    return std::to_string(std::hash<std::string>{}(key));
+}
+
 void DaemonConfig::sanitize_and_validate() {
     web_port = (web_port >= 1 && web_port <= 65535) ? web_port : 8080;
     device_hostname = sanitize_hostname(device_hostname);
@@ -194,7 +252,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (!is_one_of(led_screen.mode, {"off", "clock", "face", "text", "spectrum", "snake"})) {
         led_screen.mode = "clock";
     }
-    if (!is_one_of(led_screen.tv_companion, {"always", "active", "off"})) led_screen.tv_companion = "always";
+    if (!is_one_of(led_screen.tv_companion, {"always", "active", "alice", "alice_active", "off"})) led_screen.tv_companion = "always";
     if (!is_one_of(led_screen.clock_style, {"classic", "minimal", "bold", "seconds", "binary", "neon", "retro", "matrix", "matrix_wide", "yandex1", "yandex2", "yandex3"})) {
         led_screen.clock_style = "classic";
     }
@@ -214,7 +272,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
     led_screen.auto_brightness_sensitivity = std::clamp(led_screen.auto_brightness_sensitivity, 25, 300);
-    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
+    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 0, 100);
 
     if (!is_one_of(audio.output_route, {"auto", "speakers", "headphones", "both", "hdmi"})) {
         audio.output_route = "speakers";
@@ -415,11 +473,15 @@ void DaemonConfig::sanitize_and_validate() {
         if (!is_one_of(assistant.voice_barge_in_mode, {"full", "commands", "off"})) {
             assistant.voice_barge_in_mode = "commands";
         }
+#ifdef OPENSTATION_RUST_CATALOG
+        if (!catalog::accepts(catalog::Direct, assistant.openai_model)) {
+#else
         if (!is_one_of(assistant.openai_model, {"gpt-realtime-2.1-mini", "gpt-realtime-2.1"})) {
+#endif
             LOGW("Config", "Unknown OpenAI model '%s', falling back to gpt-realtime-2.1-mini", assistant.openai_model.c_str());
             assistant.openai_model = "gpt-realtime-2.1-mini";
         }
-        if (!is_one_of(assistant.openai_voice, {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_voice)) {
             assistant.openai_voice = "marin";
         }
         if (!is_one_of(assistant.openai_delivery, {"natural", "calm", "expressive", "custom"})) {
@@ -439,18 +501,24 @@ void DaemonConfig::sanitize_and_validate() {
         }
         assistant.openai_proxy_host = std::move(clean_oa_proxy);
         if (!is_one_of(assistant.openai_turn_mode, {"manual", "server_vad"})) assistant.openai_turn_mode = "manual";
+#ifdef OPENSTATION_RUST_CATALOG
+        if (!catalog::accepts(catalog::OAuth, assistant.openai_oauth_realtime_model)) {
+#else
         if (!is_one_of(assistant.openai_oauth_realtime_model,
                        {"gpt-realtime-1.5", "gpt-live-1.1-codex",
                         "gpt-realtime-2.1-mini", "gpt-realtime-2.1",
                         "gpt-realtime-mini", "gpt-realtime"})) {
+#endif
             assistant.openai_oauth_realtime_model = "gpt-realtime-1.5";
         }
-        if (!is_one_of(assistant.openai_oauth_voice,
-                       {"alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"})) {
+        if (!voice_known("openai", assistant.openai_oauth_voice)) {
             assistant.openai_oauth_voice = "marin";
         }
         if (assistant.openai_oauth_model == "gpt-5.4" || assistant.openai_oauth_model == "gpt-5.2") {
             assistant.openai_oauth_model = "gpt-6.3-astra";
+#ifdef OPENSTATION_RUST_CATALOG
+        } else if (!catalog::accepts(catalog::Text, assistant.openai_oauth_model)) {
+#else
         } else if (assistant.openai_oauth_model == "gpt-5.4-mini" ||
                    assistant.openai_oauth_model == "gpt-5.3-codex" ||
                    assistant.openai_oauth_model == "gpt-5.1-codex-mini" ||
@@ -458,6 +526,7 @@ void DaemonConfig::sanitize_and_validate() {
                               {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna",
                                "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol",
                                "gpt-6-astra", "gpt-6-sol", "gpt-5.6-luna", "gpt-reserve"})) {
+#endif
             assistant.openai_oauth_model = "gpt-6.2-sol";
         }
         std::string clean_oauth_proxy;
@@ -531,6 +600,7 @@ void DaemonConfig::sanitize_and_validate() {
 
     ota.repo = sanitize_github_repo(ota.repo);
     ota.branch = sanitize_git_branch(ota.branch);
+    if (!ota_track::valid(ota.release_track)) ota.release_track = "stable";
 
     if (network.wifi_adb_port < 1024 || network.wifi_adb_port > 65535) {
         network.wifi_adb_port = 5555;
@@ -841,6 +911,7 @@ json::Value DaemonConfig::to_json() const {
     ast["agentModel"] = Value::make_str(assistant.agent_model);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
+    ast["announceMusic"] = Value::make_bool(assistant.announce_music);
     ast["voiceVolumeStep"] = Value::make_int(assistant.voice_volume_step);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
@@ -896,6 +967,7 @@ json::Value DaemonConfig::to_json() const {
     wy["deviceName"] = Value::make_str(wyoming.device_name);
     wy["alwaysStream"] = Value::make_bool(wyoming.always_stream);
     wy["useLocalKws"] = Value::make_bool(wyoming.use_local_kws);
+    wy["quickMusicCommands"] = Value::make_bool(wyoming.quick_music_commands);
     wy["vadThreshold"] = Value::make_int(wyoming.vad_threshold);
     wy["pulsarNearest"] = Value::make_bool(wyoming.pulsar_nearest);
     wy["pulsarName"] = Value::make_str(wyoming.pulsar_name);
@@ -920,6 +992,7 @@ json::Value DaemonConfig::to_json() const {
     ot["syncBootanimation"] = Value::make_bool(ota.sync_bootanimation);
     ot["repo"] = Value::make_str(ota.repo);
     ot["branch"] = Value::make_str(ota.branch);
+    ot["releaseTrack"] = Value::make_str(ota.release_track);
     root["ota"] = std::move(ot);
 
     Value nw = Value::make_obj();
@@ -956,6 +1029,9 @@ json::Value DaemonConfig::to_json() const {
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
+    ha["responseServices"] = Value::make_arr();
+    for (const auto& id : home_assistant.response_services)
+        ha["responseServices"].push(Value::make_str(id));
     root["homeAssistant"] = std::move(ha);
 
     Value yiot = Value::make_obj();
@@ -1148,13 +1224,7 @@ void DaemonConfig::from_json(const json::Value& v) {
     }
 
     if (auto* loc = v.get("location"); loc && loc->is_obj()) {
-        if (auto* x = loc->get("autoDetect"); x && x->is_bool()) location.auto_detect = x->as_bool();
-        if (auto* x = loc->get("city"); x && x->is_str()) location.city = x->as_str();
-        if (auto* x = loc->get("lat"); x && x->is_num()) location.lat = x->as_double();
-        if (auto* x = loc->get("lon"); x && x->is_num()) location.lon = x->as_double();
-        if (auto* x = loc->get("resolvedCity"); x && x->is_str()) location.resolved_city = x->as_str();
-        if (auto* x = loc->get("resolvedCountry"); x && x->is_str()) location.resolved_country = x->as_str();
-        if (auto* x = loc->get("resolvedEpoch"); x && x->is_num()) location.resolved_epoch = x->as_i64();
+        location.apply_patch(*loc);
     }
 
     if (auto* in = v.get("input"); in && in->is_obj()) {
@@ -1239,6 +1309,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
+        if (auto* x = ast->get("announceMusic"); x && x->is_bool()) assistant.announce_music = x->as_bool();
         if (auto* x = ast->get("voiceVolumeStep"); x && x->is_num()) assistant.voice_volume_step = x->as_int(10);
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
@@ -1354,6 +1425,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = wy->get("deviceName"); x && x->is_str()) wyoming.device_name = x->as_str();
         if (auto* x = wy->get("alwaysStream"); x && x->is_bool()) wyoming.always_stream = x->as_bool();
         if (auto* x = wy->get("useLocalKws"); x && x->is_bool()) wyoming.use_local_kws = x->as_bool();
+        if (auto* x = wy->get("quickMusicCommands"); x && x->is_bool()) wyoming.quick_music_commands = x->as_bool();
         if (auto* x = wy->get("vadThreshold"); x && x->is_num()) wyoming.vad_threshold = x->as_int();
         if (auto* x = wy->get("pulsarNearest"); x && x->is_bool()) wyoming.pulsar_nearest = x->as_bool();
         if (auto* x = wy->get("pulsarName"); x && x->is_str()) wyoming.pulsar_name = x->as_str();
@@ -1378,6 +1450,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ot->get("syncBootanimation"); x && x->is_bool()) ota.sync_bootanimation = x->as_bool();
         if (auto* x = ot->get("repo"); x && x->is_str()) ota.repo = x->as_str();
         if (auto* x = ot->get("branch"); x && x->is_str()) ota.branch = x->as_str();
+        if (auto* x = ot->get("releaseTrack")) ota.release_track = x->as_str("stable");
     }
 
     if (auto* x = v.get("wifiAdbEnabled"); x && x->is_bool()) network.wifi_adb_enabled = x->as_bool();
@@ -1428,11 +1501,23 @@ void DaemonConfig::from_json(const json::Value& v) {
     }
 
     if (auto* ha = v.get("homeAssistant"); ha && ha->is_obj()) {
+        const auto old_url = home_assistant.url;
+        const auto old_token = home_assistant.token;
         if (auto* x = ha->get("url"); x && x->is_str()) home_assistant.url = x->as_str();
         if (auto* clr = ha->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
             home_assistant.token.clear();
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
             home_assistant.token = x->as_str();
+        }
+        // Never silently carry an allowlist over to a different HA server or user.
+        if (home_assistant.url != old_url || home_assistant.token != old_token)
+            home_assistant.response_services.clear();
+        if (const auto* ids = ha->get("responseServices")) {
+            home_assistant.response_services.clear();
+            if (HomeAssistantConfig::valid_services(*ids) &&
+                !home_assistant.url.empty() && !home_assistant.token.empty()) {
+                for (const auto& item : ids->arr_val) home_assistant.response_services.insert(item.as_str());
+            }
         }
     }
 
@@ -1547,10 +1632,24 @@ void DaemonConfig::from_json(const json::Value& v) {
     sanitize_and_validate();
 }
 
+bool DaemonConfig::load_at_startup() {
+    if (load()) return true;
+    if (read_state == ReadState::Missing) return false;
+    // Storage can become available shortly after the process starts. Do not
+    // mark migrations as complete or create a fresh config during that window.
+    for (int delay : {150, 450}) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        if (load()) return true;
+    }
+    return false;
+}
+
 bool DaemonConfig::load() {
     FILE* fp = fopen(path.c_str(), "rbe");
     if (!fp) {
-        LOGI("Config", "No existing config at %s, using defaults", path.c_str());
+        read_state = errno == ENOENT && !settings_read_failed() ? ReadState::Missing : ReadState::Unavailable;
+        if (settings_read_failed()) LOGE("Config", "Cannot read %s, preserving existing file", path.c_str());
+        else LOGI("Config", "No existing config at %s, using defaults", path.c_str());
         return false;
     }
     std::string data;
@@ -1558,12 +1657,15 @@ bool DaemonConfig::load() {
     while (size_t n = fread(buf, 1, sizeof(buf), fp)) {
         data.append(buf, n);
     }
+    const bool read_failed = ferror(fp) != 0;
     fclose(fp);
     json::Value v;
-    if (!json::Parser::parse(data, v)) {
-        LOGW("Config", "Failed to parse %s, using defaults", path.c_str());
+    if (read_failed || !json::Parser::parse(data, v) || !v.is_obj()) {
+        read_state = read_failed ? ReadState::Unavailable : ReadState::Malformed;
+        LOGE("Config", "Incomplete or invalid settings at %s, preserving existing file", path.c_str());
         return false;
     }
+    read_state = ReadState::Ready;
     from_json(v);
     saved_listeners.clear();
     assistant.listener = "Общий";
@@ -1591,12 +1693,13 @@ bool DaemonConfig::load() {
 }
 
 bool DaemonConfig::commit(const DaemonConfig& next) {
-    if (path != next.path || !next.save()) return false;
+    if (settings_read_failed() || path != next.path || !next.save()) return false;
     *this = next;
     return true;
 }
 
 bool DaemonConfig::save() const {
+    if (settings_read_failed()) return false;
     auto slash = path.find_last_of('/');
     if (slash != std::string::npos) {
         std::string dir = path.substr(0, slash);

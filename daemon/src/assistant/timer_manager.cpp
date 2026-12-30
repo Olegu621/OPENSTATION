@@ -1,4 +1,5 @@
 #include "assistant/timer_manager.hpp"
+#include "utils/thread_label.hpp"
 #include "utils/logger.hpp"
 #include "system/alert_request.hpp"
 
@@ -200,6 +201,7 @@ json::Value TimerManager::list_timers_json() {
 }
 
 void TimerManager::worker_loop() {
+    name_worker("os.timer");
     while (running_.load()) {
         std::vector<TimerEntry> expired;
         {

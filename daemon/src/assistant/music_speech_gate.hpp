@@ -6,6 +6,7 @@
 namespace openstation {
 
 inline bool music_mutation_tool(const std::string& name, const json::Value& args) {
+    if (name == "ym_play_exact" || name == "set_music_announcements") return true;
     if (name == "music_control") {
         const auto* action = args.get("action");
         return action && action->as_str() != "status";
@@ -97,7 +98,8 @@ public:
         tool_seen_=true;
         bool musical=false;
         for (const auto& c:calls)
-            if (c.name=="music_control" || c.name.rfind("plugin_ma_",0)==0) musical=true;
+            if (c.name=="music_control" || c.name=="ym_play_exact" || c.name=="set_music_announcements" ||
+                c.name.rfind("plugin_ma_",0)==0) musical=true;
         if (musical) { discard(); hold_=true; resolved_=true; }
         // A preliminary non-musical lookup can still precede the music action.
         // Keep a command's preamble held through such a lookup; release at TurnDone

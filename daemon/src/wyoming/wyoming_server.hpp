@@ -1,13 +1,15 @@
 #pragma once
 
 #include "config.hpp"
+#include "wyoming/capture.hpp"
+#include "wyoming/wire.hpp"
 #include "utils/json_min.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -28,12 +30,17 @@ public:
     WyomingServer() = default;
     ~WyomingServer();
 
-    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb);
+    using TextCallback = std::function<void(const std::string&, const std::string&)>;
+    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb,
+               TextCallback text_cb = {});
     void stop();
     void update_config(const WyomingConfig& cfg);
 
     // Feed 16 kHz mono 16-bit PCM from AudioEngine (320 samples / 20 ms chunks)
-    void feed_audio_16k(const int16_t* samples, size_t count, float rms);
+    // Returns a nonzero sample endpoint only for frames eligible for local KWS.
+    uint64_t feed_audio_16k(const int16_t* samples, size_t count, float rms, bool allow_local_wake = false);
+    bool trigger_local_wake(uint64_t detected_end);
+    bool accepts_local_music(uint64_t detected_end);
 
     // Trigger manual voice session (e.g., Action button press or Web UI "Push to Talk")
     void trigger_button_session(int duration_ms = 5500);
@@ -43,6 +50,7 @@ public:
     // capture only for the same, still-idle HA connection and session.
     uint64_t election_token() const;
     bool start_pulsar_session(uint64_t token, const int16_t* buffer, size_t count);
+    // Called by PulsarWake for both local and satellite modes.
     void set_pulsar_muted(bool muted);
 
     bool satellite_running() const { return remote_run_pipeline_.load() && client_connected(); }
@@ -54,8 +62,9 @@ public:
     }
     // True only during an active voice turn (never during passive always_stream listening).
     bool is_turn_active() const {
-        return streaming_active_.load() && !always_stream_enabled();
+        return presenting_.load() || (streaming_active_.load() && !always_stream_enabled());
     }
+    void set_presenting(bool live) { presenting_.store(live); }
     json::Value get_status_json() const;
 
 private:
@@ -69,6 +78,7 @@ private:
         ~ClientConn();
     };
 
+    json::Value describe_info() const;
     void accept_loop();
     void handle_client(const std::shared_ptr<ClientConn>& conn);
     static void shutdown_conn(const std::shared_ptr<ClientConn>& conn);
@@ -76,9 +86,9 @@ private:
                            const json::Value& data, const uint8_t* payload = nullptr,
                            size_t payload_len = 0);
     static bool send_raw(int fd, const void* buf, size_t len);
-    void enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
-                       const json::Value& data, const uint8_t* payload = nullptr,
-                       size_t payload_len = 0);
+    // Called with client_mu_ held. Only the TX thread writes to this socket.
+    void enqueue_locked(wyoming::Event kind, const int16_t* pcm = nullptr, size_t count = 0);
+    void clear_tx_locked();
     void tx_loop();
     void pulsar_deadline_loop();
     void report_state(const char* state);
@@ -87,6 +97,7 @@ private:
     bool connected_locked() const;
     uint64_t election_token_locked() const;
     void invalidate_election_locked();
+    uint32_t capture_flags_locked(bool eligible) const;
     void start_audio_locked(bool continuous);
     void enqueue_audio_locked(const int16_t* samples, size_t count);
     void finish_audio_locked(bool send_stop);
@@ -98,6 +109,7 @@ private:
 
     TtsAudioCallback tts_cb_;
     StateCallback state_cb_;
+    TextCallback text_cb_;
 
     int listen_fd_ = -1;
     std::shared_ptr<ClientConn> client_conn_;
@@ -106,16 +118,16 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> client_connected_{false};
     std::atomic<bool> streaming_active_{false};
+    std::atomic<bool> presenting_{false};
     std::atomic<bool> remote_run_pipeline_{false};
     std::string peer_addr_;
     std::string last_stt_text_;
 
-    Clock::time_point stream_started_tp_{};
-    Clock::time_point stream_until_{};
-    Clock::time_point last_voice_tp_{};
     bool audio_start_sent_ = false;
+    wyoming::Capture capture_;
+    Clock::time_point local_tts_until_{};
     uint64_t election_epoch_ = 1; // 0 is reserved for "not eligible"
-    bool pulsar_muted_ = false;
+    bool mic_muted_ = false;
     // Wyoming responses have no turn ID. Keep the connection reserved between
     // microphone stop and the end of HA's reply. Guarded by client_mu_.
     Clock::time_point reply_until_{};
@@ -125,15 +137,11 @@ private:
     int tts_channels_ = 1;
     int tts_width_ = 2;
 
-    struct QueuedFrame {
-        std::shared_ptr<ClientConn> conn;
-        std::vector<uint8_t> bytes;
-        bool droppable = false;
-    };
-    static constexpr size_t kMaxTxQueue = 64;
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
-    std::deque<QueuedFrame> tx_q_;
+    // No PCM packets survive a client change. Allocate only while enabled.
+    std::shared_ptr<ClientConn> tx_owner_;
+    std::unique_ptr<wyoming::TxQueue> tx_q_;
     std::thread tx_thread_;
     std::thread accept_thread_;
     std::mutex client_thread_mu_;

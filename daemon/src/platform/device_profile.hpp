@@ -5,7 +5,9 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#if !defined(_WIN32)
 #include <unistd.h>
+#endif
 #if defined(__ANDROID__)
 #include <sys/system_properties.h>
 #endif
@@ -93,7 +95,7 @@ inline DeviceKind detect_device_kind_from_strings(const std::string& compatible,
                                                   const std::string& prop_platform = {}) {
     const std::string comp_low = to_lower_ascii(compatible);
     const std::string id_low = to_lower_ascii(dt_id);
-    const std::string model_low = to_lower_ascii(model);
+    const std::string model_low = trim_ascii_ws(to_lower_ascii(model));
     const std::string dev_low = trim_ascii_ws(to_lower_ascii(prop_device));
     const std::string plat_low = trim_ascii_ws(to_lower_ascii(prop_platform));
 
@@ -110,7 +112,11 @@ inline DeviceKind detect_device_kind_from_strings(const std::string& compatible,
 
     // Retail Yandex Station 1 (YNDX-0001 / tulip-d1 / Allwinner R18 / sun50iw1p1).
     // Strictly check exact "yandexstation" so "yandexstation_2" (Max) never matches One.
+    // The generic product name is a fallback only for model-only probes.
+    const bool model_only = dev_low.empty() && plat_low.empty() &&
+                            trim_ascii_ws(comp_low).empty() && trim_ascii_ws(id_low).empty();
     if (dev_low == "tulip-d1" || dev_low == "tulip_d1" || dev_low == "yandexstation" ||
+        (model_only && model_low == "yandexstation") ||
         plat_low == "tulip" || plat_low.find("sun50iw1") != std::string::npos ||
         comp_low.find("tulip") != std::string::npos ||
         comp_low.find("sun50i") != std::string::npos ||
@@ -204,6 +210,9 @@ inline DeviceKind detect_device_kind() {
     return DeviceKind::Midi;
 #elif defined(OPENSTATION_PLATFORM_ONE)
     return DeviceKind::One;
+#elif defined(_WIN32)
+    // Desktop tests choose their target explicitly. No Linux board paths on Windows.
+    return DeviceKind::Max;
 #else
     const std::string comp = read_dt_string("/proc/device-tree/compatible");
     const std::string dt_id = read_dt_string("/proc/device-tree/amlogic-dt-id");

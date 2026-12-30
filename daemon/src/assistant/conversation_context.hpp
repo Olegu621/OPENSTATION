@@ -212,6 +212,15 @@ public:
                 r.played = std::min(r.generated, std::max(r.played, played(r.tag)));
         }
     }
+    // Telemetry runs under the history lock. Count replay entries without
+    // copying transcripts or looking up playback details for each reply.
+    size_t snapshot_size() const {
+        size_t count = turns_.size() + (summary_.empty() ? 0u : 1u);
+        for (const auto& e : turns_) {
+            if (!e.receipts.empty()) ++count; // one entry groups all results for a turn
+        }
+        return count;
+    }
     std::vector<ContextTurn> snapshot() const {
         std::vector<ContextTurn> out;
         if (!summary_.empty()) {

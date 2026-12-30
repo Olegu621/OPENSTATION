@@ -42,7 +42,7 @@ internal class TvMusicBrowser(
     private val bg = Executors.newFixedThreadPool(2)
     private val ui = Handler(Looper.getMainLooper())
     private var task: Future<*>? = null
-    private var version = 0
+    @Volatile private var version = 0
     private val controlAccent = TvStage.GOLD
     private val unit = resources.displayMetrics.run { minOf(widthPixels / 1440f, heightPixels / 810f) }
     private fun px(v:Int) = (v * unit).toInt()
@@ -243,7 +243,6 @@ internal class TvMusicBrowser(
             }
             rail.addView(item, LinearLayout.LayoutParams(wrap, px(62)))
         }
-        updateRail()
     }
 
     private fun focusTabs(view: View) {
@@ -260,6 +259,8 @@ internal class TvMusicBrowser(
     private var heldEntry:Entry?=null
     private var heldLong=false
     fun key(event:KeyEvent):Boolean{
+        // A late shelf response must never move focus after manual navigation.
+        if (event.action == KeyEvent.ACTION_DOWN) returnCard = ""
         if(event.keyCode in setOf(23,66,160)){
             val view=findFocus()
             val entry=(if(view is ListView)view.selectedItem else view?.tag) as? Entry
@@ -905,7 +906,6 @@ internal class TvMusicBrowser(
         // The player fills the first screen. Don't queue dozens of cover requests
         // before the listener has even opened the shelves.
         val shelfImages = mutableListOf<(Int) -> Unit>()
-        // Fetch the data immediately so that previous/next can preview it.
         // Build off-screen tile rows only when the user moves towards them.
         val deferredRows = java.util.ArrayDeque<() -> Unit>()
         var shelvesRequested = returnCard.isNotEmpty()
@@ -988,14 +988,16 @@ internal class TvMusicBrowser(
                 }
                 hero.shortcuts[0].visibility = if (info?.resolve("play_my_wave") == null) GONE else VISIBLE
                 hero.shortcuts[1].visibility = if (info?.resolve("play_liked") == null) GONE else VISIBLE
-                val snapshot = info?.state ?: YmPlayerSnapshot(sourceType = service, lastError = message)
+                val snapshot = info?.state ?: YmPlayerSnapshot(sourceType = service,
+                    lastError = if (message == "Проверяем плеер…") "" else message)
                 val hint = when {
-                    snapshot.lastError.isNotEmpty() || info == null || info.active -> snapshot.lastError
+                    info == null -> message
+                    snapshot.lastError.isNotEmpty() || info.active -> snapshot.lastError
                     info.resolve("play_query") != null -> "Найдите музыку в поиске"
                     info.resolve("play_pause") != null -> "Нажмите ▶, чтобы включить музыку"
                     else -> "Откройте «Действия» или выберите другой плеер"
                 }
-                hero.render(snapshot.copy(lastError = hint), null)
+                hero.render(snapshot, null, idleHint = hint)
                 rows.clear()
                 for (line in listOf(controls, hero.shortcuts)) {
                     val available = line.filter { it.visibility == VISIBLE }
@@ -1013,8 +1015,7 @@ internal class TvMusicBrowser(
         hero.play.requestFocus()
         if (!isYandex) return
         val token=version
-        val uid = host.snapshot?.account?.uid.orEmpty().ifBlank { account }
-        val ids = previous("recent", uid)
+        val snapshotUid = host.snapshot?.account?.uid.orEmpty()
         val wait=text("Загружаем музыку…",23)
         stack.fixed(wait,800,102)
         fun buildShelf(title:String,data:List<YmTrack>,history:Boolean){
@@ -1077,7 +1078,13 @@ internal class TvMusicBrowser(
                 // Six whole cards even when the TV scales dp to fractional pixels.
                 val width = px(1280)
                 belt.addView(tile, width * (i + 1) / 6 - width * i / 6, px(257))
-                if(returnCard==title+t.id){returnCard="";tile.post{if(tile.isShown && !railTouched)tile.requestFocus()}}
+                val card = title + t.id
+                if (returnCard == card) tile.post {
+                    if (returnCard == card && tile.isShown && homeHero === hero) {
+                        returnCard = ""
+                        if (!railTouched) tile.requestFocus()
+                    }
+                }
             }
             shelfImages.add { position ->
                 val center = if (position == 0) tiles.indexOfFirst { it.hasFocus() }.coerceAtLeast(0) else position
@@ -1099,15 +1106,30 @@ internal class TvMusicBrowser(
                 buildNextRow.schedule()
             }
         }
-        task=bg.submit{
-            val recent=runCatching{historyTracks(ids)}.getOrDefault(emptyList())
-            shelf("Недавно слушали",recent,true)
-            val liked=runCatching{api.getLikedTracks(uid,40)}.getOrDefault(emptyList())
-            shelf("Мне нравится",liked,false)
-            val charts=runCatching{api.getChartTracks().second}.getOrDefault(emptyList())
-            shelf("Чарт Яндекс Музыки",charts,false)
-            ui.post{if(token==version && wait.parent!=null)wait.text="Нет подборок. Откройте поиск или запустите волну."}
-        }
+        // Post through the view so an activity still being created gets its
+        // first frame before the background requests compete for CPU.
+        stack.postDelayed({
+            if (version != token || !stack.isAttachedToWindow || bg.isShutdown ||
+                homeHero !== hero || host.isFinishing || host.isDestroyed) return@postDelayed
+            task = bg.submit {
+                fun cancelled() = token != version || Thread.currentThread().isInterrupted
+                val uid = snapshotUid.ifBlank { api.getCachedAccount().uid }
+                val ids = previous("recent", uid)
+                if (cancelled()) return@submit
+                val recent = runCatching { historyTracks(ids) }.getOrDefault(emptyList())
+                if (cancelled()) return@submit
+                shelf("Недавно слушали", recent, true)
+                val liked = runCatching { api.getLikedTracks(uid, 40) }.getOrDefault(emptyList())
+                if (cancelled()) return@submit
+                shelf("Мне нравится", liked, false)
+                val charts = runCatching { api.getChartTracks().second }.getOrDefault(emptyList())
+                if (cancelled()) return@submit
+                shelf("Чарт Яндекс Музыки", charts, false)
+                ui.post {
+                    if (token == version && wait.parent != null) wait.text = "Нет подборок. Откройте поиск или запустите волну."
+                }
+            }
+        }, 300L)
     }
 
     private fun previous(key:String, uid: String = account):List<String> {

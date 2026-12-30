@@ -1,4 +1,5 @@
 #include "plugins/stereo_pair_plugin.hpp"
+#include "hw/stereo_capture_policy.hpp"
 
 #include "net/http_client.hpp"
 #include "net/local_address.hpp"
@@ -467,10 +468,10 @@ json::Value StereoPairPlugin::manifest_json() const {
 
 void StereoPairPlugin::arm_master_tx(const std::string& peer_ip, int peer_audio_port, const std::string& local_channel) {
     stop_slave_rx();
-    std::function<bool(const std::string&)> hw_fn;
+    std::function<void(bool)> capture;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        hw_fn = host_.set_hw_channel_mode;
+        capture = host_.set_master_capture;
     }
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
@@ -483,35 +484,52 @@ void StereoPairPlugin::arm_master_tx(const std::string& peer_ip, int peer_audio_
                 tx_sock_ = -1;
             }
             int s = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-            if (s < 0) {
-                tx_active_.store(false, std::memory_order_release);
-                std::lock_guard<std::mutex> lk(mu_);
-                last_error_ = "Не удалось создать UDP-сокет передачи";
-                return;
+            tx_active_.store(s >= 0, std::memory_order_release);
+            if (s >= 0) {
+                tx_sock_ = s;
+                tx_peer_ip_ = peer_ip;
+                tx_port_ = peer_audio_port;
+                tx_channel_ = local_channel;
+                LOGI("StereoPair", "Master TX armed -> %s:%d (local=%s)", peer_ip.c_str(), peer_audio_port, local_channel.c_str());
             }
-            tx_sock_ = s;
-            tx_peer_ip_ = peer_ip;
-            tx_port_ = peer_audio_port;
-            tx_channel_ = local_channel;
-            tx_active_.store(true, std::memory_order_release);
-            LOGI("StereoPair", "Master TX armed -> %s:%d (local=%s)", peer_ip.c_str(), peer_audio_port, local_channel.c_str());
         }
     }
-    if (hw_fn) {
-        const bool ok = hw_fn(local_channel);
-        hw_channel_split_active_.store(ok, std::memory_order_release);
-    } else {
-        hw_channel_split_active_.store(false, std::memory_order_release);
+    if (!tx_active_.load()) {
+        disarm_master_tx();
+        std::lock_guard<std::mutex> lk(mu_);
+        last_error_ = "Не удалось создать UDP-сокет передачи";
+        return;
     }
+    if (capture) capture(true);
+    refresh_master_split();
 }
 
-void StereoPairPlugin::disarm_master_tx() {
-    tx_active_.store(false, std::memory_order_release);
-    lb_hangover_frames_.store(0, std::memory_order_relaxed);
+// Only touch mixer controls on the control thread, and never mute one speaker
+// because discovery succeeded while the output reference is unavailable.
+void StereoPairPlugin::refresh_master_split() {
+    std::lock_guard<std::mutex> guard(split_mu_);
+    std::string target = "stereo";
+    if (tx_active_.load() && stereo_recent(steady_ms(), last_loopback_audio_ms_.load(), 1500)) {
+        std::lock_guard<std::mutex> tlk(tx_mu_);
+        if (tx_active_.load()) target = tx_channel_;
+    }
+    if (target == requested_split_) return;
     std::function<bool(const std::string&)> hw_fn;
     {
         std::lock_guard<std::mutex> lk(mu_);
         hw_fn = host_.set_hw_channel_mode;
+    }
+    requested_split_ = target;
+    const bool ok = hw_fn && hw_fn(target);
+    hw_channel_split_active_.store(ok && target != "stereo");
+}
+
+void StereoPairPlugin::disarm_master_tx() {
+    tx_active_.store(false, std::memory_order_release);
+    std::function<void(bool)> capture;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        capture = host_.set_master_capture;
     }
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
@@ -520,15 +538,18 @@ void StereoPairPlugin::disarm_master_tx() {
             tx_sock_ = -1;
         }
         tx_peer_ip_.clear();
+        last_loopback_seen_ms_.store(0);
+        last_loopback_audio_ms_.store(0);
+        lb_hangover_frames_.store(0);
     }
-    if (hw_channel_split_active_.exchange(false, std::memory_order_acq_rel) && hw_fn) {
-        hw_fn("stereo");
-    }
+    if (capture) capture(false);
+    refresh_master_split();
 }
 
 void StereoPairPlugin::start_slave_rx(int audio_port, int delay_ms, const std::string& allowed_peer_ip) {
     disarm_master_tx();
     stop_slave_rx();
+    last_rx_ms_.store(0);
 
     std::string bind_ip;
     {
@@ -1256,6 +1277,7 @@ void StereoPairPlugin::discovery_loop(int disc_sock, int wake_fd, int disc_port)
             disarm_master_tx();
             stop_slave_rx();
         }
+        if (tx_active_.load()) refresh_master_split();
         if (send_ping && !conn_ip.empty()) {
             send_ctrl_to(disc_sock, conn_ip, disc_port, ping_msg);
         }
@@ -1329,6 +1351,7 @@ void StereoPairPlugin::slave_loop(int sock, int wake_fd, int delay_ms, std::stri
             expected_seq = seq + 1;
             have_seq = true;
             rx_packets_.fetch_add(1, std::memory_order_relaxed);
+            last_rx_ms_.store(steady_ms(), std::memory_order_relaxed);
 
             BufChunk ch;
             ch.sample_rate = static_cast<int>(rate);
@@ -1382,25 +1405,26 @@ void StereoPairPlugin::slave_loop(int sock, int wake_fd, int delay_ms, std::stri
     }
 }
 
-void StereoPairPlugin::on_master_loopback_pcm(const float* clean_interleaved, size_t frames,
-                                              int tracked_ch, int lb_ch, int sample_rate) {
-    if (!clean_interleaved || frames == 0 || tracked_ch <= lb_ch + 1 || lb_ch < 0 ||
-        sample_rate < 8000 || sample_rate > 96000) {
+void StereoPairPlugin::on_master_loopback_pcm(const float* stereo, size_t frames, int sample_rate) {
+    if (!stereo || frames == 0 || (sample_rate != 16000 && sample_rate != 48000)) {
         return;
     }
     if (!tx_active_.load(std::memory_order_acquire)) return;
-    last_loopback_seen_ms_.store(steady_ms(), std::memory_order_relaxed);
+    const auto now = steady_ms();
+    loopback_rate_.store(sample_rate, std::memory_order_relaxed);
+    last_loopback_seen_ms_.store(now, std::memory_order_relaxed);
 
     // Silence gate with 250 ms hangover avoids Wi-Fi spam while nothing is playing.
     float max_abs = 0.0f;
     for (size_t i = 0; i < frames; ++i) {
-        const float* row = clean_interleaved + i * static_cast<size_t>(tracked_ch);
-        const float al = std::fabs(row[lb_ch]);
-        const float ar = std::fabs(row[lb_ch + 1]);
+        const float* row = stereo + i * 2;
+        const float al = std::fabs(row[0]);
+        const float ar = std::fabs(row[1]);
         if (al > max_abs) max_abs = al;
         if (ar > max_abs) max_abs = ar;
     }
     if (max_abs >= 2.0f) {
+        last_loopback_audio_ms_.store(now, std::memory_order_relaxed);
         lb_hangover_frames_.store(sample_rate / 4, std::memory_order_relaxed);
     } else {
         int rem = lb_hangover_frames_.load(std::memory_order_relaxed);
@@ -1432,14 +1456,14 @@ void StereoPairPlugin::on_master_loopback_pcm(const float* clean_interleaved, si
         put_u16_le(buf + 18, 0);
         uint8_t* out = buf + kAudioHeaderBytes;
         for (size_t i = 0; i < n; ++i) {
-            const float* row = clean_interleaved + (off + i) * static_cast<size_t>(tracked_ch);
+            const float* row = stereo + (off + i) * 2;
             float sample = 0.0f;
             if (is_stereo_dup) {
-                sample = 0.5f * (row[lb_ch] + row[lb_ch + 1]);
+                sample = 0.5f * (row[0] + row[1]);
             } else if (pick_right) {
-                sample = row[lb_ch + 1];
+                sample = row[1];
             } else {
-                sample = row[lb_ch];
+                sample = row[0];
             }
             const int16_t s16 = static_cast<int16_t>(
                 std::clamp<long long>(std::llround(static_cast<double>(sample)), -32768LL, 32767LL));
@@ -1454,14 +1478,17 @@ void StereoPairPlugin::on_master_loopback_pcm(const float* clean_interleaved, si
 
 void StereoPairPlugin::on_master_pcm_48k_stereo(int16_t* stereo_48k, size_t frames) {
     if (!stereo_48k || frames == 0 || !tx_active_.load(std::memory_order_acquire)) return;
-    // When full-system TDMOUT_A loopback + HW Ch1/Ch2 split are active, loopback already carries
-    // play_pcm together with all Android apps — never double-send or alter the digital stereo bus.
-    const int64_t lb_age = steady_ms() - last_loopback_seen_ms_.load(std::memory_order_relaxed);
-    if (hw_channel_split_active_.load(std::memory_order_acquire) && lb_age >= 0 && lb_age < 500) {
-        return;
-    }
     std::lock_guard<std::mutex> tlk(tx_mu_);
     if (!tx_active_.load(std::memory_order_relaxed) || tx_sock_ < 0 || tx_peer_ip_.empty()) return;
+    // A verified node can continue returning zeros after an output change.
+    // Yield to the tap only while it carries audio (including the 250 ms tail).
+    const auto seen = last_loopback_seen_ms_.load(std::memory_order_relaxed);
+    const auto signal = last_loopback_audio_ms_.load(std::memory_order_relaxed);
+    const auto now = steady_ms();
+    if (stereo_recent(now, signal, 300)) return;
+    // The tap may pick up the queued samples after this callback. It needs the
+    // original stereo pair even when the previous block was completely silent.
+    const bool software_split = !stereo_recent(now, seen, 500);
 
     sockaddr_in dst{};
     dst.sin_family = AF_INET;
@@ -1494,14 +1521,14 @@ void StereoPairPlugin::on_master_pcm_48k_stereo(int16_t* stereo_48k, size_t fram
                 const int16_t l = stereo_48k[(off + i) * 2];
                 const int16_t r = stereo_48k[(off + i) * 2 + 1];
                 put_u16_le(out + i * 2, static_cast<uint16_t>(r));
-                stereo_48k[(off + i) * 2 + 1] = l; // Master plays Left on both local drivers.
+                if (software_split) stereo_48k[(off + i) * 2 + 1] = l;
             }
         } else {
             for (size_t i = 0; i < n; ++i) {
                 const int16_t l = stereo_48k[(off + i) * 2];
                 const int16_t r = stereo_48k[(off + i) * 2 + 1];
                 put_u16_le(out + i * 2, static_cast<uint16_t>(l));
-                stereo_48k[(off + i) * 2] = r; // Master plays Right on both local drivers.
+                if (software_split) stereo_48k[(off + i) * 2] = r;
             }
         }
         const ssize_t sent = ::sendto(tx_sock_, buf, kAudioHeaderBytes + n * sizeof(int16_t), MSG_DONTWAIT,
@@ -1860,10 +1887,13 @@ json::Value StereoPairPlugin::get_runtime_json() const {
     out["rxPackets"] = Value::make_int(static_cast<int64_t>(rx_packets_.load()));
     out["rxDropped"] = Value::make_int(static_cast<int64_t>(rx_dropped_.load()));
     out["rttMs"] = Value::make_int(last_rtt_ms_.load());
-    const bool lb_live = (now - last_loopback_seen_ms_.load(std::memory_order_relaxed)) < 1500;
+    const bool lb_live = tx_active_.load() && stereo_recent(now, last_loopback_seen_ms_.load(), 500);
     const bool hw_split = hw_channel_split_active_.load(std::memory_order_relaxed);
     out["hwSplitActive"] = Value::make_bool(hw_split);
-    out["captureMode"] = Value::make_str((hw_split && lb_live) ? "loopback_all" : "daemon_only");
+    out["captureMode"] = Value::make_str(lb_live ? "loopback_all" : "daemon_only");
+    out["captureRate"] = Value::make_int(lb_live ? loopback_rate_.load() : 0);
+    out["hasOutputSignal"] = Value::make_bool(lb_live && stereo_recent(now, last_loopback_audio_ms_.load(), 1500));
+    out["receivingAudio"] = Value::make_bool(stereo_recent(now, last_rx_ms_.load(), 1500));
     return out;
 }
 

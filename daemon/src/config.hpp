@@ -10,6 +10,7 @@
 #include <vector>
 #include "platform/device_profile.hpp"
 #include "utils/json_min.hpp"
+#include "net/ha_policy.hpp"
 
 namespace openstation {
 
@@ -63,7 +64,7 @@ struct LedScreenConfig {
     bool sleep_show_clock = true;        // keep dimmed clock visible on front LED screen during sleep
     bool timer_countdown = true;         // show remaining timer MM:SS on front LED screen while running
     bool disable_reply_marquee = false;  // suppress scrolling answer text banner on LED matrix during assistant replies
-    std::string tv_companion = "always"; // always, active (voice/actions only), off
+    std::string tv_companion = "always"; // always, active, alice, alice_active, off
     std::string text = "OPEN STATION MAX";
     std::string color = "#ffffff";
     int brightness = 100;                // 0..100 or max_brightness
@@ -125,6 +126,12 @@ struct LocationConfig {
     std::string resolved_city;
     std::string resolved_country;
     int64_t resolved_epoch = 0;
+
+    bool uses_ip() const { return auto_detect && city.empty(); }
+    bool has_coords() const { return lat != 0.0 || lon != 0.0; }
+    const std::string& effective_city() const { return city.empty() ? resolved_city : city; }
+    void apply_patch(const json::Value& patch);
+    std::string weather_key() const;
 };
 
 struct InputConfig {
@@ -180,6 +187,7 @@ struct AssistantConfig {
     std::string listener = "Общий";
     bool quick_commands = false; // legacy offline ASR
     bool quick_music_commands = true; // local stop/next/pause/louder/quieter during active music only
+    bool announce_music = false;
     int voice_volume_step = 10;       // percent step (1..30) for voice "тише" / "громче" commands
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
@@ -258,6 +266,7 @@ struct WyomingConfig {
     std::string device_name = platform::current_profile().short_model;
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     bool use_local_kws = false;       // trigger Wyoming turn via local Sherpa KWS wake word
+    bool quick_music_commands = false;
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
     bool pulsar_nearest = false;
@@ -282,6 +291,11 @@ struct OtaConfig {
     bool sync_bootanimation = true;
     std::string repo = "Olegu621/OPENSTATION";
     std::string branch = "main";
+    std::string release_track = "stable";
+
+    bool same_source(const OtaConfig& other) const {
+        return release_track == other.release_track && repo == other.repo && branch == other.branch;
+    }
 };
 
 struct NetworkConfig {
@@ -305,6 +319,14 @@ struct AlarmEntry {
 struct HomeAssistantConfig {
     std::string url;   // e.g. http://192.168.1.10:8123 (no trailing slash)
     std::string token; // long-lived access token; never exposed via status JSON
+    std::set<std::string> response_services{};
+
+    static bool valid_services(const json::Value& v) {
+        if (!v.is_arr() || v.arr_val.size() > ha_policy::MaxServices) return false;
+        for (const auto& item : v.arr_val)
+            if (!item.is_str() || !ha_policy::field(ha_policy::Qualified, item.as_str())) return false;
+        return true;
+    }
 };
 
 struct YandexIotConfig {
@@ -397,6 +419,12 @@ struct DaemonConfig {
     int web_port = 8080;
     std::string device_hostname = platform::current_profile().default_hostname;
     bool setup_completed = false;
+    // Transient. A missing file on first boot and a failed read need different handling.
+    enum class ReadState { Ready, Missing, Unavailable, Malformed };
+    ReadState read_state = ReadState::Ready;
+    bool settings_read_failed() const {
+        return read_state == ReadState::Unavailable || read_state == ReadState::Malformed;
+    }
     LedRingConfig led_ring;
     LedScreenConfig led_screen;
     AudioConfig audio;
@@ -423,6 +451,7 @@ struct DaemonConfig {
     void from_json(const json::Value& v);
     void sanitize_and_validate();
     bool load();
+    bool load_at_startup();
     bool save() const;
     // Call while holding the live configuration and persistence locks.
     bool commit(const DaemonConfig& next);

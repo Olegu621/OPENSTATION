@@ -44,7 +44,15 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
     private var time = "00:00"
     private var date = ""
     var compact = false
-        set(value) { if (value != field) { field = value; refreshFace() } }
+        set(value) {
+            if (value == field) return
+            field = value
+            // The cached face is full size. Compact mode only scales its destination.
+            if (raster != null && !preparing) {
+                current = current?.copy(compact = value)
+                invalidate()
+            } else refreshFace()
+        }
     fun update(value: String, day: String) {
         if (time == value && date == day) return
         if (value.length != 5 || value[2] != ':' || value.indices.any { it != 2 && !value[it].isDigit() }) return
@@ -54,10 +62,11 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
         refreshFace()
     }
 
-    // Window teardown discards Android's hardware layer. Keep a single raster of
-    // the current minute across activity switches, including the two text shadows.
+    // One high-resolution raster per minute for the clock and its shadows.
     private data class Face(val w: Int, val h: Int, val time: String, val date: String,
                             val style: Style, val compact: Boolean, val sample: Boolean)
+    private val destination = RectF()
+    private val filtered = Paint(Paint.FILTER_BITMAP_FLAG)
     private var current: Face? = null
     private var raster: Bitmap? = null
     private var preparing = false
@@ -82,20 +91,28 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
     private fun refreshFace() {
         if (!isAttachedToWindow) return
         current = Face(width, height, time, date, style, compact, sample)
-        raster = null
-        invalidate()
+        // Keep the last complete frame across a minute change.
+        if (sample || raster == null || width.toLong() * height > 2_100_000L) {
+            raster = null
+            invalidate()
+        }
         prepareFace()
     }
 
     private fun prepareFace() {
         val spec = current ?: return
-        // At 1080p this costs 2 MiB. Keep previews and unusually large views live.
+        // At 1080p this costs 3.5 MiB. Keep previews and unusually large views live.
         if (preparing || sample || spec.w <= 0 || spec.h <= 0 || spec.w.toLong() * spec.h > 2_100_000L) return
         preparing = true
         rasterizer.execute {
             val result = try {
-                Bitmap.createBitmap(spec.w, spec.h, Bitmap.Config.ARGB_8888).also {
-                    Painter().draw(Canvas(it), spec)
+                // Render large digits directly, without scaling up the compact widget face.
+                val ratio = (min(spec.w / 480f, spec.h / 272f) * 1.36f).coerceAtMost(3.2f)
+                val output = spec.copy(
+                    w = (480 * ratio).roundToInt(), h = (272 * ratio).roundToInt(), compact = false
+                )
+                Bitmap.createBitmap(output.w, output.h, Bitmap.Config.ARGB_8888).also {
+                    Painter().draw(Canvas(it), output)
                     it.prepareToDraw()
                 }
             } catch (_: OutOfMemoryError) {
@@ -105,7 +122,7 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
                 preparing = false
                 if (spec == current) {
                     raster = result
-                    if (result != null) invalidate()
+                    invalidate()
                 } else {
                     // A change during drawing only needs the most recent request.
                     prepareFace()
@@ -116,8 +133,14 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
 
     override fun onDraw(canvas: Canvas) {
         val image = raster
-        if (image != null) canvas.drawBitmap(image, 0f, 0f, null)
-        else current?.let { direct.draw(canvas, it) }
+        if (image == null) current?.let { direct.draw(canvas, it) }
+        else {
+            val ratio = min(width / 480f, height / 272f) * if (compact) .66f else 1f
+            val x = width * .5f
+            val y = height * .5f
+            destination.set(x - 240 * ratio, y - 136 * ratio, x + 240 * ratio, y + 136 * ratio)
+            canvas.drawBitmap(image, null, destination, filtered)
+        }
     }
 
     // The worker never reads Views or shares mutable Paint state with the UI.
@@ -127,7 +150,12 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
         private val strong = Typeface.create("sans-serif-condensed", Typeface.BOLD)
         private val blue = 0xffa4defb.toInt()
         private val gold = 0xffffce87.toInt()
-        private val glow = RadialGradient(0f,0f,280f,0x99061120.toInt(),0x00061120,Shader.TileMode.CLAMP)
+        // The clock raster is 480 × 272 in design coordinates. Fade inside it
+        // on both axes so bright wallpaper has no visible rectangular seam.
+        private val glow = RadialGradient(
+            0f, 0f, 1f, intArrayOf(0x99061120.toInt(), 0x7a061120, 0x20061120, 0x00061120),
+            floatArrayOf(0f, .34f, .76f, 1f), Shader.TileMode.CLAMP
+        )
         private val ice = LinearGradient(0f,-88f,0f,54f,white,0xffc7e9ff.toInt(),Shader.TileMode.CLAMP)
         private val glyphs = arrayOf(
             "69996","26227","e168f","e161e","99f11","f8e1e","78e96","f1244","69696","6971e"
@@ -161,9 +189,13 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
             translate(w / 2f, h / 2f)
             scale(factor, factor)
             if (!sample) {
+                save()
+                scale(238f, 134f)
+                face.color = white
                 face.shader = glow
-                drawCircle(0f,0f,280f,face)
+                drawCircle(0f, 0f, 1f, face)
                 face.shader = null
+                restore()
             }
             face.letterSpacing = 0f
             face.color = white
@@ -265,6 +297,7 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
             }
             view.background = bg
             view.isFocusable = true
+            SpatialUiKit.disableSystemHighlight(view)
             view.contentDescription = name.text
             view.setOnClickListener { action() }
             view.setOnFocusChangeListener { _, has -> show(has) }
@@ -298,7 +331,7 @@ internal class HomeTimepiece(context: Context, private val sample: Boolean = fal
             option(item,item,click)
             actions.addView(item,LinearLayout.LayoutParams(dp(223),dp(56)).apply {setMargins(dp(6),0,dp(6),0)})
         }
-        val modeButton = label("Персонажи · " + mode.title, 15f)
+        val modeButton = label(mode.title, 15f)
         option(modeButton, modeButton) { onMode(modeButton) }
         actions.addView(modeButton, LinearLayout.LayoutParams(dp(260),dp(56)).apply { setMargins(dp(6),0,dp(6),0) })
         panel.addView(actions, -1, dp(56))
