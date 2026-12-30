@@ -1412,20 +1412,33 @@ void ZigbeeManager::handle_aps_command(ZigbeeDevice& dev, const zigbee::ApsFrame
     const uint8_t cmd = aps.payload[0];
     if (cmd == 0x08 && aps.payload.size() >= 2) { // APS Request Key (0x04 = TCLK for Zigbee 3.0 BDB)
         if (aps.payload[1] == 0x04) {
-            std::array<uint8_t, 16> new_tclk{};
-            if (!read_urandom(new_tclk.data(), new_tclk.size())) new_tclk = zigbee::kDefaultTrustCenterLinkKey;
-            dev.pending_link_key = new_tclk;
-            dev.has_pending_link_key = true;
+            // Repeat the same key until the device verifies it. Otherwise it could
+            // take key N while we already expect the hash of key N+1.
+            const bool repeated = dev.has_pending_link_key;
+            if (!repeated) {
+                std::array<uint8_t, 16> new_tclk{};
+                if (!read_urandom(new_tclk.data(), new_tclk.size())) new_tclk = zigbee::kDefaultTrustCenterLinkKey;
+                dev.pending_link_key = new_tclk;
+                dev.has_pending_link_key = true;
+            }
             tclk_pending_[dev.ieee] = true;
 
-            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> issuing pending TCLK (direct)",
-                 zigbee::ieee_to_hex(dev.ieee).c_str());
+            LOGI("Zigbee", "APS RequestKey(TCLK) from %s -> sending %s TCLK (%s)",
+                 zigbee::ieee_to_hex(dev.ieee).c_str(), repeated ? "the same" : "new",
+                 dev.rx_on_when_idle ? "direct" : "direct + on next poll");
 
             auto hdr = zigbee::build_aps_transport_link_key(
-                aps_seq_++, dev.ieee, coord_ieee_, new_tclk, zigbee::kDefaultTrustCenterLinkKey,
+                aps_seq_++, dev.ieee, coord_ieee_, dev.pending_link_key, zigbee::kDefaultTrustCenterLinkKey,
                 aps_frame_counter_++);
-            // Deliver directly into sleepy device's active RX window after RequestKey
+            // Some sleepy devices keep the receiver on after RequestKey
             send_nwk_aps_to_device(dev.ieee, hdr, true, false, false, 10, false, true, false);
+            if (!dev.rx_on_when_idle) {
+                // The others only listen after a poll. Queue the copy behind older
+                // frames: overtaking them would make them look like replays.
+                zigbee::replace_pending_write(indirect_queue_, dev.ieee, zigbee::PendingWrite::LinkKey);
+                send_nwk_aps_to_device(dev.ieee, hdr, true, true, false, 0, false, false, false,
+                                       zigbee::PendingWrite::LinkKey);
+            }
         } else {
             LOGW("Zigbee", "APS RequestKey unsupported key_type=0x%02X from %s",
                  aps.payload[1], zigbee::ieee_to_hex(dev.ieee).c_str());
@@ -2445,11 +2458,15 @@ void ZigbeeManager::queue_rejoin_response(uint64_t ieee, uint16_t destination,
             indirect_queue_.pop_front();
             sync_src_match_locked(ev_ieee, ev_short);
         }
+        // A key queued before the rejoin would delay the response. The device
+        // asks for it again if it still needs one.
+        zigbee::replace_pending_write(indirect_queue_, ieee, zigbee::PendingWrite::LinkKey);
         IndirectTxEntry entry{ieee, destination, std::move(psdu), true, now + 12000,
                               false, now, zigbee::PendingWrite::RejoinResponse};
         if (secured_button) indirect_queue_.push_front(std::move(entry));
         else indirect_queue_.push_back(std::move(entry));
         sync_src_match_locked(ieee, destination);
+        if (dev.short_addr != destination) sync_src_match_locked(ieee, dev.short_addr);
     }
     if (secured_button && !dev.button_event_mode) configure_button_locked(dev, true);
 }
@@ -2461,6 +2478,7 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
     uint64_t popped_ieee = 0;
     uint16_t popped_short = 0xFFFF;
     bool queued_tk_indirect = false;
+    bool is_link_key = false;
 
     {
         std::lock_guard<std::mutex> lk(state_mu_);
@@ -2474,6 +2492,7 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
                 popped_ieee = it->dst_ieee;
                 popped_short = it->dst_short;
                 is_assoc_rsp = it->is_assoc_rsp;
+                is_link_key = it->kind == zigbee::PendingWrite::LinkKey;
                 indirect_queue_.erase(it);
 
                 if (is_assoc_rsp && pending_transport_key_[popped_ieee]) {
@@ -2516,6 +2535,9 @@ void ZigbeeManager::flush_indirect_for(uint64_t src_ext, uint16_t src_short) {
             LOGI("Zigbee", "DataReq poll from %s -> flushed AssocRsp + queued TransportKey (%s)",
                  zigbee::ieee_to_hex(popped_ieee).c_str(),
                  queued_tk_indirect ? "indirect" : "direct+60ms");
+        } else if (is_link_key) {
+            LOGI("Zigbee", "DataReq poll from %s -> sent queued TCLK",
+                 zigbee::ieee_to_hex(popped_ieee).c_str());
         }
     }
 }

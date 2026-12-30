@@ -1532,7 +1532,7 @@ inline bool is_yndx_00518_device(std::string_view model,
 
 // Only supersede earlier writes for the same property. A sleeping valve
 // may still be waiting for its mode change when a new setpoint arrives.
-enum class PendingWrite : uint8_t { Other, Setpoint, Mode, AqaraEventMode, RejoinResponse };
+enum class PendingWrite : uint8_t { Other, Setpoint, Mode, AqaraEventMode, RejoinResponse, LinkKey };
 
 template <typename Queue>
 void replace_pending_write(Queue& queue, uint64_t ieee, PendingWrite kind) {

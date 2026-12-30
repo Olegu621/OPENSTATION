@@ -381,6 +381,7 @@ private:
     void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
     void read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure);
     void restore_reporting_locked(ZigbeeDevice& dev);
+    friend struct ZigbeeTclkTest;
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
 
