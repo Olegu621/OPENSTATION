@@ -25,6 +25,10 @@ struct AssistantProfile {
     bool affective_dialog = true;
     // Extra speech-recognition words (persona names, "смени персонажа", ...).
     std::vector<std::string> vocabulary;
+#ifdef OPENSTATION_RUST_PERSONA
+    bool keep_wake_word = true;
+    std::string conversation_style;
+#endif
 };
 
 struct PluginHost {

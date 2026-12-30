@@ -21,6 +21,7 @@ struct HttpRequest {
     std::string origin;
     std::string content_type;
     std::string if_none_match;
+    bool from_loopback = false;
 };
 
 struct HttpResponse {
@@ -74,6 +75,7 @@ private:
 
     struct ConnSlot {
         int fd = -1;
+        bool from_loopback = false;
         std::atomic<bool> finished{false};
         std::thread thr;
     };
@@ -82,7 +84,7 @@ private:
     void handle_connection(std::shared_ptr<ConnSlot> slot);
     void remove_ws_client(int cfd);
     bool send_ws_frame(int fd, uint8_t opcode, const uint8_t* data, size_t len);
-    void broadcast_ws_frame(uint8_t opcode, const uint8_t* data, size_t len, bool audio_only);
+    void refresh_ws_counts_locked();
 
     int port_ = 8080;
     int listen_fd_ = -1;
@@ -98,6 +100,7 @@ private:
     std::mutex ws_mu_;
     std::vector<std::shared_ptr<WsClient>> ws_clients_;
     std::atomic<size_t> ws_client_count_{0};
+    std::atomic<bool> has_audio_receivers_{false};
 };
 
 } // namespace openstation

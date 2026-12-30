@@ -4,10 +4,14 @@
 #include "assistant/gemini_key_pool.hpp"
 #include "assistant/wake_word.hpp"
 #include "assistant/conversation_input.hpp"
+#include "assistant/recording.hpp"
 #include "assistant/local_commands.hpp"
 #include "assistant/quick_commands.hpp"
+#include "assistant/voice_stop_policy.hpp"
 #include "assistant/conversation_context.hpp"
 #include "assistant/live_turn_policy.hpp"
+#include "assistant/live_resumption.hpp"
+#include "assistant/gemini_diagnostics.hpp"
 #include "assistant/barge_onset_buffer.hpp"
 #include "assistant/speaker_classifier.hpp"
 #include "config.hpp"
@@ -23,6 +27,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -42,11 +47,18 @@ struct AssistantCallbacks {
     std::function<void(const int16_t* samples, size_t frames, int rate, int channels, uint32_t hold_id)> play_pcm;
     std::function<void()> clear_playback;
     std::function<void(const QuickAction&)> quick_command;
+#ifdef OPENSTATION_RUST_WAKE
+    std::function<void(int32_t)> volume_delta;
+    std::function<bool()> video_active;
+#endif
     std::function<std::string(const local_voice::Intent&)> local_command;
     std::function<std::string(const std::string&)> match_manual_scene;
     std::function<bool(uint64_t, const std::string&, bool)> speak_local;
     std::function<void()> stop_remote_capture;
     std::function<bool()> is_music_playing;
+    // Zero denotes an ordinary player. Bind idle commands to the source
+    // heard at detection so a phone disconnect cannot control another app.
+    std::function<uint64_t()> phone_stream;
     std::function<bool()> is_playback_or_tail_active;
     std::function<bool()> speaker_fifo_active;
     // Frames of a response (play_pcm hold_id) already handed to the audio driver.
@@ -65,8 +77,9 @@ struct AssistantCallbacks {
     std::function<json::Value(const std::string& name, const json::Value& args,
                               const std::atomic<bool>* abort_req)> execute_tool;
     std::function<void(const json::Value& grounding)> on_grounding_metadata;
+    std::function<int(const json::Value&)> music_command_timeout_ms;
     std::function<json::Value(const std::string& action, bool dialogue_context,
-                              const std::atomic<bool>* abort_req)> short_music_command;
+                              const std::atomic<bool>* abort_req, std::optional<uint64_t> expected_phone)> short_music_command;
     std::function<std::string()> get_runtime_context;
     std::function<json::Value()> get_plugin_tools;
     std::function<std::string()> get_plugin_instructions;
@@ -100,7 +113,8 @@ struct AssistantCallbacks {
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
     // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".
-    std::function<bool()> on_wyoming_wake;
+    std::function<bool(uint64_t)> on_wyoming_wake;
+    std::function<bool(uint64_t)> wyoming_music_current;
 };
 
 struct DialogEntry {
@@ -126,10 +140,11 @@ public:
     json::Value gemini_key_pool_status_json() const;
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
-    void set_wyoming_local_kws(bool enabled);
+    void set_wyoming_local_kws(uint32_t mode);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
-                        float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false);
+                        float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false,
+                        uint64_t wyoming_end = 0);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     bool trigger_session(const std::string& reason = "manual");
@@ -148,6 +163,7 @@ public:
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
+    int set_gemini_method(const std::string& body, bool& changed);
     void on_gemini_route_ready(const std::string& api_key, const std::string& ip, bool changed, bool fresh);
     bool gemini_warm_ready() const { return warm_ready_flag_.load(); }
     std::string effective_gemini_live_model(const std::string& model) const {
@@ -215,10 +231,10 @@ private:
                         AssistantConfig cfg_snap,
                         bool announcement,
                         std::vector<ContextTurn> replay_context,
-                        SessionStyle style = SessionStyle::Normal);
+                        SessionStyle style, uint64_t resume_generation);
     void run_turn(uint64_t sid, TriggerSource src, std::string initial_text,
                   AssistantConfig cfg_snap, bool announcement,
-                  std::vector<ContextTurn> replay_context, SessionStyle style);
+                  std::vector<ContextTurn> replay_context, SessionStyle style, uint64_t resume_generation);
     bool route_turn(uint64_t sid, TriggerSource& src, std::string& text,
                     AssistantConfig& cfg, bool announcement, SessionStyle style);
     std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
@@ -254,30 +270,43 @@ private:
     void emit_event(const std::string& kind, const std::string& role = "", const std::string& text = "");
     void set_error(const std::string& msg, bool play_chime = true);
 
+    std::string profile_voice_locked(const AssistantConfig& c) const;
+    void commit_config(const AssistantConfig* next);
+#ifdef OPENSTATION_RUST_PERSONA
+    // Original, user-selected trigger. The Rust override lives only in cfg_.
+    std::string base_wake_name_, base_phrase_, base_keywords_;
+    void bind_profile_wake_locked(AssistantConfig& effective, const AssistantConfig* next);
+#endif
     AssistantConfig apply_session_profile(AssistantConfig c, bool announcement, SessionStyle style) const;
     std::string build_session_prompt(const AssistantConfig& c, SessionStyle style) const;
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
                                  SessionStyle style = SessionStyle::Normal,
                                  const std::string& resume_handle = "") const;
-    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, bool wyoming_local_kws = false);
+    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, uint32_t wyoming_local_kws = 0);
     bool is_native_spotter_active(const AssistantConfig& c) const;
     bool is_stock_wake_active(const AssistantConfig& c) const;
     std::atomic<bool> native_spotter_ready_{false};
 
     AssistantConfig cfg_;
+    // Pin one immutable revision while processing a frame. Avoid copying
+    // provider maps, prompts and credentials fifty times per second.
+    std::shared_ptr<const AssistantConfig> capture_cfg_;
     int mic_sensitivity_ = 85;
     mutable std::mutex cfg_mu_;
     AssistantCallbacks cb_;
     WakeWordEngine wake_word_;
 
-    // Asynchronous music stop worker triggered by Sherpa KWS stop keywords (no Vosk).
+    // At most one command for the current player/session generation.
     std::mutex quick_worker_mu_;
     std::thread quick_worker_;
     std::mutex quick_pcm_mu_;
     std::condition_variable quick_pcm_cv_;
-    bool quick_stop_pending_ = false;
+    MusicTrigger quick_music_trigger_ = MusicTrigger::Idle;
     QuickCommand quick_music_pending_ = QuickCommand::None;
+    uint32_t quick_rule_pending_ = 0;
     uint64_t quick_music_epoch_ = 0;
+    uint64_t quick_music_phone_ = 0;
+    uint64_t quick_music_end_ = 0;
     std::atomic<uint64_t> quick_epoch_{0};
     std::atomic<uint64_t> recovered_wakes_{0};
 
@@ -287,15 +316,12 @@ private:
 
     // Circular pre-roll PCM buffer (16 kHz mono) for wake and interruption.
     std::mutex pre_mu_;
-    std::vector<int16_t> pre_ring_;
-    size_t pre_head_ = 0;
-    size_t pre_count_ = 0;
-    uint64_t pre_end_sample_ = 0;
+    VoicePcm pre_;
 
     // Outgoing audio & prompt queue for active session
     std::mutex tx_mu_;
     std::condition_variable tx_cv_;
-    std::vector<int16_t> tx_pcm_;
+    VoicePcm tx_pcm_;
     std::atomic<uint64_t> preserved_followups_{0};
     std::atomic<int> last_followup_prefix_ms_{0};
     FollowUpOnset followup_onset_;  // protected by tx_mu_
@@ -308,6 +334,7 @@ private:
     std::atomic<int64_t> named_reply_stop_until_ms_{0};
     std::atomic<bool> initial_wake_command_{false};
     std::mutex voice_stop_mu_;
+    SessionStopClaim stop_claim_;
     std::atomic<float> last_mic_rms_{0.0f};
     std::atomic<float> last_noise_rms_{50.0f};
     std::atomic<bool> quiet_reply_active_{false};
@@ -347,7 +374,7 @@ private:
     std::atomic<uint64_t> stock_wake_detections_{0};
     std::atomic<bool> stock_ready_{false};
     std::atomic<bool> stock_fallback_to_kws_{false};
-    std::atomic<bool> wyoming_local_kws_{false};
+    std::atomic<uint32_t> wyoming_local_kws_{0};
     std::mutex stock_mu_;
     StockSpotterHealth stock_health_;
     std::mutex barge_mu_;
@@ -366,6 +393,9 @@ private:
     std::mutex echo_mu_;
     EchoTracker echo_tracker_;
     std::mutex diag_mu_;
+    enum class LiveProvider { None, Gemini, OpenAi };
+    LiveProvider diag_provider_ = LiveProvider::None;
+    gemini_metrics::Record last_gemini_diag_;
     OpenAiDiag last_openai_diag_;
     std::atomic<uint32_t> hold_seq_{0};
     std::atomic<uint32_t> cur_hold_id_{0};
@@ -383,9 +413,7 @@ private:
     std::atomic<bool> proactivity_disabled_{false};
     std::atomic<bool> extra_tools_disabled_{false};
     std::atomic<bool> thinking_config_disabled_{false};
-    mutable std::mutex resumption_mu_;
-    std::string resume_handle_;
-    int64_t resume_handle_ms_ = 0;
+    LiveResumption resumption_;
     std::string last_interaction_status_;
 
     // Guard to avoid self-retriggering right after a session ends

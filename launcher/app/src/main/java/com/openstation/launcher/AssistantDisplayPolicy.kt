@@ -6,14 +6,23 @@ internal object AssistantDisplayPolicy {
 
     // Speech heartbeats refresh activeAt even when there are no new transcription chunks.
     // The timeout is only a safety net if the daemon stops sending events.
-    fun overlayDeadline(state: String, activeAt: Long, replyAt: Long, hasText: Boolean): Long =
-        when (state) {
-            "connecting", "listening", "thinking", "speaking" ->
-                if (activeAt > 0) activeAt + 45_000L else 0L
-            "error" -> maxOf(replyAt, activeAt).takeIf { it > 0 }?.plus(5_600L) ?: 0L
-            "idle" -> if (replyAt > 0 && hasText) replyAt + OVERLAY_REPLY_MS else 0L
-            else -> 0L
+    fun overlayDeadline(state: String, activeAt: Long, replyAt: Long, hasText: Boolean): Long {
+        val mode = when (state) {
+            "connecting", "listening", "thinking", "speaking" -> 1
+            "error" -> 2
+            "idle" -> 3
+            else -> return 0L
         }
+        if (NativeNavigation.enabled) return NativeNavigation.overlayDeadline(mode, activeAt, replyAt, hasText)
+        val base = when (mode) {
+            1 -> activeAt
+            2 -> maxOf(replyAt, activeAt)
+            else -> if (hasText) replyAt else 0L
+        }
+        if (base <= 0L) return 0L
+        val ttl = when (mode) { 1 -> 45_000L; 2 -> 5_600L; else -> OVERLAY_REPLY_MS }
+        return base.coerceAtMost(Long.MAX_VALUE - ttl) + ttl
+    }
 
     fun text(state: String, liveModel: String, lastModel: String, liveUser: String,
              error: String, replyAtMs: Long, nowMs: Long): String {

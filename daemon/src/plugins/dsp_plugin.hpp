@@ -1,6 +1,7 @@
 #pragma once
 
 #include "plugins/plugin_manager.hpp"
+#include "plugins/dsp_delivery.hpp"
 
 #include <array>
 #include <map>
@@ -38,12 +39,11 @@ struct PrecisionRoomBand {
 struct DspHostCallbacks {
     std::function<bool()> playback_active;
     std::function<bool()> use_ti;
-    std::function<void(json::Value&)> describe_mix;
     std::function<bool(const json::Value& payload)> send_launcher_dsp;
     std::function<bool(const char* ctrl_name, bool& out_val)> mixer_get_bool;
     std::function<bool(const char* ctrl_name, bool val)> mixer_set_bool;
     std::function<void(bool woofer_eq, bool tweeters_eq, bool woofer_drc, bool tweeters_drc)> on_hw_switches_changed;
-    std::function<void(const DspSettings& effective, bool enabled)> on_studio_dsp_changed;
+    std::function<void(const DspSettings& effective, bool enabled, uint32_t local)> on_studio_dsp_changed;
     std::function<json::Value()> get_studio_dsp_telemetry;
 };
 
@@ -131,8 +131,10 @@ public:
                         const json::Value& args,
                         std::map<std::string, json::Value>& io_settings) override;
     json::Value get_runtime_json() const override;
+    json::Value get_delivery_json() const;
     void sync_runtime() override;
     void flush_when_idle();
+    void report_launcher(int stage, int bands, int attenuation, bool capable, int64_t receipt);
 
     // Pure math helpers exposed for deterministic testing.
     static std::string encode_biquad_q4_26(double b0, double b1, double b2,
@@ -164,7 +166,12 @@ private:
     bool hw_supported_ = false;
     bool hw_verified_ = false;
     bool hw_active_ = false;
-    bool launcher_synced_ = false;
+    json::Value delivery_json_locked() const;
+    dsp_delivery::Delivery delivery_;
+    uint32_t local_ = 0;
+    json::Value launcher_payload_locked(const DspSettings& effective) const;
+    void send_profile_locked(const DspSettings& effective, int64_t now, bool retry);
+    void update_software_locked(const DspSettings& effective, int64_t now);
     bool woofer_drc_actual_ = true;
     bool tweeters_drc_actual_ = true;
     bool woofer_eq_actual_ = true;

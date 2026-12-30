@@ -38,6 +38,7 @@ internal class MusicStageHero(
     private var current: YmPlayerSnapshot? = null
     private var shownCover: Bitmap? = null
     private var shownPreview = ""
+    private var shownIdleHint = ""
     private var pauseShown = false
     private var displayedSeconds = -1L
     private var displayedLength = -1L
@@ -203,14 +204,19 @@ internal class MusicStageHero(
 
     private fun stamp(ms: Long) = (ms / 60000).toString() + ":" + ((ms / 1000) % 60).toString().padStart(2, '0')
 
-    fun render(state: YmPlayerSnapshot, bitmap: Bitmap?, force: Boolean = false) {
+    private fun TextView.showText(value: String) {
+        if (!TextUtils.equals(text, value)) text = value
+    }
+
+    fun render(state: YmPlayerSnapshot, bitmap: Bitmap?, force: Boolean = false, idleHint: String = "") {
         val t = state.currentTrack
         if (t != null) chosen = 0
         val shelf = shelves.getOrNull(chosen - 1)
         val duration = state.durationMs.takeIf { it > 0 } ?: t?.durationMs ?: 0L
         val prior = current
         current = state
-        val timed = t != null && duration > 0 && !state.buffering && state.lastError.isBlank()
+        val timed = t != null && duration > 0 && (state.playing || state.paused) &&
+            !state.buffering && state.lastError.isBlank()
         if (timed) {
             val position = state.positionMs.coerceIn(0L, duration)
             progress.scaleX = position.toFloat() / duration
@@ -223,11 +229,16 @@ internal class MusicStageHero(
                 remaining.text = stamp(duration)
             }
         }
+        // Artwork often arrives after the text. Do not restart the marquee or
+        // rebind transport controls when only the cover or position changes.
+        val cover = bitmap?.takeIf { t != null && !it.isRecycled }
+        val preview = shelf?.tracks?.firstOrNull()?.coverUri.orEmpty()
+        if (shownCover !== cover || shownPreview != preview) updateArtwork(cover, preview)
         if (!force && prior != null && prior.currentTrack == t && prior.playing == state.playing &&
-            prior.buffering == state.buffering && prior.lastError == state.lastError &&
-            prior.durationMs == state.durationMs && shownCover === bitmap) return
+            prior.paused == state.paused && prior.buffering == state.buffering && prior.lastError == state.lastError &&
+            prior.durationMs == state.durationMs && prior.codecLabel == state.codecLabel && shownIdleHint == idleHint) return
 
-        shownCover = bitmap
+        shownIdleHint = idleHint
         val pause = state.playing || state.buffering
         if (pause != pauseShown) {
             play.setImageResource(if (pause) R.drawable.ic_pause else R.drawable.ic_play)
@@ -246,47 +257,52 @@ internal class MusicStageHero(
             native -> "Следующая подборка"
             else -> "Открыть избранное"
         }
-        section.text = when {
-            state.buffering -> "ЗАГРУЗКА"
+        val failure = state.playbackFailure()
+        val label = MusicHomeDisplayPolicy.playbackLabel(state)
+        section.showText(when {
+            state.buffering || failure != null -> label
             t == null -> if (radio) "ПРЯМОЙ ЭФИР" else "ДЛЯ ВАС"
-            !native -> source.uppercase() + if (state.playing) "  ·  СЕЙЧАС ИГРАЕТ" else "  ·  НА ПАУЗЕ"
-            state.playing -> "СЕЙЧАС ИГРАЕТ"
-            else -> "НА ПАУЗЕ"
-        }
+            !native -> source.uppercase() + "  ·  " + label
+            else -> label
+        })
         val name = t?.displayTitle ?: shelf?.label ?: if (native) "Моя волна" else source
-        headline.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(if (name.length > 18) 49 else 66).toFloat())
-        headline.text = name
-        byline.text = t?.artists?.ifBlank { t.album.ifBlank { source } } ?: shelf?.tracks?.firstOrNull()?.artists
-            ?: if (native) "Персональная подборка" else TvMusicServices.description(service)
-        hint.text = when {
+        if (!TextUtils.equals(headline.text, name)) {
+            headline.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(if (name.length > 18) 49 else 66).toFloat())
+            headline.text = name
+        }
+        byline.showText(t?.artists?.ifBlank { t.album.ifBlank { source } } ?: shelf?.tracks?.firstOrNull()?.artists
+            ?: if (native) "Персональная подборка" else TvMusicServices.description(service))
+        hint.showText(when {
+            failure != null -> failure
             state.lastError.isNotBlank() -> state.lastError
             state.buffering -> "Загружаем музыку…"
             t != null -> t.album.ifBlank { state.codecLabel }
             shelf != null -> shelf.tracks.first().displayTitle
+            idleHint.isNotBlank() -> idleHint
             radio -> "Выберите станцию или включите эфир"
             !native -> "Нажмите ▶ или найдите музыку в поиске"
             else -> "Выберите музыку или включите свою волну"
-        }
+        })
         hint.visibility = if (timed) GONE else VISIBLE
         for (v in listOf(track, progress, elapsed, remaining)) v.visibility = if (timed) VISIBLE else GONE
-        val preview = shelf?.tracks?.firstOrNull()?.coverUri.orEmpty()
-        if (t != null && bitmap != null && !bitmap.isRecycled) {
-            photo.animate().cancel()
-            photo.alpha = 1f
-            photo.tag = null
+    }
+
+    private fun updateArtwork(bitmap: Bitmap?, preview: String) {
+        photo.animate().cancel()
+        photo.alpha = 1f
+        photo.tag = null
+        if (bitmap != null) {
             photo.setImageBitmap(bitmap)
             photo.visibility = VISIBLE
         } else if (preview.isNotBlank()) {
-            if (preview != shownPreview) artwork.bind(photo, preview, poster = true)
+            artwork.bind(photo, preview, poster = true)
             photo.visibility = VISIBLE
         } else {
-            photo.animate().cancel()
-            photo.alpha = 1f
-            photo.tag = null
             photo.setImageDrawable(null)
             photo.visibility = GONE
         }
         wave.visibility = if (photo.visibility == VISIBLE) INVISIBLE else VISIBLE
+        shownCover = bitmap
         shownPreview = preview
     }
 }

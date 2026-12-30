@@ -700,7 +700,7 @@ HttpResponse SpotifyMusic::status() {
     bool live_connect_playing = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        live_connect_playing = live_.playing && !is_spotify_tv_track_id(live_.track_id);
+        live_connect_playing = live_.playing && !use_android_locked();
     }
     std::string next_checked_track;
     std::string next_saved_track;
@@ -814,7 +814,7 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
     std::function<void()> release_focus_cb;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (live_.active && is_spotify_tv_track_id(live_.track_id) && !live_.tv_package.empty()) {
+        if (live_.android_session()) {
             target_pkg = live_.tv_package;
         }
         media_cb = android_media_cmd_cb_;
@@ -825,8 +825,10 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
         const auto id = str(input, "id");
         if (!spotify_id(id) || (kind != "track" && kind != "album" && kind != "playlist" && kind != "episode"))
             return error("Некорректная ссылка Spotify.", 400);
+        // Wait for intent dispatch only. The first frame can take longer
+        // than am's budget on One and is not evidence that a track started.
         const auto launch = run_argv_with_timeout(
-            {"/system/bin/am", "start", "-W", "-a", "android.intent.action.VIEW",
+            {"/system/bin/am", "start", "-a", "android.intent.action.VIEW",
              "-d", "spotify:" + kind + ":" + id, "-p", target_pkg}, 6);
         if (launch.exit_code != 0 || launch.output.find("Error:") != std::string::npos)
             return error("Не удалось открыть ссылку в Spotify TV.", 409);
@@ -841,12 +843,23 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
     if (key != "play" && key != "pause" && key != "play-pause" && key != "next" && key != "previous")
         return error("Эта команда доступна через Spotify Connect.", 409);
 
-    // 1. Direct MediaController.TransportControls via FocusHelper (uid=0): targets the exact
-    //    Spotify Android session even if OpenStationLauncher or another app holds Media button focus.
-    if (media_cb && media_cb(target_pkg, key)) {
+    auto dispatched = [&](bool timed_out) {
         std::lock_guard<std::mutex> lock(mutex_);
         tv_poll_until_ = {};
-        return ok();
+        if (!timed_out) return ok();
+        // The helper may have called TransportControls before timing out.
+        // Let the router check the actual session. A second Next would skip twice.
+        Value result = Value::make_obj();
+        result["ok"] = Value::make_bool(true);
+        result["pending"] = Value::make_bool(true);
+        return reply(std::move(result));
+    };
+
+    // 1. Direct MediaController.TransportControls via FocusHelper (uid=0): targets the exact
+    //    Spotify Android session even if OpenStationLauncher or another app holds Media button focus.
+    if (media_cb) {
+        const auto result = media_cb(target_pkg, key);
+        if (result != MediaDispatch::Rejected) return dispatched(result == MediaDispatch::TimedOut);
     }
 
     // 2. Fallback: Android 9 media-key dispatch. Release our launcher's MediaSession first if it
@@ -877,12 +890,8 @@ HttpResponse SpotifyMusic::tv_command(const Value& input, const std::atomic<bool
     }
     if (shutdown_.load() || (abort && abort->load())) return api_error(499);
     const auto dispatch = run_argv_with_timeout({"/system/bin/media", "dispatch", key}, 3);
-    if (dispatch.exit_code != 0) return error("Android не принял команду Spotify TV.", 502);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        tv_poll_until_ = {};
-    }
-    return ok();
+    if (!dispatch.timed_out && dispatch.exit_code != 0) return error("Android не принял команду Spotify TV.", 502);
+    return dispatched(dispatch.timed_out);
 }
 
 HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* abort) {
@@ -898,9 +907,8 @@ HttpResponse SpotifyMusic::command(const Value& input, const std::atomic<bool>* 
     bool live_connect_active = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool tv_live = live_.active && is_spotify_tv_track_id(live_.track_id);
-        live_connect_active = live_.active && !is_spotify_tv_track_id(live_.track_id);
-        tv = tv_live || (player_ == "tv" && !live_connect_active);
+        tv = use_android_locked();
+        live_connect_active = live_.active && !tv;
     }
     if (tv && action != "save" && action != "unsave") return tv_command(input, abort);
     Value result;
@@ -1094,10 +1102,9 @@ void SpotifyMusic::pause_if_playing() {
     bool linked = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool live_is_tv = live_.active && is_spotify_tv_track_id(live_.track_id);
-        tv = (player_ == "tv") || live_is_tv;
+        tv = use_android_locked();
         linked = !refresh_.empty();
-        local_connect_live = live_.playing && !live_is_tv;
+        local_connect_live = live_.playing && !tv;
         connect_playing = field(playback_, "playing").as_bool() || local_connect_live;
         linked_stale = linked && Clock::now() >= status_until_;
     }
@@ -1125,14 +1132,15 @@ void SpotifyMusic::pause_if_playing() {
         MediaCmdCallback media_cb;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (live_.active && is_spotify_tv_track_id(live_.track_id) && !live_.tv_package.empty()) {
+            if (live_.android_session()) {
                 tv_pkg = live_.tv_package;
             }
             media_cb = android_media_cmd_cb_;
         }
-        if (media_cb && media_cb(tv_pkg, "pause")) {
-            mark_connect_paused();
-            return;
+        if (media_cb) {
+            const auto result = media_cb(tv_pkg, "pause");
+            if (result == MediaDispatch::Sent) mark_connect_paused();
+            if (result != MediaDispatch::Rejected) return;
         }
         const auto sessions = run_argv_with_timeout({"/system/bin/dumpsys", "media_session"}, 2, 512 * 1024);
         if (sessions.exit_code == 0) {
@@ -1269,9 +1277,7 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     bool fresh_live_event = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        const bool tv_live = live_.active && is_spotify_tv_track_id(live_.track_id);
-        const bool connect_live = live_.active && !is_spotify_tv_track_id(live_.track_id);
-        tv = tv_live || (player_ == "tv" && !connect_live);
+        tv = use_android_locked();
         linked = !refresh_.empty();
         live_playing_now = live_.playing;
         fresh_live_event = (steady_now_ms() - live_.updated_ms) < 5000;
@@ -1339,6 +1345,8 @@ HttpResponse SpotifyMusic::voice_command(const Value& args, const std::atomic<bo
     const auto response = command(input, abort);
     if (response.status != 200 || command_action != "resume") return response;
     Value result = Value::make_obj();
+    if (tv && json::Parser::parse(std::string(response.body.begin(), response.body.end()), result) &&
+        field(result, "pending").as_bool()) return response;
     result["ok"] = Value::make_bool(true);
     result["started"] = Value::make_bool(true);
     return reply(std::move(result));
@@ -1369,7 +1377,7 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         linked = !refresh_.empty();
-        tv = (player_ == "tv") || (live_.active && is_spotify_tv_track_id(live_.track_id));
+        tv = use_android_locked();
         epoch = auth_epoch_;
         live_copy = live_;
         last_api = last_music_status_api_;
@@ -1474,7 +1482,7 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (auth_epoch_ != epoch || player_ == "tv") return music::error("spotify_state_changed", "Настройки Spotify изменились");
+        if (auth_epoch_ != epoch || use_android_locked()) return music::error("spotify_state_changed", "Настройки Spotify изменились");
         // If librespot event.sh reported a newer track change while /me/player was in flight,
         // keep the fresher local state instead of regressing to stale Web API cache.
         if (live_.receiver_event_ms >= api_start_ms && (live_.active || live_.playing)) {
@@ -1493,6 +1501,17 @@ json::Value SpotifyMusic::music_status(const std::atomic<bool>* abort) {
 }
 
 void SpotifyMusic::sync_live_from_playback_locked(const Value& item, int pstatus, int64_t now_ms) {
+    // A cached /me/player result may arrive before Android starts, or after
+    // it has paused, skipped or closed. Enrich only the matching local track.
+    const bool android = use_android_locked();
+#ifdef OPENSTATION_RUST_MEDIA
+    if (android && (!live_.android_session() ||
+            !music::os_spotify_matches(music::media_text(live_.title), music::media_text(str(item, "title")),
+                music::media_text(live_.artist), music::media_text(str(item, "detail"))))) return;
+#else
+    if (android && (!live_.android_session() || live_.title.empty() ||
+                    !iequals_ascii(live_.title, str(item, "title")))) return;
+#endif
     if (item.is_obj() && !str(item, "id").empty()) {
         const bool api_playing = field(item, "playing").as_bool();
         const std::string new_id = str(item, "id");
@@ -1511,14 +1530,19 @@ void SpotifyMusic::sync_live_from_playback_locked(const Value& item, int pstatus
         const bool keep_recent_ev_playing =
             !api_playing && live_.playing && live_.receiver_event_ms > 0 &&
             (now_ms - live_.receiver_event_ms) < 3500;
-        const bool eff_playing = api_playing || keep_recent_ev_playing;
+        const bool eff_playing = android ? live_.playing : (api_playing || keep_recent_ev_playing);
 
+#ifdef OPENSTATION_RUST_MEDIA
+        const bool sync_clock = music::os_spotify_clock(android, false, false, live_.pos_updated_ms, now_ms);
+#else
+        const bool sync_clock = true;
+#endif
         const bool track_changed = (live_.track_id != new_id);
         const bool changed = !live_.active || live_.playing != eff_playing || live_.paused != !eff_playing ||
                              track_changed || live_.title != new_title ||
                              live_.artist != new_artist || live_.album != new_album ||
                              live_.cover_url != new_cover || live_.liked != new_liked ||
-                             std::llabs(live_.position_ms - new_pos) > 1500;
+                             (sync_clock && std::llabs(live_.position_ms - new_pos) > 1500);
         live_.active = true;
         live_.playing = eff_playing;
         live_.paused = !eff_playing;
@@ -1537,8 +1561,10 @@ void SpotifyMusic::sync_live_from_playback_locked(const Value& item, int pstatus
         if (!new_cover.empty()) live_.cover_url = new_cover;
         if (!new_link.empty()) live_.permalink_url = new_link;
         if (new_dur > 0) live_.duration_ms = new_dur;
-        live_.position_ms = new_pos;
-        live_.pos_updated_ms = now_ms;
+        if (sync_clock) {
+            live_.position_ms = new_pos;
+            live_.pos_updated_ms = now_ms;
+        }
         live_.liked = new_liked;
         if (changed) {
             live_.updated_ms = now_ms;
@@ -1547,9 +1573,8 @@ void SpotifyMusic::sync_live_from_playback_locked(const Value& item, int pstatus
     } else if (pstatus == 200 || pstatus == 204) {
         // Spotify Web API reports nothing playing on OpenStation Max Connect receiver.
         // Never wipe an active Spotify Android TV session or a fresh local librespot event (<4s ago).
-        const bool is_tv_live = is_spotify_tv_track_id(live_.track_id);
         const bool recent_ev = live_.receiver_event_ms > 0 && (now_ms - live_.receiver_event_ms) < 4000;
-        if (!is_tv_live && !recent_ev && (live_.playing || live_.active)) {
+        if (!android && !recent_ev && (live_.playing || live_.active)) {
             live_.playing = false;
             live_.paused = false;
             live_.active = false;
@@ -1631,6 +1656,13 @@ bool SpotifyMusic::handle_receiver_event(const std::string& raw_body, bool& out_
         return false; // Drop out-of-order stale event from an earlier background hook
     }
     if (ev_uptime_ms > 0) live_.receiver_event_uptime_ms = ev_uptime_ms;
+    // A late pause/disconnect from the receiver must not steal an Android session.
+#ifdef OPENSTATION_RUST_MEDIA
+    if (!music::os_spotify_accept_receiver(live_.android_session(), music::media_text(ev))) return false;
+#else
+    if (live_.android_session() && ev != "started" && ev != "playing") return false;
+#endif
+    live_.tv_package.clear();
     const bool was_playing = live_.playing;
     live_.receiver_event_ms = now_ms;
 
@@ -1705,6 +1737,7 @@ bool SpotifyMusic::handle_receiver_event(const std::string& raw_body, bool& out_
 
 void SpotifyMusic::on_receiver_stopped() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (live_.android_session()) return;
     if (live_.playing || live_.paused || live_.active) {
         live_.playing = false;
         live_.paused = false;
@@ -1721,16 +1754,21 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
     const int64_t now_ms = steady_now_ms();
     std::lock_guard<std::mutex> lock(mutex_);
     // Don't clobber an active librespot receiver session if Spotify TV is merely paused.
-    if (!playing && live_.playing && !is_spotify_tv_track_id(live_.track_id)) {
+    if (!playing && live_.playing && !use_android_locked()) {
         return false;
     }
     const std::string eff_pkg = is_spotify_android_package(package) ? package : std::string(kSpotifyTv);
     const std::string prefix = (eff_pkg == kSpotifyTv) ? "spotify_tv:" : "spotify_app:";
     const std::string tv_tid = title.empty() ? (prefix + "active") : (prefix + title);
     const int64_t clean_pos = std::max<int64_t>(0, position_ms);
-    const bool same_enriched_track = !title.empty() && !live_.title.empty() &&
-                                     iequals_ascii(live_.title, title) &&
-                                     !is_spotify_tv_track_id(live_.track_id);
+    const bool same_enriched_track = live_.active && !live_.track_id.empty() &&
+#ifdef OPENSTATION_RUST_MEDIA
+        music::os_spotify_matches(music::media_text(live_.title), music::media_text(title),
+            music::media_text(live_.artist), music::media_text(artist)) &&
+#else
+        !title.empty() && !live_.title.empty() && iequals_ascii(live_.title, title) &&
+#endif
+        !is_spotify_tv_track_id(live_.track_id);
     const bool track_changed = !same_enriched_track && (live_.track_id != tv_tid);
     const bool changed = !live_.active || live_.playing != playing || live_.paused != paused ||
                          live_.tv_package != eff_pkg ||
@@ -1752,11 +1790,16 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
     live_.playing = playing;
     live_.paused = paused;
     live_.tv_package = eff_pkg;
+    live_.receiver_event_ms = 0;
     if (!same_enriched_track) live_.track_id = tv_tid;
     if (!title.empty()) live_.title = title;
     if (!artist.empty()) live_.artist = artist;
     if (!album.empty()) live_.album = album;
+#ifdef OPENSTATION_RUST_MEDIA
+    if (music::os_spotify_clock(true, true, changed || !same_enriched_track, live_.pos_updated_ms, now_ms)) {
+#else
     if (!same_enriched_track || (now_ms - live_.pos_updated_ms) > 10000) {
+#endif
         live_.position_ms = clean_pos;
         live_.pos_updated_ms = now_ms;
     }
@@ -1769,7 +1812,7 @@ bool SpotifyMusic::apply_tv_session(bool playing, bool paused, const std::string
 
 bool SpotifyMusic::clear_tv_session() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (is_spotify_tv_track_id(live_.track_id) && (live_.playing || live_.active)) {
+    if (live_.android_session()) {
         live_.playing = false;
         live_.paused = false;
         live_.active = false;
@@ -1798,7 +1841,7 @@ bool SpotifyMusic::is_live_playing() const {
 
 bool SpotifyMusic::is_live_tv_session() const {
     std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(mutex_));
-    return live_.active && is_spotify_tv_track_id(live_.track_id);
+    return live_.android_session();
 }
 
 bool SpotifyMusic::is_linked() const {
@@ -1864,7 +1907,7 @@ bool SpotifyMusic::poll_live_playback_if_due(const std::atomic<bool>* abort, boo
         tv = (player_ == "tv");
         linked = !refresh_.empty();
         before_seq = live_.seq;
-        live_from_tv = is_spotify_tv_track_id(live_.track_id);
+        live_from_tv = live_.android_session();
         const auto now = Clock::now();
         if (tv || live_from_tv || (external_android_audio_active && !live_.playing)) {
             should_poll_tv = (now >= tv_poll_until_);

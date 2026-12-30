@@ -1,6 +1,13 @@
 #include "hw/framebuffer_pixel.hpp"
+#include "utils/thread_label.hpp"
 #include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
+#ifdef OPENSTATION_RUST_WAKE
+#include "wyoming/turn_ffi.hpp"
+#endif
+#ifdef OPENSTATION_RUST_SETUP
+extern "C" bool os_setup_frame(double, void*, void*, size_t, size_t);
+#endif
 #include "hw/led_ring_policy.hpp"
 #include "hw/face_styles.hpp"
 #include "hw/screen_animation_policy.hpp"
@@ -427,6 +434,11 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
         std::lock_guard<std::mutex> lk(mu_);
         ring_cfg_ = ring_cfg;
         screen_cfg_ = screen_cfg;
+        if (screen_cfg.disable_reply_marquee && scr_wyoming_) {
+            scr_override_text_.clear();
+            scr_text_until_ = {};
+            scr_wyoming_.reset();
+        }
         update_needs_spectrum_locked();
         ++wake_seq_;
     }
@@ -556,6 +568,8 @@ void FramebufferHw::trigger_music_track_banner(const std::string& title, uint8_t
             track_scroll_start_tp_ = now;
         }
         // Keep an already-running one-shot scroll for the same track from jumping back to 0.
+        if (scr_wyoming_ && now < scr_text_until_) return;
+        scr_wyoming_.reset();
         if (scr_override_one_shot_ && scr_override_text_ == title && now < scr_text_until_) {
             return;
         }
@@ -666,12 +680,37 @@ void FramebufferHw::trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_
     cv_.notify_all();
 }
 
+#ifdef OPENSTATION_RUST_WAKE
+void FramebufferHw::set_wyoming_line(const char* line) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (line && !screen_cfg_.disable_reply_marquee) {
+            scr_override_text_ = line;
+            const auto plan = wyoming::os_wyo_line(measure_text_pixel_width(scr_override_text_), screen_cfg_.scroll_speed);
+            scr_override_color_ = Rgb{0, 220, 235};
+            scr_override_one_shot_ = true;
+            scr_wyoming_ = std::make_shared<const std::vector<uint32_t>>(utf8_to_codepoints(scr_override_text_));
+            scr_override_speed_ = plan.speed;
+            scr_override_start_ = std::chrono::steady_clock::now();
+            scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(plan.duration_ms);
+        } else if (scr_wyoming_) {
+            scr_wyoming_.reset();
+            scr_override_text_.clear();
+            scr_text_until_ = {};
+        } else return;
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+}
+#endif
+
 int FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms) {
     static constexpr int kScreenW = 25;
     {
         std::lock_guard<std::mutex> lk(mu_);
         scr_override_text_ = text;
         scr_override_color_ = Rgb{r, g, b};
+        scr_wyoming_.reset();
         scr_override_one_shot_ = false;
         scr_override_speed_ = 22.0;
         // A scrolling banner must outlive one full pass (text width + screen width),
@@ -1168,6 +1207,10 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
                 logical[i] = scale_rgb(lerp_rgb(Rgb{40, 60, 170}, Rgb{110, 200, 255}, w), breath);
             }
         }
+#ifdef OPENSTATION_RUST_SETUP
+    } else if (startup_active && os_setup_frame(startup_elapsed, logical.data(), nullptr, 0, 0)) {
+        static_assert(sizeof(Rgb) == 3);
+#endif
     } else if (startup_active) {
         double p = startup_elapsed;
         if (p < 1.6) {
@@ -1487,6 +1530,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     Rgb scr_override_col{};
     double scr_override_elapsed = 0.0;
     bool scr_override_one_shot = false;
+    std::shared_ptr<const std::vector<uint32_t>> scr_wyoming;
     double scr_override_speed = 22.0;
     bool music_vis_active = false;
     bool playing = false;
@@ -1568,7 +1612,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
         if (now < scr_text_until_ && !scr_override_text_.empty()) {
             scr_override_active = true;
-            scr_override_txt = scr_override_text_;
+            scr_wyoming = scr_wyoming_;
+            if (!scr_wyoming) scr_override_txt = scr_override_text_;
             scr_override_col = scr_override_color_;
             scr_override_one_shot = scr_override_one_shot_;
             scr_override_speed = scr_override_speed_;
@@ -1608,6 +1653,12 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
     }
     const bool asleep = sleep_mode_.load();
+#ifdef OPENSTATION_RUST_FACE
+    const auto scene = os_face_scene(face_style_name.c_str(), static_cast<int>(vstate),
+                                    led_alert_active, led_alert_kind.c_str());
+    vstate = static_cast<VoiceVisualState>(scene.voice);
+    led_alert_active = scene.alert;
+#endif
     const bool sleep_clock = sleep_shows_clock(asleep, cfg.sleep_show_clock, cfg.mode);
     const int timer_sec = timer_remaining_sec_.load(std::memory_order_relaxed);
     const bool timer_active_scr =
@@ -1796,10 +1847,22 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         return cursor - start_x;
     };
 
-    auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade) {
-        auto cps = utf8_to_codepoints(txt);
+    auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade,
+                                  const std::vector<uint32_t>* cached = nullptr) {
+        const auto decoded = cached ? std::vector<uint32_t>{} : utf8_to_codepoints(txt);
+        const auto& cps = cached ? *cached : decoded;
         double cursor = crisp_subpixel_x(start_x);
-        for (uint32_t cp : cps) {
+        size_t first = 0, end = cps.size();
+#ifdef OPENSTATION_RUST_WAKE
+        if (end > 6) {
+            const auto span = wyoming::os_led_visible_span(cursor, W, end);
+            first = span.first;
+            end = span.end;
+            cursor += 6.0 * first;
+        }
+#endif
+        for (size_t i = first; i < end; ++i) {
+            const uint32_t cp = cps[i];
             const uint8_t* cols = lookup_glyph(cp);
             for (int cx = 0; cx < 5; ++cx) {
                 const double fx = cursor + cx;
@@ -2423,7 +2486,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             face_rig_, face_mode_id, t_sec, static_cast<float>(dt_sec),
             spk_energy, static_cast<float>(cur_lux));
 
-        std::vector<MatrixRgb> rendered(static_cast<size_t>(W * H));
+        auto& rendered = scr_face_frame_;
+        rendered.resize(npix);
         render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data(),
                            {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects});
         for (uint32_t y = 0; y < H; ++y) {
@@ -3051,6 +3115,10 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             }
         }
         } // percentage OSD
+#ifdef OPENSTATION_RUST_SETUP
+    } else if (startup_active && os_setup_frame(startup_elapsed, nullptr, target.data(), W, H)) {
+        static_assert(sizeof(FloatRgb) == 3 * sizeof(float));
+#endif
     } else if (startup_active) {
         double cx = static_cast<double>(W - 1) * 0.5;
         double cy = static_cast<double>(H - 1) * 0.5;
@@ -3469,10 +3537,16 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (weather_active) {
         render_weather_scene();
     } else if (scr_override_active) {
-        int txt_w = measure_text_pixel_width(scr_override_txt);
-        double fx = compute_marquee_scroll_x(
+        const int txt_w = scr_wyoming ? static_cast<int>(scr_wyoming->size()) * 6 - 1
+                                       : measure_text_pixel_width(scr_override_txt);
+        double fx =
+#ifdef OPENSTATION_RUST_WAKE
+            scr_wyoming ? wyoming::os_wyo_line_x(txt_w, static_cast<int>(W), scr_override_speed, scr_override_elapsed) :
+#endif
+            compute_marquee_scroll_x(
             scr_override_elapsed, txt_w, static_cast<int>(W), scr_override_speed, scr_override_one_shot);
-        draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
+        draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W),
+                           scr_wyoming.get());
     } else if (vstate != VoiceVisualState::Idle) {
         render_face_scene(static_cast<int>(vstate));
     } else if (timer_active_scr) {
@@ -4149,6 +4223,7 @@ void FramebufferHw::render_tulip_leds(const LedRingConfig& cfg) {
 }
 
 void FramebufferHw::worker_loop() {
+    name_worker("os.display");
     using clock = std::chrono::steady_clock;
     auto start_tp = clock::now();
     auto last_sensor_tp = clock::now() - std::chrono::seconds(5);
@@ -4275,6 +4350,10 @@ void FramebufferHw::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             rcfg = ring_cfg_;
             scfg = screen_cfg_;
+#ifdef OPENSTATION_RUST_FACE
+            if (os_face_clock(scfg.mode == "face", scfg.face_style.c_str(), face_style_.c_str()))
+                scfg.mode = "clock";
+#endif
             // Decay stale spectrum smoothly to zero when playback/visualizer stops sending frames.
             if (last_spectrum_tp_.time_since_epoch().count() > 0 &&
                 (now - last_spectrum_tp_) > std::chrono::milliseconds(220)) {
@@ -4333,7 +4412,8 @@ void FramebufferHw::worker_loop() {
             }
             // Fixed cadence: frames are paced from deadlines, not "render time + sleep", so motion
             // does not stutter when one frame takes longer. Resync after stalls or wake-ups.
-            const auto period = std::chrono::milliseconds(sleep_ms);
+            const auto period = startup_active_lk ? std::chrono::microseconds(16667)
+                                                  : std::chrono::milliseconds(sleep_ms);
             next_frame_tp += period;
             const auto after = clock::now();
             if (next_frame_tp <= after || next_frame_tp - after > period) next_frame_tp = after + period;

@@ -80,9 +80,11 @@ test("HA requires a fresh token on server change and rejects cross-origin MCP", 
   const ui={haUrl:field(), haToken:field(), haMcpMode:field("rest"), haMcpUrl:field(), btnHaSave:field()};
   const saved={url:"http://old-host:8123", mcpMode:"rest", mcpUrl:"", tokenSet:false};
   const sent=[], notices=[], prompts=[];
+  let clearedCatalog=0;
   let approved=false;
   const save = app.slice(app.indexOf('if ($("btnHaSave"))'), app.indexOf('if ($("btnHaReconfig"))'));
   vm.runInNewContext(save, {
+    haResponses: {}, resetHaChoices: () => { ++clearedCatalog; },
     URL, $:id=>ui[id], state:{config:{homeAssistant:saved}}, haDraft:false,
     confirm:text=>{prompts.push(text);return approved;}, showToast:text=>notices.push(text), loadHome(){},
     pushPartialConfig:async patch=>{
@@ -106,6 +108,7 @@ test("HA requires a fresh token on server change and rejects cross-origin MCP", 
   ui.haMcpUrl.value="";
   await ui.btnHaSave.click();
   assert.deepEqual(sent,[{url:"http://old-host:8123",mcpMode:"rest",mcpUrl:""}]);
+  assert.equal(clearedCatalog,1);
   ui.haUrl.value="https://domain?wrong";
   ui.haToken.value="new-token";
   await ui.btnHaSave.click();
@@ -114,6 +117,7 @@ test("HA requires a fresh token on server change and rejects cross-origin MCP", 
   await ui.btnHaSave.click();
   assert.equal(prompts.length,0);
   assert.deepEqual(sent[1],{url:"https://xn--d1aqf.xn--p1ai", mcpMode:"rest", mcpUrl:"", token:"new-token"});
+  assert.equal(clearedCatalog,2);
   assert.equal(ui.haToken.value,"");
 });
 
@@ -125,7 +129,7 @@ test("HA saves MCP mode and URL for the same host without resending the token", 
   const sent=[];
   const save = app.slice(app.indexOf('if ($("btnHaSave"))'), app.indexOf('if ($("btnHaReconfig"))'));
   vm.runInNewContext(save, {
-    URL, $:id=>ui[id], state:{config:{homeAssistant:saved}}, haDraft:false,
+    URL, $:id=>ui[id], state:{config:{homeAssistant:saved}}, haDraft:false, haResponses:null,
     confirm:assert.fail, showToast:assert.fail, loadHome:async()=>{},
     pushPartialConfig:async patch=>{
       sent.push({...patch.homeAssistant});

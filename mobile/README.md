@@ -1,11 +1,11 @@
-# OpenStation Mobile (`v1.1.0`)
+# OpenStation Mobile (`v1.1.4`)
 
 Мобильное Android-приложение (пульт и конфигуратор) для всех трёх поддерживаемых станций экосистемы **OpenStation**:
 - **OpenStation Max** (`yandexstation_2` — **СТАБИЛЬНО**)
 - **OpenStation Midi** (`YNDX-00054` / `cucumber` — **БЕТА**)
 - **OpenStation One** (`YNDX-0001` / `tulip-d1`, Android 6.0.1 — **БЕТА**)
 
-## Ключевые возможности `1.1.0`
+## Ключевые возможности `1.1.4`
 
 - **Адаптация под каждую станцию:**
   - Автопоиск всех трёх моделей в локальной сети (`station-max.local`, `station-midi.local`, `station-one.local` + скан подсети `/24`) с определением модели, бренда и статуса `БЕТА`.
@@ -27,8 +27,8 @@
 
 ```powershell
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
-$env:JAVA_HOME = "C:\Users\admin\AppData\Local\Programs\jdk-17-openstation"
+$env:JAVA_HOME = "$env:LOCALAPPDATA\Programs\jdk-17-openstation"
 .\gradlew.bat testDebugUnitTest assembleRelease
 ```
 
-Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (актуальный релиз GitHub: `OpenStationMobile-1.1.3.apk`).
+Готовый релизный APK: `app/build/outputs/apk/release/app-release.apk` (актуальный релиз GitHub: `OpenStationMobile-1.1.4.apk`).

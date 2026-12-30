@@ -13,16 +13,23 @@ internal data class StationStep(
     val end: Long = 0, val failed: Boolean = false, val pendingMs: Long = 30_000L
 ) {
     val art get() = role == PixelCast.Role.ARTIST && (rows.isNotEmpty() || drone)
-    fun expires(): Long = when {
-        end == 0L -> start + pendingMs.coerceIn(1L, 120_000L)
-        failed -> max(start + 2600L, end + 2700L)
-        art -> max(start + 8000L, end + 4200L)
-        else -> max(start + 2250L, end + 1450L)
+    internal val flags = (if (art) 1 else 0) or (if (tool == "run_agent") 2 else 0) or (if (failed) 4 else 0)
+    private val deadline = if (NativeNavigation.enabled)
+        NativeNavigation.expiry(start, end, pendingMs, flags) else compatibilityDeadline()
+    fun expires(): Long = deadline
+    internal fun compatibilityDeadline(): Long {
+        fun after(at: Long, by: Long) = if (at > Long.MAX_VALUE - by) Long.MAX_VALUE else at + by
+        return when {
+            end == 0L -> after(start, pendingMs.coerceIn(1L, 120_000L))
+            failed -> max(after(start, 2600L), after(end, 2700L))
+            art -> max(after(start, 8000L), after(end, 4200L))
+            else -> max(after(start, 2250L), after(end, 1450L))
+        }
     }
 }
 
 /** Main thread. Events can cross activities and arrive before the character has entered. */
-internal class ActionLedger {
+private class CompatibilityLedger {
     private val pending = linkedMapOf<Long, StationStep>()
     private val recent = ArrayDeque<Long>()
     private var last: StationStep? = null
@@ -37,7 +44,7 @@ internal class ActionLedger {
             began = step.start
             previous = null
         } else if (current.tool != "run_agent") previous = current
-        if (pending.size >= 16) pending.remove(pending.keys.first())
+        if (pending.size >= 16) take(pending.keys.first())
         pending[step.id] = step
         last = step
     }
@@ -86,13 +93,106 @@ internal class ActionLedger {
     }
 }
 
+/** Android owns the labels and drawings. Rust sequences their display by slot
+ * so a completed nested command never has to pass its strings across JNI. */
+internal class ActionLedger(useNative: Boolean = NativeNavigation.enabled) {
+    private val state = if (useNative) java.nio.ByteBuffer.allocateDirect(960)
+        .order(java.nio.ByteOrder.nativeOrder()) else null
+    private val compatibility = if (state == null) CompatibilityLedger() else null
+    private val items = if (state != null) arrayOfNulls<StationStep>(16) else emptyArray()
+    private var current: StationStep? = null
+    private var prior: StationStep? = null
+    val began: Long get() = state?.getLong(0) ?: compatibility!!.began
+    val previous: StationStep? get() = if (state != null) prior else compatibility!!.previous
+
+    init { if (state != null) reset() }
+
+    private fun command(op: Int, id: Long, time: Long, pending: Long = 0L, flags: Int = 0): Int {
+        val result = NativeNavigation.actions(state!!, op, id, time, pending, flags)
+        check(result >= -1)
+        return result
+    }
+
+    private fun resolve(slot: Int): StationStep? = when (slot) {
+        -1 -> null
+        16 -> current
+        else -> items[slot]
+    }
+
+    fun begin(step: StationStep) {
+        if (state == null) return compatibility!!.begin(step)
+        val slot = command(1, step.id, step.start, step.pendingMs, step.flags)
+        if (slot < 0) return
+        val old = state.getInt(8)
+        if (old != -2) prior = resolve(old)
+        items[slot] = step
+        current = step
+    }
+
+    fun finish(id: Long, now: Long, failed: Boolean) {
+        if (state == null) return compatibility!!.finish(id, now, failed)
+        val slot = command(2, id, now, flags = if (failed) 4 else 0)
+        if (slot < 0) return
+        if (state.getInt(12) == 17) current = checkNotNull(items[slot]).copy(end = now, failed = failed)
+        items[slot] = null
+    }
+
+    fun cancel(id: Long) {
+        if (state == null) return compatibility!!.cancel(id)
+        val slot = command(3, id, 0)
+        if (slot < 0) return
+        val replacement = state.getInt(12)
+        if (replacement != -2) current = resolve(replacement)
+        if (prior?.id == id) prior = null
+        items[slot] = null
+    }
+
+    fun visible(now: Long): StationStep? =
+        if (state != null) resolve(command(4, 0, now)) else compatibility!!.visible(now)
+
+    fun hasContinuation(step: StationStep, now: Long): Boolean =
+        if (state != null) command(5, step.id, now) != 0 else compatibility!!.hasContinuation(step, now)
+
+    fun reset() {
+        if (state == null) return compatibility!!.reset()
+        command(0, 0, 0)
+        items.fill(null)
+        current = null
+        prior = null
+    }
+}
+
 internal fun ease(t: Float): Float {
     val u = t.coerceIn(0f,1f)
     return u*u*(3f-2f*u)
 }
 
+/** Cross the screen only while hidden. A reversal reuses the current distance from the edge. */
+internal class OverlayDock {
+    private var last = -1L
+    private var position = -1f
+    val right get() = position > 0f
+    val visible get() = ease(kotlin.math.abs(position))
+
+    fun update(controlsOnLeft: Boolean, now: Long, reduced: Boolean) {
+        val target = if (controlsOnLeft) 1f else -1f
+        val step = (now - last).coerceIn(0L, 60L) / 180f
+        position = when {
+            last < 0L || reduced -> target
+            target > position -> (position + step).coerceAtMost(target)
+            else -> (position - step).coerceAtLeast(target)
+        }
+        last = now
+    }
+
+    fun x(reveal: Float): Float {
+        val left = -74f + 108f * reveal * visible
+        return if (right) 960f - left else left
+    }
+}
+
 /** A continuous path in fractions of the TV viewport. Replanning always starts at the current foot. */
-internal class CompanionPath {
+private class CompatibilityPath {
     private val floor = .962f
     private var fromX = .17f
     private var fromY = floor
@@ -149,7 +249,7 @@ internal class CompanionPath {
         go(now,PixelCast.Pose.RUN, if (right) .84f else .16f, floor, 430)
     }
     fun tick(now: Long, busy: Boolean, ledgeX: Float, ledgeY: Float, reduce: Boolean,
-             board: Boolean = false, settings: Boolean = false) {
+             board: Boolean = false, settings: Boolean = false, groundPatrol: Boolean = false) {
         if (reduce) {
             x = if (settings) .357f else .16f
             y = floor
@@ -178,6 +278,10 @@ internal class CompanionPath {
                 go(now,if (y<.85f) PixelCast.Pose.JUMP else PixelCast.Pose.WAVE,x,floor,if (y<.85f) 620 else 980)
             }
         }
+        if (groundPatrol && page == 0 && !busy && goalY < floor) {
+            go(now, PixelCast.Pose.JUMP, if (x < .5f) .13f else .87f, floor, 690)
+            round = 0
+        }
         val ratio = if (duration<=0) 1f else ((now-started).toFloat()/duration).coerceIn(0f,1f)
         val t = if (pose==PixelCast.Pose.WALK || pose==PixelCast.Pose.RUN) ratio else ease(ratio)
         // Pull up at the end of the hint rail. Only move over its edge once
@@ -204,6 +308,14 @@ internal class CompanionPath {
         val ledge = if (page == 2) min(.55f, edge) else edge
         val outward = if (ledge > .5f) 1f else -1f
         fun walk(to: Float) = go(now,PixelCast.Pose.WALK,to,floor, max(620L,(abs(x-to)*11100).toLong()))
+        if (groundPatrol && page == 0) {
+            when (round++ % 4) {
+                0 -> go(now, PixelCast.Pose.LOOK, x, floor, 2100)
+                2 -> go(now, PixelCast.Pose.WAVE, x, floor, 1240)
+                else -> walk(if (x < .5f) right else left)
+            }
+            return
+        }
         when (round++%8) {
             0 -> go(now,PixelCast.Pose.LOOK,x,floor,1850)
             1 -> walk(if (page == 0) ledge + .062f*outward else ledge)
@@ -214,5 +326,67 @@ internal class CompanionPath {
             6 -> walk(point)
             else -> { facingRight = x<.5f; go(now,PixelCast.Pose.IDLE,x,y,2820) }
         }
+    }
+}
+
+/** Each overlay owns one fixed-size motion state. The renderer samples its
+ * first 32 bytes. No native handle, global lookup or per-frame allocation. */
+internal class CompanionPath(useNative: Boolean = NativeNavigation.enabled) {
+    private val state = if (useNative) java.nio.ByteBuffer.allocateDirect(80)
+        .order(java.nio.ByteOrder.nativeOrder())
+        .takeIf { NativeNavigation.path(it, 0, 0, 0, 0f, 0f) } else null
+    internal val nativeEnabled get() = state != null
+    private val legacy = if (state == null) CompatibilityPath() else null
+    private var sampleTime = -1L
+    private var sampleReduced = false
+
+    val x: Float get() = if (state != null) state.getFloat(0) else legacy!!.x
+    val y: Float get() = if (state != null) state.getFloat(4) else legacy!!.y
+    val dockX: Float get() = if (state != null) state.getFloat(8) else legacy!!.dockX
+    val pose: PixelCast.Pose get() = if (state != null) poses[state.getInt(16)] else legacy!!.pose
+    val facingRight: Boolean get() = if (state != null) state.getInt(20) != 0 else legacy!!.facingRight
+
+    fun height(now: Long, reduced: Boolean): Float {
+        if (state == null) return legacy!!.height(now, reduced)
+        if (sampleTime != now || sampleReduced != reduced) {
+            check(NativeNavigation.path(state, 4, now, if (reduced) 2 else 0, 0f, 0f))
+            sampleTime = now
+            sampleReduced = reduced
+        }
+        return state.getFloat(12)
+    }
+    fun remainingMs(now: Long) = if (state != null) (state.getLong(24) - now).coerceAtLeast(0L)
+                                else legacy!!.remainingMs(now)
+
+    fun pageChanged(next: Int, now: Long) {
+        if (state == null) return legacy!!.pageChanged(next, now)
+        check(NativeNavigation.path(state, 1, now, next, 0f, 0f))
+        sampleTime = now
+        sampleReduced = false
+    }
+
+    fun enter(now: Long, right: Boolean) {
+        if (state == null) return legacy!!.enter(now, right)
+        check(NativeNavigation.path(state, 2, now, if (right) 1 else 0, 0f, 0f))
+        sampleTime = now
+        sampleReduced = false
+    }
+
+    fun tick(now: Long, busy: Boolean, ledgeX: Float, ledgeY: Float, reduce: Boolean,
+             board: Boolean = false, settings: Boolean = false, groundPatrol: Boolean = false) {
+        if (state == null) return legacy!!.tick(now, busy, ledgeX, ledgeY, reduce, board, settings, groundPatrol)
+        var flags = if (busy) 1 else 0
+        if (reduce) flags = flags or 2
+        if (board) flags = flags or 4
+        if (settings) flags = flags or 8
+        if (groundPatrol) flags = flags or 16
+        check(NativeNavigation.path(state, 3, now, flags, ledgeX, ledgeY))
+        sampleTime = now
+        sampleReduced = reduce
+    }
+
+    private companion object {
+        val poses = arrayOf(PixelCast.Pose.IDLE, PixelCast.Pose.WALK, PixelCast.Pose.RUN,
+            PixelCast.Pose.CLIMB, PixelCast.Pose.PERCH, PixelCast.Pose.LOOK, PixelCast.Pose.JUMP, PixelCast.Pose.WAVE)
     }
 }

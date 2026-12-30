@@ -5,6 +5,7 @@ from urllib.parse import urlsplit
 from playwright.sync_api import sync_playwright
 
 from panel_flow_test import Panel
+from volume_sliders_test import swipe, track
 
 
 class SoundPanel(Panel):
@@ -36,6 +37,19 @@ class SoundPanel(Panel):
         return super().route(route)
 
 
+def check_scroll(ui, slider, endpoint):
+    p = ui.page
+    before = len(ui.writes(endpoint))
+    value = slider.input_value()
+    slider.evaluate("e => e.scrollIntoView({block:'center', behavior:'instant'})")
+    x, y = track(slider, .5)
+    p.touchscreen.tap(x, y - 34)
+    swipe(p, x, y + 34, 1, -105)
+    assert y - track(slider, .5)[1] > 30
+    p.wait_for_timeout(220)
+    assert slider.input_value() == value and len(ui.writes(endpoint)) == before
+
+
 def eq10(ui):
     p = ui.page
     p.locator("#detailsEq10 > summary").click()
@@ -63,6 +77,11 @@ def eq10(ui):
     assert ui.writes("audio/eq")[-1] == {"preset": "flat"}
     p.wait_for_function("() => bassBoost.value === '0' && lblBassBoost.textContent === '0%'")
     assert p.locator("#eqSlidersRow input").evaluate_all("els => els.length === 10 && els.every(e => e.value === '0')")
+    check_scroll(ui, first, "audio/eq")
+    first.evaluate("el => el.scrollIntoView({block:'center', behavior:'instant'})")
+    with p.expect_response("**/api/audio/eq"):
+        swipe(p, *track(first, .5), 1, -24)
+    assert 6 <= ui.writes("audio/eq")[-1]["bands"][0] <= 8
 
 
 def eq16(ui):
@@ -72,15 +91,20 @@ def eq16(ui):
     slider.wait_for()
     assert p.locator("[data-dsp-eq16-idx]").count() == 16
     assert not p.locator('[data-dsp-key="eq16Enabled"]').is_checked()
+    check_scroll(ui, slider, "plugins/settings")
+    assert not p.locator('[data-dsp-key="eq16Enabled"]').is_checked()
     slider.evaluate("e => e.scrollIntoView({block:'center', behavior:'instant'})")
     rect = slider.bounding_box()
     assert rect["height"] >= 100, rect
     x, y = rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2
     with p.expect_response("**/api/plugins/settings"):
-        p.mouse.move(x, y)
-        p.mouse.down()
-        p.mouse.move(x, y - 20, steps=3)
-        p.mouse.up()
+        if p.viewport_size["width"] < 700:
+            swipe(p, x, y, 0, -20)
+        else:
+            p.mouse.move(x, y)
+            p.mouse.down()
+            p.mouse.move(x, y - 20, steps=3)
+            p.mouse.up()
     request = ui.writes("plugins/settings")[-1]
     eq = request["settings"]
     assert request["id"] == "dsp" and eq.get("eq16Enabled") is True, request

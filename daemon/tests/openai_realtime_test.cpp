@@ -688,6 +688,36 @@ void test_end_turn() {
 // The server rejects a commit with < 100 ms of audio; a create after that rejection makes the
 // model re-answer the previous turn. The adapter must not send such a commit at all.
 void test_end_turn_min_audio() {
+    // Exactly 100 ms must be admitted regardless of how the capture thread
+    // divided the samples. A single sample less is still too short.
+    for (size_t chunk : {1, 2, 16, 126, 638, 799, 1600}) {
+        Fixture split;
+        const std::vector<int16_t> block(1600, 42);
+        for (size_t pos = 0; pos < 1599; pos += chunk) {
+            split.sess.on_audio_16k(block.data() + pos, std::min(chunk, 1599 - pos), split.tx);
+        }
+        assert(split.sess.appended_ms() == 99);
+        split.tx.clear();
+        assert(!split.sess.end_turn(split.tx) && split.tx.empty());
+        split.sess.on_audio_16k(block.data() + 1599, 1, split.tx);
+        assert(split.sess.appended_ms() == 100);
+        assert(split.sess.end_turn(split.tx));
+        assert(!split.sess.appended() && split.sess.appended_ms() == 0);
+    }
+    // A discarded partial pair and the filter tail must not enter the
+    // following utterance. Compare it with a new session, sample for sample.
+    {
+        Fixture interrupted, fresh;
+        const std::vector<int16_t> loud(113, 30000), silent(1600, 0);
+        interrupted.sess.on_audio_16k(loud.data(), loud.size(), interrupted.tx);
+        interrupted.sess.clear_input_buffer(interrupted.tx);
+        interrupted.tx.clear();
+        interrupted.sess.on_audio_16k(silent.data(), 1, interrupted.tx);
+        assert(interrupted.tx.empty());
+        interrupted.sess.on_audio_16k(silent.data() + 1, 1599, interrupted.tx);
+        fresh.sess.on_audio_16k(silent.data(), silent.size(), fresh.tx);
+        assert(interrupted.tx == fresh.tx);
+    }
     Fixture f;
     assert(f.sess.appended_ms() == 0);
     // 80 ms of noise (the on-station log: "buffer only has 80.00ms") -> no commit, no create

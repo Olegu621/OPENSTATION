@@ -145,11 +145,16 @@ class MarketCatalogTest {
         }
 
         assertTrue(categories.contains("VPN и сеть"))
+        val incy = apps.single { it["package"] == "llc.itdev.incy" }
+        assertEquals("VPN и сеть", incy["category"])
+        assertEquals("https://github.com/INCY-DEV/incy-platforms/releases/download/android-v${incy["versionName"]}/Incy.apk", incy["downloadUrl"])
+        assertTrue((incy["versionCode"] as Number).toLong() >= 408)
         assertTrue(categories.contains("Кинотеатры"))
         assertTrue(categories.contains("Утилиты"))
         listOf(
             "amnezia_vpn",
             "amnezia_wg",
+            "incy",
             "happ_tv",
             "wireguard",
             "v2rayng",

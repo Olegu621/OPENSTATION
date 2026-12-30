@@ -374,6 +374,30 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     ["read","Показание на матрице"],["animation","Анимация"],["say","Голосовое уведомление"]];
   const animations=[["face_cat","Кот"],["face_robot","Робот"],["face_classic","Классика"],["face_kawaii","Каваи"],["wind","Ветер"],["sea_storm","Волны"]];
   const sensorOptions=()=>home.sensors.map(s=>[s.key,title(s)]);
+  let yandexDevices=[], yandexRequest=0, yandexPending=false;
+  const yandexStatus=el("div",null,"hint");
+  yandexStatus.setAttribute("role","status");
+  $("ruleSteps").after(yandexStatus);
+  // Only the rule editor needs this list. Avoid an external request on every
+  // timer refresh and never replace the user's selection when the reply arrives.
+  async function loadYandexTargets(){
+    const version=++yandexRequest;
+    yandexPending=true;
+    yandexStatus.textContent="Загружаем устройства Яндекса…";
+    try {
+      const result=await api("/api/yandex-iot/status");
+      if(version!==yandexRequest||!$("ruleDialog").open)return;
+      if(result.ok===false)throw new Error();
+      yandexDevices=result.enabled && result.tokenSet && Array.isArray(result.devices)
+        ? result.devices.filter(d=>d?.enabledForStation!==false && typeof d?.id==="string" && /^[\w.-]{1,128}$/.test(d.id)):[];
+      yandexStatus.textContent="";
+    }catch(_){
+      if(version!==yandexRequest||!$("ruleDialog").open)return;
+      yandexStatus.replaceChildren("Не удалось загрузить устройства Яндекса. ",button("Повторить",loadYandexTargets));
+    }
+    yandexPending=false;
+    for(const row of $("ruleSteps").children)row.refreshTargets?.();
+  }
   function targets(op){
     const rows=[];
     if(op!=="scene")for(const d of devices) {
@@ -387,6 +411,12 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       if(op==="scene"?!d.id.startsWith("ha:scene."):d.id.startsWith("ha:scene."))continue;
       if(op==="brightness"&&!d.id.startsWith("ha:light."))continue;
       rows.push([d.id,"HA · "+d.name+" · "+d.id.slice(3)]);
+    }
+    if(op==="on"||op==="off"||op==="brightness"){
+      for(const d of yandexDevices){
+        if(!(op==="brightness"?d.supportsBrightness:d.supportsOnOff))continue;
+        rows.push(["yiot:"+d.id,["Яндекс",d.room,d.name||d.id].filter(Boolean).join(" · ")]);
+      }
     }
     return rows;
   }
@@ -409,11 +439,18 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     line.append(type,remove);row.append(line,params);
     function update(step={}){
       params.replaceChildren();
+      row.refreshTargets=null;
       const op=type.value;
       if(["on","off","brightness","color","scene","read","animation"].includes(op)){
         const target=el("select");target.name="target";target.setAttribute("aria-label","Цель");
-        fillRequired(target,op==="animation"?animations:op==="read"?sensorOptions():targets(op),step.target,
-          op==="read"?"Пока нет показаний":"Нет подходящих устройств");
+        const remote=["on","off","brightness"].includes(op);
+        const fill=value=>fillRequired(target,op==="animation"?animations:op==="read"?sensorOptions():targets(op),value,
+          op==="read"?"Пока нет показаний":remote&&yandexPending?"Загружаем устройства…":"Нет подходящих устройств");
+        fill(step.target);
+        if(remote)row.refreshTargets=()=>{
+          fill(target.value);
+          target.onchange?.();
+        };
         params.append(target);
       }
       if(op==="color"){
@@ -425,6 +462,11 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
       if(op==="volume"||op==="brightness"){
         const label=el("label","Проценты"),n=el("input");
         n.name="value";n.type="number";n.min=0;n.max=100;n.step=1;n.required=true;n.value=step.value??(op==="volume"?20:50);
+        if(op==="brightness"){
+          const target=params.querySelector('[name="target"]');
+          target.onchange=()=>{n.min=target.value.startsWith("yiot:")?1:0;};
+          target.onchange();
+        }
         label.append(n);params.append(label);
       }
       if(op==="matrix"||op==="say"){
@@ -515,6 +557,11 @@ window.createHouse = function({api,showToast,haCall,loadHome}) {
     refreshButtonEvents(r.event);
     $("ruleThreshold").value=r.threshold??25;
     triggerUI(r.trigger);
+    yandexDevices=[];
+    yandexPending=false;
+    yandexStatus.textContent="";
+    ++yandexRequest;
+    if(window.__OPENSTATION_PLATFORM__!=="midi")loadYandexTargets();
     $("ruleSteps").replaceChildren();
     for(const s of r.actions||[defaultAction()])addStep(s);
     $("ruleError").textContent="";

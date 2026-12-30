@@ -4,6 +4,8 @@
 #include "platform/device_profile.hpp"
 #include <cstdint>
 #include <string>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace openstation::stability {
 using json::Value;
@@ -70,6 +72,7 @@ inline Value preferences(const DaemonConfig& cfg) {
 
 using Hash = std::string (*)(const void*, size_t);
 inline Value backup(const DaemonConfig& cfg, const std::string& version, Hash hash) {
+    if (cfg.settings_read_failed()) return Value{};
     Value file = Value::make_obj();
     file["format"] = Value::make_str("openstation-max-settings-v1");
     file["device"] = Value::make_str(platform::current_profile().ota_device);
@@ -81,6 +84,7 @@ inline Value backup(const DaemonConfig& cfg, const std::string& version, Hash ha
 }
 
 inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
+    if (candidate.settings_read_failed()) return false;
     const auto* fmt = file.get("format");
     const auto* device = file.get("device");
     const auto* data = file.get("settings");
@@ -130,7 +134,50 @@ inline bool restore(const Value& file, DaemonConfig& candidate, Hash hash) {
     return true;
 }
 
+// Keep the original inode (including its permissions) before replacing malformed
+// JSON. Never replace an unrelated earlier recovery file. The normal save path
+// atomically renames a separate temporary file over the live path.
+inline bool retain_damaged_settings(const std::string& path) {
+    const auto preserved = path + ".damaged";
+    struct stat current{}, old{};
+    if (::lstat(path.c_str(), &current) || !S_ISREG(current.st_mode)) return false;
+    if (::link(path.c_str(), preserved.c_str()) == 0) return true;
+    return ::lstat(preserved.c_str(), &old) == 0 && current.st_dev == old.st_dev &&
+           current.st_ino == old.st_ino;
+}
+
+enum class RestoreStatus { Applied, BadBackup, RetryRead, CannotPreserve, WriteFailed };
+
+// Caller holds both config and persistence locks. A portable backup contains
+// only preferences. Never merge it into transient defaults after an I/O failure.
+inline RestoreStatus restore_settings(const Value& file, DaemonConfig& live, Hash hash,
+                                      bool recover_damaged, bool hardware_muted) {
+    using State = DaemonConfig::ReadState;
+    DaemonConfig candidate = live;
+    if (live.settings_read_failed()) {
+        if (!recover_damaged || live.read_state != State::Malformed) return RestoreStatus::RetryRead;
+        DaemonConfig probe;
+        probe.path = live.path;
+        // A now-readable original contains values absent from the portable export.
+        // Let the user reload it before initiating a regular restore.
+        if (probe.load() || probe.read_state != State::Malformed) return RestoreStatus::RetryRead;
+        candidate = DaemonConfig{};
+        candidate.path = live.path;
+        candidate.audio.mic_muted = true;
+    } else if (recover_damaged) {
+        return RestoreStatus::RetryRead;
+    }
+    if (!restore(file, candidate, hash)) return RestoreStatus::BadBackup;
+    if (recover_damaged && !retain_damaged_settings(live.path)) return RestoreStatus::CannotPreserve;
+    candidate.audio.mic_muted |= hardware_muted;
+    if (!candidate.save()) return RestoreStatus::WriteFailed;
+    live = std::move(candidate);
+    return RestoreStatus::Applied;
+}
+
 struct Snapshot {
+    bool settings_unavailable = false;
+    bool settings_malformed = false;
     int revision = 0;
     bool ti = false;
     int ti_total = 0;
@@ -185,6 +232,7 @@ inline Value report(const Snapshot& s, const std::string& version) {
     }
     auto& checks = out["checks"];
     auto check = [&](const char* name, const char* status) { checks[name] = Value::make_str(status); };
+    check("settings", s.settings_malformed ? "malformed" : s.settings_unavailable ? "read_error" : "ok");
     check("amplifiers", conflict ? "conflict" : !s.mixer ? "no_card" :
         ti_candidate && s.ti_total > s.ti_online ? "partial" :
         ti_candidate && s.ti_mixer_mask >= 0 && (s.ti_mixer_mask & 63) != 63 ? "ti_controls" :

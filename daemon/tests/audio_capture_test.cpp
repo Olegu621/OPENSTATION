@@ -99,6 +99,44 @@ struct AudioCaptureFixture {
         assert(engine.mic_muted() && sent == 1 && !engine.wav_filled_);
     }
 
+    void playback_burst_test() {
+        // Hold the consumer still as during stream open. Playback is never started.
+        std::vector<int16_t> pcm(4800);
+        for (int seq = 1; seq <= 5; ++seq) {
+            std::fill(pcm.begin(), pcm.end(), static_cast<int16_t>(seq * 1000));
+            engine.play_pcm(pcm.data(), 480, 48000, 1, true);
+            assert(engine.playback_queue_depth() == static_cast<size_t>(std::min(seq, 4)));
+        }
+        for (int seq = 1; seq <= 4; ++seq) {
+            const auto& chunk = engine.play_q_.front();
+            assert(chunk.clocked && chunk.samples_48k_stereo.size() == 960);
+            assert(chunk.samples_48k_stereo.front() == seq * 1000);
+            engine.play_q_.pop_front();
+        }
+        for (int i = 0; i < 5; ++i) engine.play_pcm(pcm.data(), 160, 16000, 1, true);
+        assert(engine.playback_queue_depth() == 4);
+        engine.clear_playback_queue();
+        for (int i = 0; i < 10; ++i) engine.play_pcm(pcm.data(), 96, 48000, 1, true);
+        assert(engine.playback_queue_depth() == 8); // cap tiny fragments as well
+        engine.clear_playback_queue();
+        for (int i = 0; i < 3; ++i) engine.play_pcm(pcm.data(), 4800, 48000, 1, true);
+        assert(engine.playback_queue_depth() == 2); // unchanged for 100 ms batches
+        engine.clear_playback_queue();
+        engine.play_pcm(pcm.data(), 480, 48000, 1, true, 42);
+        for (int i = 0; i < 3; ++i) engine.play_pcm(pcm.data(), 480, 48000, 1, true);
+        assert(engine.playback_queue_depth() == 2 && engine.play_q_.front().hold_id == 42);
+        engine.clear_playback_queue();
+
+        // Cancellation after submission but before the DSP mutex must still
+        // invalidate the request, even if the buffer is the first in the queue.
+        engine.set_first_sound_cb([this] { engine.clear_playback_queue(); });
+        engine.play_pcm(pcm.data(), 480, 48000, 1, true);
+        assert(engine.play_q_.empty());
+        engine.set_first_sound_cb({});
+        engine.play_pcm(pcm.data(), 480, 48000, 1, true);
+        assert(engine.playback_queue_depth() == 1);
+    }
+
     void room_test(bool mute) {
         // Simulate live input with no threads, output sink or station hardware.
         auto now = [] { return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -474,6 +512,7 @@ static void check_speech(const char* far_path, const char* near_path, Scene scen
 }
 
 int main(int argc, char** argv) {
+    AudioCaptureFixture(false, false).playback_burst_test();
     AudioCaptureFixture(true, true).room_test(false);
     AudioCaptureFixture(true, true).room_test(true);
     AudioCaptureFixture(true, true).native_fallback_test();

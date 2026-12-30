@@ -172,7 +172,24 @@
 #tab-home .house-ha h2 {font-size:1.02rem;margin-bottom:8px}
 #tab-home .house-ha .hint {margin:6px 0}
 #tab-home .house-ha .grid-2-tight {grid-template-columns:minmax(0,1fr);gap:0}
-#tab-home #haMain {grid-column:1/-1}
+#tab-home #haMain, #tab-home .ha-responses {grid-column:1/-1}
+#tab-home .ha-responses {min-width:0;margin-top:12px;border-top:1px solid var(--border)}
+#tab-home .ha-responses [hidden],#tab-home .ha-responses[hidden] {display:none}
+#tab-home .ha-responses > summary {cursor:pointer;padding:14px 0;font-weight:600}
+#tab-home .ha-responses > summary .hint {margin-inline-start:6px;font-weight:400}
+#tab-home .ha-responses > p {margin:0 0 12px}
+#tab-home .ha-responses .form-row {min-width:0;margin:10px 0}
+#tab-home .ha-responses :is(select,input) {width:100%;min-width:0;max-width:100%;text-overflow:ellipsis}
+#tab-home #haResponseList > div {display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--border);padding:8px 0}
+#tab-home #haResponseList span {min-width:0;flex:1;overflow-wrap:anywhere}
+#tab-home .ha-responses .btn {min-height:44px}
+#tab-home .ha-responses .btn-row {flex-wrap:wrap}
+#tab-home #haResponseStatus:empty {display:none}
+#tab-home #haResponseStatus.error {color:var(--danger)}
+@media(max-width:480px) {
+  #tab-home .ha-responses .btn-row .btn {flex:1 1 165px}
+  #tab-home .ha-responses > summary .hint {display:block;margin:4px 0 0}
+}
 #tab-home .house-service .btn-row {align-items:center}
 #tab-home .house-service .btn {max-width:100%;white-space:normal}
 #tab-home .house-service .row-between {gap:8px}

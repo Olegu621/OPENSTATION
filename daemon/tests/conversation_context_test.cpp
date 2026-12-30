@@ -21,6 +21,7 @@ static void test_action_receipts() {
     history.tool_result(first, "call1", "music_control", args, ok);
     auto memory = history.snapshot();
     assert(memory.size() == 3); // one receipt, attached to its original request
+    assert(history.snapshot_size() == memory.size());
     assert(memory[0].text == "Алиса, дальше." && memory[1].role == "model");
     assert(memory[1].text.find("выполнено") != std::string::npos);
     assert(memory[1].text.find("next") != std::string::npos);
@@ -50,6 +51,7 @@ static void test_action_receipts() {
     for (int i=0; i<520; ++i) history.append("user", "fact_" + std::to_string(i));
     auto pruned = history.snapshot();
     assert(history.compactions() > 0 && history.has_summary());
+    assert(history.snapshot_size() == pruned.size());
     assert(pruned.front().role == "model" && pruned.front().text.find("Автосжатая память") != std::string::npos);
     assert(pruned.front().text.find("fact_0") != std::string::npos); // compacted, not silently dropped
     for (size_t i = 1; i < pruned.size(); ++i) assert(pruned[i].role == "user"); // no detached receipts
@@ -63,6 +65,7 @@ static void test_action_receipts() {
         for (int j=0; j<30; ++j) history.tool_result(id, std::to_string(j), "music_control", args, ok);
         assert(history.bytes() <= ConversationContext::kMaxBytes);
     }
+    assert(history.snapshot_size() == history.snapshot().size());
 }
 
 static void test_compaction_boundaries() {
@@ -117,6 +120,7 @@ int main() {
     history.complete(7); // generation is done, playback is not
     history.refresh_played([](uint32_t) { return 48000 * 2; });
     auto partial = history.snapshot();
+    assert(history.snapshot_size() == partial.size());
     assert(partial.size() == 2 && partial[0].role == "user" && partial[1].role == "model");
     assert(partial[1].text.find("2000 мс из полученных 10000 мс") != std::string::npos);
     assert(partial[1].text.find("граница слов неизвестна") != std::string::npos);
@@ -175,12 +179,14 @@ int main() {
     assert(llm_ctx.apply_llm_summary(batch.up_to_id, "Ключевые факты: turn_0..turn_27.", batch.turn_count, batch.clear_gen));
     assert(llm_ctx.llm_compactions() == 1);
     auto snap = llm_ctx.snapshot();
+    assert(llm_ctx.snapshot_size() == snap.size());
     assert(snap.front().text.find("Ключевые факты: turn_0..turn_27.") != std::string::npos);
     assert(snap.back().text == "concurrent_new_turn");
     assert(snap.size() == 1 + 12 + 1); // summary + 12 recent + concurrent_new_turn
     // Stale compaction finishing after clear() must be rejected!
     auto batch2 = llm_ctx.build_compaction_batch();
     llm_ctx.clear();
+    assert(llm_ctx.snapshot_size() == 0);
     assert(!llm_ctx.apply_llm_summary(batch2.up_to_id, "stale", batch2.turn_count, batch2.clear_gen));
     assert(!llm_ctx.has_summary() && llm_ctx.llm_compactions() == 0);
 

@@ -32,6 +32,14 @@ int main() {
     assert(detect_device_kind_from_strings("", "", "YNDX-0001") == DeviceKind::One);
     assert(detect_device_kind_from_strings("", "", "tulip-d1") == DeviceKind::One);
     assert(detect_device_kind_from_strings("", "", "yandexstation") == DeviceKind::One);
+    assert(detect_device_kind_from_strings("", "", " YandexStation\r\n") == DeviceKind::One);
+    assert(detect_device_kind_from_strings("", "", "yandexstation", "yandexstation_2") == DeviceKind::Max);
+    assert(detect_device_kind_from_strings("", "", "yandexstation", "cucumber") == DeviceKind::Midi);
+    assert(detect_device_kind_from_strings("yandex,station-2", "g12a_s905x2_rev376f", "yandexstation", "", "g12a") == DeviceKind::Max);
+    assert(detect_device_kind_from_strings("yandex,station-midi", "axg_s400", "yandexstation") == DeviceKind::Max);
+    assert(detect_device_kind_from_strings("", "", "yandexstation", "", "g12a") == DeviceKind::Max);
+    assert(detect_device_kind_from_strings("", "", "", "yandexstation") == DeviceKind::One);
+    assert(detect_device_kind_from_strings("", "", "", "yandexstation_2") == DeviceKind::Max);
     assert(detect_device_kind_from_strings("", "", "yandexstation_2") == DeviceKind::Max);
 
     const auto midi = make_profile(DeviceKind::Midi);
