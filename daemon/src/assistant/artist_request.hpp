@@ -111,6 +111,9 @@ inline json::Value artist_play_args(const std::string& artist) {
 }
 
 inline std::string artist_play_error(const json::Value& result) {
+    if (result.get("ok") && result.get("ok")->as_bool() && result.get("confirmed") &&
+        result.get("confirmed")->as_bool() && result.get("confirmationText"))
+        return result.get("confirmationText")->as_str();
     if (result.get("ok") && result.get("ok")->as_bool() &&
         result.get("silent") && result.get("silent")->as_bool()) return {};
     if (result.get("authRequired") && result.get("authRequired")->as_bool())

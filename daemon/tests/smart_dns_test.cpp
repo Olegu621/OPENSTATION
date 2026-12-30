@@ -30,6 +30,24 @@ int main() {
     cname_pkt.insert(cname_pkt.end(), real_rr, real_rr + sizeof(real_rr));
     auto cname_ips = openstation::parse_smart_dns_reply(cname_pkt.data(), cname_pkt.size(), 0, question);
     assert(cname_ips.size() == 1 && cname_ips[0] == "153.80.200.170");
+    // Drop unrelated owners and invalid compression pointers. A valid
+    // alias may appear after its address in the answer section.
+    auto packet = openstation::build_dns_query_packet(0, question);
+    packet[2] = 0x81; packet[3] = 0x80; packet[7] = 1;
+    packet.insert(packet.end(), {1,'P',0});
+    packet.insert(packet.end(), real_rr+2, real_rr+sizeof(real_rr));
+    const auto parse = [&] { return openstation::parse_smart_dns_reply(packet.data(),packet.size(),0,question); };
+    assert(parse().empty());
+    packet[7] = 2;
+    packet.insert(packet.end(), cname_rr,cname_rr+sizeof(cname_rr));
+    assert(parse()==cname_ips);
+    packet[13]='X';
+    assert(parse()==cname_ips);
+    packet[19]=0xc0; packet[20]=19;
+    assert(parse().empty());
+    assert(openstation::build_dns_a_question(std::string("a\0b",3)).empty());
+    assert(openstation::build_dns_a_question(std::string(64,'a')).empty());
+    assert(openstation::build_dns_query_packet(42,{}).empty());
 
     // DoH base64url encoding check for generativelanguage.googleapis.com
     auto g_pkt = openstation::build_dns_query_packet(0, openstation::build_dns_a_question("generativelanguage.googleapis.com"));
@@ -105,6 +123,9 @@ int main() {
     assert(choose_private_dns(candidates,"one",false,true,true)==0); // 15 ms jitter
     assert(choose_private_dns(candidates,"one",false,true,false)==1);
     assert(choose_private_dns(candidates,"one",false,false,false)==2);
+    candidates[2].manual_only=true;
+    assert(choose_private_dns(candidates,"one",false,false,false)==1);
+    candidates[2].manual_only=false;
     assert(choose_private_dns(candidates,"two",true,true,true)==0);
     candidates[0].tls_ms = 210;
     assert(choose_private_dns(candidates,"one",false,true,true)==1);
@@ -171,6 +192,27 @@ int main() {
     assert(cancelled.select(candidates,history,1,"","",false,false,
         [](auto&) { return Verdict::Aborted; })==candidates.size());
     assert(cancelled.attempted.size()==1 && cancelled.aborted && history.denied_until.empty());
+    assert(!cancelled.retryable() && !denied.retryable() && !key_error.retryable());
+    DnsLiveScan mixed;
+    DnsLiveHistory mixed_history;
+    // A slow smart resolver failed to complete setup, then another peer
+    // denied the location. A subsequent attempt can still succeed.
+    assert(mixed.select(candidates,mixed_history,1,"","",false,false,
+        [](auto& ip) { return ip == "192.0.2.3" ? Verdict::Transport : Verdict::Location; }) == candidates.size());
+    assert(mixed.rejected && mixed.transport_failed && mixed.retryable());
+    assert(!mixed_history.denied_until.count(dagami));
+    DnsRecovery after_timeout;
+    after_timeout.completed(10, mixed.retryable());
+    assert(after_timeout.due(true,true,false,10,15010)==DnsCheck::None);
+    assert(after_timeout.due(true,false,false,10,15010)==DnsCheck::Retry);
+    DnsLiveScan second;
+    assert(second.select(candidates,mixed_history,15010,"","",false,false,only_dagami)==2);
+    DnsLiveScan refusal_after_timeout;
+    DnsLiveHistory transient;
+    int hits = 0;
+    assert(refusal_after_timeout.select(candidates,transient,1,"","",false,false,
+        [&](auto&) { return ++hits == 1 ? Verdict::Transport : Verdict::Refused; }) == candidates.size());
+    assert(!refusal_after_timeout.retryable());
     DnsLiveScan lost;
     int attempts=0;
     assert(lost.select(candidates,history,1,"","",false,false,

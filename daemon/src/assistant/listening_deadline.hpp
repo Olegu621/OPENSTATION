@@ -6,6 +6,22 @@
 
 namespace openstation {
 
+struct ListenTick {
+    int64_t now, idle, elapsed, speech, voice, turn_closed, audio_end, model;
+    int32_t run, vad, follow;
+    bool manual, playing, pending, after, waiting;
+};
+static_assert(offsetof(ListenTick, manual) == 76 && sizeof(ListenTick) == 88);
+
+inline int64_t listen_millis(std::chrono::steady_clock::duration value) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(value).count();
+}
+
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
+#ifdef OPENSTATION_TIMING_PARITY
+namespace legacy_timing {
+#endif
+
 // Follow-up starts when the station finishes its reply. A partial input
 // transcript or a tool call is already an interaction, but neither is a reply.
 class ListeningPhase {
@@ -139,4 +155,97 @@ inline bool listening_deadline_expired_with_speech_grace(
     }
     return listening_deadline_expired(idle, unconfirmed, follow_up_sec, after_reply, user_speaking);
 }
+
+inline bool listen_tick_expired(const ListenTick& t) {
+    const bool recent = (t.speech > 0 && t.now - t.speech <= 4500) ||
+                        (t.voice > 0 && t.now - t.voice <= 4500);
+    const auto activity = std::max(t.speech,t.voice);
+    const auto age = (!t.playing && activity > 0 && t.now >= activity) ? t.now - activity : -1;
+    const bool awaiting = awaiting_live_answer(t.turn_closed,t.model,t.now);
+    const bool finishing = finishing_live_input(
+        t.manual,t.playing,t.pending,t.run,t.voice,t.audio_end,t.model,t.now,t.vad,t.elapsed,
+        listening_wait_seconds(t.follow,t.after));
+    const auto idle = std::chrono::milliseconds(t.idle);
+    const auto elapsed = std::chrono::milliseconds(t.elapsed);
+    if (t.manual) return openai_listening_deadline_expired(idle,elapsed,t.follow,t.after,t.pending,finishing);
+    return !(t.waiting && awaiting) && listening_deadline_expired_with_speech_grace(
+        idle,elapsed,t.follow,t.after,!t.playing && (recent || awaiting),age,1500,finishing);
 }
+#ifdef OPENSTATION_TIMING_PARITY
+} // namespace legacy_timing
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+struct ChatTimes { int64_t first, last; };
+extern "C" {
+    bool os_refresh_window(bool, bool, bool);
+    int os_listen_wait(int, bool);
+    bool os_tick_expired(const ListenTick*);
+    bool os_finishing_input(bool, bool, bool, int, int64_t, int64_t, int64_t, int64_t, int, int64_t, int);
+    bool os_manual_expired(int64_t, int64_t, int, bool, bool, bool);
+    bool os_listen_expired(int64_t, int64_t, int, bool, bool, int64_t, int64_t, bool);
+    bool os_speech_window(int64_t, int64_t, bool, int64_t, int64_t, int64_t);
+    ChatTimes os_chat_voice(ChatTimes, int64_t);
+    bool os_chat_done(ChatTimes, int64_t, int64_t, int, bool, int, int64_t);
+}
+
+inline bool listen_tick_expired(const ListenTick& tick) { return os_tick_expired(&tick); }
+
+class ListeningPhase {
+    bool after_reply_ = false;
+public:
+    bool after_reply() const { return after_reply_; }
+    void reply_drained() { after_reply_ = true; }
+    void command_started() { after_reply_ = false; }
+    bool transcript_refreshes_window(bool manual_turn, bool accepting_input) {
+        if (!os_refresh_window(after_reply_,manual_turn,accepting_input)) return false;
+        command_started();
+        return true;
+    }
+};
+
+inline int listening_wait_seconds(int follow, bool after) { return os_listen_wait(follow,after); }
+
+inline bool finishing_live_input(bool manual, bool speaking, bool pending, int run,
+                                 int64_t activity, int64_t closed, int64_t model, int64_t now,
+                                 int vad, int64_t elapsed, int wait) {
+    return os_finishing_input(manual,speaking,pending,run,activity,closed,model,now,vad,elapsed,wait);
+}
+
+inline bool openai_listening_deadline_expired(std::chrono::steady_clock::duration idle,
+                                             std::chrono::steady_clock::duration elapsed,
+                                             int follow, bool after, bool pending, bool finishing = false) {
+    return os_manual_expired(listen_millis(idle),listen_millis(elapsed),follow,after,pending,finishing);
+}
+
+inline bool listening_deadline_expired_with_speech_grace(
+    std::chrono::steady_clock::duration idle, std::chrono::steady_clock::duration unconfirmed,
+    int follow, bool after, bool speaking, int64_t age, int64_t extra = 1500, bool finishing = false) {
+    return os_listen_expired(listen_millis(idle),listen_millis(unconfirmed),follow,after,speaking,age,extra,finishing);
+}
+
+inline bool listening_deadline_expired(std::chrono::steady_clock::duration idle,
+                                       std::chrono::steady_clock::duration unconfirmed,
+                                       int follow, bool after, bool speaking = false) {
+    return listening_deadline_expired_with_speech_grace(idle,unconfirmed,follow,after,speaking,-1);
+}
+
+inline bool speech_window_expired(int64_t elapsed, int64_t age, bool pending, int64_t base = 3500,
+                                  int64_t max_ms = 5500, int64_t grace = 1200) {
+    return os_speech_window(elapsed,age,pending,base,max_ms,grace);
+}
+
+struct ChatInputWindow {
+    static constexpr int64_t max_speech_ms = 30000;
+    static constexpr size_t pre_roll_samples = 16000 / 2;
+    static constexpr size_t max_samples = 16000 * (max_speech_ms / 1000 + 1);
+    ChatTimes times{-1,-1};
+    bool started() const { return times.first >= 0; }
+    void voice(int64_t at) { times = os_chat_voice(times,at); }
+    bool done(int64_t now, int64_t start, int silence, bool followup, int wait, int64_t since_voice) const {
+        return os_chat_done(times,now,start,silence,followup,wait,since_voice);
+    }
+};
+#endif
+} // namespace openstation

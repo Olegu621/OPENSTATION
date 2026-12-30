@@ -2,6 +2,7 @@
 #include "utils/json_min.hpp"
 #include "assistant/music_genre.hpp"
 #include "assistant/short_music_command.hpp"
+#include "assistant/spotify_tv_policy.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -22,6 +23,9 @@
 namespace openstation {
 namespace music {
 using json::Value;
+#ifdef OPENSTATION_RUST_PLAYER
+extern "C" uint8_t os_ym_pending(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
+#endif
 inline const Value& field(const Value& v,const char* k){static const Value empty;auto p=v.get(k);return p?*p:empty;}
 inline std::string str(const Value& v,const char* k){return field(v,k).as_str();}
 inline Value error(const std::string& code,const std::string& message){Value v=Value::make_obj();v["ok"]=Value::make_bool(false);v["error"]=Value::make_str(message);v["code"]=Value::make_str(code);v["silent"]=Value::make_bool(false);v["stopSession"]=Value::make_bool(true);return v;}
@@ -117,6 +121,7 @@ class Router {
  struct Cache{Value value;Clock::time_point at;std::string revision;};
  std::function<std::vector<Service>()> registry_;std::string path_,selected_="yandex";bool locked_=false;
  std::mutex mu_,command_mu_;std::map<std::string,Cache> cache_;
+ std::atomic<uint64_t> spotify_generation_{0};
  Value state(const Service& s,const std::atomic<bool>* abort,bool force=false){
   {std::lock_guard<std::mutex> lk(mu_);auto it=cache_.find(s.id);if(!force&&it!=cache_.end()&&it->second.revision==s.revision&&Clock::now()-it->second.at<std::chrono::seconds(2))return it->second.value;}
   Value v;try{v=s.status(abort);}catch(...){v=error("status_failed","Не удалось проверить музыкальный сервис");}
@@ -222,6 +227,7 @@ public:
       if(sub_act.empty())return error("unsupported_action","Сервис «"+sv.name+"» не поддерживает паузу");
       Value sub_args=args;sub_args["action"]=Value::make_str(sub_act);sub_args["service"]=Value::make_str(pid);
       Value sub_res;
+      if(pid=="spotify")++spotify_generation_;
       try{sub_res=sv.execute(sub_act,sub_args,abort);}catch(...){sub_res=error("execution_failed","Сервис не подтвердил выполнение команды");}
       bool sub_ok=success(sub_res)&&field(sub_res,"confirmed").as_bool();
       if(success(sub_res)&&!sub_ok){
@@ -288,14 +294,50 @@ public:
    return error("player_state_changed","Состояние проигрывателя изменилось. Повтори команду.");
   args["action"]=Value::make_str(action);
   const auto routed=Clock::now();
+#ifdef OPENSTATION_RUST_MEDIA
+  const auto spotify_generation=target=="spotify"?++spotify_generation_:0;
+#endif
   try { result=s.execute(action,args,abort); } catch(...) { result=error("execution_failed","Сервис не подтвердил выполнение команды. Повторять автоматически нельзя"); }result["service"]=Value::make_str(target);
   const auto executed=Clock::now();
+#ifdef OPENSTATION_RUST_PLAYER
+  if(target=="yandex" && os_ym_pending(success(result),field(result,"accepted").as_bool(),
+      field(result,"pending").as_bool(),field(result,"buffering").as_bool(),
+      field(result,"confirmed").as_bool(),field(result,"authRequired").as_bool())){
+   std::lock_guard<std::mutex> lk(mu_);cache_.erase(target);return result;
+  }
+#endif
   // Do not trust a shell exit code or accepted=true as confirmation of playback.
   bool confirmed=success(result)&&field(result,"confirmed").as_bool();
   if(success(result)&&!confirmed&&(action=="like"||action=="seek"||action=="shuffle"||action=="shuffle_on"||action=="shuffle_off"||action=="repeat"||action=="repeat_off"||action=="repeat_track"||action=="repeat_all")){
    if(!field(result,"pending").as_bool())confirmed=true;
   }
   if(success(result)&&!confirmed){
+#ifdef OPENSTATION_RUST_MEDIA
+   const auto prior=str(before,"state");
+   const auto plan=media_plan(target,action,prior,field(result,"opened").as_bool());
+   auto event=[&](int op) -> bool {
+    if(op==0){ command.unlock(); return true; }
+    if(op==1)return abort&&abort->load();
+    if(op==3)return spotify_generation_.load()!=spotify_generation;
+    const auto after=state(s,abort,true);
+    const auto next_id=str(after,"itemId");
+    const auto& pos=field(before,"positionMs");
+    const auto& current=field(after,"positionMs");
+    return os_media_confirm(media_text(action),media_text(prior),media_text(str(after,"state")),{
+      success(after)&&!field(after,"buffering").as_bool(),!next_id.empty(),next_id==str(before,"itemId"),
+      pos.is_num()&&current.is_num(),pos.as_i64(0),current.as_i64(0)});
+   };
+   const int verified=os_media_verify(plan,&event,[](void* ctx,int op)->bool{
+     try {return (*static_cast<decltype(event)*>(ctx))(op);} catch(...){return false;}
+   });
+   if(verified<0){
+    auto cancelled=error("cancelled","Команда отменена");
+    cancelled["silent"]=Value::make_bool(true);
+    cancelled["stopSession"]=Value::make_bool(true);
+    return cancelled;
+   }
+   confirmed=verified>0;
+#else
    const auto deadline=Clock::now()+std::chrono::seconds(5);
    do{
     if(abort&&abort->load())break;
@@ -321,6 +363,7 @@ public:
     }
     if(confirmed)break;std::this_thread::sleep_for(std::chrono::milliseconds(150));
    }while(Clock::now()<deadline);
+#endif
   }
   if(success(result)&&!confirmed)result=error("outcome_unconfirmed","Команда принята, но результат пока не подтверждён. Повторно её не выполняю");
   if(confirmed){

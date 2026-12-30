@@ -271,6 +271,10 @@ int main() {
         IntercomConfig cfg;
         receiver.update_config(cfg);
         json::Value msg = json::Value::make_obj();
+        msg["text"] = json::Value::make_str("disabled");
+        assert(receiver.handle_receive(msg).http_status == 409);
+        cfg.enabled = true;
+        receiver.update_config(cfg);
         msg["text"] = json::Value::make_str(std::string(599, 'a') + "я");
         assert(receiver.handle_receive(msg).http_status == 400);
         msg["text"] = json::Value::make_str(std::string(598, 'a') + "я");

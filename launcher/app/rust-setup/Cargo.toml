@@ -1,0 +1,38 @@
+[package]
+name = "openstation-setup"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde_json = "1.0"
+qrcode = { version = "0.14.1", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21.1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+base64 = "0.22.1"
+wasm-bindgen = "=0.2.131"
+wasm-bindgen-futures = "=0.4.81"
+js-sys = "=0.3.108"
+web-sys = { version = "=0.3.108", features = [
+ "Window", "Document", "Node", "HtmlElement", "Element", "Event", "EventTarget", "KeyboardEvent",
+ "HtmlInputElement", "HtmlSelectElement", "HtmlFormElement", "HtmlButtonElement", "HtmlOptionElement",
+ "Location", "History", "Response", "RequestInit", "Request", "Headers", "Performance", "CssStyleDeclaration",
+ "HtmlCanvasElement", "CanvasRenderingContext2d", "CanvasGradient", "HtmlImageElement",
+ "DomTokenList", "NodeList", "Navigator", "Storage", "VisibilityState", "HtmlAnchorElement",
+ "AbortController", "AbortSignal", "MediaQueryList", "DocumentFragment", "ShadowRoot", "ShadowRootInit", "ShadowRootMode",
+ "FocusEvent", "HtmlDialogElement", "HtmlTextAreaElement", "SubmitEvent", "DomRect", "DomRectReadOnly"
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "symbols"
+codegen-units = 1
+panic = "abort"

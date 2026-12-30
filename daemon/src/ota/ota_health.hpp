@@ -1,7 +1,11 @@
 #pragma once
 
+#include "ota/ota_rust.hpp"
+
 #include <cstdint>
 #include <cstdlib>
+#include <cerrno>
+#include <initializer_list>
 #include <string>
 
 namespace openstation {
@@ -9,10 +13,19 @@ namespace openstation {
 // Downloaded files remain in staging while we back up the running daemon
 // and PackageManager creates its own copies of the new APKs on /data.
 inline uint64_t ota_required_bytes(uint64_t downloads, uint64_t daemon_backup,
-                                   uint64_t launcher, uint64_t ime) {
+                                   uint64_t launcher, uint64_t ime, bool legacy_pm = false) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_required(downloads, daemon_backup, launcher, ime, legacy_pm);
+#else
     constexpr uint64_t mib = 1024ULL * 1024ULL;
-    const uint64_t required = downloads + daemon_backup + launcher + ime + 16 * mib;
+    uint64_t required = downloads;
+    const uint64_t stage = legacy_pm ? (launcher > ime ? launcher : ime) : 0;
+    for (uint64_t bytes : {daemon_backup, launcher, ime, stage, 16 * mib}) {
+        if (bytes > UINT64_MAX - required) return UINT64_MAX;
+        required += bytes;
+    }
     return required < 40 * mib ? 40 * mib : required;
+#endif
 }
 
 inline std::string trim_ota_ws(const std::string& s) {
@@ -24,11 +37,15 @@ inline std::string trim_ota_ws(const std::string& s) {
 }
 
 inline std::string normalize_firmware_version(const std::string& raw) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_version(raw).read(raw);
+#else
     std::string s = trim_ota_ws(raw);
     if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) {
         s.erase(0, 1);
     }
     return trim_ota_ws(s);
+#endif
 }
 
 // Ready file written once HTTP server starts: "<pid> <fw_version>\n" (backward-compatible with legacy "<pid>\n").
@@ -39,12 +56,21 @@ inline std::string format_daemon_ready_marker(long pid, const std::string& fw_ve
 }
 
 inline bool parse_daemon_ready_marker(const std::string& raw, long& out_pid, std::string& out_ver) {
+#ifdef OPENSTATION_RUST_OTA
+    const auto parsed = ota_rust::os_ota_marker(raw);
+    out_pid = parsed.pid;
+    out_ver = parsed.version.read(raw);
+    return out_pid > 0;
+#else
     out_pid = 0;
     out_ver.clear();
     const std::string s = trim_ota_ws(raw);
     if (s.empty()) return false;
     char* endp = nullptr;
+    if (s.find('\0') != std::string::npos) return false;
+    errno = 0;
     long pid = std::strtol(s.c_str(), &endp, 10);
+    if (errno == ERANGE) return false;
     if (endp == s.c_str() || pid <= 0) return false;
     if (*endp != '\0' && *endp != ' ' && *endp != '\t') return false;
     out_pid = pid;
@@ -55,6 +81,7 @@ inline bool parse_daemon_ready_marker(const std::string& raw, long& out_pid, std
         out_ver = normalize_firmware_version(rest);
     }
     return true;
+#endif
 }
 
 inline bool ready_marker_matches_version(const std::string& raw, const std::string& expected_ver) {
@@ -74,6 +101,12 @@ inline bool should_show_post_ota_wizard(const std::string& post_ota_ver,
 }
 
 inline std::string parse_last_ota_error(const std::string& raw, size_t max_bytes = 600) {
+#ifdef OPENSTATION_RUST_OTA
+    const auto result = ota_rust::os_ota_error(raw, max_bytes);
+    auto text = result.text.read(raw);
+    if (result.clipped) text += "...";
+    return text;
+#else
     std::string s = trim_ota_ws(raw);
     if (s.empty()) return "";
     if (max_bytes > 0 && s.size() > max_bytes) {
@@ -87,24 +120,33 @@ inline std::string parse_last_ota_error(const std::string& raw, size_t max_bytes
         s += "...";
     }
     return s;
+#endif
 }
 
 // PackageManager can report a package but temporarily fail to return a readable path.
 // Never treat that as a confirmed difference that warrants reinstalling an APK.
 inline bool needs_boot_apk_repair(bool package_known, bool installed,
                                   const std::string& actual_sha, const std::string& expected_sha) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_repair(package_known, installed, actual_sha, expected_sha) != 0;
+#else
     return package_known && !expected_sha.empty() &&
            (!installed || (!actual_sha.empty() && actual_sha != expected_sha));
+#endif
 }
 
 inline bool should_flag_ota_apk_component(bool live_mismatch_or_missing,
                                           const std::string& tracked_sha,
                                           const std::string& remote_sha,
                                           int semver_cmp) {
+#ifdef OPENSTATION_RUST_OTA
+    return ota_rust::os_ota_changed(live_mismatch_or_missing, tracked_sha, remote_sha, semver_cmp) != 0;
+#else
     if (remote_sha.empty()) return false;
     if (live_mismatch_or_missing) return true;
     if (tracked_sha.empty()) return semver_cmp > 0;
     return tracked_sha != remote_sha;
+#endif
 }
 
 } // namespace openstation

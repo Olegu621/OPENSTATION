@@ -13,6 +13,9 @@
 
 #include "net/http_client.hpp"
 #include "plugins/plugin_host_types.hpp"
+#ifdef OPENSTATION_RUST_WAKE
+#include "assistant/wake_ffi.hpp"
+#endif
 #include "utils/json_min.hpp"
 #include "web/http_ws_server.hpp"
 
@@ -56,6 +59,9 @@ public:
     virtual bool on_set_enabled(bool enabled, std::string& out_error) = 0;
     virtual bool on_settings_changed(std::map<std::string, json::Value>& io_settings,
                                      std::string& out_error) = 0;
+    virtual bool on_defaults(std::map<std::string, json::Value>& settings, std::string& err) {
+        return on_settings_changed(settings, err);
+    }
     virtual json::Value on_action(const std::string& action_id,
                                   const json::Value& args,
                                   std::map<std::string, json::Value>& io_settings) = 0;
@@ -66,6 +72,73 @@ public:
     virtual void sync_runtime() {}
     virtual void on_stop() {}
 };
+
+#ifdef OPENSTATION_RUST_PLUGIN_HOST
+extern "C" bool os_host_lifecycle(const void*, const char*, std::size_t, bool);
+// BasicLockable adapter for the Rust package registry.
+struct PluginLifecycle {
+    const void* owner;
+    std::string id;
+    PluginLifecycle(const void* m, const std::string& p) : owner(m), id(p) {}
+    void lock() { os_host_lifecycle(owner, id.data(), id.size(), true); }
+    void unlock() { os_host_lifecycle(owner, id.data(), id.size(), false); }
+};
+#else
+using PluginLifecycle = std::recursive_mutex;
+#endif
+
+#ifdef OPENSTATION_RUST_WAKE
+// Transport between the native plug-in v3 interface and Rust. The Rust side
+// owns the schema, defaults, validation, active state and all execution.
+class RustBuiltin final : public INativePlugin {
+    using Value = json::Value;
+    using Settings = std::map<std::string, Value>;
+    std::string id_;
+    bool call(const std::string& op, bool enabled, const Settings& settings, Value& out) const {
+        using namespace wake_ffi;
+        Value obj = Value::make_obj();
+        obj.obj_val = settings;
+        return os_builtin_event(view(id_), view(op), view(obj.dump(-1)), enabled, &out,
+            [](void* ctx, Bytes data) { json::Parser::parse(copy(data), *static_cast<Value*>(ctx)); });
+    }
+    Value read(const char* op) const {
+        Value out;
+        call(op, false, {}, out);
+        return out;
+    }
+public:
+    explicit RustBuiltin(std::string id) : id_(std::move(id)) {}
+    std::string id() const override { return id_; }
+    bool default_enabled() const override { return false; }
+    Value manifest_json() const override { return read("manifest"); }
+    bool on_init(const Settings& s, bool on) override { Value out; return call("init", on, s, out); }
+    bool check_revision(const Value& revision, std::string& err) const {
+        Value out;
+        const bool ok = call("guard", false, {{"baseRevision", revision}}, out);
+        if (!ok) err = out.as_str();
+        return ok;
+    }
+    bool on_set_enabled(bool on, std::string& err) override {
+        Value out;
+        const bool ok = call("toggle", on, {}, out);
+        if (!ok) err = out.as_str();
+        return ok;
+    }
+    bool on_defaults(Settings& s, std::string& err) override { return write("reset", s, err); }
+    bool on_settings_changed(Settings& s, std::string& err) override { return write("settings", s, err); }
+    bool write(const char* event, Settings& s, std::string& err) {
+        Value out;
+        const bool ok = call(event, false, s, out);
+        if (ok) s = std::move(out.obj_val);
+        else err = out.as_str();
+        return ok;
+    }
+    Value on_action(const std::string&, const Value&, Settings&) override { return {}; }
+    Value on_tool(const std::string&, const Value&, Settings&) override { return {}; }
+    Value get_runtime_json() const override { return read("runtime"); }
+    void on_stop() override { read("stop"); }
+};
+#endif
 
 struct InstalledPluginRecord {
     std::string id;
@@ -121,7 +194,8 @@ public:
                                bool preserve_enabled,
                                std::string& out_error);
     bool uninstall(const std::string& plugin_id, std::string& out_error);
-    bool set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error);
+    bool set_enabled(const std::string& plugin_id, bool enabled, std::string& out_error,
+                     const json::Value* base_revision = nullptr);
     bool update_settings(const std::string& plugin_id,
                          const json::Value& settings_obj,
                          std::string& out_error);
@@ -195,7 +269,7 @@ private:
 
     // Stable per-id lifecycle locks: acquire before mu_; never hold the registry
     // mutex while waiting for a package or calling a plugin/host callback.
-    std::shared_ptr<std::recursive_mutex> lifecycle_mutex(const std::string& id);
+    std::shared_ptr<PluginLifecycle> lifecycle_mutex(const std::string& id);
     bool load_state_locked();
     bool save_state_locked() const;
     void prune_legacy_files_locked();
@@ -218,8 +292,10 @@ private:
     bool kv_write_path(const std::string& plugin_id, const json::Value& obj) const;
     static bool url_targets_local(const std::string& url);
 
+#ifndef OPENSTATION_RUST_PLUGIN_HOST
     std::mutex lifecycle_registry_mu_;
     std::map<std::string, std::shared_ptr<std::recursive_mutex>> lifecycle_mutexes_;
+#endif
     mutable std::mutex mu_;
     std::mutex hook_threads_mu_;
     std::vector<HookWorker> hook_workers_;

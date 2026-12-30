@@ -20,6 +20,7 @@ internal class PixelCaption(private val compact: Boolean = false) {
     private var boxH = -1f
     private var boxTail = -1f
     private var measuredLine = -1
+    private var measuredEnd = -1
     private var measuredWidth = 0f
     private var measuredCount = -1
     private var measuredExtent = 0f
@@ -28,17 +29,15 @@ internal class PixelCaption(private val compact: Boolean = false) {
     private var fallWidths = FloatArray(0)
     private var layout: StaticLayout? = null
     val visible get() = layout != null
-    private var start = 0L
-    private var revealed = 0
-    private var lastTick = 0L
-    private var eraseAt = 0L
+    private val clock = CaptionClock()
+    private val glyphs by lazy(LazyThreadSafetyMode.NONE) { CaptionGlyphs() }
+    private var falling = false
     private var seal = 0
     fun clear() {
         layout = null
         source = ""
         message = ""
-        eraseAt = 0L
-        revealed = 0
+        falling = false
     }
 
     private fun shape(path: Path, w: Float, h: Float, tail: Float, grow: Float) {
@@ -60,18 +59,19 @@ internal class PixelCaption(private val compact: Boolean = false) {
 
     fun draw(c: Canvas, msg: String, now: Long, x: Float, y: Float, still: Boolean,
              edge: Float = 934f, status: Boolean = false) {
+        var reset = false
         if (msg.isNotBlank()) {
-            eraseAt = 0L
+            falling = false
             val maxWidth = min(if (compact) 348 else 420,(edge-82).toInt().coerceAtLeast(155))
-            val next = if (msg === source) message else msg.takeLast(2500)
+            val next = if (msg === source) message else CaptionGlyphs.tail(msg, 2500)
             source = msg
             if (next != message || maxWidth != seal) {
                 val append = message.isNotEmpty() && next.startsWith(message)
-                if (!append) {
-                    start = now
-                    lastTick = now
-                    revealed = 1
-                }
+                // A long streaming answer keeps only its trailing window. A
+                // shifted prefix must not restart typing at every packet.
+                reset = !append && !(message.length >= 2499 && next.length >= 2499 &&
+                    next.contains(message.takeLast(96)))
+                if (next != message) glyphs.setText(next)
                 measuredLine = -1
                 measuredCount = -1
                 seal = maxWidth
@@ -80,50 +80,48 @@ internal class PixelCaption(private val compact: Boolean = false) {
                     .setIncludePad(false).setLineSpacing(3f,1f)
                     .setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE).build()
             }
-        } else if (eraseAt==0L && layout != null) {
-            eraseAt = now
+        } else if (!falling && layout != null) {
+            falling = true
             if (!still) {
                 if (fallWidths.size < message.length) fallWidths = FloatArray(message.length)
                 text.getTextWidths(message, fallWidths)
             }
         }
         val body = layout ?: return
-        val fall = if (eraseAt==0L) 0f else (now-eraseAt)/580f
-        if (fall>=1f || (still && eraseAt!=0L)) {
+        clock.update(now, glyphs.size, reset, still || (status && !falling), falling)
+        val fall = clock.fall
+        if (fall >= 1f) {
             clear()
             return
         }
-        val dt = (now-lastTick).coerceIn(0L,120L)
-        val count = if (still || status) {
-            revealed = message.length
-            message.length
-        } else {
-            val speed = max(.04f, (message.length-revealed)/2000f)
-            if (dt * speed >= 1) {
-                revealed = min(message.length,revealed+(dt * speed).toInt())
-                lastTick = now
-            }
-            min(revealed,message.length)
-        }
-        val lastLine = body.getLineForOffset((count-1).coerceAtLeast(0))
+        val count = glyphs.offset(clock.count)
+        // The text keeps floating after the last letter arrives. Only a
+        // transcript/layout revision or a new letter needs another lookup.
+        val advanced = measuredCount != count
+        val lastLine = if (advanced) body.getLineForOffset((count-1).coerceAtLeast(0)) else measuredLine
         val firstLine = (lastLine - if (compact) 1 else 3).coerceAtLeast(0)
         val base = body.getLineTop(firstLine)
         val h = body.getLineBottom(lastLine)-base + if (compact) 20f else 32f
         if (measuredLine != lastLine) {
             measuredLine = lastLine
+            measuredEnd = body.getLineVisibleEnd(lastLine)
             measuredWidth = 115f
             for (i in firstLine..lastLine) measuredWidth = max(measuredWidth, body.getLineWidth(i) + 41f)
+        }
+        if (advanced) {
+            measuredCount = count
+            if (count < measuredEnd) measuredExtent = body.getPrimaryHorizontal(count)
         }
         val w = measuredWidth
         val left = (x-w*.44f).coerceIn(22f,max(22f,edge-w))
         val tail = (x-left).coerceIn(18f,w-18)
-        val scale = if (still) 1f else .88f+.12f*ease((now-start)/190f)
+        val scale = clock.scale
         val gap = if (compact) 19f else 24f
-        val top = max(10f,y-h-gap-(if(still) 0f else 2f*sin((now-start)*.004f)))
+        val top = max(10f,y-h-gap-clock.lift)
         c.save()
         c.translate(left,top)
         c.scale(scale,scale,tail,h)
-        val alpha = (255*(1-ease(fall*1.35f))).toInt()
+        val alpha = clock.opacity
         if (boxW != w || boxH != h || boxTail != tail) {
             shape(outer,w,h,tail,3f)
             shape(inner,w,h,tail,0f)
@@ -141,7 +139,7 @@ internal class PixelCaption(private val compact: Boolean = false) {
             // Clip the native layout instead of slicing surrogate pairs or combining marks.
             val bottom = body.getLineBottom(lastLine)
             val limit = body.getLineTop(lastLine)
-            if (count >= body.getLineVisibleEnd(lastLine)) {
+            if (count >= measuredEnd) {
                 c.clipRect(-2,base-3,body.width+3,bottom+1)
                 body.draw(c)
             } else {
@@ -151,24 +149,25 @@ internal class PixelCaption(private val compact: Boolean = false) {
                     body.draw(c)
                     c.restore()
                 }
-                if (measuredCount != count) {
-                    measuredCount = count
-                    measuredExtent = body.getPrimaryHorizontal(count)
-                }
                 c.clipRect(-2f,limit.toFloat(),measuredExtent+1f,bottom+1f)
                 body.draw(c)
             }
         } else {
             for (line in firstLine..lastLine) {
-                var j = body.getLineStart(line)
+                var cluster = glyphs.firstAtOrAfter(body.getLineStart(line))
+                var j = glyphs.offset(cluster)
                 val end = min(body.getLineVisibleEnd(line), count)
+                val baseline = body.getLineBaseline(line)
                 var dx = 0f
                 while (j<end) {
-                    val n = j + Character.charCount(Character.codePointAt(message,j))
+                    val n = glyphs.offset(++cluster)
                     val u = ((fall - ((j*31)%17)*.018f)*1.45f).coerceIn(0f,1f)
-                    text.alpha = (255*(1-u*u)).toInt()
-                    c.drawText(message,j,n,dx+(j%5-2)*u*6,body.getLineBaseline(line)+100f*u*u,text)
-                    dx += fallWidths[j]
+                    val opacity = (255*(1-u*u)).toInt()
+                    if (opacity > 0) {
+                        text.alpha = opacity
+                        c.drawText(message,j,n,dx+(j%5-2)*u*6,baseline+100f*u*u,text)
+                    }
+                    for (unit in j until n) dx += fallWidths[unit]
                     j = n
                 }
             }

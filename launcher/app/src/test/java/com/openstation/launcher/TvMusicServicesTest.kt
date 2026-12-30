@@ -6,6 +6,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TvMusicServicesTest {
+    @Test fun yandexQueueReusesTheOwnerReading() {
+        for (type in listOf("my_wave", "search", "playlist", "local", "idle")) {
+            val local = YmPlayerSnapshot(sourceType = type)
+            assertSame(local, TvMusicServices.displayed("yandex", local, null, null) {
+                error("second read for $type")
+            })
+        }
+    }
+
+    @Test fun requestedSourceIsIsolatedFromActiveOwner() {
+        val radio = YmPlayerSnapshot(sourceType = "radio", playing = true)
+        val spotify = YmPlayerSnapshot(sourceType = "spotify", playing = true)
+        val yandex = YmPlayerSnapshot(sourceType = "search", paused = true)
+        assertSame(yandex, TvMusicServices.displayed("yandex", radio, spotify, null) { yandex })
+        assertSame(radio, TvMusicServices.displayed("radio", radio, spotify, null) { error("unused") })
+        assertSame(spotify, TvMusicServices.displayed("spotify", radio, spotify, null) { error("unused") })
+        val other = TvMusicServices.displayed("plugin:room", radio, spotify, spotify) { error("unused") }
+        assertFalse(other.playing)
+        assertEquals("plugin:room", other.sourceType)
+    }
+
     private fun registry(status: JSONObject, vararg actions: String): JSONObject {
         val service = JSONObject().put("id", "plugin:music-assistant").put("name", "Music Assistant")
             .put("actions", JSONArray(actions.toList())).put("status", status)

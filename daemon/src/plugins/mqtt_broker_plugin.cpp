@@ -590,7 +590,7 @@ void MqttBrokerPlugin::worker_loop(uint64_t gen, Settings cfg) {
             while (true) {
                 sockaddr_in cli_addr {};
                 socklen_t alen = sizeof(cli_addr);
-                int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&cli_addr), &alen);
+                int cfd = ::accept4(lfd, reinterpret_cast<sockaddr*>(&cli_addr), &alen, SOCK_CLOEXEC);
                 if (cfd < 0) break;
                 if (static_cast<int>(clients.size()) >= cfg.max_clients) {
                     ::close(cfd);

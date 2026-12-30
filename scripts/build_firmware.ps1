@@ -10,7 +10,8 @@ param(
     [string]$Changelog,
     [switch]$CheckVersion,
     [switch]$Clean,
-    [switch]$RebuildIme
+    [switch]$RebuildIme,
+    [ValidateSet("stable","beta")][string]$ReleaseTrack = "stable"
 )
 
 $ErrorActionPreference = "Stop"
@@ -75,8 +76,11 @@ if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = $daemonVersion 
 if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $daemonVersion -ne $Version -or $launcherVersion -ne $Version) {
     throw "Версии Max не совпадают или имеют неверный формат. Служба '$daemonVersion', лаунчер '$launcherVersion', прошивка '$Version'."
 }
-if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPath "$RootDir\firmware\manifest.json")) {
-    $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\firmware\manifest.json" | ConvertFrom-Json
+. "$PSScriptRoot\release_track.ps1"
+$release = Get-OpenStationRelease -Root $RootDir -Model max -Version $Version -ReleaseTrack $ReleaseTrack
+$fwDir = $release.Directory
+if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPath "$fwDir\manifest.json")) {
+    $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath "$fwDir\manifest.json" | ConvertFrom-Json
     if ($previous.version -eq $Version -and $previous.device -eq "yandexstation_2") {
         $Changelog = $previous.changelog
     }
@@ -84,7 +88,7 @@ if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPat
 if ([string]::IsNullOrWhiteSpace($Changelog)) {
     throw "Укажите -Changelog для версии $Version."
 }
-Write-Host "=== Сборка прошивки OpenStation Max v$Version ===" -ForegroundColor Cyan
+Write-Host "=== Сборка OpenStation Max $($release.Tag) в $fwDir ===" -ForegroundColor Cyan
 if ($CheckVersion) { return }
 
 $sdkRoot = Resolve-AndroidSdkRoot
@@ -108,25 +112,23 @@ $gradle = Resolve-FirstTool -Paths $gradlePaths -CommandName "gradle.bat" -HelpM
 Write-Host "SDK=$sdkRoot | JDK=$javaHome | NDK=$(Split-Path -Leaf $ndk)" -ForegroundColor Gray
 
 $buildDir = "$RootDir\daemon\build"
+if ($release.Track -eq "beta") { $buildDir += "-beta" }
 if ($Clean -and (Test-Path $buildDir)) {
     Remove-Item -Recurse -Force $buildDir
 }
 
-$needCmakeCfg = (-not (Test-Path "$buildDir\build.ninja")) -or
-                ((Get-Item "$RootDir\daemon\CMakeLists.txt").LastWriteTime -gt (Get-Item "$buildDir\build.ninja").LastWriteTime)
-if ($needCmakeCfg) {
-    Write-Host "[1/4] Конфигурирование CMake (arm64-v8a / android-28 / Release)..." -ForegroundColor Yellow
-    & $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
-        "-DCMAKE_MAKE_PROGRAM=$ninja" `
-        "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
-        "-DANDROID_ABI=arm64-v8a" `
-        "-DANDROID_PLATFORM=android-28" `
-        "-DANDROID_STL=c++_static" `
-        "-DCMAKE_BUILD_TYPE=Release"
-    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
-} else {
-    Write-Host "[1/4] CMake уже сконфигурирован (инкрементальная сборка)..." -ForegroundColor Gray
-}
+# Reconfigure the release even when an older Ninja cache disabled Rust.
+Write-Host "[1/4] Конфигурирование CMake (arm64-v8a / android-28 / Release)..." -ForegroundColor Yellow
+& $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
+    "-DCMAKE_MAKE_PROGRAM=$ninja" `
+    "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
+    "-UOPENSTATION_RUST_*" `
+    "-DOPENSTATION_RUST_CORE=ON" `
+    "-DANDROID_ABI=arm64-v8a" `
+    "-DANDROID_PLATFORM=android-28" `
+    "-DANDROID_STL=c++_static" `
+    "-DCMAKE_BUILD_TYPE=Release"
+if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
 
 Write-Host "[2/4] Сборка и оптимизация размера openstationd + bootlogod (Release + strip)..." -ForegroundColor Yellow
 & $cmake --build $buildDir
@@ -145,9 +147,10 @@ if ($stripExe) {
 $env:JAVA_HOME = $javaHome
 $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_SDK_ROOT = $sdkRoot
+$env:ANDROID_NDK_HOME = $ndk
 
 $fwImePrebuilt = "$RootDir\firmware\OpenStationIME.apk"
-$imeNeedsRebuild = $RebuildIme -or -not (Test-Path $fwImePrebuilt)
+$imeNeedsRebuild = $RebuildIme -or $release.Track -eq "beta" -or -not (Test-Path $fwImePrebuilt)
 if (-not $imeNeedsRebuild) {
     $prebuiltUtc = (Get-Item $fwImePrebuilt).LastWriteTimeUtc
     $newerIme = Get-ChildItem -Path "$RootDir\ime\app\src","$RootDir\ime\app\build.gradle.kts" -Recurse -File -ErrorAction SilentlyContinue |
@@ -177,13 +180,14 @@ if ($imeNeedsRebuild) {
 Push-Location "$RootDir\launcher"
 try {
     if ($Clean) {
-        & $gradle clean assembleRelease --no-daemon --console=plain
+        & $gradle clean assembleRelease "-PopenstationRustSaver=true" --no-daemon --console=plain
     } else {
-        & $gradle assembleRelease --no-daemon --console=plain
+        & $gradle assembleRelease "-PopenstationRustSaver=true" --no-daemon --console=plain
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
 
+New-Item -ItemType Directory -Force -Path $fwDir | Out-Null
 if (Test-Path "$RootDir\mobile\app\build.gradle.kts") {
     $mobileVer = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\mobile\app\build.gradle.kts"), '(?m)^\s*versionName\s*=\s*"([^"]+)"').Groups[1].Value
     Write-Host "[3b/4] Сборка мобильного пульта OpenStationMobile v$mobileVer..." -ForegroundColor Yellow
@@ -198,8 +202,8 @@ if (Test-Path "$RootDir\mobile\app\build.gradle.kts") {
     } finally { Pop-Location }
     $mobileApkSrc = "$RootDir\mobile\app\build\outputs\apk\release\app-release.apk"
     if (Test-Path $mobileApkSrc) {
-        Copy-Item -LiteralPath $mobileApkSrc -Destination "$RootDir\firmware\OpenStationMobile-$mobileVer.apk" -Force
-        Copy-Item -LiteralPath $mobileApkSrc -Destination "$RootDir\firmware\OpenStationMobile.apk" -Force
+        Copy-Item -LiteralPath $mobileApkSrc -Destination "$fwDir\OpenStationMobile-$mobileVer.apk" -Force
+        Copy-Item -LiteralPath $mobileApkSrc -Destination "$fwDir\OpenStationMobile.apk" -Force
     }
 }
 
@@ -211,21 +215,14 @@ if ($launcherRelease.versionName -ne $Version) {
 }
 
 # Home Assistant installer: a separate release asset pinned by SHA-256 inside the daemon.
-$haInstaller = Join-Path $RootDir "firmware\openstation-ha-installer"
-$haPinText = Get-Content -Raw (Join-Path $RootDir "daemon/src/net/ha_installer_pin.hpp")
-$haPin = if ($haPinText -match 'kHaInstallerSha256\[\] = "([0-9a-f]*)"') { $Matches[1] } else { "" }
-if ($haPin) {
-    if (-not (Test-Path $haInstaller)) { throw "Нет firmware\openstation-ha-installer (закреплён в демоне). Запустите scripts/build_ha_installer.ps1." }
-    $haSha = (Get-FileHash -Path $haInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($haSha -ne $haPin) { throw "SHA-256 firmware\openstation-ha-installer не совпадает с ha_installer_pin.hpp. Запустите scripts/build_ha_installer.ps1 и пересоберите." }
-    Write-Host "  Home Assistant installer: sha256 $($haSha.Substring(0,16))... (приложите firmware\openstation-ha-installer к релизу v$Version)" -ForegroundColor Gray
+$haInstaller = Get-OpenStationHaInstaller -Root $RootDir
+if ($haInstaller) {
+    Write-Host "  Приложите $fwDir\openstation-ha-installer к релизу $($release.Tag) (SHA-256 $($haInstaller.Sha256.Substring(0,16))...)" -ForegroundColor Gray
 } else {
     Write-Host "  Home Assistant installer не закреплён: установка HA в этой сборке недоступна." -ForegroundColor Yellow
 }
 
 Write-Host "[4/4] Упаковка firmware/ и генерация manifest.json (SHA-256)..." -ForegroundColor Yellow
-$fwDir = "$RootDir\firmware"
-New-Item -ItemType Directory -Force -Path $fwDir | Out-Null
 
 $sources = @(
     @{ Key = "daemon";        FileName = "openstationd";            Src = "$buildDir\openstationd" },
@@ -243,15 +240,15 @@ foreach ($s in $sources) {
     }
     $item = Get-Item -LiteralPath $s.Src
     if ($item.Length -eq 0) { throw "Пустой файл: $($s.Src)" }
-    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 32MB) {
-        throw "OTA не примет $($s.FileName): размер превышает 32 МиБ."
+    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 64MB) {
+        throw "OTA не примет $($s.FileName): размер превышает 64 МиБ."
     }
     $hash = (Get-FileHash -LiteralPath $s.Src -Algorithm SHA256).Hash.ToLowerInvariant()
     $filesManifest[$s.Key] = [ordered]@{
         fileName = $s.FileName
         size     = [int64]$item.Length
         sha256   = $hash
-        url      = "https://github.com/Olegu621/OPENSTATION/releases/download/v$Version/$($s.FileName)"
+        url      = "$($release.AssetUrl)/$($s.FileName)"
     }
     Write-Host ("  + {0,-26} {1,8:N0} байт  sha256:{2}..." -f $s.FileName, $item.Length, $hash.Substring(0, 16)) -ForegroundColor Gray
 }
@@ -269,6 +266,7 @@ $manifest = [ordered]@{
     files        = $filesManifest
 }
 
+if ($release.Track -eq "beta") { $manifest["releaseTrack"] = "beta" }
 $manifestJson = ($manifest | ConvertTo-Json -Depth 6) + "`n"
 # Validate the complete set before replacing the first file. Keep the old files
 # on the same volume until every replacement (manifest last) has succeeded.
@@ -287,6 +285,12 @@ try {
             throw "Файл изменился во время упаковки: $($s.FileName)"
         }
         $pending += $s.FileName
+    }
+    # HA is fetched on demand from the installed build's tag, outside the OTA
+    # component list. Publish its pinned copy atomically with the beta package.
+    if ($release.Track -eq "beta" -and $haInstaller) {
+        Copy-OpenStationHaInstaller -Installer $haInstaller -Directory $stage
+        $pending += $haInstaller.Name
     }
     [System.IO.File]::WriteAllText((Join-Path $stage "manifest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
     foreach ($name in ($pending + "manifest.json")) {
@@ -317,4 +321,4 @@ try {
     else { Write-Warning "Резервная копия осталась в $stage" }
 }
 
-Write-Host "=== Прошивка готова в firmware/ (версия $Version) ===" -ForegroundColor Green
+Write-Host "=== Прошивка $($release.Tag) готова в $fwDir ===" -ForegroundColor Green

@@ -23,6 +23,19 @@ int main() {
         return 2;
     }
     std::vector<int16_t> silence(64000, 0);
+    // Close the inputs synchronously, including the interval before the
+    // worker even starts tearing down the previous model.
+    settings.num_threads = settings.num_threads == 1 ? 2 : 1;
+    engine.update_settings(settings);
+    assert(!engine.is_ready());
+    engine.feed_audio_16k(silence.data(), silence.size(), 50, false, 64000);
+    engine.feed_playback_16k(silence.data(), silence.size());
+    for (int i=0; i<600 && !engine.is_ready(); ++i) std::this_thread::sleep_for(100ms);
+    assert(engine.is_ready());
+    auto reloaded = engine.get_status_json();
+    assert(reloaded.get("queuedAudioMs")->as_i64() == 0);
+    assert(reloaded.get("queueOverflows")->as_i64() == 0);
+    assert(reloaded.get("maxAudioLagMs")->as_i64() == 0);
     engine.feed_audio_16k(silence.data(), silence.size(), 50, false, 64000);
     for (int i=0;i<30;++i) std::this_thread::sleep_for(50ms);
     auto status=engine.get_status_json();
@@ -52,6 +65,10 @@ int main() {
     engine.set_paused(true);
     engine.feed_audio_16k(silence.data(), silence.size(), 50, false, 128000);
     assert(engine.get_status_json().get("queuedAudioMs")->as_i64() == 0);
+    const auto paused = engine.get_status_json();
+    assert(paused.get("localReady")->as_bool() && paused.get("localPaused")->as_bool());
+    assert(!paused.get("musicCommandsActive")->as_bool() && !paused.get("vadSpeech")->as_bool());
+    assert(paused.get("lastAudioLagMs")->as_i64() == 0);
     engine.set_paused(false);
     for (int i=0;i<20;++i) {
         engine.feed_audio_16k(silence.data(), 320, 50, false, 128000+(i+1)*320);

@@ -21,7 +21,13 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
     private val travel = CompanionPath()
     private val agents = AgentScene()
     private val bubble = PixelCaption(compact = external)
+    private val overlayDock = OverlayDock()
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val searchStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeWidth = 2.4f
+    }
     private val hint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textAlign = Paint.Align.CENTER
@@ -31,7 +37,9 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
     private var enabledForHost = !external
     private var holdPatrol = false
     private var idleVisible = !external
+    private var helpers = true
     private var ledge: View? = null
+    var shortcuts: HomeAppDock? = null
     private val bounds = Rect()
     private var page = 0
     private var pose = Pose.IDLE
@@ -182,9 +190,18 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         travel.pageChanged(index,SystemClock.elapsedRealtime())
         invalidate()
     }
+    fun fadePatrol(alpha: Float) { patrol?.alpha = alpha }
+
     fun allowPatrol(enabled: Boolean) {
         if (idleVisible == enabled) return
         idleVisible = enabled
+        invalidate()
+    }
+    fun showHelpers(enabled: Boolean) {
+        if (tutorial || helpers == enabled) return
+        helpers = enabled
+        // A summon may otherwise stay on screen during the falling-letter effect.
+        bubble.clear()
         invalidate()
     }
     private fun reveal(now: Long): Float = when {
@@ -217,7 +234,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         val newReply = LiveOrbState.lastReplyAtMs
         val nextLine = when (newState) {
             "connecting" -> "Подключаюсь…"
-            "listening" -> LiveOrbState.liveUserText.trim().takeLast(220).ifBlank { "Слушаю…" }
+            "listening" -> CaptionGlyphs.tail(LiveOrbState.liveUserText.trim(), 220).ifBlank { "Слушаю…" }
             "thinking" -> "Думаю…"
             "speaking" -> LiveOrbState.liveModelText.ifBlank { LiveOrbState.bestDisplayText() }.ifBlank { "Отвечаю…" }
             "error" -> LiveOrbState.bestDisplayText().ifBlank { "Не получилось. Попробуем ещё раз?" }
@@ -300,7 +317,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         return super.onKeyDown(code,event)
     }
 
-    private fun demoBackdrop(c: Canvas) {
+    private fun demoBackdrop(c: Canvas, now: Long) {
         c.drawColor(0xff101726.toInt())
         hint.textSize = 14f
         hint.color = 0xff86d8ff.toInt()
@@ -311,11 +328,23 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         hint.textSize = 15f
         hint.color = 0xffbecbdc.toInt()
         c.drawText(demoFooter,480f,492f,hint)
-        if (demoIndex==4) {
-            fill.color = 0xff2e4157.toInt()
-            c.drawRoundRect(394f,238f,548f,294f,12f,12f,fill)
+        if (demoIndex == 4) {
+            // The ring, fingertip and search icon all reference the same target.
+            val contact = now - demoStart - 735L
+            val selected = reduced || contact >= 0L
+            val pulse = if (reduced) 0f else ease(contact / 78f) * (1f - ease((contact - 78L) / 152f))
+            val scale = 1f - pulse * .045f
+            c.save()
+            c.scale(scale, scale, 419f, 267f)
+            fill.color = if (selected) 0xfff1f7ff.toInt() else 0xff2e4157.toInt()
+            c.drawRoundRect(394f, 238f, 548f, 294f, 12f, 12f, fill)
             hint.textSize = 19f
-            c.drawText("Поиск",476f,273f,hint)
+            hint.color = if (selected) 0xff122441.toInt() else 0xffedf5ff.toInt()
+            searchStroke.color = if (selected) 0xff116a73.toInt() else 0xffa0dfff.toInt()
+            c.drawCircle(417f, 264f, 7f, searchStroke)
+            c.drawLine(422f, 269f, 428f, 275f, searchStroke)
+            c.drawText("Поиск", 482f, 273f, hint)
+            c.restore()
         }
     }
 
@@ -353,20 +382,28 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         val py = if (visible) bounds.top.toFloat()/height else .82f
         val settings = !external && !tutorial && step?.tool == "press station.settings"
-        travel.tick(now,active,px,py,reduced,step?.art == true,settings)
+        // The normal hint is replaced by a low shelf when apps are pinned.
+        travel.tick(now,active,px,py,reduced,step?.art == true,settings,
+            groundPatrol = page == 0 && anchor?.visibility == GONE)
         val reveal = if (external) reveal(now) else 1f
+        if (external && leaving == 0L) {
+            overlayDock.update(StationAudioService.instance?.musicControlsOnLeft == true, now, reduced)
+        }
+        val changingEdge = external && overlayDock.visible < 1f
         val solo = tutorial && demoStep==null
         val x = when {
-            // Stay in the left safe margin of the player and other TV apps.
-            external -> -74f + 108f * reveal
+            external -> overlayDock.x(reveal)
             solo -> 445f
             tutorial -> 150f
             else -> travel.x*960
         }
+        val shelf = shortcuts?.takeIf { page == 0 && it.visibility == VISIBLE && scale > 0f }
         val feet = when {
             external -> 522f
             solo -> 411f
             tutorial -> 436f
+            shelf != null -> HomeDockPolicy.feet(x, travel.y * 540, shelf.shelfWidth / (2 * scale),
+                shelf.shelfInset / scale, if (shelf.hasFocus()) shelf.labelInset / scale else 0f)
             else -> travel.y*540
         }
         val heroHeight = when {
@@ -383,11 +420,16 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
             else -> 0f
         }
         val next = when {
-            external && reveal < 1f -> Pose.RUN
+            external && (reveal < 1f || changingEdge) -> Pose.RUN
             !external && !tutorial && active && (travel.pose==Pose.RUN || travel.pose==Pose.JUMP) -> travel.pose
-            step!=null && !step.failed && !reduced && now-began<1030L -> Pose.SUMMON
+            helpers && step!=null && !step.failed && !reduced && now-began<1030L -> Pose.SUMMON
             !tutorial && state=="speaking" -> Pose.SPEAK
-            step!=null -> if(step.failed) Pose.ERROR else Pose.WATCH
+            step!=null -> when {
+                step.failed -> Pose.ERROR
+                helpers || step.art -> Pose.WATCH
+                step.end == 0L -> Pose.THINK
+                else -> Pose.IDLE
+            }
             speech.isEmpty() -> if (tutorial) Pose.IDLE else travel.pose
             state=="listening" || state=="connecting" -> Pose.LISTEN
             state=="thinking" -> Pose.THINK
@@ -397,9 +439,10 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         if (pose!=next) { pose=next; since=now }
         val right = when {
-            external && reveal < 1f -> leaving==0L
+            external && reveal < 1f -> (leaving == 0L) != overlayDock.right
             pose == Pose.WATCH && step?.x != null -> step.x*960f > x
-            external || tutorial -> true
+            external -> !overlayDock.right
+            tutorial -> true
             pose==Pose.RUN || pose==Pose.JUMP -> travel.facingRight
             active -> x<480f
             else -> travel.facingRight
@@ -420,7 +463,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         canvas.save()
         canvas.translate((width-960*scale)*.5f,(height-540*scale)*.5f)
         canvas.scale(scale,scale)
-        if (tutorial) demoBackdrop(canvas)
+        if (tutorial) demoBackdrop(canvas, now)
         fill.color = 0x6606111d
         canvas.drawOval(x-heroHeight*.32f,feet-4,x+heroHeight*.32f,feet+4,fill)
         cast.draw(canvas,x,feet,heroHeight,right,Role.ALICE,pose,t,level)
@@ -434,10 +477,10 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
                 canvas.drawRect(u,v-h/2,u+4,v+h/2,fill)
             }
         }
-        if (step!=null) {
+        if (step!=null && (helpers || step.art)) {
             val dock = if (tutorial || external) 150f else travel.dockX * 960f
             agents.draw(canvas,cast,step,if(tutorial) null else StationActions.live.previous,began,now,reduced,
-                dock,name,tutorial,external,x,feet,heroHeight)
+                dock,name,tutorial,external,x,feet,heroHeight,helpers)
         }
         val msg = when {
             leaving>0L || reveal<.85f || feet-heroHeight<210f -> ""
@@ -445,6 +488,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
             !tutorial && state=="speaking" -> speech
             step==null -> speech
             step.failed -> "Не получилось выполнить команду"
+            !helpers -> speech
             now-began < 1900 && !step.art && (step.end == 0L || now < step.end || step.end-began < 600L) -> agents.summon
             step.art && now-began < 1750 -> "Зову художника"
             step.art -> if (step.tool.startsWith("draw_led")) "Рисунок на матрице" else "Рисунок на телевизоре"
@@ -452,13 +496,20 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         }
         val edge = when {
             step == null || x>=480 -> 934f
-            external && msg == agents.summon -> 246f
+            helpers && external && msg == agents.summon -> 246f
             step.art -> 284f
+            !helpers -> 934f
             step.x!=null -> 351f
             else -> 510f
         }
+        // Keep the text timeline intact while the sprite exits and re-enters.
+        if (changingEdge) {
+            canvas.save()
+            canvas.scale(overlayDock.visible, overlayDock.visible, x, feet - heroHeight)
+        }
         if (settings && step?.end != 0L && msg.isEmpty()) bubble.clear()
         else bubble.draw(canvas,msg,now,x,feet-heroHeight,reduced,edge,pose==Pose.LISTEN || pose==Pose.THINK)
+        if (changingEdge) canvas.restore()
         canvas.restore()
         if (reduced) {
             if (!tutorial && active) {
@@ -484,7 +535,7 @@ internal class CompanionStage(context: Context, private val external: Boolean = 
         val moving = !external && !tutorial &&
             (pose == Pose.WALK || pose == Pose.RUN || pose == Pose.JUMP || pose == Pose.CLIMB)
         val sliding = external && (if (leaving == 0L) reveal < 1f else reveal > 0f)
-        if (moving || active || bubble.visible || sliding) {
+        if (moving || active || bubble.visible || sliding || (changingEdge && leaving == 0L)) {
             postInvalidateOnAnimation()
         } else if (!external || leaving == 0L) {
             val sprite = pose.nextFrameIn(t)

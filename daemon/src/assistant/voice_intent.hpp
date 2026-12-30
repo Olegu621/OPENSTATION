@@ -1,6 +1,9 @@
 #pragma once
 #include "assistant/music_genre.hpp"
 #include "utils/json_min.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <string>
 
 namespace openstation::voice_intent {
@@ -13,11 +16,17 @@ inline bool flag(const Value& object, const char* field) {
     const auto* v = object.get(field);
     return v && v->as_bool();
 }
+#if !defined(OPENSTATION_RUST_PLAYER) || defined(OPENSTATION_PLAYER_PARITY)
+#ifdef OPENSTATION_PLAYER_PARITY
+namespace legacy_player {
+#endif
 // Android sends the queue kind as sourceType, not the provider ID. In
 // particular, children's songs are a playlist, and My Wave is my_wave.
+// The same Android player handles the station's Music folder ("local").
+// A local track change cannot confirm a Yandex request.
 inline bool yandex_source(const std::string& source) {
     for (const char* kind : {"yandex", "my_wave", "search", "search_single", "likes",
-             "playlist", "track", "track_then_wave", "recent_then_wave", "local",
+             "playlist", "track", "track_then_wave", "recent_then_wave",
              "podcast_episode", "podcast", "audiobook", "album", "artist", "chart",
              "playlist_of_the_day"})
         if (source == kind) return true;
@@ -64,6 +73,101 @@ inline std::string player_to_open(const std::string& tool, const Value& args, co
     return player;
 }
 
+#ifdef OPENSTATION_PLAYER_PARITY
+} // namespace legacy_player
+#endif
+#endif
+
+#ifdef OPENSTATION_RUST_PLAYER
+namespace player_ffi {
+struct Bytes {
+    const uint8_t* data;
+    size_t size;
+};
+inline Bytes view(const std::string& s) {
+    return {reinterpret_cast<const uint8_t*>(s.data()), s.size()};
+}
+inline Bytes field(const Value* v) {
+    return v && v->is_str() ? view(v->str_val) : Bytes{};
+}
+
+// Keep JSON ownership here. player.rs borrows these views for just one call.
+struct Reply {
+    Bytes tool, request, action, service;
+    uint8_t ok, error, buffering, auth_required, confirmed, playing, has_playing,
+            pending, user_action, bad_state, opened, open_ui, has_action;
+};
+static_assert(offsetof(Reply, has_action) == 4 * sizeof(Bytes) + 12);
+extern "C" uint8_t os_player_yandex_source(Bytes source);
+extern "C" uint8_t os_player_choice(const Reply* reply, uint8_t for_ui);
+
+    // Rust borrows the last captured MusicPlaybackState through Frame until
+    // the next callback. Owned reply strings always return to the same allocator.
+    struct Frame {
+        uint64_t seq;
+        int64_t request;
+        Bytes source, label, item, title, artist, album, codec, error;
+        uint8_t playing, paused, buffering, auth;
+    };
+    static_assert(offsetof(Frame, playing) == 16 + 8 * sizeof(Bytes));
+    extern "C" int64_t os_ym_start_id();
+    extern "C" void os_ym_state_changed();
+    extern "C" char* os_ym_await_start(void*, uint8_t(*)(void*, Frame*), Bytes, int64_t, uint64_t, Bytes, uint8_t, uint8_t);
+    extern "C" void os_music_string_free(char*);
+    extern "C" int32_t os_music_preference(Bytes request);
+    extern "C" char* os_music_announcement(Bytes result, Bytes args, uint8_t enabled);
+    extern "C" char* os_music_set_preference(void*, uint8_t(*)(void*,uint8_t), Bytes);
+    using Owned = std::unique_ptr<char, decltype(&os_music_string_free)>;
+    inline Value take_json(char* ptr) {
+        Owned text(ptr, os_music_string_free);
+        Value result;
+        if (text && json::Parser::parse(text.get(), result) && result.is_obj()) return result;
+        result = Value::make_obj();
+        result["ok"] = Value::make_bool(false);
+        result["error"] = Value::make_str("Не удалось прочитать ответ плеера");
+        return result;
+    }
+    inline void announce(Value& result, const Value& args, bool enabled) {
+        if (!enabled) return;
+        Owned text(os_music_announcement(view(result.dump(-1)), view(args.dump(-1)), enabled), os_music_string_free);
+        if (!text) return;
+        result["confirmationText"] = Value::make_str(text.get());
+        result["silent"] = Value::make_bool(false);
+    }
+
+inline std::string choose(const std::string& tool, const Value& args, const Value& result, bool for_ui) {
+    const auto* action = result.get("action");
+    const auto* service = result.get("service");
+    const auto* state = result.get("state");
+    const Reply reply{
+        view(tool), field(args.get("action")), field(action), field(service),
+        flag(result,"ok"), field(result.get("error")).size != 0,
+        flag(result,"buffering"), flag(result,"authRequired"), flag(result,"confirmed"),
+        flag(result,"playing"), result.get("playing") != nullptr,
+        flag(result,"pending"), flag(result,"userActionRequired"),
+        state && (!state->is_str() || state->str_val != "playing"),
+        flag(result,"opened"), flag(args,"open_ui"), action != nullptr
+    };
+    switch (os_player_choice(&reply, for_ui)) {
+        case 1: return "radio";
+        case 2: return "yandex";
+        case 3: return service ? service->as_str() : std::string{};
+        default: return {};
+    }
+}
+} // namespace player_ffi
+
+inline bool yandex_source(const std::string& source) {
+    return player_ffi::os_player_yandex_source(player_ffi::view(source)) != 0;
+}
+inline std::string started_player(const std::string& tool, const Value& args, const Value& result) {
+    return player_ffi::choose(tool, args, result, false);
+}
+inline std::string player_to_open(const std::string& tool, const Value& args, const Value& result) {
+    return player_ffi::choose(tool, args, result, true);
+}
+#endif
+
 inline std::string words(const std::string& request) {
     std::string out = " ";
     for (const auto& w : music::split_genre_tokens(request)) out += w + " ";
@@ -91,6 +195,20 @@ inline std::string station_name(const std::string& text) {
 // A spoken, single destination overrides a speculative model choice for that
 // play request only. Never change the stored default or route transport keys.
 inline void route(const std::string& request, std::string& tool, Value& args) {
+#ifdef OPENSTATION_RUST_PLAYER
+    // A provider may attempt to change the preference on a one-off song
+    // query. Persist only a choice explicitly present in this transcript.
+    if (args.is_obj() && !args.get("__invalid_args") && !args.get("__over_budget") &&
+        (tool == "music_control" || tool == "set_music_announcements")) {
+        const auto choice = player_ffi::os_music_preference(player_ffi::view(request));
+        if (choice >= 0 || tool == "set_music_announcements") {
+            tool = "set_music_announcements";
+            args = Value::make_obj();
+            if (choice >= 0) args["enabled"] = Value::make_bool(choice != 0);
+            return;
+        }
+    }
+#endif
     if (request.empty() || request.size() > 4096 || !args.is_obj() ||
         args.get("__invalid_args") || args.get("__over_budget")) return;
     if (tool != "music_control" && tool != "radio_control" && tool != "run_agent" &&

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "utils/json_min.hpp"
+#include "assistant/spotify_tv_policy.hpp"
 #include "web/http_ws_server.hpp"
 
 #include <atomic>
@@ -34,7 +35,8 @@ public:
                           const std::string& album, int64_t position_ms,
                           const std::string& package = "com.spotify.tv.android");
     bool clear_tv_session();
-    using MediaCmdCallback = std::function<bool(const std::string& package, const std::string& action)>;
+    enum class MediaDispatch { Rejected, Sent, TimedOut };
+    using MediaCmdCallback = std::function<MediaDispatch(const std::string& package, const std::string& action)>;
     void set_android_media_cmd_cb(MediaCmdCallback cb);
     void set_release_launcher_focus_cb(std::function<void()> cb);
     bool is_live_playing() const;
@@ -71,7 +73,26 @@ private:
         int64_t receiver_event_ms = 0;
         int64_t receiver_event_uptime_ms = 0;
         uint64_t seq = 0;
+
+        // The Web API can replace a synthetic spotify_tv: id with the catalog
+        // id. Only the local session tells us which transport owns the player.
+        bool android_session() const {
+#ifdef OPENSTATION_RUST_MEDIA
+            return music::os_spotify_source(active, !tv_package.empty(), false, false) == 2;
+#else
+            return active && !tv_package.empty();
+#endif
+        }
     };
+    bool use_android_locked() const {
+#ifdef OPENSTATION_RUST_MEDIA
+        return music::os_spotify_source(live_.active, !live_.tv_package.empty(),
+            player_ == "tv", live_.receiver_event_ms > 0) != 0;
+#else
+        return live_.android_session() ||
+               (player_ == "tv" && !(live_.active && live_.receiver_event_ms > 0));
+#endif
+    }
     using Clock = std::chrono::steady_clock;
     void sync_live_from_playback_locked(const json::Value& item, int pstatus, int64_t now_ms);
     HttpResponse begin(const json::Value& input);

@@ -241,6 +241,48 @@ int main() {
         assert(!hi_sens.isolated_music_word(false, 26));
     }
 
+    // A single noisy voiced window must not count as a separate vowel and hiss.
+    // Keep short commands with distinct evidence in either order.
+    {
+        const auto burst = [](bool voice1, bool hiss1, bool voice2, bool hiss2) {
+            WakeAddressHistory h;
+            for (int i = 0; i < 24; ++i) h.push(300, 40, false);
+            h.push(510, 40, voice1, hiss1);
+            h.push(480, 40, voice2, hiss2);
+            h.push(300, 40, false);
+            assert(h.music_word_still_trailing(18));
+            h.push(300, 40, false);
+            h.push(300, 40, false);
+            return h;
+        };
+        assert(!burst(true, true, false, false).isolated_music_word(false, 18));
+        assert(!burst(false, false, true, true).isolated_music_word(false, 26));
+        assert(burst(true, false, false, true).isolated_music_word(false, 18));
+        assert(burst(false, true, true, false).isolated_music_word(false, 26));
+        assert(burst(true, true, true, false).isolated_music_word(false, 18));
+        const auto hiss = burst(false, true, false, true);
+        assert(!hiss.isolated_music_word(false, 18));
+        assert(hiss.isolated_music_word(false, 18, 5, true));
+        using Music = WakeAddressHistory::MusicDecision;
+        assert(hiss.music_decision(false, 18) == Music::Reject);
+        assert(hiss.music_decision(false, 18, 5, true) == Music::Accept);
+        // A later voiced burst within the old seven-window timeout must not
+        // retroactively turn unvoiced noise into a confirmed command.
+        WakeAddressHistory tail;
+        for (int i = 0; i < 24; ++i) tail.push(300, 40, false);
+        tail.push(510, 40, false, true);
+        tail.push(480, 40, false, true);
+        auto pending = tail.music_decision(false, 18);
+        assert(pending == Music::Wait);
+        for (int i = 0; i < 7; ++i) {
+            tail.push(i == 3 ? 510 : 300, 40, i == 3);
+            if (pending == Music::Wait) pending = tail.music_decision(false, 18);
+            if (i == 2) assert(pending == Music::Reject);
+        }
+        assert(pending == Music::Reject);
+        assert(tail.isolated_music_word(false, 18)); // re-evaluation alone would accept
+    }
+
     // 8. Normal-volume quick commands ("тише", "пауза", "дальше") over moderate music bed
     //    (1.55x..1.80x above bed, below the old 1.95x cliff) and trailing-syllable hits
     //    (begin < 3 at KWS emission time -> deferred confirmation once silence arrives).
@@ -256,16 +298,76 @@ int main() {
         mod_music.push(300.0f, 40.0f, false);
         assert(!mod_music.isolated_music_word(false, 26));
         assert(mod_music.music_word_still_trailing(26));
+        assert(mod_music.music_decision(false, 26) == WakeAddressHistory::MusicDecision::Wait);
         // Two more quiet frames (96 ms total) -> confirmed isolated!
         mod_music.push(300.0f, 40.0f, false);
         mod_music.push(300.0f, 40.0f, false);
         assert(mod_music.isolated_music_word(false, 26));
+        assert(mod_music.music_decision(false, 26) == WakeAddressHistory::MusicDecision::Accept);
+
+        // A 1.7x peak over a sustained voice is consistent with the middle of
+        // a sentence. A music bed of the same volume must still pass.
+        using Result = WakeAddressHistory::MusicDecision;
+        for (const int len : {26, 30, 35}) {
+            for (const bool speech : {false, true}) {
+                WakeAddressHistory history;
+                for (int i = 0; i < 30; ++i) history.push(300, 40, speech);
+                for (int i = 0; i < 10; ++i) history.push(510, 40, true);
+                history.push(300, 40, true);
+                assert(history.music_decision(len == 35, len, 5, false, true) == Result::Wait);
+                for (int i = 0; i < 3; ++i) history.push(300, 40, true);
+                assert(history.music_decision(len == 35, len, 5, false, true) ==
+                       (speech ? Result::Reject : Result::Accept));
+                assert(history.music_decision(len == 35, len, 5, false, false) == Result::Accept);
+            }
+        }
+        WakeAddressHistory distinct;
+        for (int i = 0; i < 110; ++i) distinct.push(300, 40, true);
+        for (int i = 0; i < 8; ++i) distinct.push(800, 40, true);
+        for (int i = 0; i < 4; ++i) distinct.push(300, 40, true);
+        assert(distinct.music_decision(false, 26, 5, false, true) == Result::Accept);
 
         // Continuous song vocals at constant level must NOT pass trailing or isolated check.
         WakeAddressHistory continuous;
         for (int i = 0; i < 56; ++i) continuous.push(550.0f, 40.0f, true);
         assert(!continuous.isolated_music_word(false, 26));
         assert(!continuous.music_word_still_trailing(26));
+    }
+
+    // The noise estimate can track an audible music bed. A brief voice still
+    // stands out in the local history, even below 1.65 times the estimate.
+    {
+        WakeAddressHistory music;
+        const auto fill = [&](int n, float rms, bool voice, bool hiss = false) {
+            for (int i = 0; i < n; ++i) music.push(rms, 300, voice, hiss);
+        };
+        for (int length : {6, 12, 16}) {
+            music.reset();
+            fill(32, 300, false);
+            fill(2, 430, false, true);
+            fill(length - 2, 470, true);
+            fill(1, 300, false);
+            assert(music.music_word_still_trailing(18));
+            assert(!music.isolated_music_word(false, 18));
+            fill(2, 300, false);
+            assert(music.isolated_music_word(false, 18));
+            assert(!music.ago(4).audible); // wake-name threshold unchanged
+        }
+        music.reset();
+        fill(32, 300, false);
+        fill(8, 470, false, true);
+        fill(4, 300, false);
+        assert(!music.isolated_music_word(false, 18)); // no vowel
+        music.reset();
+        fill(32, 300, false);
+        fill(1, 470, true, true);
+        fill(4, 300, false);
+        assert(!music.isolated_music_word(false, 18)); // one-frame click
+        music.reset();
+        fill(28, 300, false);
+        fill(20, 470, true);
+        fill(4, 300, false);
+        assert(!music.isolated_music_word(false, 18)); // sustained vocals
     }
 
     return 0;

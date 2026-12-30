@@ -294,6 +294,8 @@ if(OPENSTATION_BUILD_TESTS)
         log_export_test
         volume_command_test
         conversation_context_test
+        bounded_resolver_test
+        ws_audio_frame_test
         wake_interrupt_policy_test
         wake_recovery_test
         music_speech_gate_test
@@ -306,6 +308,7 @@ if(OPENSTATION_BUILD_TESTS)
         resampler_16_24_test
         assistant_voices_test
         barge_onset_buffer_test
+        recording_parity_test
         audio_engine_policy_test
         daemon_instance_lock_test
         aec_filter_test
@@ -352,6 +355,7 @@ if(OPENSTATION_BUILD_TESTS)
         playback_drain_test
         quick_media_commands_test
         remote_keys_test
+        intel_wifi_recovery_test
         rtw_sdio_heal_test
         safe_mode_keys_test
         screen_animation_policy_test
@@ -382,6 +386,9 @@ if(OPENSTATION_BUILD_TESTS)
     endforeach()
 
     openstation_add_test(tv_app_control_test tests/tv_app_control_test.cpp src/system/tv_app_control.cpp)
+    if(ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        openstation_add_test(stereo_capture_test tests/stereo_capture_test.cpp src/plugins/stereo_pair_plugin.cpp)
+    endif()
     openstation_add_test(grounded_search_test tests/grounded_search_test.cpp src/net/grounded_search.cpp)
     openstation_add_test(short_music_command_test tests/short_music_command_test.cpp
         src/assistant/gemini_live_parser.cpp src/assistant/assistant_catalog.cpp)
@@ -408,20 +415,31 @@ if(OPENSTATION_BUILD_TESTS)
         tests/stability_test.cpp
         src/config.cpp
     )
-    target_link_libraries(stability_test PRIVATE mbedcrypto m)
+    target_link_libraries(stability_test PRIVATE mbedcrypto m Threads::Threads)
 
     openstation_add_test(tuya_runtime_test tests/tuya_runtime_test.cpp src/config.cpp)
     openstation_add_test(connect_test tests/connect_test.cpp src/config.cpp)
     openstation_add_test(native_vqe_config_test tests/native_vqe_config_test.cpp src/config.cpp)
+    openstation_add_test(station_weather_test tests/station_weather_test.cpp src/config.cpp)
     openstation_add_test(persona_settings_test tests/persona_settings_test.cpp src/plugins/live_personas_plugin.cpp)
     openstation_add_test(native_wake_dispatcher_test tests/native_wake_dispatcher_test.cpp)
     find_package(Threads REQUIRED)
+    if(TARGET stereo_capture_test)
+        target_link_libraries(stereo_capture_test PRIVATE Threads::Threads)
+    endif()
     target_link_libraries(native_wake_dispatcher_test PRIVATE Threads::Threads)
     openstation_add_test(smart_home_test tests/smart_home_test.cpp src/system/smart_home.cpp)
+    openstation_add_test(pc_and_yandex_rules_test tests/pc_and_yandex_rules_test.cpp src/system/smart_home.cpp)
+    openstation_add_test(new_year_settings_test tests/new_year_settings_test.cpp src/plugins/new_year_plugin.cpp)
     openstation_add_test(local_commands_test tests/local_commands_test.cpp src/config.cpp)
     openstation_add_test(assistant_personality_config_test
         tests/assistant_personality_config_test.cpp
         src/config.cpp
+    )
+
+    openstation_add_test(pc_power_status_test
+        tests/pc_power_status_test.cpp
+        src/plugins/pc_power_plugin.cpp
     )
 
     openstation_add_test(volume_display_test
@@ -519,6 +537,7 @@ if(OPENSTATION_BUILD_TESTS)
             src/wyoming/wyoming_server.cpp
         )
         target_link_libraries(wyoming_handshake_test PRIVATE Threads::Threads)
+        target_compile_definitions(wyoming_handshake_test PRIVATE PULSAR_LAN_TEST_LOOPBACK)
 
         openstation_add_test(pulsar_protocol_test tests/pulsar_protocol_test.cpp)
         target_include_directories(pulsar_protocol_test PRIVATE src/pulsar)
@@ -632,3 +651,5 @@ if(OPENSTATION_BUILD_TESTS)
         target_link_libraries(hdmi_max_route_test PRIVATE Threads::Threads)
     endif()
 endif()
+
+include(cmake/OpenStationRust.cmake)

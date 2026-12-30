@@ -1,4 +1,5 @@
 #include "wyoming/wyoming_server.hpp"
+#include "utils/thread_label.hpp"
 #include "utils/logger.hpp"
 
 #include <algorithm>
@@ -11,6 +12,12 @@
 #include <unistd.h>
 
 namespace openstation {
+namespace {
+uint64_t clock_ns(std::chrono::steady_clock::time_point now) {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        now.time_since_epoch()).count());
+}
+} // namespace
 
 WyomingServer::ClientConn::~ClientConn() {
     if (fd >= 0) {
@@ -31,13 +38,15 @@ WyomingServer::~WyomingServer() {
     stop();
 }
 
-bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb) {
+bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb,
+                          TextCallback text_cb) {
     if (running_.load()) stop();
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
         cfg_ = cfg;
         tts_cb_ = std::move(tts_cb);
         state_cb_ = std::move(state_cb);
+        text_cb_ = std::move(text_cb);
         started_ = true;
     }
 
@@ -78,7 +87,8 @@ bool WyomingServer::start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, Sta
 
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
-        tx_q_.clear();
+        tx_owner_.reset();
+        tx_q_ = std::make_unique<wyoming::TxQueue>();
     }
     running_.store(true);
     tx_thread_ = std::thread(&WyomingServer::tx_loop, this);
@@ -136,7 +146,8 @@ void WyomingServer::stop() {
     }
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
-        tx_q_.clear();
+        tx_owner_.reset();
+        tx_q_.reset();
     }
     if (listen_fd_ >= 0) {
         ::close(listen_fd_);
@@ -146,91 +157,77 @@ void WyomingServer::stop() {
 
 void WyomingServer::update_config(const WyomingConfig& cfg) {
     bool restart_needed = false;
+    bool stopped_capture = false;
     TtsAudioCallback tts;
     StateCallback st;
+    TextCallback text;
     {
-        std::lock_guard<std::mutex> lk(cfg_mu_);
+        std::scoped_lock lk(client_mu_, cfg_mu_);
         // Boot applies hardware settings before start() installs the callbacks.
         restart_needed = started_ && (cfg.enabled != cfg_.enabled ||
             (cfg.enabled && (cfg.port != cfg_.port || cfg.pulsar_nearest != cfg_.pulsar_nearest)));
         if (restart_needed) {
             tts = tts_cb_;
             st = state_cb_;
+            text = text_cb_;
         } else {
+            // Continuous capture runs HA wake detection, while local and
+            // threshold-triggered turns start with ASR. Never mix stages.
+            if (!cfg.pulsar_nearest && (cfg.always_stream != cfg_.always_stream ||
+                (!cfg.always_stream && cfg.use_local_kws != cfg_.use_local_kws))) {
+                stopped_capture = audio_start_sent_;
+                finish_audio_locked(true);
+            }
             cfg_ = cfg;
         }
     }
+    if (stopped_capture) report_state("idle");
     if (restart_needed) {
         // Never apply a new wake mode to an old connection or its capture window.
         stop();
-        start(cfg, std::move(tts), std::move(st));
+        start(cfg, std::move(tts), std::move(st), std::move(text));
     }
 }
 
-void WyomingServer::enqueue_event(const std::shared_ptr<ClientConn>& conn, const std::string& type,
-                                  const json::Value& data, const uint8_t* payload, size_t payload_len) {
-    if (!conn || conn->closed.load() || conn->fd < 0) return;
-    std::string data_str = data.is_obj() ? data.dump(-1) : "{}";
-    json::Value hdr = json::Value::make_obj();
-    hdr["type"] = json::Value::make_str(type);
-    if (data_str != "{}") {
-        hdr["data_length"] = json::Value::make_int(static_cast<int64_t>(data_str.size()));
-    }
-    if (payload && payload_len > 0) {
-        hdr["payload_length"] = json::Value::make_int(static_cast<int64_t>(payload_len));
-    }
-    std::string line = hdr.dump(-1) + "\n";
+void WyomingServer::clear_tx_locked() {
+    tx_owner_.reset();
+    if (tx_q_) tx_q_->clear();
+}
 
-    QueuedFrame frame;
-    frame.conn = conn;
-    frame.droppable = (type == "audio-chunk");
-    frame.bytes.reserve(line.size() + (data_str != "{}" ? data_str.size() : 0) + payload_len);
-    frame.bytes.insert(frame.bytes.end(), line.begin(), line.end());
-    if (data_str != "{}") {
-        frame.bytes.insert(frame.bytes.end(), data_str.begin(), data_str.end());
-    }
-    if (payload && payload_len > 0) {
-        frame.bytes.insert(frame.bytes.end(), payload, payload + payload_len);
-    }
-
+void WyomingServer::enqueue_locked(wyoming::Event kind, const int16_t* pcm, size_t count) {
+    if (!client_conn_ || client_conn_->closed.load() || client_conn_->fd < 0) return;
     {
         std::lock_guard<std::mutex> tlk(tx_mu_);
-        if (tx_q_.size() >= kMaxTxQueue) {
-            if (frame.droppable) return;
-            for (auto it = tx_q_.begin(); it != tx_q_.end(); ++it) {
-                if (it->droppable) {
-                    tx_q_.erase(it);
-                    break;
-                }
-            }
-            if (tx_q_.size() >= kMaxTxQueue) tx_q_.pop_front();
+        if (!running_.load() || !tx_q_) return;
+        if (tx_owner_ != client_conn_) {
+            tx_q_->clear();
+            tx_owner_ = client_conn_;
         }
-        tx_q_.push_back(std::move(frame));
+        if (!tx_q_->push(kind, pcm, count)) return;
     }
     tx_cv_.notify_one();
 }
 
 void WyomingServer::tx_loop() {
+    name_worker("os.wyoming.tx");
+    wyoming::Packet frame;
     while (running_.load()) {
-        QueuedFrame frame;
+        std::shared_ptr<ClientConn> conn;
         {
             std::unique_lock<std::mutex> lk(tx_mu_);
-            tx_cv_.wait(lk, [this] { return !running_.load() || !tx_q_.empty(); });
+            tx_cv_.wait(lk, [this] { return !running_.load() || (tx_q_ && tx_q_->size()); });
             if (!running_.load()) break;
-            frame = std::move(tx_q_.front());
-            tx_q_.pop_front();
+            if (!tx_q_->pop(frame)) continue;
+            conn = tx_owner_;
         }
-        if (frame.conn && !frame.conn->closed.load() && frame.conn->fd >= 0) {
-            std::lock_guard<std::mutex> slk(frame.conn->send_mu);
-            if (!frame.conn->closed.load() && frame.conn->fd >= 0) {
-                if (!send_raw(frame.conn->fd, frame.bytes.data(), frame.bytes.size())) {
-                    shutdown_conn(frame.conn);
-                    std::lock_guard<std::mutex> lk(tx_mu_);
-                    tx_q_.erase(std::remove_if(tx_q_.begin(), tx_q_.end(),
-                                               [&](const QueuedFrame& f) { return f.conn == frame.conn; }),
-                                tx_q_.end());
-                }
-            }
+        if (!conn || conn->closed.load() || conn->fd < 0) continue;
+        std::lock_guard<std::mutex> slk(conn->send_mu);
+        if (!conn->closed.load() && conn->fd >= 0 &&
+            !send_raw(conn->fd, frame.bytes.data(), frame.size)) {
+            shutdown_conn(conn);
+            std::lock_guard<std::mutex> lk(tx_mu_);
+            // The replacement peer may already be sending a different turn.
+            if (tx_owner_ == conn) clear_tx_locked();
         }
     }
 }
@@ -255,7 +252,7 @@ void WyomingServer::invalidate_election_locked() {
 
 uint64_t WyomingServer::election_token_locked() const {
     if (!cfg_.enabled || !cfg_.pulsar_nearest || !connected_locked() ||
-        pulsar_muted_ || audio_start_sent_ || reply_until_ != Clock::time_point{}) return 0;
+        mic_muted_ || audio_start_sent_ || reply_until_ != Clock::time_point{}) return 0;
     return election_epoch_;
 }
 
@@ -264,45 +261,31 @@ uint64_t WyomingServer::election_token() const {
     return election_token_locked();
 }
 
-namespace {
-json::Value mic_format() {
-    json::Value format = json::Value::make_obj();
-    format["rate"] = json::Value::make_int(16000);
-    format["width"] = json::Value::make_int(2);
-    format["channels"] = json::Value::make_int(1);
-    return format;
-}
-} // namespace
-
 void WyomingServer::start_audio_locked(bool continuous) {
+    capture_.valid = 0;
     invalidate_election_locked();
-    json::Value pipe = json::Value::make_obj();
-    pipe["start_stage"] = json::Value::make_str(continuous ? "wake" : "asr");
-    if (continuous) pipe["restart_on_end"] = json::Value::make_bool(true);
-    pipe["end_stage"] = json::Value::make_str("tts");
-    enqueue_event(client_conn_, "run-pipeline", pipe);
-    enqueue_event(client_conn_, "audio-start", mic_format());
+    // The writer can send a queued event before enqueue_locked returns.
+    // Publish the state first, including for lock-free is_streaming() readers.
     audio_start_sent_ = true;
     streaming_active_.store(true);
+    enqueue_locked(continuous ? wyoming::Event::Wake : wyoming::Event::Asr);
+    enqueue_locked(wyoming::Event::Start);
     if (cfg_.pulsar_nearest) deadline_cv_.notify_one();
 }
 
 void WyomingServer::enqueue_audio_locked(const int16_t* samples, size_t count) {
-    enqueue_event(client_conn_, "audio-chunk", mic_format(),
-                  reinterpret_cast<const uint8_t*>(samples), count * sizeof(int16_t));
+    enqueue_locked(wyoming::Event::Audio, samples, count);
 }
 
 void WyomingServer::finish_audio_locked(bool send_stop) {
+    local_tts_until_ = {};
     invalidate_election_locked();
-    if (send_stop && audio_start_sent_) {
-        enqueue_event(client_conn_, "audio-stop", json::Value::make_obj());
-    }
+    const bool notify_peer = send_stop && audio_start_sent_;
     audio_start_sent_ = false;
     streaming_active_.store(false);
-    stream_until_ = {};
-    stream_started_tp_ = {};
-    last_voice_tp_ = {};
+    capture_.reset();
     reply_until_ = {};
+    if (notify_peer) enqueue_locked(wyoming::Event::Stop);
     deadline_cv_.notify_one();
 }
 
@@ -312,11 +295,13 @@ void WyomingServer::await_reply_locked() {
 }
 
 void WyomingServer::pulsar_deadline_loop() {
+    name_worker("os.pulsar");
     std::unique_lock<std::mutex> lk(client_mu_);
     while (running_.load()) {
         // Re-read the current turn after every wakeup, including timeouts.
         // A pause, reconnect or earlier reply may have replaced the deadline.
-        const auto deadline = audio_start_sent_ ? stream_until_ : reply_until_;
+        const auto deadline = audio_start_sent_ ? Clock::time_point(
+            std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(capture_.deadline))) : reply_until_;
         if (deadline == Clock::time_point{}) {
             deadline_cv_.wait(lk);
         } else if (Clock::now() < deadline) {
@@ -338,12 +323,24 @@ void WyomingServer::pulsar_deadline_loop() {
 void WyomingServer::set_pulsar_muted(bool muted) {
     {
         std::scoped_lock lk(client_mu_, cfg_mu_);
-        if (pulsar_muted_ == muted) return;
-        pulsar_muted_ = muted;
-        if (!cfg_.pulsar_nearest || !muted) return;
+        if (mic_muted_ == muted) return;
+        mic_muted_ = muted;
+        capture_.valid = 0;
+        if (!muted) return;
+        {
+            std::lock_guard<std::mutex> tlk(tx_mu_);
+            // A slow peer must not receive the remainder of the queued turn
+            // after mute. Retain the control packets that delimit each turn.
+            if (tx_q_) tx_q_->discard_audio();
+        }
         invalidate_election_locked();
-        if (!audio_start_sent_) return;
-        await_reply_locked();
+        if (!audio_start_sent_) {
+            // A remote detection can arm a timer before the first live frame.
+            capture_.reset();
+            return;
+        }
+        if (cfg_.pulsar_nearest) await_reply_locked();
+        else finish_audio_locked(true);
     }
     report_state("idle");
 }
@@ -355,23 +352,20 @@ bool WyomingServer::start_pulsar_session(uint64_t token, const int16_t* buffer, 
         if (token != election_token_locked()) return false;
         // Reserve three control events and room for the first live frame.
         // Producers are serialized by client_mu_, the TX thread can only drain.
-        constexpr size_t kFrameSamples = 320;
+        constexpr size_t kFrameSamples = wyoming::packet_samples;
         size_t room;
         {
             std::lock_guard<std::mutex> tlk(tx_mu_);
-            if (tx_q_.size() > kMaxTxQueue - 4) return false;
-            room = (kMaxTxQueue - 4 - tx_q_.size()) * kFrameSamples;
+            if (!tx_q_ || tx_q_->size() > wyoming::tx_capacity - 4) return false;
+            room = (wyoming::tx_capacity - 4 - tx_q_->size()) * kFrameSamples;
         }
         // If a sender is backlogged, keep the newest part of the command.
         if (count > room) {
             buffer += count - room;
             count = room;
         }
-        stream_started_tp_ = last_voice_tp_ = std::chrono::steady_clock::now();
-        stream_until_ = stream_started_tp_ + std::chrono::seconds(6);
-        json::Value detection = json::Value::make_obj();
-        detection["name"] = json::Value::make_str("Алиса");
-        enqueue_event(client_conn_, "detection", detection);
+        capture_.begin(clock_ns(Clock::now()), 6000);
+        enqueue_locked(wyoming::Event::Detection);
         start_audio_locked(false);
         while (count) {
             const size_t n = std::min(kFrameSamples, count);
@@ -388,16 +382,15 @@ void WyomingServer::trigger_button_session(int duration_ms) {
     {
         std::scoped_lock lk(client_mu_, cfg_mu_);
         invalidate_election_locked();
-        if (!cfg_.enabled || !connected_locked() || duration_ms <= 0) return;
+        if (!cfg_.enabled || !connected_locked() || mic_muted_ || duration_ms <= 0) return;
         if (cfg_.pulsar_nearest) {
             // Buttons bypass LAN voting, but share the same microphone and HA turn.
             if (!election_token_locked()) return;
             duration_ms = std::min(duration_ms, 6000);
         }
-        stream_started_tp_ = last_voice_tp_ = std::chrono::steady_clock::now();
-        stream_until_ = stream_started_tp_ + std::chrono::milliseconds(duration_ms);
+        capture_.begin(clock_ns(Clock::now()), static_cast<uint32_t>(duration_ms));
         if (audio_start_sent_) return;
-        start_audio_locked(false);
+        start_audio_locked(cfg_.always_stream && !cfg_.pulsar_nearest);
     }
     report_state("streaming");
 }
@@ -412,51 +405,75 @@ void WyomingServer::stop_session() {
     report_state("idle");
 }
 
-void WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float rms) {
-    if (!client_connected_.load() || !samples || count == 0) return;
+uint32_t WyomingServer::capture_flags_locked(bool eligible) const {
+    uint32_t flags = 0;
+    if (cfg_.pulsar_nearest) flags |= wyoming::Voting;
+    if (cfg_.always_stream) flags |= wyoming::Continuous;
+    if (cfg_.use_local_kws) flags |= wyoming::Local;
+    if (audio_start_sent_) flags |= wyoming::Active;
+    if (mic_muted_) flags |= wyoming::Muted;
+    if (eligible) flags |= wyoming::Eligible;
+    return flags;
+}
+
+bool WyomingServer::accepts_local_music(uint64_t detected_end) {
+    std::scoped_lock lk(client_mu_, cfg_mu_);
+    const auto now = Clock::now();
+    return cfg_.enabled && connected_locked() && wyoming::accepts(capture_, clock_ns(now),
+        capture_flags_locked(now >= local_tts_until_), detected_end);
+}
+
+bool WyomingServer::trigger_local_wake(uint64_t detected_end) {
+    {
+        std::scoped_lock lk(client_mu_, cfg_mu_);
+        const auto now = Clock::now();
+        if (!cfg_.enabled || !connected_locked()) return false;
+        const auto count = wyoming::take(capture_, clock_ns(now),
+            capture_flags_locked(now >= local_tts_until_), detected_end);
+        if (!count) return false;
+        start_audio_locked(false);
+        for (size_t left = count; left;) {
+            const size_t offset = (capture_.end - left) % capture_.history.size();
+            const size_t n = std::min({left, size_t(320), capture_.history.size() - offset});
+            enqueue_audio_locked(capture_.history.data() + offset, n);
+            left -= n;
+        }
+    }
+    report_state("streaming");
+    return true;
+}
+
+uint64_t WyomingServer::feed_audio_16k(const int16_t* samples, size_t count, float rms, bool allow_local_wake) {
+    if (!client_connected_.load() || !samples || count == 0) return 0;
 
     const char* notify_state = nullptr;
     {
         std::scoped_lock lk(client_mu_, cfg_mu_);
-        if (!cfg_.enabled || !connected_locked()) return;
-        const auto now = std::chrono::steady_clock::now();
-        bool want_stream = false;
-
-        if (cfg_.pulsar_nearest) {
-            // Neither VOX, continuous streaming nor stale timestamps can
-            // open the microphone. Only an election win or a button can.
-            want_stream = audio_start_sent_ && now < stream_until_;
-        } else if (cfg_.always_stream) {
-            want_stream = true;
-        } else if (now < stream_until_) {
-            want_stream = true;
-            if (cfg_.vad_threshold > 0 && rms >= static_cast<float>(cfg_.vad_threshold)) {
-                last_voice_tp_ = now;
-                auto cap_tp = stream_started_tp_ + std::chrono::seconds(16);
-                auto ext_tp = now + std::chrono::milliseconds(1400);
-                if (ext_tp > stream_until_ && stream_until_ < cap_tp) {
-                    stream_until_ = std::min(cap_tp, ext_tp);
-                }
-            }
-        } else if (cfg_.vad_threshold > 0 && rms >= static_cast<float>(cfg_.vad_threshold)) {
-            want_stream = true;
-            stream_started_tp_ = last_voice_tp_ = now;
-            stream_until_ = now + std::chrono::milliseconds(2200);
-        }
-
-        if (want_stream) {
-            if (!audio_start_sent_) {
+        if (!cfg_.enabled || !connected_locked()) return 0;
+        const auto now = Clock::now();
+        const auto flags = capture_flags_locked(allow_local_wake && now >= local_tts_until_);
+        switch (wyoming::step(capture_, clock_ns(now), flags, rms, cfg_.vad_threshold, samples, count)) {
+            case wyoming::Step::Ignore: return 0;
+            case wyoming::Step::Detect: return capture_.end;
+            case wyoming::Step::Start:
                 start_audio_locked(cfg_.always_stream);
                 notify_state = "streaming";
-            }
-            enqueue_audio_locked(samples, count);
-        } else if (audio_start_sent_) {
-            if (cfg_.pulsar_nearest) await_reply_locked();
-            else finish_audio_locked(true);
-            notify_state = "thinking";
+                [[fallthrough]];
+            case wyoming::Step::Send:
+                enqueue_audio_locked(samples, count);
+                break;
+            case wyoming::Step::Stop:
+                finish_audio_locked(true);
+                notify_state = "thinking";
+                break;
+            case wyoming::Step::AwaitReply:
+                await_reply_locked();
+                notify_state = "thinking";
+                break;
         }
     }
     if (notify_state) report_state(notify_state);
+    return 0;
 }
 
 bool WyomingServer::send_raw(int fd, const void* buf, size_t len) {
@@ -498,7 +515,32 @@ bool WyomingServer::send_event(const std::shared_ptr<ClientConn>& conn, const st
     return ok;
 }
 
+json::Value WyomingServer::describe_info() const {
+    WyomingConfig c;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        c = cfg_;
+    }
+    json::Value info = json::Value::make_obj();
+    json::Value sat = json::Value::make_obj();
+    sat["name"] = json::Value::make_str(c.device_name);
+    sat["description"] = json::Value::make_str(
+        std::string(platform::current_profile().edition_name) + " Voice Satellite");
+    json::Value attr = json::Value::make_obj();
+    attr["name"] = json::Value::make_str("OpenStation");
+    attr["url"] = json::Value::make_str("https://github.com/openstation");
+    sat["attribution"] = std::move(attr);
+    sat["installed"] = json::Value::make_bool(true);
+    sat["version"] = json::Value::make_str("1.0.0");
+    sat["area"] = json::Value::make_str("Living Room");
+    sat["has_vad"] = json::Value::make_bool(!c.pulsar_nearest && !c.always_stream);
+    sat["supports_trigger"] = json::Value::make_bool(true);
+    info["satellite"] = std::move(sat);
+    return info;
+}
+
 void WyomingServer::accept_loop() {
+    name_worker("os.wyoming.rx");
     while (running_.load()) {
         struct sockaddr_in caddr {};
         socklen_t clen = sizeof(caddr);
@@ -530,10 +572,17 @@ void WyomingServer::accept_loop() {
         char ip[INET_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET, &caddr.sin_addr, ip, sizeof(ip));
         std::string ip_str(ip);
-        LOGI("Wyoming", "Home Assistant connected from %s", ip_str.c_str());
 
         auto conn = std::make_shared<ClientConn>();
         conn->fd = cfd;
+#ifdef OPENSTATION_RUST_WAKE
+        const bool replacing = client_connected_.load();
+        if (replacing && !wyoming::os_wyoming_admit(cfd, describe_info().dump(-1).c_str(), this,
+                [](void* server) { return static_cast<WyomingServer*>(server)->running_.load(); })) continue;
+        if (!running_.load()) break;
+#else
+        constexpr bool replacing = false;
+#endif
         std::shared_ptr<ClientConn> prev;
         {
             std::lock_guard<std::mutex> lk(client_mu_);
@@ -542,9 +591,9 @@ void WyomingServer::accept_loop() {
             peer_addr_ = ip_str;
             finish_audio_locked(false);
             client_connected_.store(false);
-            remote_run_pipeline_.store(false);
+            remote_run_pipeline_.store(replacing);
         }
-        // Evict any previous/half-open peer immediately so HA reconnects without waiting for keepalive.
+        // The admission handshake consumed run-satellite on a replacement.
         shutdown_conn(prev);
         prev.reset();
         {
@@ -555,10 +604,14 @@ void WyomingServer::accept_loop() {
             }
             if (old_ct.joinable()) old_ct.join();
         }
+        // A Describe probe never reaches this point. Only a genuine new HA
+        // session replaces the previous conversation and its capture state.
+        if (replacing) report_state("idle");
         {
             std::lock_guard<std::mutex> tlk(tx_mu_);
-            tx_q_.clear();
+            clear_tx_locked();
         }
+        LOGI("Wyoming", "Home Assistant connected from %s", ip_str.c_str());
         client_connected_.store(true);
         std::lock_guard<std::mutex> clk(client_thread_mu_);
         client_thread_ = std::thread([this, conn, ip_str]() {
@@ -579,7 +632,7 @@ void WyomingServer::accept_loop() {
             if (was_current) {
                 {
                     std::lock_guard<std::mutex> tlk(tx_mu_);
-                    tx_q_.clear();
+                    clear_tx_locked();
                 }
                 report_state("idle");
             }
@@ -646,27 +699,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
         }
 
         if (type == "describe") {
-            WyomingConfig c;
-            {
-                std::lock_guard<std::mutex> lk(cfg_mu_);
-                c = cfg_;
-            }
-            json::Value info = json::Value::make_obj();
-            json::Value sat = json::Value::make_obj();
-            sat["name"] = json::Value::make_str(c.device_name);
-            sat["description"] = json::Value::make_str(
-                std::string(platform::current_profile().edition_name) + " Voice Satellite");
-            json::Value attr = json::Value::make_obj();
-            attr["name"] = json::Value::make_str("OpenStation");
-            attr["url"] = json::Value::make_str("https://github.com/openstation");
-            sat["attribution"] = std::move(attr);
-            sat["installed"] = json::Value::make_bool(true);
-            sat["version"] = json::Value::make_str("1.0.0");
-            sat["area"] = json::Value::make_str("Living Room");
-            sat["has_vad"] = json::Value::make_bool(!c.pulsar_nearest && !c.always_stream);
-            sat["supports_trigger"] = json::Value::make_bool(true);
-            info["satellite"] = std::move(sat);
-            send_event(conn, "info", info);
+            send_event(conn, "info", describe_info());
         } else if (type == "run-satellite") {
             LOGI("Wyoming", "HA requested run-satellite");
             std::lock_guard<std::mutex> lk(client_mu_);
@@ -685,19 +718,19 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
             {
                 std::scoped_lock lk(client_mu_, cfg_mu_);
                 if (client_conn_ != conn) break;
-                if (!connected_locked() || cfg_.pulsar_nearest) continue;
-                const auto now = std::chrono::steady_clock::now();
-                stream_started_tp_ = now;
-                last_voice_tp_ = now;
-                stream_until_ = now + std::chrono::milliseconds(5500);
+                if (!connected_locked() || mic_muted_ || cfg_.pulsar_nearest ||
+                    (cfg_.use_local_kws && !cfg_.always_stream)) continue;
+                capture_.begin(clock_ns(Clock::now()), 5500);
             }
             LOGI("Wyoming", "Wake word detected by Home Assistant!");
             report_state("streaming");
         } else if (type == "transcript" || type == "synthesize" || type == "error") {
             const char* notify_state = nullptr;
+            TextCallback text_cb;
             {
                 std::scoped_lock lk(client_mu_, cfg_mu_);
                 if (client_conn_ != conn) break;
+                text_cb = text_cb_;
                 if (type == "transcript" && data_obj.get("text")) {
                     last_stt_text_ = data_obj.get("text")->as_str();
                 }
@@ -713,12 +746,17 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
                     }
                 }
             }
+            if (text_cb) text_cb(type, data_obj.get("text") ? data_obj.get("text")->as_str() : "");
             if (notify_state) report_state(notify_state);
         } else if (type == "audio-start") {
             {
                 std::scoped_lock lk(client_mu_, cfg_mu_);
                 if (client_conn_ != conn) break;
                 if (cfg_.pulsar_nearest) await_reply_locked();
+                else if (cfg_.use_local_kws && !cfg_.always_stream) {
+                    finish_audio_locked(true);
+                    local_tts_until_ = Clock::now() + kReplyTimeout;
+                }
             }
             tts_rate_ = data_obj.get("rate") ? data_obj.get("rate")->as_int(22050) : 22050;
             tts_channels_ = data_obj.get("channels") ? data_obj.get("channels")->as_int(1) : 1;
@@ -752,6 +790,7 @@ void WyomingServer::handle_client(const std::shared_ptr<ClientConn>& conn) {
                 std::lock_guard<std::mutex> lk(client_mu_);
                 if (client_conn_ != conn) break;
                 reply_until_ = {};
+                local_tts_until_ = {};
                 deadline_cv_.notify_one();
             }
             report_state("idle");

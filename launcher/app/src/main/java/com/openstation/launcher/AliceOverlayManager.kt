@@ -72,12 +72,13 @@ internal class AliceOverlayManager(private val context: Context) {
     fun evaluateVisibility() {
         if (!started) return
         main.removeCallbacks(checkDeadline)
-        if (foreground || !televisionActive() ||
-            context.getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
-                .getString(CompanionMode.KEY, null) == CompanionMode.OFF.id) {
+        val mode = CompanionMode.parse(context.getSharedPreferences("openstation_ui", Context.MODE_PRIVATE)
+            .getString(CompanionMode.KEY, null))
+        if (foreground || !televisionActive() || mode == CompanionMode.OFF) {
             removeNow()
             return
         }
+        stage?.showHelpers(mode.helpers)
         val now = SystemClock.elapsedRealtime()
         val until = maxOf(voiceDeadline(), StationActions.live.visible(now)?.expires() ?: 0L)
         if (until <= now) {
@@ -94,13 +95,13 @@ internal class AliceOverlayManager(private val context: Context) {
         }
         main.removeCallbacks(removeAfterExit)
         leaving = false
-        if (stage == null) attachStage()
+        if (stage == null) attachStage(mode.helpers)
         stage?.resumeTurn()
         if (stage != null) main.postDelayed(checkDeadline, until - now)
     }
 
     @Suppress("DEPRECATION")
-    private fun attachStage() {
+    private fun attachStage(helpers: Boolean) {
         val wm = windows ?: return
         try {
             if (!Settings.canDrawOverlays(context)) return
@@ -124,6 +125,8 @@ internal class AliceOverlayManager(private val context: Context) {
                 title = "OpenStation Assistant"
             }
             val scene = CompanionStage(context, external = true)
+            ScreenPreferences.applyOverlay(scene)
+            scene.showHelpers(helpers)
             wm.addView(scene, lp)
             stage = scene
         } catch (failure: RuntimeException) {

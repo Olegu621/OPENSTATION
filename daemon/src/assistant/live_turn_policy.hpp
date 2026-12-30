@@ -21,6 +21,10 @@ inline bool live_text_only(bool text_trigger, bool normal_style, bool announceme
 
 enum class AfterLiveReply { Listen, NextText, Close };
 
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
+#ifdef OPENSTATION_TIMING_PARITY
+namespace legacy_timing {
+#endif
 // Evaluate after playback (including the speaker tail) has finished. The
 // caller tests the queue and closes admission under the same queue lock.
 inline AfterLiveReply after_live_reply(bool text_only, bool queued_text,
@@ -29,6 +33,16 @@ inline AfterLiveReply after_live_reply(bool text_only, bool queued_text,
     if (text_only || must_finish || follow_up_sec <= 0) return AfterLiveReply::Close;
     return AfterLiveReply::Listen;
 }
+#ifdef OPENSTATION_TIMING_PARITY
+} // namespace legacy_timing
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+extern "C" uint8_t os_after_playback(bool, bool, bool, int);
+inline AfterLiveReply after_live_reply(bool text_only, bool queued, bool finish, int follow) {
+    return static_cast<AfterLiveReply>(os_after_playback(text_only,queued,finish,follow));
+}
+#endif
 
 // Adaptive voice-activity check for closing a Gemini Live audio stream.
 // Uses the tracked noise floor so quiet speech / whispers still trigger
@@ -38,6 +52,10 @@ inline bool should_update_live_voice_ms(float rms, float noise_rms, bool playbac
     return rms >= dialogue_activity_threshold(noise_rms);
 }
 
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
+#ifdef OPENSTATION_TIMING_PARITY
+namespace legacy_timing {
+#endif
 // Client-side end of speech. Gemini Live reserves a server margin so
 // the configured user pause is honored and the client end still leads
 // across proxy RTT (~180-300 ms): an audioStreamEnd arriving after the server
@@ -57,6 +75,18 @@ inline bool should_send_audio_stream_end(bool audio_sent_since_end,
     if (activity_ms <= model_audio_ms) return false;
     return now_ms - activity_ms >= stream_end_pause_ms(vad_silence_ms, gemini_live);
 }
+#ifdef OPENSTATION_TIMING_PARITY
+} // namespace legacy_timing
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+extern "C" bool os_stream_end(bool, bool, bool, int64_t, int64_t, int64_t, int64_t, int, bool);
+inline bool should_send_audio_stream_end(bool sent, bool listening, bool playing,
+                                         int64_t activity, int64_t closed, int64_t model,
+                                         int64_t now, int vad, bool gemini = false) {
+    return os_stream_end(sent,listening,playing,activity,closed,model,now,vad,gemini);
+}
+#endif
 
 // Hold Echo Guard across both active audio playback/tail AND Thinking (e.g.
 // during synchronous tool calls) so ambient noise or background music never
@@ -65,6 +95,10 @@ inline bool is_playback_or_reply_guard_active(bool playback_or_tail_active, bool
     return playback_or_tail_active || reply_active;
 }
 
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_LIVE_PARITY)
+#ifdef OPENSTATION_LIVE_PARITY
+namespace legacy_live {
+#endif
 // Health & automatic Sherpa KWS fallback tracker for the chroot stock spotter.
 struct StockSpotterHealth {
     static constexpr int64_t kFailoverDelayMs = 5000;
@@ -87,7 +121,7 @@ struct StockSpotterHealth {
     // Returns true if fallback_to_kws state changed and KWS settings must refresh.
     bool record_unavailable(int64_t now_ms) {
         healthy = false;
-        if (unhealthy_since_ms <= 0) {
+        if (unhealthy_since_ms <= 0 || now_ms < unhealthy_since_ms) {
             unhealthy_since_ms = now_ms;
             return false;
         }
@@ -169,12 +203,14 @@ struct EchoTracker {
     // is no evidence of near-end speech.
     bool observe(float mic_rms, float noise_floor = 0.0f, bool echo_aligned = false,
                  bool vqe_input = false) {
+        if (!std::isfinite(mic_rms) || !std::isfinite(noise_floor)) return true;
         if ((!echo_aligned && !vqe_input) || mic_rms <= 0.0f ||
             frames_since_active >= kTailFrames) {
             quiet_observations = 0;
             residual_bound = 0.0f;
         }
-        if (++frames_since_active > kTailFrames) return false; // nothing played for 200 ms
+        if (frames_since_active < INT32_MAX) ++frames_since_active;
+        if (frames_since_active > kTailFrames) return false; // nothing played for 200 ms
         const float peak = reference_peak();
         if (peak < kRefActiveRms) return false;
         const float floor_limit = kMicActive * std::max(noise_floor, 10.0f);
@@ -300,7 +336,7 @@ struct BargeInGate {
         const float level = have_raw ? raw_rms : rms;
         const float thresh = have_raw ? std::max(60.0f, raw_noise * 2.0f)
             : std::max(dialogue_activity_threshold(noise_rms) * 1.8f, noise_rms + 320.0f);
-        if ((!echo_guard || !echo_explained) && level >= thresh) {
+        if ((!echo_guard || !echo_explained) && std::isfinite(level) && level >= thresh) {
             frame_candidate = true;
             if (++speech_frames >= kTriggerFrames) {
                 latched = true;
@@ -312,7 +348,101 @@ struct BargeInGate {
         return Result::Drop;
     }
 };
+#ifdef OPENSTATION_LIVE_PARITY
+} // namespace legacy_live
+#endif
+#endif
 
+#ifdef OPENSTATION_RUST_WAKE
+struct StockSpotterHealth;
+struct EchoTracker;
+struct BargeInGate;
+
+namespace live_ffi {
+extern "C" bool os_spotter_changed(StockSpotterHealth*, bool success, int64_t now);
+extern "C" void os_echo_feed(EchoTracker*, const int16_t*, size_t);
+extern "C" bool os_echo_observe(EchoTracker*, float mic, float noise, bool aligned, bool vqe);
+extern "C" float os_echo_measure(const EchoTracker*, int32_t kind, float fallback);
+extern "C" int32_t os_barge_feed(BargeInGate*, float rms, float noise, bool playing, bool vqe,
+                                  bool guard, bool interrupt, bool explained, float raw, float raw_noise);
+} // namespace live_ffi
+
+struct StockSpotterHealth {
+    static constexpr int64_t kFailoverDelayMs = 5000;
+
+    bool healthy = false;
+    bool fallback_to_kws = false;
+    int64_t unhealthy_since_ms = 0;
+
+    bool record_write_ok() { return live_ffi::os_spotter_changed(this, true, 0); }
+    bool record_unavailable(int64_t now) { return live_ffi::os_spotter_changed(this, false, now); }
+    void reset() { *this = {}; }
+};
+
+struct EchoTracker {
+    static constexpr size_t kRefFrames = 15;        // 300 ms of 20 ms reference frames
+    static constexpr size_t kRefFrameSamples = 320; // 20 ms at 16 kHz
+    static constexpr float kRefActiveRms = 40.0f;   // below this the reference is silence
+    static constexpr float kExcess = 1.7f;          // near-end = this multiple of the predicted echo
+    static constexpr int kLearnFrames = 25;         // 500 ms of echo before the prediction is trusted
+    static constexpr int kTailFrames = 10;          // after the last reference frame the echo is
+                                                    // still fading: never near-end proof (200 ms)
+    static constexpr float kMicActive = 2.0f;       // a frame under this multiple of the raw noise
+                                                    // floor carries no echo to learn from (pauses)
+
+    std::array<float, kRefFrames> ref_rms{};
+    size_t ref_pos = 0;
+    size_t ref_count = 0;
+    double ref_acc_sq = 0.0;
+    size_t ref_acc_n = 0;
+    int frames_since_active = 1000; // mic frames since the last non-silent reference frame
+    float gain = 0.0f; // mic rms per reference rms (lower envelope); 0 before the first echo
+    int learned = 0;
+    // With VQE the hardware often removes the coherent echo before
+    // software can estimate a delay. Require twice the evidence there.
+    static constexpr int kVqeQuietFrames = 2 * kLearnFrames;
+    int quiet_observations = 0;
+    float residual_bound = 0.0f;
+
+    void reset() { *this = {}; }
+    void feed_reference(const int16_t* pcm, size_t count) { live_ffi::os_echo_feed(this, pcm, count); }
+    bool observe(float mic, float noise = 0.f, bool aligned = false, bool vqe = false) {
+        return live_ffi::os_echo_observe(this, mic, noise, aligned, vqe);
+    }
+    float predicted() const { return live_ffi::os_echo_measure(this, 2, 0.f); }
+    float reference_peak() const { return live_ffi::os_echo_measure(this, 0, 0.f); }
+    float reference_min_active(float fallback) const { return live_ffi::os_echo_measure(this, 1, fallback); }
+};
+
+struct BargeInGate {
+    // ~200 ms of sustained speech above threshold: TV/voice-chat voices and
+    // residual echo must not trip the gate, a real user talking over the reply does.
+    static constexpr int kTriggerFrames = 10;
+    enum class Result { Drop, Pass, TriggerBargeIn };
+
+    int speech_frames = 0;
+    bool latched = false;
+    // Classification of the last feed; read under the same lock as the gate.
+    bool frame_candidate = false;
+    bool frame_echo_rejected = false;
+
+    void reset() { *this = {}; }
+    Result feed(float rms, float noise, bool playing, bool vqe, bool guard, bool interrupt,
+                bool explained = false, float raw = -1.f, float raw_noise = 0.f) {
+        return static_cast<Result>(live_ffi::os_barge_feed(this, rms, noise, playing, vqe,
+                                                          guard, interrupt, explained, raw, raw_noise));
+    }
+};
+static_assert(sizeof(StockSpotterHealth) == 16);
+static_assert(sizeof(BargeInGate) == 8);
+static_assert(offsetof(EchoTracker, ref_pos) == (sizeof(size_t) == 8 ? 64 : 60));
+#endif
+
+inline constexpr int kWakeLagReserveMs = 1500;
+#if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
+#ifdef OPENSTATION_TIMING_PARITY
+namespace legacy_timing {
+#endif
 inline int wake_capture_preroll_ms(int configured_ms) {
     return std::max(1500, configured_ms);
 }
@@ -320,12 +450,23 @@ inline int wake_capture_preroll_ms(int configured_ms) {
 // Keep the same amount of speech before the detected frame even when
 // the decoder lags behind capture. The reserve is never sent on a fast
 // path or for a wake source without a sample position.
-inline constexpr int kWakeLagReserveMs = 1500;
 inline size_t wake_preroll_samples(int configured_ms, uint64_t captured, uint64_t detected) {
     const uint64_t lag = detected && captured > detected ? captured - detected : 0;
     return static_cast<size_t>(wake_capture_preroll_ms(configured_ms)) * 16U +
            static_cast<size_t>(std::min<uint64_t>(lag, kWakeLagReserveMs * 16U));
 }
+#ifdef OPENSTATION_TIMING_PARITY
+} // namespace legacy_timing
+#endif
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+extern "C" int os_wake_preroll_ms(int);
+extern "C" size_t os_wake_preroll_samples(int, uint64_t, uint64_t);
+inline int wake_capture_preroll_ms(int ms) { return os_wake_preroll_ms(ms); }
+inline size_t wake_preroll_samples(int ms, uint64_t captured, uint64_t detected) {
+    return os_wake_preroll_samples(ms,captured,detected);
+}
+#endif
 
 inline bool is_voice_stop_keyword(const std::string& keyword) {
     const auto word = ascii_and_ru_lower(keyword);
