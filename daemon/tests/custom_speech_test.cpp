@@ -10,12 +10,16 @@
 
 #include <arpa/inet.h>
 #include <assert.h>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <future>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -1255,28 +1259,95 @@ int main() {
         assert(speech::valid_tts_model("tts-1"));
     }
 
-    // Plain ws:// upgrade reads must honor probe_cancel without waiting for the full timeout.
+    // Plain ws:// upgrade response read must honor probe_cancel: cancel only after the server
+    // has received the complete HTTP upgrade request, while the server withholds its reply.
     {
-        std::atomic<bool> probe_cancel{false};
-        TcpOnce silent([&](int fd) {
-            (void)read_headers(fd);
-            char drain[64];
-            while (::recv(fd, drain, sizeof(drain), 0) > 0) {}
+        struct HoldState {
+            std::atomic<bool> probe_cancel{false};
+            std::string captured;
+            int listen_fd = -1;
+            int port = 0;
+        };
+        auto st = std::make_shared<HoldState>();
+        st->listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(st->listen_fd >= 0);
+        int one = 1;
+        setsockopt(st->listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        assert(::bind(st->listen_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        socklen_t len = sizeof(a);
+        assert(::getsockname(st->listen_fd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+        st->port = ntohs(a.sin_port);
+        assert(::listen(st->listen_fd, 4) == 0);
+
+        auto req_done = std::make_shared<std::promise<void>>();
+        auto req_future = req_done->get_future().share();
+        auto server_done = std::make_shared<std::promise<void>>();
+        auto server_future = server_done->get_future();
+        auto cancel_done = std::make_shared<std::promise<void>>();
+        auto cancel_future = cancel_done->get_future();
+        auto cancel_after_req = std::make_shared<std::atomic<bool>>(false);
+
+        std::thread server([st, req_done, server_done]() {
+            pollfd lp{st->listen_fd, POLLIN, 0};
+            const int pr = ::poll(&lp, 1, 3000);
+            int fd = pr > 0 ? ::accept(st->listen_fd, nullptr, nullptr) : -1;
+            if (fd >= 0) {
+                struct timeval tv{2, 0};
+                setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                std::string req;
+                char b[1024];
+                const auto rdeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while (req.find("\r\n\r\n") == std::string::npos && req.size() < 65536) {
+                    const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        rdeadline - std::chrono::steady_clock::now()).count();
+                    if (rem <= 0) break;
+                    pollfd rp{fd, POLLIN, 0};
+                    if (::poll(&rp, 1, static_cast<int>(rem)) <= 0) break;
+                    ssize_t n = ::recv(fd, b, sizeof(b), 0);
+                    if (n <= 0) break;
+                    req.append(b, static_cast<size_t>(n));
+                }
+                st->captured = req;
+                req_done->set_value();
+                // Withhold upgrade response; only observe until cancellation arrives (bounded).
+                const auto wdeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+                while (!st->probe_cancel.load() && std::chrono::steady_clock::now() < wdeadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                ::close(fd);
+            }
+            ::close(st->listen_fd);
+            server_done->set_value();
         });
+        std::thread canceller([st, req_future, cancel_after_req, cancel_done]() {
+            if (req_future.wait_for(std::chrono::milliseconds(2500)) == std::future_status::ready) {
+                cancel_after_req->store(true);
+                st->probe_cancel.store(true);
+            }
+            cancel_done->set_value();
+        });
+
         TlsWsClient ws;
         std::string err;
-        std::thread canceller([&] {
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
-            probe_cancel = true;
-        });
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = ws.connect("127.0.0.1", silent.port, "/v1/listen", "", err, 5000,
-                                   "", false, {}, nullptr, false, &probe_cancel, false);
+        const bool ok = ws.connect("127.0.0.1", st->port, "/v1/listen", "", err, 5000,
+                                   "", false, {}, nullptr, false, &st->probe_cancel, false);
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - t0).count();
-        canceller.join();
+        const bool sdone = server_future.wait_for(std::chrono::milliseconds(3000)) == std::future_status::ready;
+        const bool cdone = cancel_future.wait_for(std::chrono::milliseconds(1000)) == std::future_status::ready;
+        if (sdone) server.join(); else server.detach();
+        if (cdone) canceller.join(); else canceller.detach();
+        assert(sdone && cdone);
+        assert(cancel_after_req->load());
+        assert(st->captured.rfind("GET /v1/listen HTTP/1.1\r\n", 0) == 0);
+        assert(st->captured.find("Sec-WebSocket-Key: ") != std::string::npos);
+        assert(st->captured.find("\r\n\r\n") != std::string::npos);
         assert(!ok && err == "aborted" && ms < 1000);
-        silent.th.join();
     }
 
     std::cout << "custom_speech_test OK\n";
