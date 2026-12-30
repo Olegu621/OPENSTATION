@@ -133,6 +133,25 @@ static void check_outbound(std::mt19937& rng) {
     assert(tx.empty());
 }
 
+static void check_cloud_prefix() {
+    std::vector<int16_t> pcm, expected;
+    int16_t next = 1;
+    // 25 s exceeds VoicePcm 20 s connected sliding window; 40 s exceeds the cap.
+    for (int block = 0; block < 40000 / 20; ++block) {
+        Samples frame(320);
+        for (auto& sample : frame) sample = next++;
+        append_chat_prefix(pcm, frame.data(), frame.size());
+        const size_t keep = std::min(frame.size(), ChatInputWindow::max_samples - expected.size());
+        expected.insert(expected.end(), frame.begin(), frame.begin() + keep);
+    }
+    assert(pcm.size() == ChatInputWindow::max_samples);
+    assert(ChatInputWindow::max_samples > 25 * 16000);
+    assert(std::equal(pcm.begin(), pcm.begin() + 25 * 16000, expected.begin()));
+    assert(pcm == expected);
+    append_chat_prefix(pcm, pcm.data(), pcm.size()); // full buffer ignores extra input
+    assert(pcm == expected);
+}
+
 static int check_dialogue(std::mt19937& rng) {
     int ticks=0;
     int discards=0, answers=0;
@@ -221,6 +240,7 @@ int main() {
     std::mt19937 rng(186127);
     check_history(rng);
     check_outbound(rng);
+    check_cloud_prefix();
     assert(check_dialogue(rng)>50000);
     std::puts("checked 18000 history and 24000 delivery blocks");
     measure();

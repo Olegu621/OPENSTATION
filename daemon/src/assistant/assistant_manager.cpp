@@ -2295,6 +2295,7 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
     ChatInputWindow speech; // cloud_win VAD state; non-cloud recording tracks its own window
     const bool remote = src == TriggerSource::Remote;
     VoicePcm recording, batch;
+    std::vector<int16_t> cloud_pcm;
     while (running_ && !session_abort_ && !mic_muted_) {
         batch.clear();
         bool end = false;
@@ -2307,7 +2308,7 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
             end = remote_end_pending_.load();
         }
         if (cloud_win) {
-            if (!batch.empty()) recording.append(batch.data(), batch.size(), true);
+            append_chat_prefix(cloud_pcm, batch.data(), batch.size());
             const auto now = steady_now_ms();
             if (!cloud_win->cue_done) {
                 bool active = false, found = true;
@@ -2332,6 +2333,7 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
     }
     if (!running_ || session_abort_ || mic_muted_) return {};
     if (cloud_win && cloud_win->retry && !speech.started()) return {};
+    if (cloud_win) return cloud_pcm;
     std::vector<int16_t> collected;
     recording.copy_from(0, collected);
     return collected;

@@ -22,6 +22,14 @@ struct ChatTick {
 };
 enum class RecordResult : uint32_t { Wait, Finish, Discard };
 
+// Cloud batch STT keeps the start of the utterance, unlike the sliding
+// transmit/pre-roll VoicePcm queues.
+inline void append_chat_prefix(std::vector<int16_t>& pcm, const int16_t* data, size_t n) {
+    if (!data || !n || pcm.size() >= ChatInputWindow::max_samples) return;
+    const size_t keep = std::min(n, ChatInputWindow::max_samples - pcm.size());
+    pcm.insert(pcm.end(), data, data + keep);
+}
+
 #ifdef OPENSTATION_RUST_WAKE
 namespace recording_ffi {
 struct Pcm;
