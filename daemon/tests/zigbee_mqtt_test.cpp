@@ -3,6 +3,7 @@
 
 #include <cassert>
 #include <set>
+#include <tuple>
 
 using namespace openstation;
 using namespace openstation::zigbee;
@@ -39,6 +40,85 @@ int main() {
         assert(topics.at("homeassistant/climate" + suffix).empty());
         d.manufacturer = "other";
         assert(!make_topics(cfg, {d}, false).count("homeassistant/climate" + suffix));
+    }
+    {
+        ZigbeeDevice d;
+        d.ieee = 0x45;
+        d.name = "Climate";
+        d.category = "sensor";
+        d.has_temp = d.has_humidity = true;
+        MqttConfig cfg;
+        cfg.enabled = cfg.discovery = true;
+        cfg.base_topic = "test";
+        const auto id = "openstation_zb_" + ieee_to_hex(d.ieee);
+        const auto config = "homeassistant/sensor/" + id + "_pressure/config";
+        assert(!device_state(d).get("pressure"));
+        assert(!make_topics(cfg, {d}, false).count(config));
+        d.has_pressure = true;
+        d.pressure_hpa = 1002;
+        assert(device_state(d)["pressure"].as_double() == 1002);
+        auto info = parse(make_topics(cfg, {d}, false).at(config));
+        assert(info["dev_cla"].as_str() == "atmospheric_pressure");
+        assert(info["unit_of_meas"].as_str() == "hPa");
+        assert(info["val_tpl"].as_str() == "{{ value_json.pressure }}");
+        assert(info["uniq_id"].as_str() == id + "_pressure");
+        d.has_battery = true;
+        d.battery_pct = 50;
+        assert(device_state(d)["battery"].as_int() == 50);
+        info = parse(make_topics(cfg, {d}, false).at("homeassistant/sensor/" + id + "_bat/config"));
+        assert(info["dev_cla"].as_str() == "battery" && info["unit_of_meas"].as_str() == "%");
+    }
+    {
+        // A motion sensor that older versions published as a thermostat + door
+        ZigbeeDevice d;
+        d.ieee = 0x46;
+        d.name = "Hall";
+        d.category = "motion";
+        d.in_clusters = {0x0500, 0xEF00};
+        d.zone_type = kZoneMotion;
+        MqttConfig cfg;
+        cfg.enabled = cfg.discovery = true;
+        cfg.base_topic = "test";
+        const auto id = "openstation_zb_" + ieee_to_hex(d.ieee);
+        auto topics = make_topics(cfg, {d}, false);
+        // The class is known before the first report
+        auto info = parse(topics.at("homeassistant/binary_sensor/" + id + "/config"));
+        assert(info["dev_cla"].as_str() == "motion");
+        assert(info["val_tpl"].as_str() == "{% if value_json.occupancy is defined %}"
+               "{{ 'ON' if value_json.occupancy else 'OFF' }}{% endif %}");
+        assert(topics.at("homeassistant/climate/" + id + "/config").empty());
+        assert(topics.at("homeassistant/binary_sensor/" + id + "_contact/config").empty());
+        d.has_occupancy = d.occupancy = true;
+        topics = make_topics(cfg, {d}, false);
+        assert(!topics.count("homeassistant/binary_sensor/" + id + "_motion/config"));
+        assert(device_state(d)["occupancy"].bool_val && !device_state(d).get("contact"));
+
+        d.category = "contact";
+        d.zone_type = kZoneContact;
+        d.has_occupancy = false;
+        d.has_contact = true;
+        info = parse(make_topics(cfg, {d}, false).at("homeassistant/binary_sensor/" + id + "/config"));
+        assert(info["dev_cla"].as_str() == "door");
+        assert(info["val_tpl"].as_str() == "{% if value_json.contact is defined %}"
+               "{{ 'OFF' if value_json.contact else 'ON' }}{% endif %}");
+        for (const auto& [type, device_class, key] : {std::tuple{0x002A, "moisture", "water_leak"},
+                {0x0028, "smoke", "smoke"}, {0x002B, "carbon_monoxide", "carbon_monoxide"}, {0x002D, "vibration", "vibration"}}) {
+            d.zone_type = type;
+            d.has_alarm = false;
+            assert(!device_state(d).get(key));
+            d.has_alarm = d.alarm = true;
+            assert(device_state(d)[key].bool_val);
+            info = parse(make_topics(cfg, {d}, false).at("homeassistant/binary_sensor/" + id + "/config"));
+            assert(info["dev_cla"].as_str() == device_class);
+            assert(info["val_tpl"].as_str() == std::string("{% if value_json.") + key +
+                   " is defined %}{{ 'ON' if value_json." + key + " else 'OFF' }}{% endif %}");
+        }
+        // Without a zone type nothing changes
+        d.zone_type = -1;
+        topics = make_topics(cfg, {d}, false);
+        info = parse(topics.at("homeassistant/binary_sensor/" + id + "/config"));
+        assert(info["val_tpl"].as_str() == "{{ 'OFF' if value_json.contact else 'ON' }}");
+        assert(!topics.count("homeassistant/climate/" + id + "/config"));
     }
     MqttConfig cfg;
     cfg.base_topic = "room";

@@ -182,6 +182,9 @@ struct ZigbeeDevice {
     bool occupancy = false;
     bool has_alarm = false;
     bool alarm = false;
+    int zone_type = -1; // IAS ZoneType, -1 until it has been read
+    int zone_reads = 0;
+    int64_t next_zone_read_ms = 0;
     bool has_contact = false;
     bool contact = true;
     bool has_battery = false;
@@ -237,6 +240,19 @@ struct ZigbeeDevice {
 
     bool has_cluster(uint16_t c) const {
         return std::find(in_clusters.begin(), in_clusters.end(), c) != in_clusters.end();
+    }
+
+    // An alarm sensor (door, motion, leak). Never a thermostat, even if a Tuya
+    // one also has 0xEF00 with datapoints that look like a setpoint.
+    bool is_ias_sensor() const {
+        return model == "MS01" || model == "lumi.magnet.agl02" || (has_cluster(0x0500) && !has_cluster(0x0201));
+    }
+    int ias_zone_type() const {
+        const int known = zigbee::ias_zone_type_by_model(model);
+        return zone_type >= 0 ? zone_type : known;
+    }
+    const zigbee::IasZoneClass* ias_class() const {
+        return is_ias_sensor() ? zigbee::ias_zone_class(ias_zone_type()) : nullptr;
     }
 
     uint8_t light_endpoint(uint16_t cluster) const {
@@ -370,9 +386,12 @@ private:
     void configure_button_locked(ZigbeeDevice& dev, bool force = false);
     void read_color_locked(ZigbeeDevice& dev, uint8_t ep);
     void read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure);
+    void read_zone_locked(ZigbeeDevice& dev, uint8_t ep);
+    static void apply_zone_type(ZigbeeDevice& dev, std::vector<zigbee::ZclAttrUpdate>& updates);
     void restore_reporting_locked(ZigbeeDevice& dev);
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
+    friend struct ZigbeeSensorTest;
 
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,

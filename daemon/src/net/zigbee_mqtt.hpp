@@ -226,8 +226,11 @@ inline json::Value device_state(const ZigbeeDevice& dev) {
     if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
     if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
     if (dev.has_soil_moisture) st["soilMoisture"] = Value::make_num(dev.soil_moisture_pct);
+    if (dev.has_pressure) st["pressure"] = Value::make_num(dev.pressure_hpa);
     if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
     if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
+    if (const auto* zone = dev.ias_class(); zone && dev.has_alarm &&
+        zone->type != kZoneContact && zone->type != kZoneMotion) st[zone->state_key] = Value::make_bool(dev.alarm);
     if (dev.has_occupancy) st["occupancy"] = Value::make_bool(dev.occupancy);
     if (dev.has_power) st["power"] = Value::make_num(dev.power_w);
     st["linkquality"] = Value::make_int(dev.lqi);
@@ -407,6 +410,14 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                     cfg_j["dev_cla"] = Value::make_str("humidity");
                     cfg_j["unit_of_meas"] = Value::make_str("%");
                     cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
+                } else if (const auto* zone = comp == "binary_sensor" ? dev.ias_class() : nullptr) {
+                    // An empty result keeps the last state in Home Assistant until the
+                    // sensor reports, which can take hours after a restart.
+                    const std::string field = std::string("value_json.") + zone->state_key;
+                    const bool inverted = zone->type == kZoneContact;
+                    cfg_j["dev_cla"] = Value::make_str(zone->device_class);
+                    cfg_j["val_tpl"] = Value::make_str("{% if " + field + " is defined %}{{ '" + (inverted ? "OFF" : "ON") +
+                        "' if " + field + " else '" + (inverted ? "ON" : "OFF") + "' }}{% endif %}");
                 } else if (dev.has_contact) {
                     cfg_j["dev_cla"] = Value::make_str("door");
                     cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
@@ -438,6 +449,11 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             // Older builds retained a climate entity for this wall switch across restarts.
             if (dev.hobeian_switch() && comp == "switch")
                 result["homeassistant/climate/openstation_zb_" + ieee_hex + "/config"] = "";
+            // They also took Tuya alarm sensors for a thermostat with a separate door contact.
+            if (comp == "binary_sensor" && dev.ias_class()) {
+                result["homeassistant/climate/openstation_zb_" + ieee_hex + "/config"] = "";
+                result["homeassistant/binary_sensor/openstation_zb_" + ieee_hex + "_contact/config"] = "";
+            }
             result["homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config"] = cfg_j.dump(-1);
 
             const std::string dev_id = "openstation_zb_" + ieee_hex;
@@ -472,6 +488,9 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             }
             if (dev.has_soil_moisture) {
                 add_aux_entity("sensor", "_soil_moisture", "Soil moisture", "moisture", "%", "{{ value_json.soilMoisture }}");
+            }
+            if (dev.has_pressure) {
+                add_aux_entity("sensor", "_pressure", "Pressure", "atmospheric_pressure", "hPa", "{{ value_json.pressure }}");
             }
             if (dev.has_power) {
                 add_aux_entity("sensor", "_power", "Power", "power", "W", "{{ value_json.power }}");

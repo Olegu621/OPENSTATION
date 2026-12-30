@@ -1698,6 +1698,7 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     std::vector<uint8_t> cie_w{0x10, 0x00, 0xF0}; // WriteAttributes CIE addr (0x0010, type=IEEE 0xF0)
                     zigbee::write_le64(cie_w, coord_ieee_);
                     send_zcl_frame(dev, ep, 0x0500, 0x00, 0x02, cie_w);
+                    read_zone_locked(dev, ep);
                 }
             }
         }
@@ -1752,6 +1753,38 @@ void ZigbeeManager::restore_reporting_locked(ZigbeeDevice& dev) {
         send_zcl_frame(dev, ep, 0x0201, 0x00, 0x00, {0x00, 0x00, 0x12, 0x00, 0x1C, 0x00});
     if (dev.has_cluster(0xEF00))
         send_zcl_frame(dev, dev.tuya_endpoint(), 0xEF00, 0x01, 0x03, {});
+}
+
+void ZigbeeManager::read_zone_locked(ZigbeeDevice& dev, uint8_t ep) {
+    dev.next_zone_read_ms = steady_ms_now() + 600000;
+    ++dev.zone_reads;
+    send_zcl_frame(dev, ep, 0x0500, 0x00, 0x00, {0x01, 0x00, 0x02, 0x00}); // ZoneType, ZoneStatus
+}
+
+// Alarm bits mean motion or an open door depending on the zone type. Without a
+// known type the decoder's guess (contact) is kept.
+void ZigbeeManager::apply_zone_type(ZigbeeDevice& dev, std::vector<zigbee::ZclAttrUpdate>& updates) {
+    for (auto it = updates.begin(); it != updates.end();) {
+        if (it->key != "zone_type") { ++it; continue; }
+        const int type = static_cast<int>(it->num_val);
+        if (type != 0xFFFF && type != dev.zone_type) {
+            dev.zone_type = type;
+            LOGI("Zigbee", "IAS zone type of %s is 0x%04X", zigbee::ieee_to_hex(dev.ieee).c_str(), type);
+        }
+        it = updates.erase(it);
+    }
+    if (!dev.ias_class()) return;
+    const bool motion = dev.ias_zone_type() == zigbee::kZoneMotion;
+
+    const auto alarm = std::find_if(updates.begin(), updates.end(), [](const auto& u) { return u.key == "alarm"; });
+    if (alarm == updates.end()) return;
+    if (motion) dev.has_contact = false;
+    auto state = *alarm;
+    state.key = motion ? "occupancy" : "contact";
+    state.bool_val = motion ? alarm->bool_val : !alarm->bool_val;
+    updates.erase(std::remove_if(updates.begin(), updates.end(), [](const auto& u) { return u.key == "contact"; }),
+                  updates.end());
+    updates.push_back(std::move(state));
 }
 
 void ZigbeeManager::read_light_locked(ZigbeeDevice& dev, uint16_t cluster, bool configure) {
@@ -1956,6 +1989,14 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, occupied != 0, 0.0, ""});
     }
 #endif
+    // Aqara T1 also reports OnOff (1 = open) instead of ZoneStatus.
+    if (cluster_id == 0x0006 && dev.model == "lumi.magnet.agl02") {
+        for (auto& u : updates) if (u.key == "on") {
+            u.key = "contact";
+            u.bool_val = !u.bool_val;
+        }
+    }
+    if (cluster_id == 0x0500) apply_zone_type(dev, updates);
     if (cluster_id == 0x0300) {
         apply_color_report(dev, src_ep, updates);
         if (dev.color_reporting_pending && dev.color_ep == src_ep && cmd_id == 0x01 &&
@@ -1966,6 +2007,8 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         }
     } else for (const auto& u : updates) {
         if (cluster_id == 0xEF00 && dev.hobeian_switch() && u.key != "on" && u.key != "occupancy") continue;
+        if (dev.is_ias_sensor() && (u.key == "target_temp" || u.key == "cool_setpoint" || u.key == "hvac_mode" ||
+                                    (cluster_id == 0xEF00 && u.key == "on"))) continue;
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
 #ifdef OPENSTATION_RUST_ZIGBEE
@@ -2003,6 +2046,8 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
                 send_zcl_frame(dev, ep, cluster_id, 0, 6, setup);
             }
         }
+        // Mains-powered Aqara devices use the same list, they have no battery.
+        if (u.key == "battery" && (cluster_id == 0x0000 || cluster_id == 0xFCC0) && dev.rx_on_when_idle) continue;
         if ((u.is_num || u.is_bool) && !(any_button && u.key == "on")) dev.reported.push_back(u.key);
         if (u.key == "manufacturer") {
             dev.manufacturer = sanitize_device_text(u.str_val);
@@ -2156,6 +2201,10 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
     update_device_category_locked(dev);
     configure_button_locked(dev);
     if (!was_multi_gang && dev.multi_gang()) restore_reporting_locked(dev);
+    // Sensors paired with an older version: ask while the device is awake.
+    if (dev.zone_type < 0 && dev.zone_reads < 5 && dev.has_cluster(0x0500) &&
+        !dev.has_pending_link_key && steady_ms_now() >= dev.next_zone_read_ms)
+        read_zone_locked(dev, cluster_id == 0x0500 ? src_ep : dev.endpoints.front());
     db_dirty_ = true;
 }
 
@@ -2175,6 +2224,21 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
+    if (d.is_ias_sensor()) {
+        if (d.ias_zone_type() == zigbee::kZoneMotion && d.has_contact) {
+            // Basic model information may arrive after the first alarm.
+            d.has_occupancy = true;
+            d.occupancy = !d.contact;
+            d.has_contact = false;
+        }
+        d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
+        if (!d.has_cluster(0x0006)) d.has_on = d.on_state = false;
+    }
+    if (d.model == "lumi.magnet.agl02" && d.zone_type < 0) {
+        d.category = "contact";
+        d.has_on = false;
+        return;
+    }
     if (d.hobeian_switch()) {
         d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
         d.category = "switch";
@@ -2192,7 +2256,8 @@ void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
     else if (d.has_cluster(0x0300) || d.has_cluster(0x0008)) d.category = "light";
     else if (d.has_cluster(0x0B04) || d.has_cluster(0x0702)) d.category = "plug";
     else if (d.has_cluster(0x0006) && d.rx_on_when_idle) d.category = "switch";
-    else if (d.has_cluster(0x0406) || d.has_occupancy) d.category = "motion";
+    else if (d.has_cluster(0x0406) || d.has_occupancy ||
+             (d.is_ias_sensor() && d.ias_zone_type() == zigbee::kZoneMotion)) d.category = "motion";
     else if (d.has_cluster(0x0500) || d.has_contact) d.category = "contact";
     else if (d.has_cluster(0x0402) || d.has_cluster(0x0405) || d.has_temp || d.has_humidity || d.has_soil_moisture) d.category = "sensor";
     else if (!d.last_action.empty()) d.category = "button";
@@ -3214,6 +3279,7 @@ json::Value ZigbeeManager::get_status_json() const {
         o["supportsBrightness"] = Value::make_bool(d.has_cluster(0x0008) || d.has_brightness);
         o["supportsColor"] = Value::make_bool(d.supports_color());
         o["supportsColorTemp"] = Value::make_bool(d.supports_color_temp());
+        if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
         o["online"] = Value::make_bool(d.online);
         o["rxOnWhenIdle"] = Value::make_bool(d.rx_on_when_idle);
         o["interviewed"] = Value::make_bool(d.interviewed);
@@ -3407,7 +3473,8 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
-            if (d.hobeian_switch()) update_device_category_locked(d);
+            if (auto* x = item.get("zoneType"); x && x->as_int(-1) >= 0 && x->as_int() < 0xFFFF) d.zone_type = x->as_int();
+            if (d.hobeian_switch() || d.is_ias_sensor()) update_device_category_locked(d);
             if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
                 d.has_on = false;
                 d.on_state = false;
@@ -3481,6 +3548,7 @@ bool ZigbeeManager::save_network_db(bool force) {
                 o["tuyaSetpointDp"] = Value::make_int(d.tuya_setpoint_dp);
                 o["tuyaSetpointScale"] = Value::make_int(d.tuya_setpoint_scale);
             }
+            if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
             if (d.on_ep) o["onEp"] = Value::make_int(d.on_ep);
             if (d.level_ep) o["levelEp"] = Value::make_int(d.level_ep);
             if (d.color_ep) o["colorEp"] = Value::make_int(d.color_ep);

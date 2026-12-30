@@ -489,6 +489,8 @@ if(OPENSTATION_BUILD_TESTS)
         target_link_libraries(zigbee_button_test PRIVATE mbedcrypto m)
         openstation_add_test(zigbee_color_test tests/zigbee_color_test.cpp src/zigbee/zigbee_manager.cpp)
         target_link_libraries(zigbee_color_test PRIVATE mbedcrypto m)
+        openstation_add_test(zigbee_sensor_test tests/zigbee_sensor_test.cpp src/zigbee/zigbee_manager.cpp)
+        target_link_libraries(zigbee_sensor_test PRIVATE mbedcrypto m)
         openstation_add_test(mqtt_bridge_test
             tests/mqtt_bridge_test.cpp
             src/net/mqtt_client.cpp

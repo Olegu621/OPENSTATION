@@ -1205,6 +1205,38 @@ inline std::string tuya_ts0044_action(uint8_t ep, uint8_t value) {
     return std::to_string(ep) + "_" + kind;
 }
 
+// IAS Zone types (ZCL 8.2.2.2.1.2). All zones raise the same alarm bits, only
+// the type tells a motion sensor from a door. state_key is the MQTT state field.
+struct IasZoneClass {
+    uint16_t type;
+    const char* device_class;
+    const char* state_key;
+};
+inline constexpr uint16_t kZoneMotion = 0x000D;
+inline constexpr uint16_t kZoneContact = 0x0015;
+inline constexpr uint16_t kZoneWater = 0x002A;
+inline constexpr IasZoneClass kIasZoneClasses[] = {
+    {kZoneMotion, "motion", "occupancy"},
+    {kZoneContact, "door", "contact"},
+    {0x0028, "smoke", "smoke"},
+    {kZoneWater, "moisture", "water_leak"},
+    {0x002B, "carbon_monoxide", "carbon_monoxide"},
+    {0x002D, "vibration", "vibration"},
+};
+
+inline const IasZoneClass* ias_zone_class(int type) {
+    for (const auto& c : kIasZoneClasses) if (c.type == type) return &c;
+    return nullptr;
+}
+
+// Known sensors, for the time until the zone type has been read. -1 if unknown.
+inline int ias_zone_type_by_model(const std::string& model) {
+    if (model == "MS01") return kZoneMotion;
+    if (model == "TS0207") return kZoneWater;
+    if (model == "lumi.magnet.agl02") return kZoneContact;
+    return -1;
+}
+
 inline std::vector<uint8_t> aqara_event_mode_write(uint8_t tsn) {
     // EP1, FCC0, manufacturer 0x115F, Write Attributes, mode (0x0009) uint8 = 1.
     return {0x14, 0x5F, 0x11, tsn, 0x02, 0x09, 0x00, 0x20, 0x01};
@@ -1216,6 +1248,28 @@ inline const char* aqara_button_action(uint64_t value) {
     };
     if (value < 7) return presses[value];
     return value == 255 ? "release" : nullptr;
+}
+
+// Xiaomi/Aqara battery sensors don't report the Power Configuration cluster.
+// About once an hour they send a list of [tag, ZCL type, value], tag 1 is the
+// battery voltage in mV. Returns 0 if there is no plausible voltage.
+inline unsigned aqara_battery_mv(const uint8_t* p, size_t len) {
+    int64_t iv = 0;
+    uint64_t uv = 0;
+    bool bv = false;
+    std::string sv;
+    for (size_t off = 0; off + 2 <= len;) {
+        const uint8_t tag = p[off++];
+        const uint8_t type = p[off++];
+        if (!skip_or_read_zcl_value(p, len, off, type, iv, uv, bv, sv)) break;
+        if (tag == 1) return type == 0x21 && uv >= 2000 && uv <= 3700 ? static_cast<unsigned>(uv) : 0;
+    }
+    return 0;
+}
+
+// CR2032 scale of zigbee2mqtt for these sensors: 2850 mV is 0 %, 3000 mV is 100 %.
+inline double aqara_battery_pct(unsigned mv) {
+    return std::clamp(std::round((static_cast<double>(mv) - 2850.0) / 1.5), 0.0, 100.0);
 }
 
 inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
@@ -1264,6 +1318,10 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "contact", true, false, false, !alarm, 0.0, ""});
             if (tamper) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "tamper", true, false, false, true, 0.0, ""});
             if (low_bat) updates.push_back(ZclAttrUpdate{cluster_id, src_ep, "battery_low", true, false, false, true, 0.0, ""});
+        } else if (cluster_id == 0x0500 && out_cmd_id == 0x01 && off + 4 <= payload.size()) {
+            // Zone Enroll Request: zone type, manufacturer code
+            updates.push_back({cluster_id, src_ep, "zone_type", false, true, false, false,
+                               static_cast<double>(read_le16(payload.data() + off)), ""});
         } else if (cluster_id == 0xEF00 && (out_cmd_id == 0x01 || out_cmd_id == 0x02 || out_cmd_id == 0x05 || out_cmd_id == 0x06)) {
             // Tuya MCU protocol: 2-byte seq + repeated [dp_id(1), dp_type(1), len_be(2), val(len)]
             if (off + 2 <= payload.size()) {
@@ -1406,9 +1464,15 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         uint64_t uv = 0;
         bool bv = false;
         std::string sv;
+        const size_t value_off = off;
         if (!skip_or_read_zcl_value(payload.data(), payload.size(), off, dtype, iv, uv, bv, sv)) break;
 
-        if (cluster_id == 0x0000) {
+        // Basic FF01/F7 or FCC0 F7, both length-prefixed strings.
+        if (((cluster_id == 0x0000 && (attr_id == 0xFF01 || attr_id == 0x00F7)) || (cluster_id == 0xFCC0 && attr_id == 0x00F7)) &&
+            (dtype == 0x41 || dtype == 0x42) && (!mfg_spec || read_le16(payload.data() + 1) == 0x115F)) {
+            if (const unsigned mv = aqara_battery_mv(payload.data() + value_off + 1, off - value_off - 1))
+                updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, aqara_battery_pct(mv), ""});
+        } else if (cluster_id == 0x0000) {
             if (attr_id == 0x0004 && !sv.empty()) updates.push_back({cluster_id, src_ep, "manufacturer", false, false, true, false, 0.0, sv});
             if (attr_id == 0x0005 && !sv.empty()) updates.push_back({cluster_id, src_ep, "model", false, false, true, false, 0.0, sv});
         } else if (cluster_id == 0x0001) {
@@ -1466,6 +1530,8 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             updates.push_back({cluster_id, src_ep, "humidity", false, true, false, false, static_cast<double>(uv) / 100.0, ""});
         } else if (cluster_id == 0x0406 && attr_id == 0x0000 && uv < 0xFF) {
             updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, (uv & 1u) != 0, 0.0, ""});
+        } else if (cluster_id == 0x0500 && attr_id == 0x0001 && dtype == 0x31) {
+            updates.push_back({cluster_id, src_ep, "zone_type", false, true, false, false, static_cast<double>(uv), ""});
         } else if (cluster_id == 0x0500 && attr_id == 0x0002) {
             updates.push_back({cluster_id, src_ep, "alarm", true, false, false, (uv & 3u) != 0, 0.0, ""});
         } else if (cluster_id == 0x0B04) {

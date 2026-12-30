@@ -363,6 +363,42 @@ int main() {
         assert(report(0x0201, 0x1C, 0x30, 255).empty());
         assert(report(0x0406, 0, 0x18, 255).empty());
 
+        // Xiaomi/Aqara battery: tag 1 of a tagged list, voltage in mV
+        const auto aqara = [&](uint16_t cluster, uint16_t attr, uint8_t type, std::vector<uint8_t> list, uint16_t mfg = 0x115F) {
+            std::vector<uint8_t> frame{0x1C};
+            write_le16(frame, mfg);
+            frame.push_back(9);
+            frame.push_back(0x0A);
+            write_le16(frame, attr);
+            frame.push_back(type);
+            frame.push_back(static_cast<uint8_t>(list.size()));
+            frame.insert(frame.end(), list.begin(), list.end());
+            return decode_zcl_frame(cluster, 1, frame, cmd, tsn, cls);
+        };
+        // lumi.weather, 2985 mV: battery, RSSI, LQI, temperature, humidity, pressure
+        const std::vector<uint8_t> weather{0x01, 0x21, 0xA9, 0x0B, 0x04, 0x21, 0xA8, 0x13, 0x05, 0x21, 0x09, 0x00,
+            0x64, 0x29, 0x5D, 0x09, 0x65, 0x21, 0x10, 0x11, 0x66, 0x2B, 0x6A, 0x87, 0x01, 0x00};
+        const auto bat = aqara(0x0000, 0xFF01, 0x42, weather);
+        assert(bat.size() == 1 && bat[0].key == "battery" && bat[0].is_num && bat[0].num_val == 90);
+        // lumi.magnet.agl02, 3055 mV, the voltage is not the first tag
+        const auto t1 = aqara(0xFCC0, 0x00F7, 0x41, {0x03, 0x28, 0x1C, 0x01, 0x21, 0xEF, 0x0B, 0x05, 0x21, 0x02, 0x00});
+        assert(t1.size() == 1 && t1[0].key == "battery" && t1[0].num_val == 100);
+        assert(aqara_battery_pct(2850) == 0 && aqara_battery_pct(2600) == 0);
+        assert(aqara_battery_pct(2925) == 50 && aqara_battery_pct(3000) == 100);
+        const auto basic = aqara(0x0000, 0x00F7, 0x41, weather);
+        assert(basic.size() == 1 && basic[0].key == "battery" && basic[0].num_val == 90);
+        // Other vendors, implausible or truncated values and unrelated attributes
+        assert(aqara(0x0000, 0xFF01, 0x42, weather, 0x1234).empty());
+        assert(aqara(0x0000, 0xFF02, 0x42, weather).empty());
+        assert(aqara(0xFCC0, 0x00F7, 0x41, {0x01, 0x21, 0x05, 0x00}).empty());
+        assert(aqara(0xFCC0, 0x00F7, 0x41, {0x01, 0x20, 0x64}).empty());
+        assert(aqara(0xFCC0, 0x00F7, 0x41, {0x01, 0x21, 0xA9}).empty());
+        assert(aqara(0xFCC0, 0x00F7, 0x41, {}).empty());
+        // Older firmware: the model and the list in one frame, no manufacturer code
+        std::vector<uint8_t> joined{0x18, 9, 0x0A, 0x05, 0x00, 0x42, 4, 'l', 'u', 'm', 'i', 0x01, 0xFF, 0x42, 4, 0x01, 0x21, 0xA9, 0x0B};
+        const auto both = decode_zcl_frame(0x0000, 1, joined, cmd, tsn, cls);
+        assert(both.size() == 2 && both[0].key == "model" && both[1].key == "battery" && both[1].num_val == 90);
+
         // IAS Zone status change (alarm1 = bit0)
         const std::vector<uint8_t> ias_chg{0x19, 0x07, 0x00, 0x01, 0x00, 0x00};
         auto u3 = decode_zcl_frame(0x0500, 1, ias_chg, cmd, tsn, cls);
