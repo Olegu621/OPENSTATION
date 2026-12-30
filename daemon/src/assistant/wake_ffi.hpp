@@ -55,6 +55,8 @@ inline std::string copy(Bytes s) {
 }
 using Write = void (*)(void*, Bytes);
 extern "C" bool os_builtin_event(Bytes plugin, Bytes op, Bytes settings, bool enabled, void*, Write);
+extern "C" bool os_builtin_tools_enabled(Bytes plugin);
+extern "C" bool os_builtin_default_icon(Bytes plugin);
 
 struct RuleCallbacks {
     void* ctx;

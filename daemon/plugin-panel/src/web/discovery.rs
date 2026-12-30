@@ -45,6 +45,7 @@ fn refresh() {
     super::persona::hydrate();
     super::phrases::hydrate();
     super::proxy::hydrate();
+    super::studio::hydrate();
     each(|p| {
         if !p.visible() && !doc().hidden() {
             p.close();
@@ -138,6 +139,7 @@ pub fn observe() {
         "aliceExtrasMount",
         "instantVoiceMount",
         "serviceProxyMount",
+        "plCustomGrid",
         "systemExtrasMount",
     ]
     .into_iter()

@@ -757,11 +757,22 @@ void FramebufferHw::trigger_task_icon(const std::string& icon_id,
     if (icon_id.empty() && custom_pixels.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
+#ifdef OPENSTATION_RUST_FACE
+        using Clock = std::chrono::steady_clock;
+        using Ns = std::chrono::nanoseconds;
+        const auto times = os_face_icon_window(
+            task_icon_id_.c_str(), !task_icon_custom_.empty(), icon_id.c_str(), !custom_pixels.empty(),
+            {Ns(task_icon_start_.time_since_epoch()).count(), Ns(task_icon_until_.time_since_epoch()).count()},
+            Ns(Clock::now().time_since_epoch()).count(), duration_ms);
+        task_icon_start_ = Clock::time_point(std::chrono::duration_cast<Clock::duration>(Ns(times.start_ns)));
+        task_icon_until_ = Clock::time_point(std::chrono::duration_cast<Clock::duration>(Ns(times.end_ns)));
+#else
+        task_icon_start_ = std::chrono::steady_clock::now();
+        task_icon_until_ = task_icon_start_ + std::chrono::milliseconds(std::clamp(duration_ms, 1200, 20000));
+#endif
         task_icon_id_ = icon_id.empty() ? std::string("custom") : icon_id;
         task_icon_col_ = Rgb{r, g, b};
         task_icon_custom_ = custom_pixels;
-        task_icon_start_ = std::chrono::steady_clock::now();
-        task_icon_until_ = task_icon_start_ + std::chrono::milliseconds(std::clamp(duration_ms, 1200, 20000));
         ++wake_seq_;
     }
     cv_.notify_all();
@@ -1654,6 +1665,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     }
     const bool asleep = sleep_mode_.load();
 #ifdef OPENSTATION_RUST_FACE
+    os_face_display(face_style_name.c_str(), cfg.mode.c_str(), cfg.face_emotions, asleep);
     const auto scene = os_face_scene(face_style_name.c_str(), static_cast<int>(vstate),
                                     led_alert_active, led_alert_kind.c_str());
     vstate = static_cast<VoiceVisualState>(scene.voice);
@@ -2489,7 +2501,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         auto& rendered = scr_face_frame_;
         rendered.resize(npix);
         render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data(),
-                           {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects});
+                           {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects, true});
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 const MatrixRgb& p = rendered[static_cast<size_t>(y * W + x)];
@@ -3244,6 +3256,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             padd(x, y, c.r * gain, c.g * gain, c.b * gain);
         };
         if (task_id == "custom" && !task_custom.empty()) {
+#ifdef OPENSTATION_RUST_FACE
+            static_assert(sizeof(FloatRgb) == 3 * sizeof(float), "packed matrix target required");
+            os_face_bitmap(task_custom.data(), task_custom.size(), {task_col.r, task_col.g, task_col.b},
+                           pop, W, H, target.data());
+#else
             std::vector<std::string> rows;
             std::string cur;
             for (char ch : task_custom) {
@@ -3277,6 +3294,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     pset(static_cast<int>(x), static_cast<int>(y), scale_rgb(px, pop));
                 }
             }
+#endif
         } else if (task_id == "youtube") {
             Rgb yt_red{255, 18, 30};
             Rgb yt_rim{255, 78, 90};

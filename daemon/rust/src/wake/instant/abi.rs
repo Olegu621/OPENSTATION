@@ -14,6 +14,12 @@ fn view(s: &str) -> Bytes {
 }
 
 fn event(id: &[u8], op: &[u8], settings: &[u8], enabled: bool) -> Result<Value, String> {
+    if id == crate::faces::studio::ID.as_bytes() {
+        return crate::faces::studio::event(op, settings, enabled);
+    }
+    if op == b"defaultEnabled" {
+        return Ok(Value::Bool(false));
+    }
     if id == crate::proxy::ID.as_bytes() {
         return crate::proxy::event(op, settings, enabled);
     }
@@ -36,6 +42,34 @@ fn event(id: &[u8], op: &[u8], settings: &[u8], enabled: bool) -> Result<Value, 
 }
 
 /// # Safety
+/// The byte view is borrowed from a live plug-in record for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_builtin_tools_enabled(id: Bytes) -> bool {
+    (unsafe { id.read() }) != crate::faces::studio::ID.as_bytes()
+        || crate::faces::studio::assistant_enabled()
+}
+
+/// # Safety
+/// The byte view is borrowed from the invoking plug-in manager.
+/// A three-second settings glyph would entirely obscure a short expression.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_builtin_default_icon(id: Bytes) -> bool {
+    let id = unsafe { id.read() };
+    id != b"yandex-smart-home" && id != crate::faces::studio::ID.as_bytes()
+}
+
+#[test]
+fn facial_reactions_are_not_hidden_by_the_generic_plugin_glyph() {
+    for (name, expected) in [
+        ("mishanya-studio", false),
+        ("yandex-smart-home", false),
+        ("dsp", true),
+    ] {
+        assert_eq!(unsafe { os_builtin_default_icon(view(name)) }, expected);
+    }
+}
+
+/// # Safety
 /// Caller lends immutable byte ranges. The receiver and context must remain
 /// valid until the call returns and must not unwind or retain the response.
 #[unsafe(no_mangle)]
@@ -48,9 +82,16 @@ pub unsafe extern "C" fn os_builtin_event(
     reply: Reply,
 ) -> bool {
     // SAFETY: the manager owns these strings for this synchronous invocation.
-    let result = unsafe { event(id.read(), op.read(), settings.read(), enabled) };
+    let op = unsafe { op.read() };
+    let result = unsafe { event(id.read(), op, settings.read(), enabled) };
     let ok = result.is_ok();
-    let value = result.unwrap_or_else(Value::String);
+    let value = result.unwrap_or_else(|error| {
+        if op.starts_with(b"action:") || op.starts_with(b"tool:") {
+            serde_json::json!({"ok":false, "error":error})
+        } else {
+            Value::String(error)
+        }
+    });
     reply(ctx, view(&value.to_string()));
     ok
 }

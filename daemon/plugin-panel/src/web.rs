@@ -12,6 +12,7 @@ mod music;
 mod persona;
 mod phrases;
 mod proxy;
+mod studio;
 mod video;
 mod view;
 

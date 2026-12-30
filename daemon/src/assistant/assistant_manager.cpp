@@ -3020,7 +3020,7 @@ void AssistantManager::warm_gemini_loop() {
         bool use_proxy = (use_proxy_host_.load() || is_proxy_route_preferred()) && has_proxy_cfg;
         bool google_search = c.google_search && !search_quota_unsupported_.load();
         c = apply_session_profile(std::move(c), false, SessionStyle::Normal);
-        const std::string want_key = build_warm_gemini_key(c, use_proxy, google_search);
+        std::string want_key = build_warm_gemini_key(c, use_proxy, google_search);
         const int64_t now_ms = steady_now_ms();
 
         // Maintain existing standby connection WITHOUT holding warm_mu_ across network I/O.
@@ -3147,6 +3147,9 @@ void AssistantManager::warm_gemini_loop() {
         eff.google_search = google_search;
         const std::string baked_dt = now_dt_minute();
         const std::string baked_ctx = cb_.get_runtime_context ? cb_.get_runtime_context() : std::string();
+        // Cache the catalogue sent on this handshake. A plug-in or the selected
+        // display can change while we wait for the remote setupComplete.
+        std::string setup_key = std::move(want_key);
         json::Value setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
         auto setup_has_affective = [](const json::Value& m) -> bool {
             if (const auto* setup = m.get("setup"); setup && setup->is_obj()) {
@@ -3257,7 +3260,7 @@ void AssistantManager::warm_gemini_loop() {
             ws->close();
             use_proxy = ws->via_opengemini() ? !retry_ip.empty() : smart_denied || !use_proxy;
             err.clear();
-            // Rebuild setup payload so any fallback toggle flipped during attempt 1 matches final_key.
+            setup_key = build_warm_gemini_key(c, use_proxy, google_search);
             setup_msg = build_setup_json(eff, false, false, SessionStyle::Normal);
             affective_in_setup = setup_has_affective(setup_msg);
             setup_json_str = setup_msg.dump(-1);
@@ -3282,7 +3285,6 @@ void AssistantManager::warm_gemini_loop() {
             continue;
         }
 
-        const std::string final_key = build_warm_gemini_key(c, use_proxy, google_search);
         const bool via_opengemini = ws->via_opengemini();
         const int64_t ready_ms = steady_now_ms();
         bool stored = false;
@@ -3303,7 +3305,7 @@ void AssistantManager::warm_gemini_loop() {
                 use_proxy_host_.store(use_proxy);
                 displaced_ws = std::move(warm_.ws);
                 warm_.ws = std::move(ws);
-                warm_.key = final_key;
+                warm_.key = std::move(setup_key);
                 warm_.runtime_ctx = baked_ctx;
                 warm_.baked_dt = baked_dt;
                 warm_.use_proxy = use_proxy;

@@ -2064,6 +2064,9 @@ json::Value PluginManager::get_assistant_tool_decls() const {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& rec : installed_) {
         if (!rec.enabled) continue;
+#ifdef OPENSTATION_RUST_WAKE
+        if (!wake_ffi::os_builtin_tools_enabled(wake_ffi::view(rec.id))) continue;
+#endif
         const auto* tools = rec.manifest.get("tools");
         if (!tools || !tools->is_arr()) continue;
         for (const auto& t : tools->arr_val) {
@@ -2092,6 +2095,9 @@ std::string PluginManager::get_assistant_prompt_suffix() const {
     std::string lines;
     for (const auto& rec : installed_) {
         if (!rec.enabled) continue;
+#ifdef OPENSTATION_RUST_WAKE
+        if (!wake_ffi::os_builtin_tools_enabled(wake_ffi::view(rec.id))) continue;
+#endif
         const auto* tools = rec.manifest.get("tools");
         if (!tools || !tools->is_arr() || tools->arr_val.empty()) continue;
         std::string pname = rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id;

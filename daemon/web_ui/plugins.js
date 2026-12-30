@@ -1253,6 +1253,7 @@
     { id: "dragon_mech", label: "Дракон" },
     { id: "anime_sparkle", label: "Искры" },
     { id: "marshmello_dj", label: "Диджей" },
+    { id: "mishanya", label: "Петрович" },
     { id: "none", label: "Только часы" }
   ];
 

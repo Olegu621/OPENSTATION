@@ -9793,7 +9793,11 @@ int main(int argc, char** argv) {
                 routed["action"] = music::field(route, "action");
                 return music_router.execute(routed, abort);
             }
+#ifdef OPENSTATION_RUST_WAKE
+            if (wake_ffi::os_builtin_default_icon(wake_ffi::view(plugins.tool_plugin_id(name)))) {
+#else
             if (plugins.tool_plugin_id(name) != "yandex-smart-home") {
+#endif
                 leds.trigger_task_icon("settings", 0, 212, 255, 3200);
             }
             return plugins.execute_tool(name, args, abort);
@@ -9909,6 +9913,10 @@ int main(int argc, char** argv) {
 #ifdef OPENSTATION_RUST_WAKE
     plugins.register_native_plugin(std::make_shared<openstation::RustBuiltin>("instant-commands"));
     plugins.register_native_plugin(std::make_shared<openstation::RustBuiltin>("vpn-proxy"));
+#ifdef OPENSTATION_RUST_FACE
+    if (dev_prof.kind == platform::DeviceKind::Max)
+        plugins.register_native_plugin(std::make_shared<openstation::RustBuiltin>("mishanya-studio"));
+#endif
 #endif
     // "Плавная громкость": quiet low end of the volume slider. Settings changes re-apply the current
     // volume at once (same percent, so a pending startup ramp is unaffected); saved settings loaded by

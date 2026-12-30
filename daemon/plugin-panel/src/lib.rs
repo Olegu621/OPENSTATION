@@ -12,6 +12,11 @@ mod gemini_status;
 mod models;
 pub mod mp4;
 #[cfg(any(test, target_arch = "wasm32"))]
+#[path = "../../rust/src/faces/petrovich.rs"]
+mod petrovich;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod studio;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod phrases;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod picker;
