@@ -12,6 +12,48 @@ import java.util.Locale
  */
 internal object MusicHomeDisplayPolicy {
 
+    private fun hasPlayback(snap: YmPlayerSnapshot) = snap.playing || snap.paused || snap.buffering
+
+    // The local Yandex engine reports its queue type ("my_wave", "search",
+    // playlist IDs, etc.). A queue is not an independently routable provider.
+    internal fun playbackProvider(source: String): String {
+        val provider = normalizeProvider(source)
+        return when (provider) {
+            "radio", "soundcloud", "tidal", "qobuz", "navidrome", "spotify", "external" -> provider
+            else -> if (provider.startsWith("plugin:")) provider else "yandex"
+        }
+    }
+
+    // Mirrors playback.rs. Track IDs and credentials never leave the VM.
+    private fun flags(s: YmPlayerSnapshot?, preferred: String, local: Boolean = false): Int {
+        if (s == null) return 0
+        val source = if (local) playbackProvider(s.sourceType) else normalizeProvider(s.sourceType)
+        var result = when {
+            local -> 0
+            source == "spotify" -> 16
+            source == "external" -> 32
+            source.startsWith("plugin:") -> 48
+            else -> return 0
+        }
+        if (s.playing || s.buffering) result = result or 1
+        if (s.paused) result = result or 2
+        if (s.currentTrack != null) result = result or 4
+        if (source == preferred) result = result or 8
+        return result
+    }
+
+    // STOP retains the queue for the player, but the screensaver should go idle.
+    fun screensaverTrack(snap: YmPlayerSnapshot): YmTrack? =
+        snap.currentTrack?.takeIf { hasPlayback(snap) }
+
+    fun playbackLabel(snap: YmPlayerSnapshot): String = when {
+        snap.buffering -> "ЗАГРУЗКА"
+        snap.playing -> "СЕЙЧАС ИГРАЕТ"
+        snap.paused -> "НА ПАУЗЕ"
+        snap.lastError.isNotBlank() -> "ОШИБКА ВОСПРОИЗВЕДЕНИЯ"
+        else -> "ОСТАНОВЛЕНО"
+    }
+
     fun isRemoteDaemonSource(sourceType: String?): Boolean {
         val clean = sourceType?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return clean == "spotify" || clean == "external" || clean.startsWith("plugin:")
@@ -62,13 +104,23 @@ internal object MusicHomeDisplayPolicy {
         externalSnap: YmPlayerSnapshot?,
         preferredProvider: String,
         spotifyUpdatedMs: Long = 0L,
-        externalUpdatedMs: Long = 0L
+        externalUpdatedMs: Long = 0L,
+        native: Boolean = NativeNavigation.enabled
     ): YmPlayerSnapshot? {
+        val pref = normalizeProvider(preferredProvider)
+        if (native) {
+            return when (NativeNavigation.remoteSource(flags(spotifySnap, pref), flags(externalSnap, pref),
+                spotifyUpdatedMs, externalUpdatedMs)) {
+                1 -> spotifySnap
+                2 -> externalSnap
+                else -> null
+            }
+        }
         val spActive = spotifySnap?.takeIf {
-            isRemoteDaemonSource(it.sourceType) && (it.playing || it.paused || it.buffering)
+            isRemoteDaemonSource(it.sourceType) && hasPlayback(it)
         }
         val extActive = externalSnap?.takeIf {
-            isRemoteDaemonSource(it.sourceType) && (it.playing || it.paused || it.buffering)
+            isRemoteDaemonSource(it.sourceType) && hasPlayback(it)
         }
         if (spActive == null) return extActive
         if (extActive == null) return spActive
@@ -79,8 +131,7 @@ internal object MusicHomeDisplayPolicy {
         if (spPlaying && extPlaying) {
             return if (externalUpdatedMs > spotifyUpdatedMs) extActive else spActive
         }
-        val pref = normalizeProvider(preferredProvider)
-        if (pref == "spotify") return spActive
+        if (pref == normalizeProvider(spActive.sourceType)) return spActive
         if (pref == normalizeProvider(extActive.sourceType)) return extActive
         return if (externalUpdatedMs > spotifyUpdatedMs) extActive else spActive
     }
@@ -89,51 +140,37 @@ internal object MusicHomeDisplayPolicy {
         localSnap: YmPlayerSnapshot,
         daemonSnap: YmPlayerSnapshot?,
         preferredProvider: String,
-        spotifyLinked: Boolean
+        spotifyLinked: Boolean,
+        native: Boolean = NativeNavigation.enabled
     ): YmPlayerSnapshot {
         val pref = normalizeProvider(preferredProvider)
         val spLinked = spotifyLinked || (daemonSnap?.spotifyLinked == true)
-
-        // 1. Active local Android playback (Yandex / SoundCloud / Radio) always wins.
-        if (localSnap.playing || localSnap.buffering) {
-            return localSnap.copy(spotifyLinked = spLinked)
-        }
-
-        // 2. Active daemon-tracked playback (Spotify Connect/TV or any third-party external player)
-        //    always wins over paused local players.
-        val remoteSource = daemonSnap != null && isRemoteDaemonSource(daemonSnap.sourceType)
-        if (remoteSource && (daemonSnap!!.playing || daemonSnap.buffering)) {
-            return daemonSnap.copy(
-                account = localSnap.account,
-                spotifyLinked = spLinked
-            )
-        }
-
-        // 3. Paused remote player (Spotify, plugin:*, or third-party app) with track metadata:
-        //    - Paused Spotify wins when preferred is Spotify or local has no paused track.
-        //    - Paused external/plugin player wins when local has no paused track (or local is not preferred).
-        val localHasPausedTrack = localSnap.paused && localSnap.currentTrack != null
-        val localProv = normalizeProvider(localSnap.sourceType)
-        val remoteHasPausedTrack = remoteSource && daemonSnap!!.paused && daemonSnap.currentTrack != null
-        if (remoteHasPausedTrack) {
-            val remoteType = normalizeProvider(daemonSnap!!.sourceType)
-            val preferRemote = (remoteType == "spotify" && (pref == "spotify" || !localHasPausedTrack)) ||
-                (remoteType == "external" && (!localHasPausedTrack || localProv != pref)) ||
-                (remoteType.startsWith("plugin:") && (pref == remoteType || !localHasPausedTrack || localProv != pref))
-            if (preferRemote) {
-                return daemonSnap.copy(
-                    account = localSnap.account,
-                    spotifyLinked = spLinked
-                )
+        val localProv = playbackProvider(localSnap.sourceType)
+        val owner = if (native) {
+            NativeNavigation.displaySource(flags(localSnap, pref, local = true), flags(daemonSnap, pref))
+        } else {
+            val paused = localSnap.paused && localSnap.currentTrack != null
+            val remote = daemonSnap?.takeIf { isRemoteDaemonSource(it.sourceType) }
+            val type = normalizeProvider(remote?.sourceType)
+            val pausedRemote = remote?.paused == true && remote.currentTrack != null && when (type) {
+                "spotify" -> pref == type || !paused
+                "external" -> !paused || localProv != pref
+                else -> pref == type || !paused || localProv != pref
+            }
+            when {
+                localSnap.playing || localSnap.buffering -> 1
+                remote != null && (remote.playing || remote.buffering || pausedRemote) -> 2
+                paused && localProv == pref -> 1
+                else -> 0
             }
         }
-
-        // 4. Paused local player with a track is kept when it matches the user's preferred provider.
-        if (localHasPausedTrack && localProv == pref) {
-            return localSnap.copy(spotifyLinked = spLinked)
+        if (owner == 1) return if (localSnap.spotifyLinked == spLinked) localSnap else localSnap.copy(spotifyLinked = spLinked)
+        if (owner == 2 && daemonSnap != null) {
+            return if (daemonSnap.account == localSnap.account && daemonSnap.spotifyLinked == spLinked) daemonSnap
+                else daemonSnap.copy(account = localSnap.account, spotifyLinked = spLinked)
         }
 
-        // 5. Idle / switched preferred provider -> show clean screen for preferredProvider.
+        // An idle source may still have a queue. Only the pinned player owns it.
         if (pref == "yandex") {
             return if (localProv == "yandex") {
                 localSnap.copy(sourceType = "yandex", sourceLabel = sourceLabel("yandex"), spotifyLinked = spLinked)
@@ -163,8 +200,9 @@ internal object MusicHomeDisplayPolicy {
         displayedSnap: YmPlayerSnapshot,
         preferredProvider: String
     ): String {
-        val active = displayedSnap.playing || displayedSnap.paused || displayedSnap.buffering
-        if (active && displayedSnap.sourceType.isNotBlank() && displayedSnap.sourceType != "idle") {
+        if (hasPlayback(displayedSnap) && displayedSnap.sourceType.isNotBlank() && displayedSnap.sourceType != "idle") {
+            // Preserve the queue identifier on the existing transport. The local
+            // Yandex player accepts all of its own queue identifiers here.
             return normalizeProvider(displayedSnap.sourceType)
         }
         return normalizeProvider(preferredProvider)

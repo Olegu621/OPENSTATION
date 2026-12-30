@@ -742,7 +742,7 @@ internal class BluetoothRemoteServer(private val context: Context) {
                 reqId,
                 503,
                 "application/json",
-                """{"ok":false,"error":"Служба станции запускается, подождите пару секунд…"}""",
+                DaemonAvailability.BLUETOOTH_ERROR,
                 false
             )
         } catch (t: Throwable) {

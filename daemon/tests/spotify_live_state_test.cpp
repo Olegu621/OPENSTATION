@@ -86,7 +86,7 @@ int main() {
     sp.set_android_media_cmd_cb([&](const std::string& pkg, const std::string& act) {
         last_pkg = pkg;
         last_act = act;
-        return true;
+        return openstation::SpotifyMusic::MediaDispatch::Sent;
     });
     assert(sp.apply_tv_session(true, false, "Starboy", "The Weeknd", "Starboy", 12000, "com.spotify.music"));
     assert(sp.is_live_tv_session());

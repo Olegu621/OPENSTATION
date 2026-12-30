@@ -3,8 +3,7 @@
 #include "config.hpp"
 #include "hw/webrtc_apm_filter.hpp"
 #include "hw/clarity_vx_f64.hpp"
-#include "hw/pro_dynamics_f64.hpp"
-#include "hw/wyoming_tts_resampler.hpp"
+#include "hw/playback_dsp.hpp"
 #include "hw/room_calibration_f64.hpp"
 #include "hw/room_measurement.hpp"
 #include "hw/render_reference.hpp"
@@ -21,10 +20,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
 #include <thread>
 #include <utility>
@@ -54,68 +53,6 @@ private:
     std::vector<std::pair<uint32_t, uint64_t>> entries_;
 };
 
-// Device writes and queue waits both consume wall time. Silence keeps a backend
-// warm but does not extend the real-audio tail or count as a heard response.
-class PlaybackStreamClock {
-public:
-    static constexpr int kStreamedWarmKeepaliveMs = 1200;
-    bool tail_reported_done = false;
-    void on_real_audio(int64_t now_ms, bool streamed) {
-        last_audio_ms_ = now_ms;
-        elapsed_ms_ = 0;
-        streamed_ = streamed;
-        tail_reported_done = false;
-    }
-    PlaybackGapAction on_empty(int64_t now_ms) {
-        elapsed_ms_ = std::max<int64_t>(0, now_ms - last_audio_ms_);
-        if (elapsed_ms_ <= PlaybackKeepaliveTracker::kTailDrainMs) return PlaybackGapAction::DrainTail;
-        const int limit = streamed_ ? kStreamedWarmKeepaliveMs : PlaybackKeepaliveTracker::kWarmKeepaliveMs;
-        return elapsed_ms_ <= limit ? PlaybackGapAction::WarmIdle : PlaybackGapAction::CloseStream;
-    }
-    bool consume_tail_done_edge() {
-        if (elapsed_ms_ <= PlaybackKeepaliveTracker::kTailDrainMs || tail_reported_done) return false;
-        tail_reported_done = true;
-        return true;
-    }
-private:
-    int64_t last_audio_ms_ = 0;
-    int64_t elapsed_ms_ = 0;
-    bool streamed_ = false;
-};
-
-struct StudioDspConfig {
-    bool clarity_vx_enabled = false; // Enabled by DspPlugin in production; false by default for standalone capture tests
-    double clarity_vx_strength = 0.55;
-    double clarity_vx_dereverb = 0.30;
-    bool pro_c2_enabled = false;
-    dsp_f64::ProC2Style pro_c2_style = dsp_f64::ProC2Style::Clean;
-    double pro_c2_amount = 0.25; // 0..1
-    bool pro_l2_enabled = false;
-    dsp_f64::ProL2Style pro_l2_style = dsp_f64::ProL2Style::Transparent;
-    double pro_l2_ceiling_dbtp = -0.5;
-    int pro_l2_oversampling = 4;
-    bool pro_l2_true_peak = true;
-    double pre_gain_db = 0.0;
-    bool eq16_enabled = false;
-    std::array<double, 16> eq16_bands{};
-};
-
-struct StudioDspTelemetry {
-    bool clarity_vx_active = false;
-    double clarity_spp = 0.0;
-    double clarity_gain_db = 0.0;
-    double clarity_snr_db = 0.0;
-    double clarity_pitch_hz = 0.0;
-    bool eq16_active = false;
-    bool pro_c2_active = false;
-    double pro_c2_gr_db = 0.0;
-    bool pro_l2_active = false;
-    double pro_l2_gr_db = 0.0;
-    double pro_l2_true_peak_dbtp = -120.0;
-    double pro_l2_momentary_lufs = -70.0;
-    double pro_l2_short_term_lufs = -70.0;
-};
-
 class AudioEngine {
 public:
     // rms: level of the frame as delivered (after AGC). raw_rms: the same frame before the AGC,
@@ -129,8 +66,8 @@ public:
     using SpectrumCallback = std::function<void(const std::array<float, 24>& bands)>;
     using SpectrumNeededCallback = std::function<bool()>;
     using StereoTapCallback = std::function<void(int16_t* stereo_48k, size_t frames)>;
-    using StereoLoopbackTapCallback = std::function<void(const float* clean_interleaved, size_t frames,
-                                                         int tracked_ch, int lb_ch, int sample_rate)>;
+    using StereoLoopbackTapCallback = std::function<void(const float* stereo, size_t frames, int sample_rate)>;
+    void set_stereo_master(bool connected);
     void set_tts_gain(double gain) { tts_gain_.store(std::clamp(gain, 0.10, 4.0)); }
     // Software volume applied on the Station Midi direct TDM-A playback path (0..100%).
     void set_playback_volume_percent(int percent) {
@@ -193,7 +130,7 @@ public:
     void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked = false) {
         play_pcm(samples, frame_count, sample_rate, channels, false, 0, clocked);
     }
-    void start_wyoming_tts();
+    void start_wyoming_tts(double voice_gain = 1.);
     void play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
@@ -209,6 +146,7 @@ public:
     // Pending decoded chunks in the playback queue (used by the local radio stream
     // decoder for backpressure so a network burst cannot build multi-second latency).
     size_t playback_queue_depth() const;
+    uint64_t wyoming_queued_frames() const;
     bool echo_reference_aligned() const { return aec_aligned_.load(); }
     int aec_source() const { return aec_source_.load(); }
     float playback_level() const { return playback_rms_.load(); }
@@ -234,19 +172,21 @@ private:
     void mute_changed(bool muted);
     struct PlayChunk {
         bool clocked = false;
+        bool wyoming = false;
         uint64_t epoch = 0;
         std::vector<int16_t> samples_48k_stereo;
         bool hold = false;
         uint32_t hold_id = 0;
         int64_t room_session = -1;
     };
+    bool clocked_room_locked(size_t input_frames, int sample_rate) const;
 
     // Records frames of a held chunk as written; remembers where each hold id started
     // in the global written-frames counter so per-id playback can be derived.
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
     void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                        bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                       WyomingTtsResampler* wyoming);
+                       bool wyoming);
 
     void capture_loop();
     void start_room_tone();
@@ -255,7 +195,7 @@ private:
                                   const std::string& aaudio_err = "",
                                   const std::string& capture_mode = "aaudio",
                                   bool* out_live_audio = nullptr,
-                                  AlsaFailureStage* failure_stage = nullptr);
+                                  AlsaFailureStage* failure_stage = nullptr, bool stereo_only = false);
     bool input_retry_allowed() const;
     void playback_loop();
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,
@@ -269,7 +209,7 @@ private:
     // stock_vqe can temporarily fall back to AAudio without changing that setting.
     enum class CaptureFrameSource { Alsa, AAudioRaw, AAudioVqe, StockVqe };
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                       CaptureFrameSource frame_source, bool room_input = false);
+                       CaptureFrameSource frame_source, bool room_input = false, bool verified_reference = false);
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -291,6 +231,9 @@ private:
     std::atomic<bool> mic_muted_{false};
     std::atomic<bool> hardware_mute_{false};
     std::atomic<bool> reopen_capture_{false};
+    std::atomic<bool> stereo_master_{false};
+    std::atomic<bool> stereo_override_{false};
+    std::atomic<bool> stereo_reference_ready_{false};
     std::atomic<bool> playing_active_{false};
     std::atomic<uint64_t> playback_epoch_{0};
     std::atomic<int64_t> last_capture_ms_{0};
@@ -349,19 +292,8 @@ private:
     StudioDspTelemetry studio_dsp_tele_{};
 
     std::mutex dsp_play_mu_;
-    dsp_f64::PolyphaseSincResamplerF64 play_resampler_;
-    dsp_f64::PolyphaseSincResamplerF64 play_resampler_oneshot_;
-    WyomingTtsResampler wyoming_resampler_;
-    dsp_f64::Eq16F64Bank eq16_;
-    dsp_f64::ProC2CompressorF64 pro_c2_;
-    dsp_f64::ProL2LimiterF64 pro_l2_;
-    dsp_f64::TpdfDitherF64 tpdf_dither_;
-    std::vector<double> play_dsp_l_;
-    std::vector<double> play_dsp_r_;
-    uint64_t play_dsp_epoch_ = UINT64_MAX;
-    bool play_dsp_eq16_was_on_ = false;
-    bool play_dsp_c2_was_on_ = false;
-    bool play_dsp_l2_was_on_ = false;
+    double wyoming_voice_gain_ = 1.;  // protected by dsp_play_mu_, independent of direct TTS
+    PlaybackDsp playback_dsp_;
 
     RenderReference render_reference_;
     RenderAlignment render_alignment_;
@@ -398,6 +330,7 @@ private:
     double resamp_phase_ = 0.0;
     double ref_resamp_phase_ = 0.0;
     std::vector<float> clean_buf_;
+    std::vector<float> stereo_reference_buf_;
     std::vector<float> f48_buf_;
     std::vector<float> f16_batch_buf_;
     std::vector<float> ref48_buf_;
@@ -429,7 +362,8 @@ private:
     std::mutex prec_room_worker_mu_;
     std::thread prec_room_worker_;
     mutable std::mutex play_mu_;
-    std::condition_variable play_cv_;    std::queue<PlayChunk> play_q_;
+    std::condition_variable play_cv_;
+    std::deque<PlayChunk> play_q_;
     bool playback_chunk_in_flight_ = false;
 
     mutable std::mutex hold_mu_;

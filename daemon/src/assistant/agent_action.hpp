@@ -160,6 +160,7 @@ inline Action describe(const std::string& name, const Value& args) {
         {"set_styles","SYSTEM","Изменить оформление"}, {"code_workspace","SYSTEM","Задача в мастерской"},
         {"smart_home_scene","HOME","Выполнить сценарий"}, {"yandex_iot_devices","HOME","Список устройств"},
         {"yandex_iot_control","HOME","Команда Яндекс Дому"}, {"ha_call_service","HOME","Команда Home Assistant"},
+        {"ha_list_services","HOME","Сервисы Home Assistant"},
         {"ha_get_states","HOME","Проверить устройства"}, {"zigbee_control","HOME","Команда Zigbee"},
         {"tuya_control","HOME","Команда Tuya"}, {"intercom_send","HOME","Передать сообщение"}
     };

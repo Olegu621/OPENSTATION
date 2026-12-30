@@ -4,6 +4,7 @@
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/hwcomposer_patch.hpp"
 #include "hw/rtw_sdio_heal.hpp"
+#include "hw/intel_wifi_recovery.hpp"
 #include "system/station_helpers.hpp"
 #include "utils/logger.hpp"
 
@@ -117,6 +118,101 @@ hw::RtwHealInputs probe_rtw_state() {
     return in;
 }
 
+// Read-only fast path on a healthy station. No Java tools, scans or
+// subprocesses on the audio thread or on an associated interface.
+hw::IntelLink intel_link() {
+    struct stat st {};
+    if (::stat("/sys/class/net/wlan0", &st) != 0)
+        return errno == ENOENT ? hw::IntelLink::Missing : hw::IntelLink::Unknown;
+    const auto flags = read_text_head("/sys/class/net/wlan0/flags", 64);
+    char* end = nullptr;
+    const auto bits = std::strtoul(flags.c_str(), &end, 16);
+    if (end == flags.c_str() || (*end && *end != '\n')) return hw::IntelLink::Unknown;
+    return bits & IFF_UP ? hw::IntelLink::Up : hw::IntelLink::Down;
+}
+
+bool wireless_update_busy() {
+    return file_exists_plain("/data/local/openstation/ota_apply.sh");
+}
+
+bool wireless_boot_ready() {
+    char boot[PROP_VALUE_MAX] {};
+    return __system_property_get("sys.boot_completed", boot) > 0 && !strcmp(boot, "1");
+}
+
+hw::IntelWifiSample intel_wifi_sample() {
+    hw::IntelWifiSample s;
+    s.link = intel_link();
+    if (s.link == hw::IntelLink::Up || s.link == hw::IntelLink::Unknown) return s;
+    s.updating = wireless_update_busy();
+    s.boot_ready = wireless_boot_ready();
+    s.hotspot = access("/sys/class/net/ap0", F_OK) == 0;
+    s.intel = hw::scan_wireless_buses_once() == hw::WirelessChip::Intel;
+    const auto xml = read_text_head("/data/system/users/0/settings_global.xml", 256 * 1024);
+    read_android_setting_from_xml(xml, "wifi_on", s.wifi_on);
+    read_android_setting_from_xml(xml, "airplane_mode_on", s.airplane);
+    return s;
+}
+
+void request_intel_wifi() {
+    if (g_stop.load() || hw::intel_wifi_action(intel_wifi_sample()) != hw::IntelAction::Enable)
+        return;
+    // A crashed Android 9 Wi-Fi service can leave the switch greyed out.
+    // Ask init to start only services known to this image and currently
+    // stopped. Do not restart healthy services or manage wpa_supplicant.
+    for (const char* service : {"wificond", "vendor.wifi_hal_legacy"}) {
+        const auto key = std::string("init.svc.") + service;
+        char status[PROP_VALUE_MAX] {};
+        if (__system_property_get(key.c_str(), status) > 0 && !strcmp(status, "stopped")) {
+            const auto start = run_argv_with_timeout({"/system/bin/start", service}, 4, 256);
+            LOGI("Hardware", "Requested start of %s (rc=%d)", service, start.exit_code);
+        }
+    }
+    if (g_stop.load() || hw::intel_wifi_action(intel_wifi_sample()) != hw::IntelAction::Enable)
+        return;
+    // A disable/enable pair can strand Wi-Fi in the off state if the OTA
+    // supervisor stops the old daemon in between the two binder calls.
+    const auto rc = run_argv_with_timeout({"/system/bin/svc", "wifi", "enable"}, 6, 256);
+    LOGI("Hardware", "Intel wlan0 down, requested Wi-Fi enable (rc=%d)", rc.exit_code);
+}
+
+void recover_intel_interface() {
+    // Don't reset PCIe, power-cycle Bluetooth or unload a driver. Retry only
+    // missing Intel modules and an unbound 7265 on the Max PCIe endpoint.
+    const char* probe =
+        "for m in compat cfg80211 mac80211 iwlwifi iwlmvm; do "
+        "  [ -d /sys/class/net/wlan0 ] && exit 0; "
+        "  f=/vendor/lib/backported_iwlwifi/$m.ko; "
+        "  [ -f \"$f\" ] && [ ! -d /sys/module/$m ] && insmod \"$f\" 2>/dev/null; "
+        "done; "
+        "p=/sys/bus/pci/devices/0000:01:00.0; "
+        "if [ ! -d /sys/class/net/wlan0 ] && [ ! -L \"$p/driver\" ] && "
+        "   [ \"$(cat \"$p/vendor\" 2>/dev/null)\" = 0x8086 ] && "
+        "   [ \"$(cat \"$p/device\" 2>/dev/null)\" = 0x095a ]; then "
+        "  echo 0000:01:00.0 > /sys/bus/pci/drivers_probe; "
+        "fi";
+    const auto rc = run_shell_with_timeout(probe, 10, 256);
+    LOGW("Hardware", "Intel wlan0 missing, attempted driver probe (rc=%d)", rc.exit_code);
+    request_intel_wifi();
+}
+
+void watch_intel_wifi() {
+    hw::IntelWifiRecovery recovery;
+    while (!g_stop.load()) {
+        const auto action = recovery.observe(intel_wifi_sample(), static_cast<int64_t>(kernel_uptime_s()));
+        if (action != hw::IntelAction::None) {
+            std::lock_guard<std::mutex> lk(g_wireless_hw_mu);
+            // Revalidate after acquiring the lock. Never undo a manual Wi-Fi toggle.
+            if (!g_stop.load() && hw::intel_wifi_action(intel_wifi_sample()) == action) {
+                if (action == hw::IntelAction::Probe) recover_intel_interface();
+                else request_intel_wifi();
+            }
+        }
+        for (int i = 0; i < 20 && !g_stop.load(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+}
+
 // RTL8822ES (00053 Realtek) watchdog: if 88x2es lost its SDIO chip during boot (bSurpriseRemoved),
 // do the verified clean reload. Polls for a few minutes after start; no-op on Intel/Unisoc boards.
 void watch_realtek_sdio_health() {
@@ -170,7 +266,7 @@ void repair_wireless_hardware_if_needed() {
         return s;
     };
 
-    const auto chip = hw::detect_wireless_chip(hw::HwBusPaths{}, /*try_wifi_power=*/true);
+    const auto chip = hw::detect_wireless_chip(hw::HwBusPaths{}, !path_exists("/sys/class/net/wlan0"));
     if (chip == hw::WirelessChip::Unknown) return;
 
     const bool had_wlan0 = path_exists("/sys/class/net/wlan0");
@@ -205,10 +301,7 @@ void repair_wireless_hardware_if_needed() {
         int status = std::system(repair_sh);
         (void)status;
 
-        if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) {
-            std::system("/system/bin/svc wifi disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc wifi enable >/dev/null 2>&1");
-            LOGI("Hardware", "Intel wlan0 restored and Wi-Fi service refreshed");
-        }
+        if (!had_wlan0 && path_exists("/sys/class/net/wlan0")) request_intel_wifi();
         if ((!had_btlinux || had_vendor_bt || !had_hci0) && path_exists("/sys/class/bluetooth/hci0") && !bt_explicitly_disabled()) {
             std::system("/system/bin/svc bluetooth disable >/dev/null 2>&1; sleep 0.6; /system/bin/svc bluetooth enable >/dev/null 2>&1");
             LOGI("Hardware", "Intel BT HAL (btlinux-1.0) restored and Bluetooth service refreshed");
@@ -291,21 +384,18 @@ void repair_wireless_hardware_if_needed() {
 }
 
 void startup_wireless_hardware() {
-    for (int wait_i = 0; wait_i < 90 && !g_stop.load(); ++wait_i) {
-        const bool ota_busy = file_exists_plain("/data/local/openstation/ota_apply.sh");
-        char boot[PROP_VALUE_MAX] {};
-        __system_property_get("sys.boot_completed", boot);
-        if (!ota_busy && strcmp(boot, "1") == 0) {
-            break;
-        }
+    // A long update must not fall through a fixed timeout into a radio reset.
+    if (platform::current_profile().kind != platform::DeviceKind::Max) return;
+    while (!g_stop.load() && (wireless_update_busy() || !wireless_boot_ready()))
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-    for (int settle_i = 0; settle_i < 10 && !g_stop.load(); ++settle_i) {
+    for (int i = 0; i < 10 && !g_stop.load(); ++i)
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-    }
-    if (g_stop.load()) return;
-
+    if (g_stop.load() || wireless_update_busy() || !wireless_boot_ready()) return;
     repair_wireless_hardware_if_needed();
+    if (hw::scan_wireless_buses_once() == hw::WirelessChip::Intel) {
+        watch_intel_wifi();
+        return;
+    }
     watch_realtek_sdio_health();
 }
 

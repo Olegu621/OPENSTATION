@@ -4,7 +4,6 @@
 #include "utils/qr_svg.hpp"
 #include <fstream>
 #include <mutex>
-#include <sstream>
 
 namespace openstation {
 
@@ -43,26 +42,45 @@ class YandexIotPairing {
         req.abort_req = stop;
         return req;
     }
-    static YandexIotResult rejected(const std::string& code) {
-        if (code == "invalid_client" || code == "unauthorized_client")
-            return error("Проверьте ClientID, Client secret и доступность приложения в Яндекс OAuth.");
+    static int seconds(const json::Value* value) {
+        if (!value) return 0;
+        if (value->is_str()) return yiot_policy::field(yiot_policy::Seconds, value->str_val);
+        const auto n = value->as_double();
+        return n > 0 && n <= 999999999 && std::trunc(n) == n ? static_cast<int>(n) : 0;
+    }
+    // Never echo provider text, URLs, credentials or response bodies to the browser.
+    static YandexIotResult rejected(const std::string& code, int status = 0, bool token_step = true) {
+        if (code == "invalid_client")
+            return error(token_step ? "Проверьте ClientID и Client secret. Они должны быть из одного приложения Яндекс OAuth."
+                                    : "Яндекс не принял ClientID. Скопируйте идентификатор из своего приложения Яндекс OAuth.");
+        if (code == "unauthorized_client")
+            return error("Яндекс ограничил доступ приложения. Проверьте его статус в Яндекс OAuth.");
+        if (code == "invalid_request" || code == "unsupported_grant_type")
+            return error("Яндекс отклонил запрос кода. Проверьте настройки приложения или войдите по токену.");
         if (code == "access_denied") return error("Вход в Яндекс отменён.");
         if (code == "invalid_scope") return error("Приложению нужны права iot:view и iot:control.");
         if (code == "expired_token" || code == "invalid_grant" || code == "bad_verification_code")
             return error("Код истёк. Получите новый код.");
-        return error("Яндекс не подтвердил вход. Проверьте подключение и повторите попытку.", 502);
+        if (status == 429) return error("Яндекс временно ограничил число запросов. Повторите вход позже.", 429);
+        if (status == 401 || status == 403)
+            return error("Яндекс не разрешил вход. Проверьте доступ приложения и права iot:view и iot:control.", 403);
+        if (status >= 500) return error("Сервис входа Яндекса временно недоступен. Повторите попытку позже.", 502);
+        if (status >= 300 && status < 400)
+            return error("Неожиданное перенаправление при входе. Проверьте сеть и DNS станции.", 502);
+        if (status != 200)
+            return error("Не удалось войти в Яндекс (HTTP " + std::to_string(status) + "). Попробуйте вход по токену.", 502);
+        return error(token_step ? "Яндекс не выдал подходящий токен. Проверьте права приложения."
+                                : "Станция не получила код устройства. Попробуйте вход по токену.", 502);
     }
-    // Yandex may omit scope when it grants every requested permission.
-    static bool has_iot_access(const json::Value& data) {
-        const auto* scope = data.get("scope");
-        if (!scope) return true;
-        std::istringstream words(scope->as_str());
-        bool view = false, control = false;
-        for (std::string word; words >> word;) {
-            if (word == "iot:view") view = true;
-            if (word == "iot:control") control = true;
-        }
-        return view && control;
+    static YandexIotResult connection_error(const HttpClientResponse& response) {
+        const auto reason = yandex_iot_detail::lower_utf8_ascii(response.error);
+        if (reason.find("timeout") != std::string::npos)
+            return error("Яндекс не ответил вовремя. Проверьте подключение станции и повторите вход.", 504);
+        if (reason.find("dns") != std::string::npos || reason.find("resolve") != std::string::npos)
+            return error("Станция не нашла oauth.yandex.ru. Проверьте DNS станции.", 502);
+        if (reason.find("tls") != std::string::npos || reason.find("ca roots") != std::string::npos)
+            return error("Не удалось установить защищённое соединение с Яндексом. Проверьте дату и время станции.", 502);
+        return error("Станция не смогла подключиться к Яндексу. Проверьте доступ в интернет на станции.", 502);
     }
 public:
     static std::string handle() {
@@ -74,10 +92,29 @@ public:
         for (auto v : bytes) { id += hex[v >> 4]; id += hex[v & 15]; }
         return id;
     }
-    void invalidate() {
+    uint64_t invalidate() {
         std::lock_guard<std::mutex> lk(mu_);
         active_ = {};
-        ++generation_;
+        return ++generation_;
+    }
+    // Test a new manual token before replacing a working account. A slow
+    // request must not restore credentials after another user disconnects it.
+    template<class Send, class Save>
+    YandexIotResult connect(const std::string& token, Send send, Save save, const std::atomic<bool>* stop = nullptr) {
+        if (!yiot_policy::field(yiot_policy::Token, token))
+            return error("Вставьте OAuth-токен «Дома с Алисой» без ссылки и пробелов.");
+        const auto generation = invalidate();
+        YandexIotConfig proposed;
+        proposed.token = token;
+        proposed.enabled = true;
+        auto result = yandex_iot_fetch_info_with(proposed, send, stop);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (generation_ != generation) return error("Подключение отменено.", 409);
+        if (result.http_status != 200) return result;
+        if (!save(token)) return error("Не удалось сохранить подключение на станции.", 500);
+        auto out = json::Value::make_obj();
+        out["ok"] = out["enabled"] = out["tokenSet"] = json::Value::make_bool(true);
+        return {200, std::move(out)};
     }
     void expire(int64_t now) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -91,9 +128,9 @@ public:
     YandexIotResult start(const std::string& client, const std::string& secret, std::string id,
                           int64_t now, Send send, const std::atomic<bool>* stop = nullptr) {
         using yandex_iot_detail::str_field;
-        if (client.size() != 32 || client.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        if (!yiot_policy::field(yiot_policy::Client, client))
             return error("Проверьте ClientID приложения Яндекс OAuth. В нём 32 символа.");
-        if (secret.empty() || secret.size() > 256 || secret.find_first_of("\r\n") != std::string::npos)
+        if (!yiot_policy::field(yiot_policy::Secret, secret))
             return error("Укажите Client secret из настроек приложения Яндекс OAuth.");
         if (id.empty()) return error("Не удалось создать сеанс.", 500);
         uint64_t generation;
@@ -105,19 +142,26 @@ public:
         const auto res = send(request("device/code", "client_id=" + client +
             "&scope=iot%3Aview%20iot%3Acontrol", stop));
         json::Value data;
-        if (!res.ok || res.truncated || !json::Parser::parse(res.body, data) || !data.is_obj())
-            return rejected("");
+        if (!res.ok || res.status_code == 0) return connection_error(res);
+        if (res.truncated || !json::Parser::parse(res.body, data) || !data.is_obj()) {
+            if (res.status_code != 200) return rejected("", res.status_code, false);
+            return error("Вместо кода входа получен неполный или неверный ответ. Проверьте сеть и DNS станции.", 502);
+        }
+        if (res.status_code != 200 || data.get("error")) return rejected(str_field(data, "error"), res.status_code, false);
         const auto device = str_field(data, "device_code");
         const auto user = str_field(data, "user_code");
-        const auto url = str_field(data, "verification_url");
-        const int ttl = data.get("expires_in") ? data.get("expires_in")->as_int() : 0;
-        const int interval = std::max(5, data.get("interval") ? data.get("interval")->as_int() : 5);
-        if (res.status_code != 200 || data.get("error") || device.empty() || user.empty() || user.size() > 32 ||
-            url != "https://oauth.yandex.ru/device" || ttl <= 0 || interval > ttl || interval > 600)
-            return rejected(str_field(data, "error"));
+        const auto page = yiot_policy::field(yiot_policy::Page,
+            str_field(data, data.get("verification_url") ? "verification_url" : "verification_uri"));
+        if (!page) return error("Не удалось проверить адрес подтверждения Яндекса. Войдите по токену.", 502);
+        const std::string url = page == 2 ? "https://ya.ru/device" : "https://oauth.yandex.ru/device";
+        const int ttl = seconds(data.get("expires_in"));
+        const int interval = std::max(5, seconds(data.get("interval")));
+        if (!yiot_policy::field(yiot_policy::Device, device) || !yiot_policy::field(yiot_policy::User, user) ||
+            interval >= std::min(ttl, 600)) return rejected("", 200, false);
         auto out = wait(interval);
         out.body["session"] = json::Value::make_str(id);
         out.body["userCode"] = json::Value::make_str(user);
+        out.body["verificationUrl"] = json::Value::make_str(url);
         out.body["qrSvg"] = json::Value::make_str(qr_encode_svg(url));
         out.body["expiresIn"] = json::Value::make_int(std::min(ttl, 600));
         std::lock_guard<std::mutex> lk(mu_);
@@ -148,20 +192,20 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         if (id != active_.id) return error("Запрос на вход уже закрыт.", 409);
         if (now() >= active_.expiry) { active_ = {}; return rejected("expired_token"); }
-        if (!res.ok || code == "authorization_pending" || code == "slow_down" ||
-            res.status_code == 429 || res.status_code == 0 || res.status_code >= 500) {
+        if (auto next = yiot_policy::retry(res.status_code, res.ok, code, active_.interval)) {
             active_.polling = false;
-            if (code == "slow_down" || res.status_code == 429) active_.interval += 5;
+            active_.interval = next;
             active_.next = now() + active_.interval * 1000;
             return wait(active_.interval);
         }
         active_ = {};
         const auto token = str_field(data, "access_token");
-        if (res.status_code != 200 || data.get("error") || token.empty() || token.size() > 2048 ||
-            token.find_first_of("\r\n") != std::string::npos ||
+        if (res.status_code != 200 || data.get("error") || !yiot_policy::field(yiot_policy::Token, token) ||
             yandex_iot_detail::lower_utf8_ascii(str_field(data, "token_type")) != "bearer")
-            return rejected(code);
-        if (!has_iot_access(data)) return rejected("invalid_scope");
+            return rejected(code, res.status_code);
+        // Yandex omits scope when all requested permissions were granted.
+        if (data.get("scope") && !yiot_policy::field(yiot_policy::Scope, str_field(data, "scope")))
+            return rejected("invalid_scope");
         // Keep this short commit serialized with cancel and manual token changes.
         // Configuration writers invalidate pairing before taking config locks.
         if (!save(token)) return error("Не удалось сохранить подключение на станции.", 500);

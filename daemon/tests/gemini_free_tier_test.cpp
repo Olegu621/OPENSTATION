@@ -39,7 +39,15 @@ int main() {
     using R = GeminiRefusal;
     assert(gemini_refusal(400, "bad request") == R::Request);
     assert(gemini_refusal(401, "") == R::Credentials);
-    assert(gemini_refusal(403, "forbidden") == R::Credentials);
+    assert(gemini_refusal(403, "forbidden") == R::Access);
+    assert(gemini_refusal(403, "API_KEY_INVALID") == R::Credentials);
+    assert(gemini_refusal(0, "API_KEY_EXPIRED") == R::Credentials);
+    assert(gemini_refusal(0, "PERMISSION_DENIED") == R::Access);
+    assert(gemini_refusal(0, "API_KEY_SERVICE_BLOCKED") == R::Access);
+    assert(gemini_refusal(0, "Permission denied for model") == R::None);
+    assert(gemini_refusal(0, "policy violation") == R::None);
+    assert(std::string(gemini_policy_message()).find("1008") != std::string::npos);
+    assert(std::string(gemini_refusal_message(R::Access)).find("отклонил ключ") == std::string::npos);
     assert(gemini_refusal(0, "API key not valid. Please pass a valid API key.") == R::Credentials);
     assert(gemini_refusal(429, "") == R::Quota);
     assert(gemini_refusal(0, "rate limit") == R::Quota);

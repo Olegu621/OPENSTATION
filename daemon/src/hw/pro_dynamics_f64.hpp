@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -83,37 +84,103 @@ private:
 // ----------------------------------------------------------------------------
 // 1. Stateful Polyphase Windowed-Sinc Resampler (f64, 32 taps x 64 phases)
 // ----------------------------------------------------------------------------
+#if defined(OPENSTATION_RUST_EQ16)
+struct PcmInput {
+    const int16_t* samples;
+    size_t frames;
+    int32_t rate;
+    int32_t channels;
+    int32_t continuous;
+};
+extern "C" {
+    void os_pcm_reset(void*);
+    size_t os_pcm_frames(const void*, const PcmInput*);
+    bool os_pcm_convert(void*, const PcmInput*, double*, double*, size_t);
+    bool os_pcm_encode(uint64_t*, const double*, const double*, int16_t*, size_t);
+    int16_t os_pcm_sample(uint64_t*, double);
+}
+
 class PolyphaseSincResamplerF64 {
 public:
     static constexpr size_t kTaps = 32;
     static constexpr size_t kHalf = kTaps / 2;
     static constexpr size_t kPhases = 64;
 
-    PolyphaseSincResamplerF64() { build_table(); reset(); }
+    void reset() noexcept { os_pcm_reset(&state_); }
+
+    void process_to_48k(const int16_t* in, size_t frames, int rate, int channels,
+                        std::vector<double>& left, std::vector<double>& right,
+                        bool keep = true) {
+        const PcmInput input{in, frames, rate, channels, keep ? 1 : 0};
+        const size_t count = os_pcm_frames(&state_, &input);
+        if (count > left.max_size() || count > right.max_size() || &left == &right) {
+            left.clear();
+            right.clear();
+            return;
+        }
+        // Reuse vector storage. A zero-output downsampling block still advances
+        // the FIR history and the rational clock.
+        left.resize(count);
+        right.resize(count);
+        if (!os_pcm_convert(&state_, &input, left.data(), right.data(), count)) {
+            left.clear();
+            right.clear();
+        }
+    }
+
+private:
+    alignas(8) unsigned char state_[18 * 1024]{};
+};
+#endif
+
+#if !defined(OPENSTATION_RUST_EQ16) || defined(OPENSTATION_PCM_PARITY)
+class ResamplerReference {
+public:
+    static constexpr size_t kTaps = 32;
+    static constexpr size_t kHalf = kTaps / 2;
+    static constexpr size_t kPhases = 64;
+
+    ResamplerReference() { build_table(); reset(); }
 
     void reset() noexcept {
         hist_l_.fill(0.0);
         hist_r_.fill(0.0);
-        phase_ = 0.0;
+        phase_ = 0;
         last_in_rate_ = 0;
+        last_channels_ = 0;
     }
 
     // Resample interleaved int16 (1 or 2+ ch) -> stereo 48 kHz f64 buffers (out_l, out_r).
-    // Preserves filter history across streamed chunks (same rate) so TTS has zero boundary clicks.
+    // History may only be shared by packets with the same rate and channel layout.
     void process_to_48k(const int16_t* in, size_t in_frames, int in_rate, int in_channels,
                         std::vector<double>& out_l, std::vector<double>& out_r,
                         bool keep_state = true) {
         out_l.clear();
         out_r.clear();
-        if (!in || in_frames == 0 || in_rate <= 0 || in_channels <= 0) return;
+        constexpr uint64_t hz = 48000;
+        constexpr uint64_t grid = hz / kPhases;
+        static_assert(grid * kPhases == hz);
+        if (!in || !in_frames || in_rate <= 0 || in_channels <= 0 || &out_l == &out_r ||
+            in_frames > (std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(in_rate)) / hz ||
+            in_frames > static_cast<size_t>(PTRDIFF_MAX) / sizeof(*in) / static_cast<size_t>(in_channels) ||
+            in_frames > work_l_.max_size() - kTaps) return;
 
-        if (!keep_state || in_rate != last_in_rate_) {
+        // Measure the position in 1/48000 input samples. Unlike repeated
+        // floating-point addition this preserves the exact packet boundary.
+        const bool same = keep_state && in_rate == last_in_rate_ && in_channels == last_channels_;
+        const uint64_t limit = in_frames * hz;
+        const uint64_t step = static_cast<uint64_t>(in_rate);
+        const uint64_t start = same ? phase_ : 0;
+        const uint64_t count = limit > start ? 1 + (limit - start - 1) / step : 0;
+        if (count > out_l.max_size() || count > out_r.max_size()) return;
+        if (!same) {
             reset();
             last_in_rate_ = in_rate;
+            last_channels_ = in_channels;
             const double want_fc = (in_rate > 48000)
                 ? std::clamp(0.92 * 48000.0 / static_cast<double>(in_rate), 0.10, 0.92)
                 : 0.92;
-            if (std::abs(want_fc - table_fc_) > 1e-4) {
+            if (want_fc != table_fc_) {
                 build_table(want_fc);
             }
         }
@@ -147,22 +214,14 @@ public:
             work_r_[kTaps + i] = r;
         }
 
-        const double step = static_cast<double>(in_rate) / 48000.0;
-        const size_t est = static_cast<size_t>(std::ceil(static_cast<double>(in_frames) / step)) + 2;
-        out_l.reserve(est);
-        out_r.reserve(est);
-
-        // Center index c = kHalf + floor(pos), reads [c - kHalf + 1 .. c + kHalf] inside [0 .. kTaps + in_frames - 1]
-        // We advance pos from phase_ up to < in_frames (exact sample-rate continuity!)
-        double pos = phase_;
-        const double limit = static_cast<double>(in_frames);
+        out_l.reserve(static_cast<size_t>(count));
+        out_r.reserve(static_cast<size_t>(count));
+        uint64_t pos = start;
         while (pos < limit) {
-            const size_t base = static_cast<size_t>(std::floor(pos));
-            const double frac = pos - static_cast<double>(base);
-            const double p_scaled = frac * static_cast<double>(kPhases);
-            const size_t p0 = std::min<size_t>(kPhases - 1, static_cast<size_t>(p_scaled));
+            const size_t base = static_cast<size_t>(pos / hz);
+            const size_t p0 = static_cast<size_t>((pos % hz) / grid);
             const size_t p1 = p0 + 1;
-            const double alpha = p_scaled - static_cast<double>(p0);
+            const double alpha = static_cast<double>(pos % grid) / static_cast<double>(grid);
 
             // Tap k corresponds to input sample at (base + k) relative to history start
             const double* sl = work_l_.data() + base;
@@ -226,9 +285,14 @@ private:
     std::array<double, kTaps> hist_r_{};
     std::vector<double> work_l_;
     std::vector<double> work_r_;
-    double phase_ = 0.0;
+    uint64_t phase_ = 0;
     int last_in_rate_ = 0;
+    int last_channels_ = 0;
 };
+#endif
+#ifndef OPENSTATION_RUST_EQ16
+using PolyphaseSincResamplerF64 = ResamplerReference;
+#endif
 
 // ----------------------------------------------------------------------------
 // 2. FabFilter Pro-C 2-Class Studio Compressor (f64, 48 kHz Stereo)
@@ -271,14 +335,64 @@ struct ProC2Config {
     double makeup_db = 0.0;         // -12 .. +18 dB manual trim
 };
 
+#ifdef OPENSTATION_RUST_EQ16
+struct CompressorSettings {
+    double threshold, ratio, knee, attack, release, high_pass, lookahead, wet, makeup;
+    uint32_t style, flags;
+};
+static_assert(sizeof(CompressorSettings) == 80, "Rust compressor settings layout");
+
+extern "C" {
+    void os_compressor_configure(void*, const CompressorSettings*);
+    void os_compressor_reset(void*);
+    double os_compressor_process(void*, double*, double*, size_t);
+    double os_compressor_reduction(double, double, double, double);
+}
+
 class ProC2CompressorF64 {
+    // All-zero is the initial state. The playback worker owns both delay lines
+    // and the peak queue, with no cross-language allocation or callback.
+    alignas(8) unsigned char storage_[8192]{};
+    double last_gr_db_ = 0.0;
+public:
+    static constexpr double kFs = 48000.0;
+    static constexpr size_t kMaxLookahead = 256;
+
+    ProC2CompressorF64() noexcept { configure(ProC2Config{}); }
+    void configure(const ProC2Config& p) noexcept {
+        const CompressorSettings packet{
+            p.threshold_db, p.ratio, p.knee_db, p.attack_ms, p.release_ms, p.sc_hpf_hz,
+            p.lookahead_ms, p.wet_mix, p.makeup_db, static_cast<uint32_t>(p.style),
+            (p.enabled ? 1U : 0U) | (p.auto_release ? 2U : 0U) | (p.auto_makeup ? 4U : 0U)
+        };
+        os_compressor_configure(storage_, &packet);
+    }
+    void reset() noexcept {
+        os_compressor_reset(storage_);
+        last_gr_db_ = 0.0;
+    }
+    double last_gain_reduction_db() const noexcept { return last_gr_db_; }
+    static double compute_gr_db(double level, double threshold, double ratio, double knee) noexcept {
+        return os_compressor_reduction(level, threshold, ratio, knee);
+    }
+    void process_stereo(double* left, double* right, size_t frames) noexcept {
+        last_gr_db_ = os_compressor_process(storage_, left, right, frames);
+    }
+};
+#endif
+
+#if !defined(OPENSTATION_RUST_EQ16) || defined(OPENSTATION_COMPRESSOR_PARITY)
+class CompressorReference {
 public:
     static constexpr double kFs = 48000.0;
     static constexpr size_t kMaxLookahead = 256; // > 5 ms @ 48 kHz
 
-    ProC2CompressorF64() { reset(); apply_config(); }
+    CompressorReference() { reset(); apply_config(); }
 
     void configure(const ProC2Config& cfg) noexcept {
+        const bool active = cfg_.enabled && cfg_.ratio > 1.001;
+        const double previous_hpf = cfg_.sc_hpf_hz;
+        const auto previous_delay = la_samples_;
         cfg_ = cfg;
         cfg_.threshold_db = std::clamp(std::isfinite(cfg.threshold_db) ? cfg.threshold_db : -16.0, -48.0, 0.0);
         cfg_.ratio = std::clamp(std::isfinite(cfg.ratio) ? cfg.ratio : 2.5, 1.0, 20.0);
@@ -290,6 +404,17 @@ public:
         cfg_.wet_mix = std::clamp(std::isfinite(cfg.wet_mix) ? cfg.wet_mix : 1.0, 0.0, 1.0);
         cfg_.makeup_db = std::clamp(std::isfinite(cfg.makeup_db) ? cfg.makeup_db : 0.0, -12.0, 18.0);
         apply_config();
+        if (active != (cfg_.enabled && cfg_.ratio > 1.001)) {
+            reset();
+        } else {
+            if (previous_delay != la_samples_) {
+                delay_l_.fill(0.0);
+                delay_r_.fill(0.0);
+                delay_pos_ = 0;
+            }
+            if (previous_hpf != cfg_.sc_hpf_hz)
+                sc_z1_l_ = sc_z2_l_ = sc_z1_r_ = sc_z2_r_ = 0.0;
+        }
     }
 
     void reset() noexcept {
@@ -301,7 +426,7 @@ public:
         delay_l_.fill(0.0);
         delay_r_.fill(0.0);
         delay_pos_ = 0;
-        peak_q_.reset(192);
+        peak_q_.reset(peak_q_.window());
         last_gr_db_ = 0.0;
     }
 
@@ -501,6 +626,10 @@ private:
     std::array<double, kMaxLookahead> delay_r_{};
     size_t delay_pos_ = 0;
 };
+#endif
+#ifndef OPENSTATION_RUST_EQ16
+using ProC2CompressorF64 = CompressorReference;
+#endif
 
 // ----------------------------------------------------------------------------
 // 3. FabFilter Pro-L 2-Class True-Peak Brickwall Limiter + ITU-R BS.1770-4 LUFS
@@ -525,9 +654,24 @@ inline const char* prol2_style_name(ProL2Style s) noexcept {
 }
 
 // Fast deterministic 1-LSB Triangular PDF (TPDF) dither for distortion-free f64 -> int16_t quantization.
+#if defined(OPENSTATION_RUST_EQ16)
 class TpdfDitherF64 {
 public:
-    explicit TpdfDitherF64(uint64_t seed = 0x9E3779B97F4A7C15ULL) noexcept : state_(seed ? seed : 1ULL) {}
+    explicit TpdfDitherF64(uint64_t seed = 0x9E3779B97F4A7C15ULL) noexcept { reset(seed); }
+    void reset(uint64_t seed = 0x9E3779B97F4A7C15ULL) noexcept { state_ = seed ? seed : 1ULL; }
+    int16_t quantize(double x) noexcept { return os_pcm_sample(&state_, x); }
+    bool encode(const double* left, const double* right, int16_t* pcm,
+                size_t frames, bool dither) noexcept {
+        return os_pcm_encode(dither ? &state_ : nullptr, left, right, pcm, frames);
+    }
+private:
+    uint64_t state_;
+};
+#endif
+#if !defined(OPENSTATION_RUST_EQ16) || defined(OPENSTATION_PCM_PARITY)
+class DitherReference {
+public:
+    explicit DitherReference(uint64_t seed = 0x9E3779B97F4A7C15ULL) noexcept : state_(seed ? seed : 1ULL) {}
 
     void reset(uint64_t seed = 0x9E3779B97F4A7C15ULL) noexcept {
         state_ = seed ? seed : 1ULL;
@@ -543,6 +687,20 @@ public:
         return static_cast<int16_t>(std::clamp<long long>(q, -32768LL, 32767LL));
     }
 
+    bool encode(const double* left, const double* right, int16_t* pcm,
+                size_t frames, bool dither) noexcept {
+        if (frames && (!left || !right || !pcm)) return false;
+        const auto plain = [](double x) -> int16_t {
+            if (!std::isfinite(x)) return 0;
+            return static_cast<int16_t>(std::llround(std::clamp(x * 32768., -32768., 32767.)));
+        };
+        for (size_t i = 0; i < frames; ++i) {
+            pcm[i * 2] = dither ? quantize(left[i]) : plain(left[i]);
+            pcm[i * 2 + 1] = dither ? quantize(right[i]) : plain(right[i]);
+        }
+        return true;
+    }
+
 private:
     double next_u01() noexcept {
         // xorshift64* (Marsaglia / Vigna)
@@ -556,6 +714,11 @@ private:
     }
     uint64_t state_ = 0x9E3779B97F4A7C15ULL;
 };
+
+#endif
+#ifndef OPENSTATION_RUST_EQ16
+using TpdfDitherF64 = DitherReference;
+#endif
 
 struct ProL2Config {
     bool enabled = true;
@@ -575,14 +738,63 @@ struct ProL2Telemetry {
     double short_term_lufs = -70.0;
 };
 
+#ifdef OPENSTATION_RUST_EQ16
+struct LimiterSettings {
+    double ceiling, lookahead, release, link;
+    uint32_t style, flags;
+};
+static_assert(sizeof(LimiterSettings) == 40, "Rust limiter settings layout");
+static_assert(sizeof(ProL2Telemetry) == 32, "Rust limiter telemetry layout");
+extern "C" {
+    void os_limiter_configure(void*, const LimiterSettings*);
+    void os_limiter_reset(void*);
+    void os_limiter_detect(void*, double, double, double*);
+    void os_limiter_process(void*, double*, double*, size_t, ProL2Telemetry*);
+}
+
 class ProL2LimiterF64 {
+    alignas(8) unsigned char storage_[20480]{};
+    ProL2Telemetry levels_{};
+public:
+    static constexpr double kFs = 48000.0;
+    static constexpr size_t kTapsPerPhase = 16;
+    static constexpr size_t kMaxOS = 8;
+    static constexpr size_t kDelayCap = 256;
+    ProL2LimiterF64() noexcept { configure(ProL2Config{}); }
+    void configure(const ProL2Config& p) noexcept {
+        const LimiterSettings settings{
+            p.ceiling_dbtp, p.lookahead_ms, p.release_ms, p.stereo_link,
+            static_cast<uint32_t>(p.style),
+            (p.enabled ? 1U : 0U) | (p.true_peak ? 2U : 0U) | (p.oversampling >= 8 ? 4U : 0U)
+        };
+        os_limiter_configure(storage_, &settings);
+    }
+    void reset() noexcept {
+        os_limiter_reset(storage_);
+        levels_ = {};
+    }
+    ProL2Telemetry telemetry() const noexcept { return levels_; }
+    void detect_true_peak_sample(double left, double right, double& peak_l, double& peak_r) noexcept {
+        double peaks[2]{};
+        os_limiter_detect(storage_, left, right, peaks);
+        peak_l = peaks[0];
+        peak_r = peaks[1];
+    }
+    void process_stereo(double* left, double* right, size_t frames) noexcept {
+        os_limiter_process(storage_, left, right, frames, &levels_);
+    }
+};
+#endif
+
+#if !defined(OPENSTATION_RUST_EQ16) || defined(OPENSTATION_LIMITER_PARITY)
+class LimiterReference {
 public:
     static constexpr double kFs = 48000.0;
     static constexpr size_t kTapsPerPhase = 16;
     static constexpr size_t kMaxOS = 8;
     static constexpr size_t kDelayCap = 512; // > 10 ms @ 48 kHz
 
-    ProL2LimiterF64() {
+    LimiterReference() {
         build_tp_kernels();
         build_k_weighting();
         reset();
@@ -936,14 +1148,17 @@ private:
     double k2_z1_l_ = 0.0, k2_z2_l_ = 0.0, k2_z1_r_ = 0.0, k2_z2_r_ = 0.0;
     double lufs_m_sq_ = 0.0, lufs_s_sq_ = 0.0;
 };
+#endif
+#ifndef OPENSTATION_RUST_EQ16
+using ProL2LimiterF64 = LimiterReference;
+#endif
 
 // ============================================================================
 // Eq16F64Bank — 16-band stereo DF2T peaking EQ in pure IEEE-754 double (48 kHz).
 // ISO 2/3-octave centers (25 Hz .. 18 kHz), Q = 2.1, per-band zero-cost bypass
 // when |gain_db| < 0.02 dB. Denormal-safe for continuous idle/low-level streams.
 // ============================================================================
-class Eq16F64Bank {
-public:
+struct Eq16Spec {
     static constexpr size_t kBands = 16;
     static constexpr double kSampleRate = 48000.0;
     static constexpr double kDefaultQ = 2.1;
@@ -952,6 +1167,42 @@ public:
         1000.0, 1600.0, 2500.0, 4000.0, 6300.0, 10000.0, 14000.0, 18000.0
     };
 
+};
+
+#if defined(OPENSTATION_RUST_EQ16)
+// The bank is zero initialized and owned by the playback thread. No allocation
+// or cross-language destructor is required when the audio device is restarted.
+struct Eq16State {
+    struct Band {
+        double gain, b0, b1, b2, a2, z1[2], z2[2];
+    };
+    Band bands[16];
+    double rate, q;
+    uint64_t active;
+};
+static_assert(sizeof(Eq16State) == 147 * sizeof(double));
+static_assert(offsetof(Eq16State, active) == 146 * sizeof(double));
+extern "C" void os_eq16_configure(Eq16State*, const double*, double, double) noexcept;
+extern "C" void os_eq16_reset(Eq16State*) noexcept;
+extern "C" void os_eq16_process(Eq16State*, double*, double*, size_t) noexcept;
+
+class Eq16F64Bank : public Eq16Spec {
+    Eq16State state_{};
+public:
+    void reset() noexcept { os_eq16_reset(&state_); }
+    void configure(const std::array<double, kBands>& gains, double q = kDefaultQ, double fs = kSampleRate) noexcept {
+        os_eq16_configure(&state_, gains.data(), q, fs);
+    }
+    bool has_active_bands() const noexcept { return state_.active != 0; }
+    void process_stereo(double* left, double* right, size_t frames) noexcept {
+        if (has_active_bands()) os_eq16_process(&state_, left, right, frames);
+    }
+};
+#endif
+
+#if !defined(OPENSTATION_RUST_EQ16) || defined(OPENSTATION_EQ16_PARITY)
+class Eq16Reference : public Eq16Spec {
+public:
     void reset() noexcept {
         z1_l_.fill(0.0);
         z2_l_.fill(0.0);
@@ -960,7 +1211,7 @@ public:
     }
 
     void configure(const std::array<double, kBands>& gains_db, double q = kDefaultQ, double fs = kSampleRate) noexcept {
-        const double sr = std::max(8000.0, fs);
+        const double sr = std::isfinite(fs) ? std::max(8000.0, fs) : kSampleRate;
         const double q_clamped = std::clamp(std::isfinite(q) ? q : kDefaultQ, 0.4, 8.0);
         constexpr double kTwoPi = 6.283185307179586476925286766559;
         bool changed = false;
@@ -972,6 +1223,7 @@ public:
                 changed = true;
             }
             if (std::abs(g) < 0.02) {
+                if (active_[i]) z1_l_[i] = z2_l_[i] = z1_r_[i] = z2_r_[i] = 0.0;
                 active_[i] = false;
                 b0_[i] = 1.0; b1_[i] = 0.0; b2_[i] = 0.0; a1_[i] = 0.0; a2_[i] = 0.0;
                 continue;
@@ -1038,6 +1290,10 @@ private:
     std::array<double, kBands> b0_{}, b1_{}, b2_{}, a1_{}, a2_{};
     std::array<double, kBands> z1_l_{}, z2_l_{}, z1_r_{}, z2_r_{};
 };
+#if !defined(OPENSTATION_RUST_EQ16)
+using Eq16F64Bank = Eq16Reference;
+#endif
+#endif
 
 } // namespace dsp_f64
 } // namespace openstation

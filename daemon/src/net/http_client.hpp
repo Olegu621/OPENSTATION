@@ -39,6 +39,8 @@ struct HttpClientRequest {
     // Alternate TCP destination only. Host header, TLS SNI and certificate identity
     // remain those of url. Cleared on a cross-origin redirect.
     std::string connect_host_override;
+    // Only the assistant's built-in Gemini API calls opt in. Never inherited on redirects.
+    bool gemini_assistant = false;
 };
 
 struct HttpClientResponse {
@@ -52,6 +54,7 @@ struct HttpClientResponse {
     bool truncated = false;
     bool headers_rejected = false;
     std::string error;
+    bool via_opengemini = false;
     size_t raw_body_bytes = 0; // Raw body bytes received from socket (incl. with headers, before chunk decoding)
     int last_io_rc = 0;        // 0 on timeout; last non-positive read_some code/error on read failure
     long long body_ms = 0;     // Elapsed ms in body receive loop

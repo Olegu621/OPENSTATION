@@ -139,7 +139,10 @@ int main() {
 
         int mixer_set_calls = 0;
         bool playing = false, ti = false;
+        uint32_t local = ~0U;
         DspHostCallbacks host;
+        host.on_studio_dsp_changed = [&](const DspSettings&, bool, uint32_t route) { local = route; };
+        host.get_studio_dsp_telemetry = [] { return json::Value::make_obj(); };
         host.playback_active = [&]() { return playing; };
         host.use_ti = [&]() { return ti; };
         host.send_launcher_dsp = [&](const json::Value& cmd) -> bool {
@@ -174,6 +177,33 @@ int main() {
         assert(launcher_cmds.back()["cmd"].as_str() == "dsp");
         assert(launcher_cmds.back()["enabled"].as_bool(false));
 
+        // A successful send is not evidence that Android has applied this curve.
+        const auto revision = launcher_cmds.back()["dspRevision"].as_i64();
+        assert(revision > 0 && local == 0);
+        const auto initial = dsp->get_runtime_json();
+        assert(initial.get("dspStatus")->as_str() == "offline");
+        assert(initial.get("androidPayload")->get("dspRevision")->as_i64() == revision);
+        const int writes = mock_bus->write_calls, mixer_calls = mixer_set_calls;
+        dsp->report_launcher(2, 16, 0, true, revision - 1);
+        assert(dsp->get_runtime_json()["dspStatus"].as_str() != "applied");
+        dsp->report_launcher(2, 16, 1, true, revision);
+        assert(dsp->get_runtime_json()["postEqBands"].as_int() == 16);
+        assert(dsp->get_runtime_json()["attenuationDb"].as_double() == .25);
+        dsp->report_launcher(2, 6, -1, true, revision);
+        assert(dsp->get_runtime_json()["postEqBands"].as_int() == 6);
+        assert(dsp->get_runtime_json()["studioDsp"]["eq16Backend"].as_str().find("6") != std::string::npos);
+        assert(local == 0);
+        dsp->report_launcher(1, 0, -1, true, revision);
+        assert(local == dsp_delivery::LocalEq);
+        dsp->report_launcher(0, 0, -1, true, 0);
+        assert(local == dsp_delivery::Local);
+        dsp->report_launcher(2, 0, 0, false, 0);
+        assert(local == 0 && dsp->get_runtime_json()["dspStatus"].as_str() == "legacy");
+        dsp->report_launcher(2, 16, 0, true, -revision);
+        assert(dsp->get_runtime_json()["dspStatus"].as_str() == "failed");
+        dsp->report_launcher(2, 16, 0, true, revision);
+        assert(dsp->get_runtime_json()["dspStatus"].as_str() == "applied");
+        assert(mock_bus->write_calls == writes && mixer_set_calls == mixer_calls);
         auto pjson = pm.get_plugin_json("dsp");
         assert(pjson["runtime"]["hwSupported"].as_bool(false));
         assert(pjson["runtime"]["hwVerified"].as_bool(false));

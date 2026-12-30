@@ -1,29 +1,32 @@
-﻿# Build native static Linux aarch64 openstationd + armhf midi_alice_wake for Yandex Station Midi (YNDX-00054 / cucumber).
+﻿# Build native static Linux aarch64 openstationd + dual-ABI Rust midi_alice_wake for Yandex Station Midi (YNDX-00054 / cucumber).
 param(
-    [string]$Version = ""
+    [string]$Version = "",
+    [ValidateSet("stable","beta")][string]$ReleaseTrack = "stable"
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DaemonDir = Join-Path $RepoRoot "daemon"
 $BuildDir = Join-Path $DaemonDir "build-midi"
-$OutDir = Join-Path $RepoRoot "firmware\midi"
 $Toolchain = Join-Path $DaemonDir "cmake\toolchain-midi-aarch64.cmake"
 
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    $MainCpp = Get-Content -Raw (Join-Path $DaemonDir "src\main.cpp")
-    if ($MainCpp -match 'kFirmwareVersion\s*=\s*"([^"]+)"') {
-        $Version = $Matches[1]
-    } else {
-        $Version = "2.0.36"
-    }
+$MainCpp = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $DaemonDir "src\main.cpp")
+$daemonVersion = [regex]::Match($MainCpp, 'kFirmwareVersion\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = $daemonVersion }
+if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $Version -ne $daemonVersion) {
+    throw "Midi firmware version '$Version' must match kFirmwareVersion '$daemonVersion'."
 }
 
+. "$PSScriptRoot\release_track.ps1"
+$release = Get-OpenStationRelease -Root $RepoRoot -Model midi -Version $Version -ReleaseTrack $ReleaseTrack
+$OutDir = $release.Directory
+if ($release.Track -eq "beta") { $BuildDir += "-beta" }
 $ZigExe = $null
-foreach ($cand in @("G:\toolchains\zig-windows-x86_64-0.13.0\zig.exe", (Get-Command zig -ErrorAction SilentlyContinue | Select-Object -First 1).Source)) {
+foreach ($cand in @($env:OPENSTATION_ZIG, (Get-Command zig -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source, "G:\toolchains\zig-windows-x86_64-0.13.0\zig.exe")) {
     if ($cand -and (Test-Path $cand)) { $ZigExe = $cand; break }
 }
 
+if ($ZigExe) { $env:OPENSTATION_ZIG = $ZigExe }
 $CC = (Get-Command aarch64-linux-musl-gcc, aarch64-linux-gnu-gcc -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 $ZigCcCmd = Join-Path $DaemonDir "cmake\zig-aarch64-musl-cc.cmd"
 if (-not $CC -and -not ($ZigExe -and (Test-Path $ZigCcCmd))) {
@@ -49,6 +52,8 @@ $CmakeArgs = @(
     "-G", "Ninja",
     "-DCMAKE_TOOLCHAIN_FILE=$Toolchain",
     "-DCMAKE_BUILD_TYPE=Release",
+    "-UOPENSTATION_RUST_*",
+    "-DOPENSTATION_RUST_CORE=ON",
     "-DOPENSTATION_PLATFORM_MIDI=ON",
     "-DOPENSTATION_BUILD_TESTS=OFF"
 )
@@ -68,17 +73,17 @@ $BuiltBin = Join-Path $BuildDir "openstationd"
 $DestBin = Join-Path $OutDir "openstationd"
 if ($Strip) {
     & $Strip -o $DestBin $BuiltBin
+    if ($LASTEXITCODE -ne 0) { throw "Failed to strip the Midi daemon" }
 } else {
     Copy-Item -Force $BuiltBin $DestBin
 }
 
-# Build armhf glibc 2.36 stock «Алиса» VQE + spotter helper when Zig is present
-$WakeSrc = Join-Path $OutDir "midi_alice_wake.c"
+# CMake embeds aarch64 and emits armhf for the existing installer.
 $WakeBin = Join-Path $OutDir "midi_alice_wake"
-if ($ZigExe -and (Test-Path $WakeSrc)) {
-    & $ZigExe cc -target arm-linux-gnueabihf.2.36 -O2 -s -o $WakeBin $WakeSrc -lm
-    if ($LASTEXITCODE -ne 0) { throw "Failed to build armhf midi_alice_wake helper" }
+if ($release.Track -eq "beta") {
+    Copy-Item -LiteralPath (Join-Path $release.Source "install_midi.sh") -Destination $OutDir -Force
 }
+Copy-Item -LiteralPath (Join-Path $BuildDir "midi_alice_wake") -Destination $WakeBin -Force -ErrorAction Stop
 
 $Size = (Get-Item $DestBin).Length
 $Sha = (Get-FileHash $DestBin -Algorithm SHA256).Hash.ToLower()
@@ -89,7 +94,7 @@ $FilesMap = [ordered]@{
         fileName = "openstationd"
         size = $Size
         sha256 = $Sha
-        url = "https://github.com/Olegu621/OPENSTATION/releases/download/v$Version-midi/openstationd"
+        url = "$($release.AssetUrl)/openstationd"
     }
 }
 if (Test-Path $WakeBin) {
@@ -99,7 +104,7 @@ if (Test-Path $WakeBin) {
         fileName = "midi_alice_wake"
         size = $WakeSize
         sha256 = $WakeSha
-        url = "https://github.com/Olegu621/OPENSTATION/releases/download/v$Version-midi/midi_alice_wake"
+        url = "$($release.AssetUrl)/midi_alice_wake"
     }
 }
 $InstallSh = Join-Path $OutDir "install_midi.sh"
@@ -110,7 +115,7 @@ if (Test-Path $InstallSh) {
         fileName = "install_midi.sh"
         size = $InstallShSize
         sha256 = $InstallShSha
-        url = "https://github.com/Olegu621/OPENSTATION/releases/download/v$Version-midi/install_midi.sh"
+        url = "$($release.AssetUrl)/install_midi.sh"
     }
 }
 
@@ -126,6 +131,7 @@ $Manifest = [ordered]@{
     buildTimeUtc = $Now
     files = $FilesMap
 }
+if ($release.Track -eq "beta") { $Manifest["releaseTrack"] = "beta" }
 $ManifestJson = ($Manifest | ConvertTo-Json -Depth 5) + "`n"
 [System.IO.File]::WriteAllText((Join-Path $OutDir "manifest.json"), $ManifestJson, [System.Text.UTF8Encoding]::new($false))
 Write-Host "Built OpenStation Midi $Version (BETA): $DestBin ($Size bytes, sha256=$Sha)"

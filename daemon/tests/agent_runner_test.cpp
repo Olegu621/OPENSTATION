@@ -2,6 +2,7 @@
 #include "assistant/assistant_catalog.hpp"
 #include "assistant/gemini_key_pool.hpp"
 #include "net/wifi_scan_parser.hpp"
+#include "net/yandex_iot.hpp"
 #include "utils/json_min.hpp"
 
 #include <atomic>
@@ -12,7 +13,32 @@
 
 using openstation::json::Value;
 
+// Контекст сеанса и обе системные сводки не должны путать настройку Яндекса с успешным запросом.
+static void check_yandex_iot_context() {
+    openstation::YandexIotConfig y;
+    y.enabled = true;
+    assert(openstation::yandex_iot_assistant_summary(y).find("не подключён") != std::string::npos);
+    y.token = "private-test-token";
+    y.disabled_device_ids.insert("hidden-device");
+    const auto summary = openstation::yandex_iot_assistant_summary(y);
+    assert(summary.find("Home Assistant") != std::string::npos);
+    assert(summary.find("yandex_iot_devices") != std::string::npos);
+    assert(summary.find(y.token) == std::string::npos && summary.find("hidden-device") == std::string::npos);
+    const auto info = openstation::yandex_iot_diagnostics(y);
+    assert(info.get("enabled")->as_bool() && info.get("configured")->as_bool());
+    assert(info.get("checkTool")->as_str() == "yandex_iot_devices" && !info.get("connected"));
+    assert(info.dump(-1).find(y.token) == std::string::npos && info.dump(-1).find("hidden-device") == std::string::npos);
+    y.enabled = false;
+    assert(openstation::yandex_iot_assistant_summary(y).find("выключен") != std::string::npos);
+    const auto disabled = openstation::yandex_iot_diagnostics(y);
+    assert(!disabled.get("enabled")->as_bool() && disabled.get("configured")->as_bool());
+    assert(!disabled.get("checkTool"));
+    y.token.clear();
+    assert(!openstation::yandex_iot_diagnostics(y).get("configured")->as_bool());
+}
+
 int main() {
+    check_yandex_iot_context();
     // 1. All 17 built-in specialist profiles exist, have aliases, and clean tool allowlists
     const auto profiles = openstation::all_agent_profiles();
     assert(profiles.size() == 17);
@@ -52,6 +78,9 @@ int main() {
     assert(has_tool("calendar", "manage_memory"));
     assert(has_tool("planner", "manage_memory"));
     assert(!has_tool("diagnostics", "manage_memory")); // stays read-only
+    // Проверка связи с Яндекс Домом требует чтения, но не права отправлять команды.
+    assert(has_tool("diagnostics", "yandex_iot_devices"));
+    assert(!has_tool("diagnostics", "yandex_iot_control"));
     assert(openstation::find_agent_profile("diagnostics")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("calendar")->requires_agent_mode == false);
     assert(openstation::find_agent_profile("accessibility")->requires_agent_mode == false);
@@ -120,6 +149,33 @@ int main() {
         if (d.get("name") && d.get("name")->as_str() == "run_agent") found_run_agent = true;
     }
     assert(found_run_agent);
+
+    // The assistant, the specialist agent and the panel must use the same
+    // Yandex account even when the station has no Home Assistant instance.
+    {
+        openstation::YandexIotConfig yiot;
+        yiot.enabled = true;
+        yiot.token = "secret-should-never-be-shared";
+        const auto info = openstation::yandex_iot_assistant_summary(yiot);
+        const auto& home_tools = openstation::find_agent_profile("home")->allowed_tools;
+        for (bool agents : {false, true}) {
+            auto c = acfg;
+            c.agent_mode = c.agent_orchestrator = agents;
+            auto prompt = openstation::build_system_prompt_text(c, false, "Home Assistant не настроен.\n" + info, "", 1700000000);
+            assert(prompt.find(info) != std::string::npos);
+            auto tools = openstation::build_tool_decls(c, "gemini", Value::make_arr());
+            auto frame = openstation::build_gemini_setup(c, false, false, prompt, tools);
+            assert(frame.dump(-1).find(yiot.token) == std::string::npos);
+            auto specialized = openstation::filter_agent_tool_decls_gemini(tools, home_tools);
+            auto compatible = openstation::filter_agent_tool_decls_openai(tools, home_tools);
+            for (const char* name : {"yandex_iot_devices", "yandex_iot_control"}) {
+                const auto declaration = std::string("\"name\":\"") + name + "\"";
+                assert(frame.get("setup")->get("tools")->dump(-1).find(declaration) != std::string::npos);
+                assert(specialized.dump(-1).find(declaration) != std::string::npos);
+                assert(compatible.dump(-1).find(declaration) != std::string::npos);
+            }
+        }
+    }
 
     const Value screen_decls = openstation::filter_agent_tool_decls_gemini(
         full_decls, openstation::find_agent_profile("screen")->allowed_tools);

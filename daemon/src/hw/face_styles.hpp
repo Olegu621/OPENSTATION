@@ -25,6 +25,28 @@ enum class FaceStyle {
     Kawaii,      // big sparkly eyes, blush, tiny mouth
 };
 
+#ifdef OPENSTATION_RUST_FACE
+struct MatrixPose {
+    int mood;
+    float gaze_x, gaze_y, lid, voice;
+    double time;
+    bool background, glitches, effects;
+};
+struct MatrixScene { int voice; bool alert; };
+static_assert(sizeof(MatrixRgb) == 3, "packed RGB required");
+extern "C" int os_face_id(const char*, size_t);
+extern "C" const char* os_face_name(int);
+extern "C" bool os_face_render(int, MatrixPose, int, int, MatrixRgb*);
+extern "C" bool os_face_clock(bool, const char*, const char*);
+extern "C" MatrixScene os_face_scene(const char*, int, bool, const char*);
+inline FaceStyle face_style_from_name(const std::string& name) {
+    return static_cast<FaceStyle>(std::max(0, os_face_id(name.data(), name.size())));
+}
+inline const char* face_style_name(FaceStyle s) { return os_face_name(static_cast<int>(s)); }
+inline bool is_known_face_style(const std::string& name) {
+    return os_face_id(name.data(), name.size()) >= 0;
+}
+#else
 inline FaceStyle face_style_from_name(const std::string& name) {
     if (name == "humanoid") return FaceStyle::Humanoid;
     if (name == "cyber_demon") return FaceStyle::CyberDemon;
@@ -52,6 +74,7 @@ inline bool is_known_face_style(const std::string& name) {
     return name == "classic" || name == "humanoid" || name == "cyber_demon" || name == "symbiote" ||
            name == "cat" || name == "robot" || name == "kawaii";
 }
+#endif
 
 struct FaceOptions {
     bool background = true;
@@ -678,6 +701,12 @@ inline void render_face_styled(FaceFrame f, FaceStyle style, double t_sec, int w
     }
     const double motion = options.effects ? t_sec : 0.0;
     if (!out_pixels || width <= 0 || height <= 0) return;
+#ifdef OPENSTATION_RUST_FACE
+    if (os_face_render(static_cast<int>(style),
+                       {static_cast<int>(f.mood), f.gaze_x, f.gaze_y, f.lid_open, f.voice_level,
+                        t_sec, options.background, options.glitches, options.effects},
+                       width, height, out_pixels)) return;
+#endif
     if (style == FaceStyle::Visor || static_cast<size_t>(width) * height > face_detail::kMaxPixels) {
         render_face_matrix(f, motion, width, height, out_pixels);
         return;

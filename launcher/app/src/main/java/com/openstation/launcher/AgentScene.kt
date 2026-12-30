@@ -1,7 +1,6 @@
 package com.openstation.launcher
 
 import android.graphics.*
-import com.openstation.launcher.PixelCast.Pose
 import com.openstation.launcher.PixelCast.Role
 import kotlin.math.*
 
@@ -25,16 +24,7 @@ internal class AgentScene {
     private val peach = 0xffffc894.toInt()
     private val white = 0xfff5f8ff.toInt()
     private val dark = 0xf4121c30.toInt()
-    private var lastId = Long.MIN_VALUE
-    private var fromX = 0f
-    private var fromY = 0f
-    private var ax = 0f
-    private var ay = 0f
-    private var arrive = 0L
-    private var born = 0L
-    private var portalX = 551f
-    private var terminalAt = 0L
-    private var terminalSlot = -1
+    private val motion = AgentMotion()
     private var headingText = ""
     private var command = ""
     private var lastCommand = ""
@@ -103,28 +93,27 @@ internal class AgentScene {
 
     fun draw(c:Canvas, cast:PixelCast, step:StationStep, previous:StationStep?, began:Long,
              now:Long, still:Boolean, dockX:Float, name:String, tutorial:Boolean, external:Boolean,
-             aliceX: Float, feet: Float, aliceHeight: Float) {
-        val life = if (still) 5000L else (now-began).coerceAtLeast(0L)
-        val age = if (still) 5000L else (now-step.start).coerceAtLeast(0L)
+             aliceX: Float, feet: Float, aliceHeight: Float, helpers: Boolean) {
         val remaining = step.expires() - now
-        val leave = if (still || remaining >= 470L ||
-            (!tutorial && StationActions.live.hasContinuation(step,now))) 0f else ease(1f-remaining/470f)
-        val enter = if(still) 1f else ease(life/315f)
-        val newScene = lastId == Long.MIN_VALUE || began != born
-        if (newScene) portalX = if (dockX < 480f) 551f else 404f
-        val portalY = if (tutorial) 436f else 505f
-        val touch = step.x!=null && step.y!=null
-        val cx = (step.x?.takeIf { it.isFinite() } ?: .61f).coerceIn(0f,1f)*960
-        val cy = (step.y?.takeIf { it.isFinite() } ?: .69f).coerceIn(0f,1f)*540
-        val right = cx>116
-        val destX = if (touch) (cx + if(right) -35f else 35f).coerceIn(42f,916f) else portalX
-        val destY = if (touch) (cy+33).coerceIn(85f,528f) else portalY
-        if(step.id != lastId || began != born) {
-            fromX = if (newScene) portalX else ax
-            fromY = if (newScene) portalY else ay
-            born = began
-            arrive = if (!touch && !newScene) now+315L else max(began+735,step.start+if(touch) 320 else 110)
-            lastId = step.id
+        val continuation = !still && remaining < 470L && !tutorial && StationActions.live.hasContinuation(step, now)
+        if (!helpers) {
+            if (step.art && !step.failed) {
+                val age = if (still) 5000L else (now - step.start).coerceAtLeast(0L)
+                val leave = if (still || continuation) 0f else ease(1f - remaining / 470f)
+                studio.draw(c, null, step, age, still, leave)
+            }
+            return
+        }
+        motion.update(step, began, now, still, dockX, tutorial, external, aliceX, continuation)
+        val age = motion.age
+        val life = motion.life
+        val leave = motion.leave
+        val touch = step.x != null && step.y != null
+        val cx = motion.cx
+        val cy = motion.cy
+        val portalX = motion.portalX
+        val portalY = motion.portalY
+        if (motion.changed) {
             summon = "Зову помощника «${title(step.role)}»"
             headingText = title(step.role) + "   ·   " + step.label
             headingSize = (16f * min(1f, 331f / heading.measureText(headingText))).coerceAtLeast(14f)
@@ -139,10 +128,7 @@ internal class AgentScene {
             command = "> " + step.tool
             lastCommand = previous?.let { "> " + it.tool } ?: ""
         }
-        val moving = if (still) 1f else ease((now-arrive+315L)/315f)
-        ax = fromX+(destX-fromX)*moving
-        ay = fromY+(destY-fromY)*moving
-        val fade = enter*(1-leave)
+        val fade = motion.fade
         matrix.setRotate((life%9000L)/25f,480f,270f)
         gradient.setLocalMatrix(matrix)
         border.shader = gradient
@@ -185,8 +171,8 @@ internal class AgentScene {
         heading.color = white
         c.drawText(caption,30f,23f,heading)
         c.restore()
-        val rise = if (still) 1f else ease((life-215)/490f)
-        val opening = ease(life/300f)*(1-ease((life-680)/420f))
+        val rise = motion.rise
+        val opening = motion.opening
         val failed = step.failed
         if (!still && !failed && life in 240L..890L) {
             val sourceX = aliceX + (if (aliceX < 480f) 1f else -1f) * aliceHeight * .245f
@@ -194,23 +180,13 @@ internal class AgentScene {
                 if (step.art) 551f else portalX, if (step.art) 434f else portalY)
         }
         if (step.art && !failed) {
-            portal(c,551f,434f,if (still) 0f else ease(age/245f)*(1-ease((age-425)/325f)),age)
+            portal(c,551f,434f,motion.artistOpening,age)
             studio.draw(c,cast,step,age,still,leave)
         } else {
             // Terminal is on the other side of a tap. It only shows the safe operation name.
-            val left = if (touch) cx > 480f else dockX > 480f
-            val consoleX = if (left) 41f else 555f
             c.save()
-            // Tap commands can share Alice's side. Keep the whole terminal above
-            // the four-line speech area, including its initial downward offset.
-            val consoleY = if (touch) 110f else if (tutorial) 244f else 310f
-            val slot = (if (left) 2 else 0) + (if (touch) 1 else 0)
-            if (newScene || slot != terminalSlot) {
-                terminalAt = if (newScene) began else now
-                terminalSlot = slot
-            }
-            val terminal = rise * (1f-leave) * if (still) 1f else ease((now-terminalAt)/165f)
-            c.translate(consoleX, consoleY+50f*(1-terminal))
+            val terminal = motion.terminal
+            c.translate(motion.consoleX, motion.consoleY)
             if (terminal>0f) {
                 c.scale(terminal,terminal,180f,75f)
                 light.color = dark
@@ -222,7 +198,7 @@ internal class AgentScene {
                 heading.textSize = 16f
                 val status = when {
                     failed -> "Не получилось"
-                    step.end in 1L..now -> if (tutorial) "Пример завершён" else "Команда завершена"
+                    motion.finished -> if (tutorial) "Пример завершён" else "Команда завершена"
                     lastCommand.isNotEmpty() -> lastCommand
                     else -> "Выполняю…"
                 }
@@ -230,11 +206,10 @@ internal class AgentScene {
                 mono.textSize = min(14f, 530f / status.length)
                 c.drawText(status,16f,74f,mono)
                 mono.color = azure
-                val typing = min(age, (life-500L).coerceAtLeast(0L))
-                val count = if(still || (step.end > 0 && now >= step.end)) command.length else min(command.length,1+(typing/32).toInt())
+                val count = min(command.length, motion.characters)
                 mono.textSize = min(14f, 535f / command.length)
                 c.drawText(command,0,count,16f,51f,mono)
-                if (!still && (step.end==0L || now<step.end) && life%880<490) {
+                if (motion.cursor) {
                     if (cursorIndex != count) {
                         cursorIndex = count
                         cursorX = 17 + mono.measureText(command,0,count)
@@ -245,11 +220,7 @@ internal class AgentScene {
             }
             c.restore()
             portal(c,portalX,portalY,opening,life)
-            val finished = step.end > 0L && now >= step.end
-            // A fast remote action can finish while the helper is still entering.
-            // Keep a short contact frame without holding up the actual command.
-            val contact = max(arrive, step.end)
-            if (touch && (!finished || (!settings && now-contact < 125L))) {
+            if (motion.target) {
                 border.strokeWidth = 2.5f
                 border.color = peach
                 border.alpha = (fade*255).toInt()
@@ -260,38 +231,9 @@ internal class AgentScene {
                 }
                 border.alpha = 255
             }
-            // Clear the field or button as soon as the press has landed. Its label
-            // and the new contents must be readable while the controller verifies them.
-            val retreat = if (touch && finished) {
-                if (still) 1f else ease((now-contact-(if(settings) 0 else 125))/300f)
-            } else 0f
-            ax += ((if (settings) 499f else portalX)-ax)*retreat
-            ay += ((if (settings) 480f else portalY)-ay)*retreat
-            val action = when {
-                retreat > 0 && retreat < 1 -> Pose.RUN
-                failed -> Pose.ERROR
-                moving<1f && touch -> Pose.RUN
-                touch && finished && now-contact >= 220L -> Pose.WAVE
-                step.tool.startsWith("type_text") -> Pose.TYPE
-                touch -> Pose.PRESS
-                step.end>0L && now-step.end > 820 -> Pose.WAVE
-                step.tool.startsWith("look_at") -> Pose.LOOK
-                else -> Pose.TYPE
-            }
-            val facing = when {
-                retreat > 0 && retreat < 1 -> (if (settings) 499f else portalX) > destX
-                moving < 1f && abs(destX-fromX) > 4f -> destX > fromX
-                touch -> right
-                else -> !left
-            }
             c.save()
             c.clipRect(0f,0f,960f,if(rise<1f) portalY else 540f)
-            val exitX = if (ax < 480f) -58f else 1018f
-            // A new step arriving mid-exit should resume where the agent was last visible.
-            ax += (exitX-ax)*leave
-            cast.draw(c,ax,ay+96*(1-rise),83f,
-                if(leave>0f) exitX>ax else facing,step.role,if(leave>0f) Pose.RUN else action,
-                if(still) 480L else if(action==Pose.PRESS) max(0L,now-arrive)+380L else age,0f)
+            cast.draw(c, motion.x, motion.y, 83f, motion.facing, step.role, motion.pose, motion.stamp, 0f)
             c.restore()
         }
     }
