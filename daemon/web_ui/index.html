@@ -1203,6 +1203,19 @@
               <button class="btn" id="btnTestAlice" type="button">Проверить связь</button>
             </div>
             <div class="hint" id="aliceTestResult" role="status" aria-live="polite" style="margin-top:6px;"></div>
+            <details class="adv-details" id="geminiRoute" hidden>
+              <summary>Подключение Gemini</summary>
+              <div class="adv-details-body">
+                <p id="geminiRouteState" role="status" aria-live="polite"></p>
+                <p class="hint" id="geminiRouteInfo"></p>
+                <button id="geminiRouteRefresh" class="btn btn-sm" type="button">Обновить статус</button>
+                <div id="geminiFingerprint" hidden>
+                  <p class="hint">ID установки для сверки с администратором</p>
+                  <code id="geminiFingerprintValue" dir="ltr"></code>
+                  <p class="hint">Для допуска к Gemini через OpenGemini станция передаёт серверу открытый ключ установки, модель и версию прошивки.</p>
+                </div>
+              </div>
+            </details>
 
             <details class="adv-details">
               <summary>Инженерные параметры ассистента</summary>
@@ -1259,6 +1272,15 @@
                     <div class="hint">«Тише», «громче», «пауза», «стоп», «следующий» и «предыдущий» работают без интернета. По Bluetooth плеер телефона должен поддерживать управление.</div>
                   </div>
                   <input type="checkbox" id="astQuickMusic" checked />
+                </div>
+
+                <div class="form-row toggle-row">
+                  <div>
+                    <label for="astAnnounceMusic">Называть музыку при запуске</label>
+                    <div class="hint" id="astAnnounceMusicHint">Когда вы просите включить Яндекс Музыку, ассистент назовёт исполнителя, трек или плейлист. Можно сказать «Называй, что включаешь» или «Не называй, что включаешь».</div>
+                    <div class="hint" id="astAnnounceStatus" role="status" hidden></div>
+                  </div>
+                  <input type="checkbox" id="astAnnounceMusic" aria-describedby="astAnnounceMusicHint" disabled />
                 </div>
 
                 <div id="instantVoiceMount"></div>
@@ -1837,8 +1859,9 @@
                 <summary>Другие настройки экрана</summary>
                 <div class="adv-details-body">
                   <div class="form-row">
-                    <label>Скорость прокрутки <span id="lblScrSpeed">45</span></label>
-                    <input type="range" id="scrSpeed" min="1" max="100" value="45" />
+                    <label for="scrSpeed">Скорость прокрутки <span id="lblScrSpeed">45</span></label>
+                    <input type="range" id="scrSpeed" min="0" max="100" value="45" aria-describedby="scrSpeedHint" />
+                    <div class="hint" id="scrSpeedHint">Скорость текста и ответов Home Assistant на дисплее. При 0 ответы идут со стандартной скоростью.</div>
                   </div>
                 </div>
               </details>
@@ -2615,19 +2638,32 @@
                 <label for="devHost">Имя в локальной сети (.local)</label>
                 <input type="text" id="devHost" value="station-max" />
               </div>
-              <div class="form-row">
+              <div class="form-row" id="sysDnsGemini" hidden>
+                <label for="sysDnsGeminiMethod">Способ подключения Gemini</label>
+                <select id="sysDnsGeminiMethod" aria-describedby="sysDnsGeminiHint sysDnsGeminiStatus" disabled>
+                  <option value="opengemini">OpenGemini</option>
+                  <option value="legacy">Через DNS (как раньше)</option>
+                  <option value="direct">Напрямую</option>
+                </select>
+                <p class="hint" id="sysDnsGeminiHint">Выбор сохраняется сразу.<span class="midi-hide"> DNS Android не изменится.</span></p>
+                <p class="hint" id="sysDnsGeminiStatus" role="status" aria-live="polite">Проверяем способ подключения…</p>
+                <button type="button" class="btn btn-sm" id="sysDnsGeminiRefresh" hidden>Обновить статус</button>
+              </div>
+              <div class="form-row" id="sysDnsSystem">
                 <p class="hint" id="dnsCurrent">Уточняем настройки станции…</p>
-                <div class="form-row toggle-row">
-                  <label for="sysAutoDns">Подбирать DNS автоматически</label>
-                  <input type="checkbox" id="sysAutoDns" aria-describedby="dnsSchedule" checked />
-                </div>
-                <p class="hint" id="dnsSchedule">Станция сравнивает серверы каждые 15 минут и сразу после ошибки региона Gemini. Во время разговора проверка ждёт его окончания.</p>
-                <div class="btn-row">
-                  <button class="btn btn-sm btn-accent" id="btnFastestDns" type="button">Подобрать сейчас</button>
-                  <button class="btn btn-sm" id="btnTestDns" type="button">Сравнить серверы</button>
+                <div id="sysDnsAutoControls">
+                  <div class="form-row toggle-row">
+                    <label for="sysAutoDns">Подбирать DNS автоматически</label>
+                    <input type="checkbox" id="sysAutoDns" aria-describedby="dnsSchedule" checked />
+                  </div>
+                  <p class="hint" id="dnsSchedule">Станция сравнивает серверы каждые 15 минут и сразу после ошибки региона Gemini. Во время разговора проверка ждёт его окончания.</p>
+                  <div class="btn-row">
+                    <button class="btn btn-sm btn-accent" id="btnFastestDns" type="button">Подобрать сейчас</button>
+                    <button class="btn btn-sm" id="btnTestDns" type="button">Сравнить серверы</button>
+                  </div>
+                  <p class="hint">«Сравнить серверы» проверяет сеть без ключа. При автоподборе для Gemini Live станция открывает сеанс с вашим ключом. Голос и сообщения при проверке не отправляются.</p>
                 </div>
                 <p class="hint" id="dnsProbeInfo" aria-live="polite"></p>
-                <p class="hint">«Сравнить серверы» проверяет сеть без ключа. При автоподборе для Gemini Live станция открывает сеанс с вашим ключом. Голос и сообщения при проверке не отправляются.</p>
                 <label for="sysDnsChoice" class="one-hide">Защищённый DNS</label>
                 <select id="sysDnsChoice">
                   <optgroup label="Smart DNS">
@@ -2657,7 +2693,7 @@
                   </optgroup>
                 </select>
                 <input type="text" id="sysDnsHost" aria-label="Адрес другого DNS-сервера" placeholder="Например, dns.google" autocapitalize="off" spellcheck="false" hidden />
-                <p class="hint one-hide">Если закрепить сервер вручную, автоподбор выключится.</p>
+                <p class="hint one-hide">Ручной выбор защищённого DNS меняет настройки всей станции и отключает автоподбор.</p>
                 <div class="btn-row">
                   <button class="btn btn-sm" id="btnApplyDns" type="button">Применить вручную</button>
                 </div>
@@ -2776,8 +2812,18 @@
                     <input type="checkbox" id="wyoAlways" />
                   </div>
                   <div class="form-row toggle-row">
-                    <label for="wyoUseLocalKws">Запускать Wyoming по локальному Wake Word (Sherpa)</label>
-                    <input type="checkbox" id="wyoUseLocalKws" />
+                    <div>
+                      <label for="wyoUseLocalKws">Распознавать имя на станции (Sherpa)</label>
+                      <p class="hint" id="wyoLocalHint">Станция сама распознаёт обращение и передаёт вопрос в Home Assistant.</p>
+                    </div>
+                    <input type="checkbox" id="wyoUseLocalKws" aria-describedby="wyoLocalHint" />
+                  </div>
+                  <div class="form-row toggle-row">
+                    <div>
+                      <label for="wyoQuickMusic">Команды музыки без имени в Wyoming</label>
+                      <p class="hint" id="wyoQuickHint">Скажите «тише», «пауза» или «дальше» во время музыки. Нужны подключённый Home Assistant, распознавание имени на станции и включённые команды музыки в настройках ассистента. Во время диалога отвечает Home Assistant.</p>
+                    </div>
+                    <input type="checkbox" id="wyoQuickMusic" aria-describedby="wyoQuickHint" />
                   </div>
                   <div class="form-row toggle-row">
                     <div>

@@ -719,6 +719,7 @@ std::string llm_compact_text(const LlmCompactRequest& req,
                 hreq.headers["Content-Type"] = "application/json";
                 hreq.headers["x-goog-api-key"] = pick.key;
                 hreq.connect_host_override = req.google_connect_host;
+                hreq.gemini_assistant = true;
                 hreq.timeout_ms = std::clamp(req.timeout_ms, 3000, 45000);
                 hreq.max_redirects = 0;
                 hreq.max_body_bytes = 1024 * 1024;
@@ -783,6 +784,7 @@ std::string llm_compact_text(const LlmCompactRequest& req,
             HttpClientRequest hreq;
             hreq.method = "POST";
             hreq.url = cloud_chat::endpoint(req.assistant.cloud_provider, req.assistant.cloud_workspace, req.assistant.cloud_base_url);
+            hreq.gemini_assistant = req.assistant.cloud_provider == "gemini_openai" && req.assistant.cloud_base_url.empty();
             hreq.headers["Content-Type"] = "application/json";
             if (!api_key.empty()) hreq.headers["Authorization"] = "Bearer " + api_key;
             hreq.timeout_ms = std::clamp(req.timeout_ms, 3000, 45000);
@@ -1576,6 +1578,7 @@ AgentRunResult AgentOrchestrator::run_gemini_rest(const AgentProfile& profile,
             req.headers["Content-Type"] = "application/json";
             req.headers["x-goog-api-key"] = key_pick.key;
             req.connect_host_override = exec_cfg.google_connect_host;
+            req.gemini_assistant = true;
             const int rem_ms = static_cast<int>(std::max<int64_t>(2000, exec_cfg.max_total_ms - (steady_now_ms() - t0_ms)));
             req.timeout_ms = std::min(exec_cfg.step_timeout_ms, rem_ms);
             req.max_redirects = 0;
@@ -2083,6 +2086,7 @@ AgentRunResult AgentOrchestrator::run_openai_compat(const AgentProfile& profile,
         HttpClientRequest req;
         req.method = "POST";
         req.url = url;
+        req.gemini_assistant = ac.routing == "cloud" && ac.cloud_provider == "gemini_openai" && ac.cloud_base_url.empty();
         req.headers["Content-Type"] = "application/json";
         if (!api_key.empty()) req.headers["Authorization"] = "Bearer " + api_key;
         const int rem_ms = static_cast<int>(std::max<int64_t>(2000, exec_cfg.max_total_ms - (steady_now_ms() - t0_ms)));

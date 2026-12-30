@@ -2,6 +2,9 @@
 #include "utils/thread_label.hpp"
 #include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
+#ifdef OPENSTATION_RUST_WAKE
+#include "wyoming/turn_ffi.hpp"
+#endif
 #ifdef OPENSTATION_RUST_SETUP
 extern "C" bool os_setup_frame(double, void*, void*, size_t, size_t);
 #endif
@@ -431,6 +434,11 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
         std::lock_guard<std::mutex> lk(mu_);
         ring_cfg_ = ring_cfg;
         screen_cfg_ = screen_cfg;
+        if (screen_cfg.disable_reply_marquee && scr_wyoming_) {
+            scr_override_text_.clear();
+            scr_text_until_ = {};
+            scr_wyoming_.reset();
+        }
         update_needs_spectrum_locked();
         ++wake_seq_;
     }
@@ -560,6 +568,8 @@ void FramebufferHw::trigger_music_track_banner(const std::string& title, uint8_t
             track_scroll_start_tp_ = now;
         }
         // Keep an already-running one-shot scroll for the same track from jumping back to 0.
+        if (scr_wyoming_ && now < scr_text_until_) return;
+        scr_wyoming_.reset();
         if (scr_override_one_shot_ && scr_override_text_ == title && now < scr_text_until_) {
             return;
         }
@@ -670,12 +680,37 @@ void FramebufferHw::trigger_flash(uint8_t r, uint8_t g, uint8_t b, int duration_
     cv_.notify_all();
 }
 
+#ifdef OPENSTATION_RUST_WAKE
+void FramebufferHw::set_wyoming_line(const char* line) {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (line && !screen_cfg_.disable_reply_marquee) {
+            scr_override_text_ = line;
+            const auto plan = wyoming::os_wyo_line(measure_text_pixel_width(scr_override_text_), screen_cfg_.scroll_speed);
+            scr_override_color_ = Rgb{0, 220, 235};
+            scr_override_one_shot_ = true;
+            scr_wyoming_ = std::make_shared<const std::vector<uint32_t>>(utf8_to_codepoints(scr_override_text_));
+            scr_override_speed_ = plan.speed;
+            scr_override_start_ = std::chrono::steady_clock::now();
+            scr_text_until_ = scr_override_start_ + std::chrono::milliseconds(plan.duration_ms);
+        } else if (scr_wyoming_) {
+            scr_wyoming_.reset();
+            scr_override_text_.clear();
+            scr_text_until_ = {};
+        } else return;
+        ++wake_seq_;
+    }
+    cv_.notify_all();
+}
+#endif
+
 int FramebufferHw::trigger_screen_text(const std::string& text, uint8_t r, uint8_t g, uint8_t b, int duration_ms) {
     static constexpr int kScreenW = 25;
     {
         std::lock_guard<std::mutex> lk(mu_);
         scr_override_text_ = text;
         scr_override_color_ = Rgb{r, g, b};
+        scr_wyoming_.reset();
         scr_override_one_shot_ = false;
         scr_override_speed_ = 22.0;
         // A scrolling banner must outlive one full pass (text width + screen width),
@@ -1495,6 +1530,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     Rgb scr_override_col{};
     double scr_override_elapsed = 0.0;
     bool scr_override_one_shot = false;
+    std::shared_ptr<const std::vector<uint32_t>> scr_wyoming;
     double scr_override_speed = 22.0;
     bool music_vis_active = false;
     bool playing = false;
@@ -1576,7 +1612,8 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         }
         if (now < scr_text_until_ && !scr_override_text_.empty()) {
             scr_override_active = true;
-            scr_override_txt = scr_override_text_;
+            scr_wyoming = scr_wyoming_;
+            if (!scr_wyoming) scr_override_txt = scr_override_text_;
             scr_override_col = scr_override_color_;
             scr_override_one_shot = scr_override_one_shot_;
             scr_override_speed = scr_override_speed_;
@@ -1810,10 +1847,22 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         return cursor - start_x;
     };
 
-    auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade) {
-        auto cps = utf8_to_codepoints(txt);
+    auto draw_text_subpixel = [&](const std::string& txt, double start_x, int start_y, Rgb c, bool edge_fade,
+                                  const std::vector<uint32_t>* cached = nullptr) {
+        const auto decoded = cached ? std::vector<uint32_t>{} : utf8_to_codepoints(txt);
+        const auto& cps = cached ? *cached : decoded;
         double cursor = crisp_subpixel_x(start_x);
-        for (uint32_t cp : cps) {
+        size_t first = 0, end = cps.size();
+#ifdef OPENSTATION_RUST_WAKE
+        if (end > 6) {
+            const auto span = wyoming::os_led_visible_span(cursor, W, end);
+            first = span.first;
+            end = span.end;
+            cursor += 6.0 * first;
+        }
+#endif
+        for (size_t i = first; i < end; ++i) {
+            const uint32_t cp = cps[i];
             const uint8_t* cols = lookup_glyph(cp);
             for (int cx = 0; cx < 5; ++cx) {
                 const double fx = cursor + cx;
@@ -3488,10 +3537,16 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     } else if (weather_active) {
         render_weather_scene();
     } else if (scr_override_active) {
-        int txt_w = measure_text_pixel_width(scr_override_txt);
-        double fx = compute_marquee_scroll_x(
+        const int txt_w = scr_wyoming ? static_cast<int>(scr_wyoming->size()) * 6 - 1
+                                       : measure_text_pixel_width(scr_override_txt);
+        double fx =
+#ifdef OPENSTATION_RUST_WAKE
+            scr_wyoming ? wyoming::os_wyo_line_x(txt_w, static_cast<int>(W), scr_override_speed, scr_override_elapsed) :
+#endif
+            compute_marquee_scroll_x(
             scr_override_elapsed, txt_w, static_cast<int>(W), scr_override_speed, scr_override_one_shot);
-        draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W));
+        draw_text_subpixel(scr_override_txt, fx, top_y, scr_override_col, txt_w > static_cast<int>(W),
+                           scr_wyoming.get());
     } else if (vstate != VoiceVisualState::Idle) {
         render_face_scene(static_cast<int>(vstate));
     } else if (timer_active_scr) {

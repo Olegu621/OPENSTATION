@@ -3,6 +3,8 @@
 mod abi;
 mod frames;
 mod hobeian;
+mod retained;
+mod sensors;
 #[cfg(test)]
 mod tests;
 

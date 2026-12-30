@@ -258,6 +258,7 @@ pub unsafe extern "C" fn os_wake_music(
         b"music_next_s" => NEXT_S,
         b"music_prev" => PREV,
         b"music_pause" => PAUSE,
+        b"music_stop" => STOP,
         b"music_pause_long" => PAUSE_LONG,
         b"music_louder_long" => LOUDER_LONG,
         b"music_quieter_long" => QUIETER_LONG,
@@ -310,6 +311,15 @@ mod tests {
             )
         }
     }
+    #[test]
+    fn satellite_stop_is_consumed_even_after_the_track_ends() {
+        let (mut s, h) = prompt(10);
+        assert_eq!(step(&mut s, &h, "music_stop", 4000, 0, 0), FILTERED);
+        assert_eq!(step(&mut s, &h, "music_stop", 6000, 0, ELIGIBLE), STOP);
+        assert_eq!(step(&mut s, &h, "music_stop", 6200, 0, ELIGIBLE), FILTERED);
+        assert_eq!(step(&mut s, &h, "алиса", 8100, 0, ELIGIBLE), PASS);
+    }
+
     #[test]
     fn local_phrases_wait_for_quiet_reject_prefixes_and_limit_repeats() {
         let (mut s, mut h) = prompt(2);

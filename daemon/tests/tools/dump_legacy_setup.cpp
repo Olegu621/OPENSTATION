@@ -165,6 +165,9 @@ std::set<std::string> added_tool_names(const AssistantConfig& cfg) {
         "intercom_stations", "intercom_send", "draw_tv"
     };
     if (cfg.agent_mode) names.insert("code_workspace");
+#ifdef OPENSTATION_RUST_PLAYER
+    names.insert("set_music_announcements");
+#endif
     if (cfg.agent_orchestrator) names.insert({"run_agent", "agent_status", "agent_stop"});
     return names;
 }
@@ -308,6 +311,9 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
         "tuya_devices", "tuya_control", "intercom_stations", "intercom_send", "draw_tv"
     };
     if (cfg.agent_mode) expected.insert({"shell_exec", "adb_exec", "code_workspace"});
+#ifdef OPENSTATION_RUST_PLAYER
+    expected.insert("set_music_announcements");
+#endif
     if (cfg.agent_orchestrator) expected.insert({"run_agent", "agent_status", "agent_stop"});
     if (plugin) expected.insert("plugin_my_tool");
     std::set<std::string> actual;
@@ -489,8 +495,8 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
     project_phrase("\nНе подтверждай обращение по имени голосом. Если услышала только своё имя, молча жди продолжения. На вопрос сразу отвечай по существу без приветствия и вводных фраз.\n");
     project_phrase(
         "- Адаптивный режим диалога: если пользователь дал конкретную исполнительную команду (музыка, радио, громкость, пауза, переключение трека, блютуз, выключение/включение ТВ, запуск приложения): "
-        "сначала обязательно вызови инструмент и при успешном выполнении НЕ произноси никаких вступлений и подтверждений — завершай ход молча (сессия микрофона закроется сама). "
-        "Короткое голосовое подтверждение (1 фраза, например «Таймер на 5 минут запущен» или причина ошибки) произноси только для таймеров/будильников/умного дома (если не попросили молча), лайка/дизлайка/повтора с confirmationText или при ошибке. ",
+        "сначала вызови инструмент без вступления. При успешном выполнении заверши ход молча, если инструмент не вернул confirmationText. "
+        "Короткое голосовое подтверждение произноси только для таймеров, будильников, умного дома (если не попросили молча), при наличии confirmationText или при ошибке. ",
         "- Адаптивный режим диалога: если пользователь дал конкретную команду (громкость, блютуз, таймер, будильник, выключение ТВ, запуск приложения): "
         "сначала обязательно вызови инструмент, затем кратко и естественно подтверди голосом (например: «Сделано», «Таймер на 5 минут запущен») и НЕ задавай лишних вопросов — сессия микрофона автоматически завершится сама. "
         "Исключение: при переключении трека (music_control next/prev) НЕ произноси вообще ничего и завершай ход молча. ");
@@ -498,6 +504,7 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
     project_phrase(" (часовой пояс: " + format_station_timezone_label(fixed_now) +
                    "; для локальной полуночи и периодов используй смещение " +
                    format_iso_utc_offset(local_utc_offset_sec(fixed_now)) + ", НЕ Z/UTC)");
+    project_phrase("Включи музыку/мою музыку/мою волну -> play_my_wave", "Включи музыку/мою волну -> play_my_wave");
     project_phrase(kMusicSeedInstructions, "запрос песни/исполнителя -> play_query с query; ");
     project_phrase("«подключи пульт», «переподключи пульт» или «сопряги пульт» сразу вызывай setup_remote()",
                    "«подключи пульт» или «сопряги пульт» сразу вызывай setup_remote()");
@@ -838,7 +845,14 @@ int main(int argc, char** argv) {
         assert(s->get("tools")->arr_val[0].get("functionDeclarations"));
         assert(s->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
         const std::vector<std::string> names = decl_names(*s);
-        assert(names.size() == 61); // 35 legacy tools + 26 reviewed additions
+#ifdef OPENSTATION_RUST_PLAYER
+        constexpr size_t builtins = 62;
+        assert(has(names, "set_music_announcements"));
+#else
+        constexpr size_t builtins = 61;
+        assert(!has(names, "set_music_announcements"));
+#endif
+        assert(names.size() == builtins);
         assert(has(names, "ha_list_services") && has(names, "ha_call_service"));
         assert(has(names, "draw_tv") && has(names, "draw_led_icon"));
         assert(names.front() == "web_search" && names.back() == "zigbee_permit_join");
@@ -867,7 +881,7 @@ int main(int argc, char** argv) {
         const json::Value* s2 = f2.get("setup");
         assert(s2->get("tools")->arr_val.size() == 1 && s2->get("tools")->arr_val[0].get("functionDeclarations"));
         const std::vector<std::string> names2 = decl_names(*s2);
-        assert(names2.size() == 58 && has(names2, "ha_list_services") && has(names2, "draw_tv") && has(names2, "draw_led_icon") &&
+        assert(names2.size() == builtins - 3 && has(names2, "ha_list_services") && has(names2, "draw_tv") && has(names2, "draw_led_icon") &&
                !has(names2, "shell_exec") && !has(names2, "adb_exec") &&
                !has(names2, "code_workspace") && has(names2, "run_agent"));
         assert(s2->get("realtimeInputConfig")->get("automaticActivityDetection")->get("silenceDurationMs")->as_int() == 1250);
@@ -875,7 +889,7 @@ int main(int argc, char** argv) {
         // Plugin tools are appended after the full built-in union, verbatim
         const json::Value f3 = new_setup(fixed, false, false, [&] { json::Value a = json::Value::make_arr(); a.push(stub_plugin_tool()); return a; }());
         const std::vector<std::string> names3 = decl_names(*f3.get("setup"));
-        assert(names3.size() == 62 && names3.back() == "plugin_my_tool");
+        assert(names3.size() == builtins + 1 && names3.back() == "plugin_my_tool");
         assert(std::equal(names.begin(), names.end(), names3.begin()));
 
         // Provider switch: only set_assistant_voice differs (10 OpenAI ids, table description).

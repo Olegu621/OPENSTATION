@@ -17,6 +17,7 @@ sha2 = "0.10"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 libc = "0.2"
+ring = "0.17.14"
 openstation-plugin-ipc = { path = "host-sdk" }
 tungstenite = "0.24"
 

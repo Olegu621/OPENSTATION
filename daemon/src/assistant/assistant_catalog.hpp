@@ -32,6 +32,7 @@ json::Value yandex_iot_diagnostics(const YandexIotConfig& cfg);
 struct ToolCatalogOptions {
     bool include_tv_hdmi_cec = true;
     bool include_new_year_mood = true;
+    bool include_music_announcements = true;
 };
 
 // Body of the system instruction: persona/gender rules, personalized custom

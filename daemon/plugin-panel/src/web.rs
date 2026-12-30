@@ -1,11 +1,14 @@
 mod decoder;
 mod net;
 
+mod accessibility;
 mod catalog;
 mod controls;
 mod discovery;
 mod form;
+mod gemini_route;
 mod metrics;
+mod music;
 mod persona;
 mod phrases;
 mod proxy;
@@ -24,6 +27,8 @@ use web_sys::{Element, Event, HtmlInputElement, ShadowRoot};
 
 #[wasm_bindgen(start)]
 pub fn start() {
+    music::install();
+    gemini_route::install();
     catalog::install();
     discovery::observe();
 }

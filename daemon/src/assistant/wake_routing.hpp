@@ -18,7 +18,7 @@ constexpr uint32_t when(bool enabled, Input bit) { return enabled ? uint32_t(bit
 
 // This fallback also provides the host-side oracle for ABI parity tests.
 inline uint32_t native_streams(uint32_t f) {
-    if (f & Wyoming) return f & Name ? uint32_t(Kws) : 0U;
+    if (f & Wyoming) return f & Name ? ((f & Media) ? Kws | Music : uint32_t(Kws)) : 0U;
     if (!(f & Voice)) return 0;
     const bool stops = f & (Name | Media | Barge);
     uint32_t streams = stops ? Kws | Stop : 0;

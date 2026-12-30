@@ -281,8 +281,12 @@ class MainActivity : Activity() {
             if (launcherResumed) syncMenuVisibility()
         }
 
-    private fun syncMenuVisibility() {
-        val showMenu = hdmiRenderAllowed || menuAccessibility?.isEnabled == true
+    internal fun syncMenuVisibility() {
+        if (::narratorTile.isInitialized) {
+            narratorTile.label.text = if (MenuNarrator.enabled) "Включена" else "Выключена"
+            narratorTile.root.contentDescription = "Озвучка меню. ${narratorTile.label.text}"
+        }
+        val showMenu = hdmiRenderAllowed || menuAccessibility?.isEnabled == true || MenuNarrator.enabled
         rootFrame.visibility = if (showMenu) View.VISIBLE else View.INVISIBLE
         if (!showMenu) return
         rootFrame.post {
@@ -493,6 +497,7 @@ class MainActivity : Activity() {
     // Hardware quick-control tiles (Screen 2)
     private lateinit var tileRing: HwTileViews
     private lateinit var tileMute: HwTileViews
+    private lateinit var narratorTile: HwTileViews
     private lateinit var tileRoute: HwTileViews
     private lateinit var tileEq: HwTileViews
     private lateinit var tileVis: HwTileViews
@@ -1024,6 +1029,10 @@ class MainActivity : Activity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (MenuNarrator.key(event, hasWindowFocus() && currentPage == 0 &&
+                !homeCustomOpen && !appsDrawerOpen && !appContextOpen && !appInfoOpen &&
+                ::weatherOverlay.isInitialized && ::screensaverOverlay.isInitialized &&
+                weatherOverlay.visibility != View.VISIBLE && !screensaverOverlay.isOpen)) return true
         if (event.action == KeyEvent.ACTION_DOWN) {
             settingsAction?.finish()
             scheduleScreensaver()
@@ -2751,6 +2760,9 @@ class MainActivity : Activity() {
         btnServicePersona = persona.root
         tvServicePersona = persona.label
         tileMute = entry(R.drawable.ic_hw_mic_on, "Микрофон", "Нажмите ОК, чтобы переключить микрофон") { toggleMute() }
+        narratorTile = entry(R.drawable.ic_hw_speaker, "Озвучка меню",
+            "Читает меню станции голосом Ирины. На главном экране нажмите «Назад» пять раз, чтобы включить или выключить озвучку.",
+            if (MenuNarrator.enabled) "Включена" else "Выключена") { MenuNarrator.toggle() }
         echoGuardTile = entry(R.drawable.ic_sp_shield, "Защита от эха",
             "Помогает ассистенту не реагировать на собственный голос. ОК переключает защиту.") {
             saveConversation("echoGuard", !astEchoGuardState)
@@ -2868,6 +2880,7 @@ class MainActivity : Activity() {
             if (!isFinishing && !isDestroyed && anchor?.isShown == true) anchor.requestFocus()
         }
         picker.show()
+        MenuNarrator.dialog(picker)
     }
 
     private var vpnLoading = false
@@ -5220,6 +5233,7 @@ class MainActivity : Activity() {
         }
         otaDialog = dlg
         dlg.show()
+        MenuNarrator.dialog(dlg)
 
         val posBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
         val neuBtn = dlg.getButton(AlertDialog.BUTTON_NEUTRAL)
@@ -6765,6 +6779,7 @@ class MainActivity : Activity() {
                 if (!isFinishing && !isDestroyed && voiceBtn.isShown) voiceBtn.requestFocus()
             }
             picker.show()
+            MenuNarrator.dialog(picker)
         }.apply {
             isEnabled = voiceOptions.isNotEmpty()
             maxLines = 1
@@ -7414,6 +7429,7 @@ class MainActivity : Activity() {
         activeDialogs.add(dlg)
         dlg.setOnDismissListener { activeDialogs.remove(dlg) }
         dlg.show()
+        MenuNarrator.dialog(dlg)
         return dlg
     }
 

@@ -30,7 +30,9 @@ public:
     WyomingServer() = default;
     ~WyomingServer();
 
-    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb);
+    using TextCallback = std::function<void(const std::string&, const std::string&)>;
+    bool start(const WyomingConfig& cfg, TtsAudioCallback tts_cb, StateCallback state_cb,
+               TextCallback text_cb = {});
     void stop();
     void update_config(const WyomingConfig& cfg);
 
@@ -38,6 +40,7 @@ public:
     // Returns a nonzero sample endpoint only for frames eligible for local KWS.
     uint64_t feed_audio_16k(const int16_t* samples, size_t count, float rms, bool allow_local_wake = false);
     bool trigger_local_wake(uint64_t detected_end);
+    bool accepts_local_music(uint64_t detected_end);
 
     // Trigger manual voice session (e.g., Action button press or Web UI "Push to Talk")
     void trigger_button_session(int duration_ms = 5500);
@@ -59,8 +62,9 @@ public:
     }
     // True only during an active voice turn (never during passive always_stream listening).
     bool is_turn_active() const {
-        return streaming_active_.load() && !always_stream_enabled();
+        return presenting_.load() || (streaming_active_.load() && !always_stream_enabled());
     }
+    void set_presenting(bool live) { presenting_.store(live); }
     json::Value get_status_json() const;
 
 private:
@@ -105,6 +109,7 @@ private:
 
     TtsAudioCallback tts_cb_;
     StateCallback state_cb_;
+    TextCallback text_cb_;
 
     int listen_fd_ = -1;
     std::shared_ptr<ClientConn> client_conn_;
@@ -113,6 +118,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> client_connected_{false};
     std::atomic<bool> streaming_active_{false};
+    std::atomic<bool> presenting_{false};
     std::atomic<bool> remote_run_pipeline_{false};
     std::string peer_addr_;
     std::string last_stt_text_;

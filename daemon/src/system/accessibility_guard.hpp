@@ -7,7 +7,6 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -47,7 +46,7 @@ std::vector<A11yServiceInfo> parse_query_services_output(const std::string& raw)
 // and stops immediately when keep_enabled is false.
 class AccessibilityGuard {
 public:
-    AccessibilityGuard() = default;
+    AccessibilityGuard();
     ~AccessibilityGuard();
 
     AccessibilityGuard(const AccessibilityGuard&) = delete;
@@ -64,6 +63,7 @@ public:
                                 std::string& out_error);
 
     void update_launcher_cache(const json::Value& arr);
+    json::Value verification_status(bool retry = false);
     std::vector<std::string> read_active_services_live();
     json::Value build_status_json(bool refresh_installed = true);
 
@@ -93,7 +93,7 @@ private:
     std::string last_error_;
     std::vector<std::string> last_active_services_;
     std::string last_accessibility_enabled_;
-    std::deque<int64_t> recent_restore_ms_;
+    void* verification_ = nullptr; // Rust handle guarded by mu_.
 
     mutable std::mutex cache_mu_;
     std::vector<A11yServiceInfo> launcher_cache_;

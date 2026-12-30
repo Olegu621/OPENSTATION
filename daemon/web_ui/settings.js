@@ -99,7 +99,7 @@
   familyHeading.classList.add("settings-secondary");
 
   const response = fold("Отклик и команды без имени", $("astWakeEn").closest(".grid-2-tight"),
-    row("astVoiceBargeIn"), row("astQuickMusic"), $("instantVoiceMount"), row("astWakeGuard"), row("astQuietWhisper"));
+    row("astVoiceBargeIn"), row("astQuickMusic"), row("astAnnounceMusic"), $("instantVoiceMount"), row("astWakeGuard"), row("astQuietWhisper"));
   row("micSensitivity").after($("followUpControl"), response);
   fold("Шумоподавление и эхо", row("captureMode"),
     $("nsEnable").closest(".grid-2-tight"), $("pdmGain").closest(".grid-2-tight"));
@@ -396,6 +396,7 @@
     ["astVoiceBargeIn", "Как прервать ответ голосом", "перебивание перебивать прерывание отключить не прерывать стоп голос речь ассистента"],
     ["instantVoiceMount", "Быстрые фразы", "команды без имени ассистента свои добавить настроить музыка офлайн без интернета"],
     ["astQuickMusic", "Команды без имени", "быстрые стоп следующая следующее музыка алиса bluetooth блютуз офлайн без интернета тише громче пауза"],
+    ["astAnnounceMusic", "Называть музыку при запуске", "озвучка объявления голос яндекс музыка треки плейлист что включаешь артист исполнитель"],
     ["astWakeGuard", "Защита от ложных срабатываний", "ложное пробуждение включается сама kws защита"],
     ["astQuietWhisper", "Тихий ответ на шёпот", "шепотом тихо алиса"],
     ["astFollowUp", "Пауза после ответа", "продолжение диалога слушать сколько секунд ждать ожидание следующей фразы тишина не приглушать звук алиса"],

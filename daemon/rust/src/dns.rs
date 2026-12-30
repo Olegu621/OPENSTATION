@@ -1,5 +1,6 @@
 //! Resolver-independent work. Only an authenticated Live setup can promote
 //! a route after a location denial. No credentials enter parallel probes.
+mod budget;
 #[cfg(any(test, target_os = "android", target_os = "linux"))]
 mod resolver;
 #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -13,6 +14,21 @@ const INTERVAL: i64 = 900_000;
 const BUSY: u32 = 1;
 const LOCATION: u32 = 2;
 const CHANGED: u32 = 4;
+
+/// Background route selection pins a peer only inside the assistant.
+/// A separate explicit DNS action may update Android settings on Max.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_dns_assistant_only(is_one: bool, explicit_action: bool) -> bool {
+    is_one || !explicit_action
+}
+
+#[test]
+fn automatic_recovery_never_changes_android_dns() {
+    assert!(os_dns_assistant_only(false, false));
+    assert!(os_dns_assistant_only(true, false));
+    assert!(os_dns_assistant_only(true, true));
+    assert!(!os_dns_assistant_only(false, true));
+}
 
 /// Mirrors DnsCheck in dns_auto.hpp. Times are monotonic milliseconds.
 #[unsafe(no_mangle)]

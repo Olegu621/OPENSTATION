@@ -1,7 +1,7 @@
 use super::{Bank, Error, Event, Relay, Wire, count, local_id, report_channel, resolve};
 use std::ffi::c_void;
 
-unsafe fn bytes<'a>(data: *const u8, size: usize) -> &'a [u8] {
+pub(super) unsafe fn bytes<'a>(data: *const u8, size: usize) -> &'a [u8] {
     if data.is_null() || size == 0 || size > 64 {
         return &[];
     }

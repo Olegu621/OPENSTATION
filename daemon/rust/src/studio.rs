@@ -119,7 +119,10 @@ impl Filters {
         } else {
             1.
         };
-        let voice = if normal && p.voice.is_finite() && (p.voice - 1.).abs() > 0.01 {
+        let voice = if matches!(p.source, STREAM | WYOMING)
+            && p.voice.is_finite()
+            && (p.voice - 1.).abs() > 0.01
+        {
             p.voice
         } else {
             1.
@@ -362,6 +365,30 @@ mod tests {
             rate,
             channels,
             continuous: 0,
+        }
+    }
+
+    #[test]
+    fn speech_gain_is_confined_to_tagged_replies_and_wyoming() {
+        let mut studio = blank();
+        let mut p = profile();
+        let pcm = [1000, -1000, 1200, -1200];
+        let mut out = [0; 4];
+        for (src, gain, expected) in [
+            (WYOMING, 2., 2000),
+            (0, 2., 1000),
+            (STREAM, 0.5, 500),
+            (MEASUREMENT, 2., 1000),
+            (WYOMING, 1., 1000),
+            (WYOMING, f64::NAN, 1000),
+        ] {
+            p.source = src;
+            p.voice = gain;
+            let (n, _) = studio
+                .render(input(&pcm, 48000, 2), &p, &pcm, &mut out)
+                .unwrap();
+            assert_eq!(n, 2);
+            assert_eq!(&out[..2], &[expected, -expected]);
         }
     }
 

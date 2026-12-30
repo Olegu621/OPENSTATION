@@ -5,6 +5,8 @@ mod android;
 pub mod art;
 pub mod matrix;
 pub mod model;
+#[cfg(any(test, target_os = "android"))]
+mod narration;
 #[allow(dead_code)]
 #[path = "../../../../daemon/rust/src/setup/motion.rs"]
 mod motion;

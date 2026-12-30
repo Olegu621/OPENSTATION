@@ -130,6 +130,7 @@ public:
     void request_abort();
     void close();
     bool is_connected() const { return connected_.load(); }
+    bool via_opengemini() const { return via_opengemini_.load(); }
     // Address of this TCP connection, retained after a rejected upgrade or
     // a close frame. Re-resolving a host can return a different peer.
     std::string connected_ip() const {
@@ -154,6 +155,7 @@ private:
     static int bio_recv(void* ctx, unsigned char* buf, size_t len);
 
     std::atomic<bool> connected_{false};
+    std::atomic<bool> via_opengemini_{false};
     std::atomic<bool> abort_req_{false};
     std::atomic<int> sock_fd_{-1};
     std::atomic<uint32_t> ping_count_{0};

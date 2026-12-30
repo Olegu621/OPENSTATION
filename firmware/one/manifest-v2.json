@@ -4,46 +4,46 @@
   "channel": "one",
   "device": "tulip-d1",
   "isBeta": true,
-  "version": "2.0.49",
+  "version": "2.0.50",
   "autonomous": true,
-  "changelog": "Станция 1 (бета). Исправили откат OTA и установку из Маркета на Android 6. Обновили управление Spotify и настройку ChatGPT. При переходе с 2.0.46 на втором шаге установится новый лаунчер 2.0.49.",
-  "buildTimeUtc": "2026-12-29T17:34:55Z",
+  "changelog": "Станция 1 (бета). Добавили OpenGemini с автоматическим резервом, озвучивание меню и обновлённый Маркет с Радио Рекорд. Улучшили вызов по имени, управление музыкой и ответы Home Assistant.",
+  "buildTimeUtc": "2026-12-30T03:36:56Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 21758240,
-      "sha256": "a5456387463e3f6607ffaf3a7fcd713527801bb3846eb2eb82fe1db899b80428",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/one-openstationd"
+      "size": 22026240,
+      "sha256": "85e2598003b7f0bed48657d295e90b680ab7a4f3a1bff0214698296192a107ee",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/one-openstationd"
     },
     "bootlogod": {
       "fileName": "bootlogod",
       "size": 672000,
       "sha256": "287d432d40dd4c6b75e8fb90cb6654806018a89cee71468cd08ff31b2ba7dbdb",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/one-bootlogod"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/one-bootlogod"
     },
     "launcher": {
       "fileName": "OpenStationLauncher.apk",
-      "size": 43547010,
-      "sha256": "e322550960c69673fee80a4ce535243aa25e6b3a3f0137ec62272dd4ff771fbc",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationLauncher.apk"
+      "size": 44011315,
+      "sha256": "1ee253fb59bb348ee1efad8826c6a8127c3aaae69b85d4913d30a18ca2e94623",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/OpenStationLauncher.apk"
     },
     "ime": {
       "fileName": "OpenStationIME.apk",
       "size": 685999,
       "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationIME.apk"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/OpenStationIME.apk"
     },
     "yst1_ampd": {
       "fileName": "yst1_ampd",
       "size": 13160,
       "sha256": "f1b72c3d58967b8ca6f95ae8f7f0c55dfa8b7f92891e0afd8756b80e4d66b01c",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/yst1_ampd"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/yst1_ampd"
     },
     "libyst1route": {
       "fileName": "libyst1route.so",
       "size": 18800,
       "sha256": "28fda1e8fdf42ead3ad9d71ee7c4d2ad3f1af8c65668b26f1242df6e782ffbf4",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/libyst1route.so"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/libyst1route.so"
     }
   }
 }

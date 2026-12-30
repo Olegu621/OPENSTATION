@@ -1,7 +1,7 @@
 //! Single-copy context for both name recognition and its stop continuation.
 //! The caller owns the fixed PCM store. The decoder borrows at most two
 //! contiguous ranges synchronously; it never receives a Rust allocation.
-use crate::gate::{IdleGate, os_gate_threshold};
+use crate::gate::{History, IdleGate, os_gate_threshold, os_wake_rollover};
 
 const WINDOW: usize = 512;
 const CAPACITY: usize = 40;
@@ -31,6 +31,35 @@ pub struct Range {
 const PRECEDING: u8 = 0;
 const REFRESH: u8 = 1;
 const CONTINUATION: u8 = 2;
+
+/// During playback the decoder can spend seconds tracking another voice.
+/// Start a clean hypothesis at a distinct foreground attack. The last 128 ms
+/// include the rising edge and the two frames needed to confirm it. This
+/// reuses the normal rollover path, with no second model or concurrent pass.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_refresh(
+    store: &mut Frames,
+    history: &History,
+    windows: i32,
+    mean: f32,
+    avg: f32,
+    pending: bool,
+    playback: bool,
+    replying: bool,
+) -> bool {
+    const ATTACK: u32 = 4;
+    if playback
+        && !replying
+        && !pending
+        && windows >= 24
+        && store.lead >= ATTACK
+        && history.foreground_onset()
+    {
+        store.lead = ATTACK;
+        return true;
+    }
+    os_wake_rollover(history, windows, mean, avg, pending)
+}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_push_frame(store: &mut Frames, window: &[f32; WINDOW]) {
@@ -129,6 +158,80 @@ pub extern "C" fn os_wake_speech(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gate::os_history_push;
+
+    #[test]
+    fn a_new_voice_during_playback_replays_just_the_attack() {
+        let mut history = History::default();
+        let mut store = Frames {
+            samples: [[0.; WINDOW]; CAPACITY],
+            head: 0,
+            filled: 0,
+            lead: 0,
+        };
+        // Wrap both circular buffers. A single loud beat must not qualify.
+        for i in 1..=122 {
+            let level = match i {
+                120 => 285.,
+                121 => 1600.,
+                122 => 1400.,
+                _ => 470.,
+            };
+            os_history_push(&mut history, level, 95., false, false);
+            os_wake_push_frame(&mut store, &[i as f32; WINDOW]);
+            if i < 122 {
+                assert!(!os_wake_refresh(
+                    &mut store, &history, i, 1., 1., false, true, false
+                ));
+            }
+        }
+        for (elapsed, pending, speaker, reply) in [
+            (23, false, true, false),
+            (122, true, true, false),
+            (122, false, false, false),
+            (122, false, true, true),
+        ] {
+            assert!(!os_wake_refresh(
+                &mut store, &history, elapsed, 1., 1., pending, speaker, reply
+            ));
+            assert_eq!(store.lead, PHRASE_LEAD + 1);
+        }
+        assert!(os_wake_refresh(
+            &mut store, &history, 122, 1., 1., false, true, false
+        ));
+        assert_eq!(
+            os_wake_context(&mut store, REFRESH | MUSIC_GRAPH),
+            Range {
+                start: 38,
+                count: 4
+            }
+        );
+        assert_eq!(store.samples[38][0], 119.);
+        assert_eq!(store.samples[1][0], 122.);
+        assert_eq!(os_wake_context(&mut store, CONTINUATION).count, 40);
+        assert_eq!(os_wake_context(&mut store, REFRESH).count, 0);
+    }
+
+    #[test]
+    fn silence_accents_and_stationary_audio_keep_the_existing_decoder() {
+        for (background, peak, last, floor) in [
+            (12., 1500., 1600., 50.),
+            (500., 1500., 480., 50.),
+            (500., 500., 500., 50.),
+            (400., 850., 850., 50.),
+            (45., 150., 150., 20.),
+            (500., 1700., 1450., 700.),
+        ] {
+            let mut h = History::default();
+            for _ in 0..22 {
+                os_history_push(&mut h, background, floor, true, false);
+            }
+            os_history_push(&mut h, peak, floor, true, false);
+            os_history_push(&mut h, last, floor, true, false);
+            assert!(!h.foreground_onset());
+        }
+    }
+
     #[test]
     fn refresh_includes_current_but_normal_start_excludes_it() {
         let mut store = Frames {

@@ -168,6 +168,7 @@ dependencies = [
  "libc",
  "openstation-plugin-ipc",
  "percent-encoding",
+ "ring",
  "rustls",
  "serde_json",
  "sha2",

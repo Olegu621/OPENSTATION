@@ -130,7 +130,7 @@ public:
     void play_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels, bool clocked = false) {
         play_pcm(samples, frame_count, sample_rate, channels, false, 0, clocked);
     }
-    void start_wyoming_tts();
+    void start_wyoming_tts(double voice_gain = 1.);
     void play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
@@ -146,6 +146,7 @@ public:
     // Pending decoded chunks in the playback queue (used by the local radio stream
     // decoder for backpressure so a network burst cannot build multi-second latency).
     size_t playback_queue_depth() const;
+    uint64_t wyoming_queued_frames() const;
     bool echo_reference_aligned() const { return aec_aligned_.load(); }
     int aec_source() const { return aec_source_.load(); }
     float playback_level() const { return playback_rms_.load(); }
@@ -171,6 +172,7 @@ private:
     void mute_changed(bool muted);
     struct PlayChunk {
         bool clocked = false;
+        bool wyoming = false;
         uint64_t epoch = 0;
         std::vector<int16_t> samples_48k_stereo;
         bool hold = false;
@@ -290,6 +292,7 @@ private:
     StudioDspTelemetry studio_dsp_tele_{};
 
     std::mutex dsp_play_mu_;
+    double wyoming_voice_gain_ = 1.;  // protected by dsp_play_mu_, independent of direct TTS
     PlaybackDsp playback_dsp_;
 
     RenderReference render_reference_;

@@ -185,6 +185,7 @@ struct AssistantConfig {
     std::string listener = "Общий";
     bool quick_commands = false; // legacy offline ASR
     bool quick_music_commands = true; // local stop/next/pause/louder/quieter during active music only
+    bool announce_music = false;
     int voice_volume_step = 10;       // percent step (1..30) for voice "тише" / "громче" commands
     std::string gemini_proxy_host = "smart-auto"; // Automatic SNI route fallback on geo-block (1007)
     std::string voice_name = "Aoede";
@@ -263,6 +264,7 @@ struct WyomingConfig {
     std::string device_name = platform::current_profile().short_model;
     bool always_stream = false;       // true for HA openWakeWord continuous stream, false for VAD/Button
     bool use_local_kws = false;       // trigger Wyoming turn via local Sherpa KWS wake word
+    bool quick_music_commands = false;
     int vad_threshold = 260;          // RMS threshold for VAD
     int mic_sample_rate = 16000;
     bool pulsar_nearest = false;

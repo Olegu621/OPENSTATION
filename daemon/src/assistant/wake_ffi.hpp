@@ -42,6 +42,7 @@ extern "C" void os_wake_input_clear(AudioInput*);
 extern "C" size_t os_wake_input_push(AudioInput*, const int16_t*, size_t, size_t);
 extern "C" size_t os_wake_input_drain(AudioInput*, float*, size_t);
 extern "C" uint32_t os_wake_streams(uint32_t flags);
+extern "C" uint32_t os_wyoming_local_mode(bool, bool, bool, bool, bool, bool, bool);
 extern "C" uint32_t os_wake_feed(uint32_t flags);
 extern "C" uint8_t os_voice_stop(uint32_t flags);
 extern "C" uint8_t os_voice_dispatch(uint8_t source, uint32_t flags);

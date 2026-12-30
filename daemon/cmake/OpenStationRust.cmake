@@ -14,7 +14,7 @@ option(OPENSTATION_RUST_CATALOG "Use Rust for assistant model lists, selection a
 option(OPENSTATION_RUST_MEDIA "Use Rust for Android media dispatch, focus and verification" ON)
 option(OPENSTATION_RUST_EQ16 "Run PCM conversion, stereo equalization and dynamics in Rust" ON)
 option(OPENSTATION_RUST_HA "Validate Home Assistant service requests in Rust" ON)
-option(OPENSTATION_RUST_ZIGBEE "Route independent Zigbee relays with Rust" ON)
+option(OPENSTATION_RUST_ZIGBEE "Route Zigbee relays and decode sensor reports with Rust" ON)
 option(OPENSTATION_RUST_IOT "Validate Yandex Smart Home pairing and route assistant commands in Rust" ON)
 option(OPENSTATION_RUST_DISPLAY "Calibrate Android screen margins with automatic rollback" ON)
 option(OPENSTATION_RUST_OTA "Use Rust for OTA versions, storage, release tracks and APK state" ON)
@@ -23,12 +23,13 @@ option(OPENSTATION_RUST_FACE "Use Rust for the matrix face catalogue and rendere
 option(OPENSTATION_RUST_DNS "Use Rust for resolver checks, DNS packets and route selection" ON)
 option(OPENSTATION_RUST_PLUGIN_HOST "Enable opt-in plugin host v4" ON)
 option(OPENSTATION_RUST_SETUP "Coordinate first run, OTA and presentation in Rust" ON)
+option(OPENSTATION_RUST_ACCESSIBILITY "Verify Android service binding and stop competing writers" ${ANDROID})
 option(OPENSTATION_RUST_WS "Parse Live WebSocket handshakes and close reasons in Rust" ON)
 option(OPENSTATION_RUST_GEMINI "Decode Gemini Live frames with the Rust core" ON)
 if(NOT ANDROID)
     set(OPENSTATION_RUST_DISPLAY OFF)
 endif()
-if(NOT (OPENSTATION_RUST_WIFI OR OPENSTATION_RUST_VOLUME OR OPENSTATION_RUST_RESAMPLER
+if(NOT (OPENSTATION_RUST_ACCESSIBILITY OR OPENSTATION_RUST_WIFI OR OPENSTATION_RUST_VOLUME OR OPENSTATION_RUST_RESAMPLER
         OR OPENSTATION_RUST_YOUTUBE OR OPENSTATION_RUST_PLAYER
         OR OPENSTATION_RUST_AUDIO_RECOVERY OR OPENSTATION_RUST_WAKE OR OPENSTATION_RUST_CATALOG OR OPENSTATION_RUST_MEDIA OR OPENSTATION_RUST_ZIGBEE OR OPENSTATION_RUST_IOT OR OPENSTATION_RUST_HA
         OR OPENSTATION_RUST_EQ16
@@ -191,7 +192,8 @@ function(openstation_rust_backend switch parity)
     endforeach()
 endfunction()
 
-openstation_rust_backend(OPENSTATION_RUST_ZIGBEE "" zigbee_button_test zigbee_color_test)
+openstation_rust_backend(OPENSTATION_RUST_ACCESSIBILITY "")
+openstation_rust_backend(OPENSTATION_RUST_ZIGBEE "" zigbee_button_test zigbee_color_test zigbee_protocol_test zigbee_mqtt_test)
 openstation_rust_backend(OPENSTATION_RUST_CATALOG "" chatgpt_oauth_test openai_realtime_test
     assistant_personality_config_test yandex_iot_access_test stability_test tuya_runtime_test
     connect_test native_vqe_config_test station_weather_test local_commands_test pulsar_config_test)
@@ -203,7 +205,9 @@ openstation_rust_backend(OPENSTATION_RUST_RESAMPLER resampler_parity_test
     resampler_16_24_test openai_realtime_test chatgpt_oauth_test)
 openstation_rust_backend(OPENSTATION_RUST_RESAMPLER realtime_audio_parity_test)
 openstation_rust_backend(OPENSTATION_RUST_YOUTUBE youtube_id_parity_test local_commands_test station_weather_test)
-openstation_rust_backend(OPENSTATION_RUST_PLAYER player_parity_test agent_action_test)
+openstation_rust_backend(OPENSTATION_RUST_PLAYER player_parity_test agent_action_test
+    music_router_test music_reply_policy_test music_speech_gate_test music_account_test artist_request_test
+    golden_setup short_music_command_test)
 openstation_rust_backend(OPENSTATION_RUST_AUDIO_RECOVERY audio_recovery_parity_test
     audio_recovery_policy_test playback_gap_policy_test audio_engine_policy_test
     audio_capture_test audio_acoustic_probe)
@@ -223,7 +227,8 @@ openstation_rust_backend(OPENSTATION_RUST_WAKE onset_parity_test
     live_turn_policy_test barge_onset_buffer_test)
 openstation_rust_backend(OPENSTATION_RUST_WAKE live_policy_parity_test listening_deadline_test)
 openstation_rust_backend(OPENSTATION_RUST_WAKE listening_parity_test recording_parity_test)
-openstation_rust_backend(OPENSTATION_RUST_WAKE wyoming_capture_parity_test wyoming_handshake_test)
+openstation_rust_backend(OPENSTATION_RUST_WAKE wyoming_capture_parity_test wyoming_handshake_test
+    framebuffer_scroll_test)
 openstation_rust_backend(OPENSTATION_RUST_EQ16 studio_parity_test)
 openstation_rust_backend(OPENSTATION_RUST_EQ16 pcm_parity_test)
 openstation_rust_backend(OPENSTATION_RUST_EQ16 limiter_parity_test)

@@ -9,6 +9,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace openstation::zigbee {
 
@@ -121,6 +122,32 @@ using Topics = std::map<std::string, std::string>;
 // Entries record successful sends, including deletions. Force a fresh snapshot
 // after reconnect even if the outage fell between two snapshots.
 class RetainedTopics {
+#ifdef OPENSTATION_RUST_ZIGBEE
+    RetainedCache* cache_ = os_zb_retained_new();
+    std::vector<RetainedRow> rows_;
+public:
+    RetainedTopics() = default;
+    RetainedTopics(const RetainedTopics&) = delete;
+    RetainedTopics& operator=(const RetainedTopics&) = delete;
+    ~RetainedTopics() { os_zb_retained_free(cache_); }
+
+    template <typename Publisher>
+    void sync(const std::string& host, int port, const Topics& desired, bool reconnect, Publisher publish) {
+        rows_.clear();
+        rows_.reserve(desired.size());
+        for (const auto& [key, value] : desired)
+            rows_.push_back({key.data(), key.size(), value.data(), value.size()});
+        os_zb_retained_sync(cache_, host.data(), host.size(), port, reconnect, rows_.data(),
+            rows_.size(), &publish,
+            [](void* context, const char* k, size_t n, const char* v, size_t m) -> bool {
+                try {
+                    return (*static_cast<Publisher*>(context))(std::string(k, n),
+                                                              m ? std::string(v, m) : std::string{});
+                } catch (...) { return false; }
+            });
+        rows_.clear();
+    }
+#else
     std::string host_;
     int port_ = 0;
     Topics sent_;
@@ -133,10 +160,9 @@ public:
             port_ = port;
         }
         for (auto it = sent_.begin(); it != sent_.end();) {
-            if (!desired.count(it->first) && publish(it->first, std::string{})) {
+            if (desired.count(it->first) ? reconnect : publish(it->first, std::string{})) {
                 it = sent_.erase(it);
             } else {
-                if (reconnect) it->second.clear();
                 ++it;
             }
         }
@@ -146,6 +172,7 @@ public:
             if (publish(topic, value)) sent_[topic] = value;
         }
     }
+#endif
 };
 
 inline Topics mirror_names(const std::vector<ZigbeeDevice>& devices) {
@@ -225,6 +252,11 @@ inline json::Value device_state(const ZigbeeDevice& dev) {
     if (dev.has_target_temp) st["target_temperature"] = Value::make_num(dev.target_temp_c);
     if (dev.has_hvac_mode) st["hvac_mode"] = Value::make_str(dev.hvac_mode);
     if (dev.has_humidity) st["humidity"] = Value::make_num(dev.humidity_pct);
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (dev.has_pressure) st["pressure"] = Value::make_num(dev.pressure_hpa);
+    if (const auto zone = dev.sensor(); zone.auxiliary_alarm && dev.has_alarm)
+        st[zone.info->state_key] = Value::make_bool(dev.alarm);
+#endif
     if (dev.has_soil_moisture) st["soilMoisture"] = Value::make_num(dev.soil_moisture_pct);
     if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
     if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
@@ -319,7 +351,11 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             result["zigbee2mqtt/" + dev.name] = result[state_topic];
 
         if (disc) {
-            std::string comp = (dev.category == "thermostat" || dev.has_target_temp) ? "climate"
+            std::string comp =
+#ifdef OPENSTATION_RUST_ZIGBEE
+                               dev.ias_class() ? "binary_sensor" :
+#endif
+                               (dev.category == "thermostat" || dev.has_target_temp) ? "climate"
                              : (dev.category == "light") ? "light"
                              : (dev.category == "switch" || dev.category == "plug") ? "switch"
                              : (dev.category == "motion" || dev.category == "contact") ? "binary_sensor"
@@ -407,6 +443,11 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                     cfg_j["dev_cla"] = Value::make_str("humidity");
                     cfg_j["unit_of_meas"] = Value::make_str("%");
                     cfg_j["val_tpl"] = Value::make_str("{{ value_json.humidity }}");
+#ifdef OPENSTATION_RUST_ZIGBEE
+                } else if (const auto* zone = dev.ias_class()) {
+                    cfg_j["dev_cla"] = Value::make_str(zone->device_class);
+                    cfg_j["val_tpl"] = Value::make_str(zone->value_tpl);
+#endif
                 } else if (dev.has_contact) {
                     cfg_j["dev_cla"] = Value::make_str("door");
                     cfg_j["val_tpl"] = Value::make_str("{{ 'OFF' if value_json.contact else 'ON' }}");
@@ -441,6 +482,12 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             result["homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config"] = cfg_j.dump(-1);
 
             const std::string dev_id = "openstation_zb_" + ieee_hex;
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (comp == "binary_sensor" && dev.ias_class()) {
+                result["homeassistant/climate/" + dev_id + "/config"] = "";
+                result["homeassistant/binary_sensor/" + dev_id + "_contact/config"] = "";
+            }
+#endif
             const bool primary_is_temp = (comp == "sensor" && dev.has_temp) || (comp == "climate");
             const bool primary_is_hum = (comp == "sensor" && !dev.has_temp && dev.has_humidity);
             const bool primary_is_contact = (!is_mqtt_button(dev) && comp != "climate" && comp != "light" &&
@@ -470,6 +517,10 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             if (dev.has_humidity && !primary_is_hum) {
                 add_aux_entity("sensor", "_hum", "Humidity", "humidity", "%", "{{ value_json.humidity }}");
             }
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (dev.has_pressure)
+                add_aux_entity("sensor", "_pressure", "Pressure", "atmospheric_pressure", "hPa", "{{ value_json.pressure }}");
+#endif
             if (dev.has_soil_moisture) {
                 add_aux_entity("sensor", "_soil_moisture", "Soil moisture", "moisture", "%", "{{ value_json.soilMoisture }}");
             }

@@ -114,6 +114,7 @@ struct AssistantCallbacks {
     std::function<void()> on_geo_blocked;
     // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".
     std::function<bool(uint64_t)> on_wyoming_wake;
+    std::function<bool(uint64_t)> wyoming_music_current;
 };
 
 struct DialogEntry {
@@ -139,7 +140,7 @@ public:
     json::Value gemini_key_pool_status_json() const;
     void set_mic_muted(bool muted);
     void set_mic_sensitivity(int sensitivity);
-    void set_wyoming_local_kws(bool enabled);
+    void set_wyoming_local_kws(uint32_t mode);
 
     void feed_audio_16k(const int16_t* samples, size_t count, float rms, float noise_rms, bool vqe_input = false,
                         float raw_rms = -1.0f, float raw_noise = 0.0f, bool echo_aligned = false,
@@ -162,6 +163,7 @@ public:
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
+    int set_gemini_method(const std::string& body, bool& changed);
     void on_gemini_route_ready(const std::string& api_key, const std::string& ip, bool changed, bool fresh);
     bool gemini_warm_ready() const { return warm_ready_flag_.load(); }
     std::string effective_gemini_live_model(const std::string& model) const {
@@ -280,7 +282,7 @@ private:
     json::Value build_setup_json(const AssistantConfig& c, bool announcement = false, bool manual_activity = false,
                                  SessionStyle style = SessionStyle::Normal,
                                  const std::string& resume_handle = "") const;
-    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, bool wyoming_local_kws = false);
+    static WakeWordSettings to_ww_settings(const AssistantConfig& c, int mic_sensitivity, bool stock_active, uint32_t wyoming_local_kws = 0);
     bool is_native_spotter_active(const AssistantConfig& c) const;
     bool is_stock_wake_active(const AssistantConfig& c) const;
     std::atomic<bool> native_spotter_ready_{false};
@@ -304,6 +306,7 @@ private:
     uint32_t quick_rule_pending_ = 0;
     uint64_t quick_music_epoch_ = 0;
     uint64_t quick_music_phone_ = 0;
+    uint64_t quick_music_end_ = 0;
     std::atomic<uint64_t> quick_epoch_{0};
     std::atomic<uint64_t> recovered_wakes_{0};
 
@@ -371,7 +374,7 @@ private:
     std::atomic<uint64_t> stock_wake_detections_{0};
     std::atomic<bool> stock_ready_{false};
     std::atomic<bool> stock_fallback_to_kws_{false};
-    std::atomic<bool> wyoming_local_kws_{false};
+    std::atomic<uint32_t> wyoming_local_kws_{0};
     std::mutex stock_mu_;
     StockSpotterHealth stock_health_;
     std::mutex barge_mu_;

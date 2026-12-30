@@ -2,6 +2,7 @@
 //! borrows caller-owned buffers. The optional KWS dictionary is owned by Rust.
 #![deny(unsafe_op_in_unsafe_fn)]
 
+mod accessibility;
 mod audio_recovery;
 mod catalog;
 mod compressor;
@@ -31,6 +32,8 @@ mod network;
 #[cfg(any(test, target_os = "android"))]
 mod one_install;
 mod onset;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod opengemini;
 mod ota;
 #[cfg(any(test, target_os = "android"))]
 mod ota_process;
@@ -43,6 +46,7 @@ mod proxy;
 mod recording;
 mod resampler;
 mod setup;
+mod speech_gain;
 mod startup_volume;
 mod studio;
 mod timing;

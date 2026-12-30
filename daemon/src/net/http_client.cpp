@@ -1,4 +1,6 @@
 #include "net/http_client.hpp"
+#include "assistant/dns_rust.hpp"
+#include "assistant/gemini_location.hpp"
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/tls_ws_client.hpp"
 #include "utils/logger.hpp"
@@ -407,13 +409,12 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     const std::string& tcp_host = !req.connect_host_override.empty()
                                       ? req.connect_host_override
                                       : (req.connect_host.empty() ? u.host : req.connect_host);
-    int fd = connect_tcp(tcp_host, u.host, use_tls && req.verify_tls, u.port, rem_ms(), req.abort_req, conn_err);
-    if (fd < 0) {
-        resp.error = conn_err;
+    if (tcp_host == kGeminiPrimaryTarget) {
+        resp.error = "Reserved TCP target";
         return resp;
     }
-
-    BioCtx bio{fd, req.abort_req};
+    int fd = -1;
+    BioCtx bio{-1, req.abort_req};
     mbedtls_ssl_context ssl {};
     mbedtls_ssl_config conf {};
     mbedtls_ctr_drbg_context drbg {};
@@ -434,7 +435,27 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
         }
     };
 
-    if (use_tls) {
+    // Keep retries strictly before the first HTTP byte. Both attempts and
+    // the response share one deadline, Host header, SNI and CA chain.
+    const auto request_deadline = deadline;
+    const bool gemini = req.gemini_assistant && use_tls && req.verify_tls && u.port == 443 &&
+                        u.host == "generativelanguage.googleapis.com";
+    auto open_connection = [&](bool relay, int budget_ms) {
+        deadline = std::min(request_deadline, std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(budget_ms));
+        resp.error.clear();
+        // A background agent may still hold a Smart DNS IP from before the switch.
+        const bool direct = gemini && os_gemini_direct();
+        const bool opengemini = relay && !direct;
+        const auto& endpoint = direct ? u.host : tcp_host;
+        fd = connect_tcp(opengemini ? kGeminiPrimaryTarget : endpoint, u.host, use_tls && req.verify_tls,
+                         u.port, rem_ms(), req.abort_req, conn_err);
+        if (fd < 0) {
+            resp.error = conn_err;
+            return false;
+        }
+        bio.fd = fd;
+        if (!use_tls) return true;
         mbedtls_ssl_init(&ssl);
         mbedtls_ssl_config_init(&conf);
         mbedtls_ctr_drbg_init(&drbg);
@@ -449,7 +470,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                                               MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT)) != 0) {
             resp.error = "TLS config failed: " + mbed_err(rc);
             cleanup();
-            return resp;
+            return false;
         }
 
         if (req.verify_tls) {
@@ -464,7 +485,7 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             (rc = mbedtls_ssl_set_hostname(&ssl, u.host.c_str())) != 0) {
             resp.error = "TLS setup failed: " + mbed_err(rc);
             cleanup();
-            return resp;
+            return false;
         }
         mbedtls_ssl_set_bio(&ssl, &bio, &tls_bio_send, &tls_bio_recv, nullptr);
 
@@ -476,14 +497,14 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
                 if (r <= 0) {
                     resp.error = "TLS handshake timeout";
                     cleanup();
-                    return resp;
+                    return false;
                 }
                 short ev = (rc == MBEDTLS_ERR_SSL_WANT_WRITE) ? POLLOUT : POLLIN;
                 int pr = wait_fd(fd, ev, r, req.abort_req);
                 if (pr <= 0) {
                     resp.error = (pr == -2) ? "aborted" : "TLS handshake timeout";
                     cleanup();
-                    return resp;
+                    return false;
                 }
                 continue;
             }
@@ -492,14 +513,27 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
             if (vf != 0) mbedtls_x509_crt_verify_info(vb, sizeof(vb), "", vf);
             resp.error = "TLS handshake failed: " + mbed_err(rc) + (vf ? std::string(" ") + vb : "");
             cleanup();
-            return resp;
+            return false;
         }
         if (aborted(req.abort_req)) {
             resp.error = "aborted";
             cleanup();
-            return resp;
+            return false;
         }
+        resp.via_opengemini = opengemini;
+        return true;
+    };
+    const bool ready = gemini
+        ? gemini_connect(rem_ms(), true, [&](bool opengemini, int budget_ms) {
+            const bool ok = open_connection(opengemini, budget_ms);
+            return aborted(req.abort_req) ? -1 : ok ? 1 : 0;
+        })
+        : open_connection(false, rem_ms());
+    if (!ready) {
+        cleanup();
+        return resp;
     }
+    deadline = request_deadline;
 
     auto write_all = [&](const uint8_t* data, size_t len) -> bool {
         size_t off = 0;
@@ -872,6 +906,8 @@ HttpClientResponse perform_single(const HttpClientRequest& req) {
     }
     const size_t effective_bytes = stream_to_sink ? streamed_bytes : resp.body.size();
     resp.ok = (resp.status_code > 0 && !body_timed_out && !sink_aborted && (!io_incomplete || effective_bytes >= cap));
+    if (resp.via_opengemini && (resp.status_code == 400 || resp.status_code == 403) &&
+        gemini_location_rejected(resp.body)) os_gemini_location_denied();
     return resp;
 }
 
@@ -952,6 +988,7 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                         }
                     }
                     ParsedUrl target = parse_url(next_url);
+                    cur.gemini_assistant = false;
                     const bool same_origin = target.valid && base.valid &&
                         to_lower_ascii(target.scheme) == to_lower_ascii(base.scheme) &&
                         to_lower_ascii(target.host) == to_lower_ascii(base.host) &&
@@ -963,7 +1000,7 @@ HttpClientResponse http_perform(const HttpClientRequest& req) {
                             std::string name = to_lower_ascii(it->first);
                             if (name == "authorization" || name == "proxy-authorization" ||
                                 name == "cookie" || name == "cookie2" || name == "host" ||
-                                name == "x-api-key" || name == "x-auth-token" ||
+                                name == "x-api-key" || name == "x-goog-api-key" || name == "x-auth-token" ||
                                 name.rfind("x-auth-", 0) == 0) {
                                 it = cur.headers.erase(it);
                             } else {

@@ -376,6 +376,7 @@ inline bool make_chat_request(const AssistantConfig& cfg, const std::string& tex
         const std::string eff_base =
             cloud_chat::effective_base_url(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
         req.url = cloud_chat::endpoint(cfg.cloud_provider, cfg.cloud_workspace, cfg.cloud_base_url);
+        req.gemini_assistant = cfg.cloud_provider == "gemini_openai" && cfg.cloud_base_url.empty();
         const bool need_key = cloud_chat::requires_api_key(cfg.cloud_provider, eff_base);
         const bool has_key = !cfg.cloud_api_key.empty();
         if (req.url.empty() || cloud_chat::model(cfg.cloud_provider, cfg.cloud_model).empty())

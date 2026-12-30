@@ -104,7 +104,7 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
         else if (hit == "music_quieter_long") action = A::QuieterLong;
         else if (hit == "music_louder") action = A::Louder;
         else if (hit == "music_quieter") action = A::Quieter;
-        else if (flags & MusicStopHit) action = A::Stop;
+        else if (hit == "music_stop" || (flags & MusicStopHit)) action = A::Stop;
         else return A::Pass;
     }
     const auto raw = action;
@@ -147,7 +147,6 @@ inline MusicAction recognize_music(MusicTracker& state, const WakeAddressHistory
 #ifdef OPENSTATION_RUST_WAKE
 namespace wake_ffi {
 extern "C" bool os_wake_playback_signal(float, float, float, bool);
-extern "C" bool os_wake_rollover(const WakeAddressHistory*, int32_t, float, float, bool);
 extern "C" uint32_t os_wake_music(MusicTracker*, const WakeAddressHistory*, Bytes,
                                    int64_t now, int64_t last_name, uint32_t flags);
 }

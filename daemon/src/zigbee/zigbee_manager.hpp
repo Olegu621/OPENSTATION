@@ -182,6 +182,16 @@ struct ZigbeeDevice {
     bool occupancy = false;
     bool has_alarm = false;
     bool alarm = false;
+#ifdef OPENSTATION_RUST_ZIGBEE
+    int32_t zone_type = -1;
+    uint32_t zone_reads = 0;
+    int64_t next_zone_read_ms = 0;
+    uint8_t zone_ep = 0;
+    zigbee::ZoneProfile sensor() const {
+        return zigbee::os_zb_zone(model.data(), model.size(), zone_type, has_cluster(0x0500), has_cluster(0x0201));
+    }
+    const zigbee::IasZoneClass* ias_class() const { return sensor().info; }
+#endif
     bool has_contact = false;
     bool contact = true;
     bool has_battery = false;
@@ -413,6 +423,9 @@ private:
     bool unique_gang_locked(uint64_t id) const;
     std::vector<ZigbeeDevice> views_locked() const;
     static void update_device_category_locked(ZigbeeDevice& d);
+#ifdef OPENSTATION_RUST_ZIGBEE
+    void read_zone_locked(ZigbeeDevice& dev, uint8_t ep);
+#endif
     static std::string normalize_ascii_lower(const std::string& s);
 
     bool load_network_db();

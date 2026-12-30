@@ -559,7 +559,7 @@ void WakeWordEngine::worker_loop() {
             music_keywords.clear();
             if (cur.quick_music_commands && !tokenizer.empty()) {
                 music_keywords = idle_keywords.empty() ? normal_keywords : idle_keywords;
-                music_keywords += tokenizer.music_graph(cur.mic_sensitivity);
+                music_keywords += tokenizer.music_graph(cur.mic_sensitivity, !has_stop_graph);
             }
 #ifdef OPENSTATION_RUST_WAKE
             tokenizer.extend_graph(music_keywords, idle_keywords.empty() ? normal_keywords : idle_keywords,
@@ -1123,7 +1123,7 @@ void WakeWordEngine::worker_loop() {
                 if (const char* command = music_action_name(action)) {
                     if (worker_generation == queue_generation_.load() && !paused_ && running_ && !during_reply_) {
                         LOGI("WakeWord", "Quick music command: %s", command);
-                        music_cb_(command, static_cast<uint32_t>(action));
+                        music_cb_(command, static_cast<uint32_t>(action), window_end_sample);
                     }
                 }
                 return action != MusicAction::Pass;
@@ -1153,8 +1153,8 @@ void WakeWordEngine::worker_loop() {
                     submitted += kVadWin;
                     if (continuous_audio) {
 #ifdef OPENSTATION_RUST_WAKE
-                        if (wake_ffi::os_wake_rollover(&address, ++music_cont_wins, mean_sq,
-                                                        avg_music_sq, music_tracker.pending())) {
+                        if (wf::os_wake_refresh(frames.get(), &address, ++music_cont_wins, mean_sq,
+                                                avg_music_sq, music_tracker.pending(), speaker_playing, reply)) {
 #else
                         if (++music_cont_wins >= 937 &&
                             (mean_sq <= avg_music_sq * 0.85f || music_cont_wins >= 1250)) {

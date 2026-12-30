@@ -265,6 +265,60 @@ impl Modes {
     }
 }
 
+// A mode readback confirms a timing only. On Max the transmitter can
+// retain the preceding TV's colour format after a display change.
+fn color_token(raw: &str) -> Option<String> {
+    let (space, depth) = raw.trim().split_once(',')?;
+    let space = space.trim().to_ascii_lowercase();
+    let depth = depth.trim().to_ascii_lowercase();
+    if matches!(space.as_str(), "rgb" | "444" | "422" | "420")
+        && matches!(depth.as_str(), "8bit" | "10bit" | "12bit" | "16bit")
+    {
+        Some(format!("{space},{depth}"))
+    } else {
+        None
+    }
+}
+
+fn inspect(hw: &impl Driver) -> Value {
+    let modes = Modes::read(hw);
+    let mut out = modes.describe();
+    if modes.connected != Some(true) {
+        return out;
+    }
+    let color = color_token(&hw.read("attr"));
+    let mut supported = Vec::new();
+    for token in hw.read("dc_cap").lines().filter_map(color_token) {
+        if !supported.contains(&token) {
+            supported.push(token);
+        }
+    }
+    // Discard the mixed snapshot if the output changed during discovery.
+    // Never use colour capabilities to grant a mode or write a sysfs node.
+    if hw.read("hpd_state") != "1" || hw.read("current") != modes.current {
+        return Modes::read(hw).describe();
+    }
+    if !supported.is_empty() {
+        out["colorFormats"] = json!(supported);
+    }
+    if let Some(color) = color {
+        if color.starts_with("420,")
+            && Timing::parse(&modes.current).is_some_and(|t| t.lines <= 1080 && !t.chroma420)
+        {
+            let suggestion = if !modes.edid_error && supported.iter().any(|c| c == "rgb,8bit") {
+                "Если цвета искажены, проверьте, можно ли выбрать RGB 8 бит в настройках экрана."
+            } else {
+                "Если цвета искажены, проверьте формат цвета в настройках экрана."
+            };
+            out["modeHint"] = json!(format!(
+                "Станция передаёт цвет в формате 4:2:0. {suggestion}"
+            ));
+        }
+        out["color"] = json!(color);
+    }
+    out
+}
+
 fn problem(code: u32, reason: &str) -> (u32, Value) {
     (code, json!({"ok":false,"error":reason}))
 }
@@ -342,7 +396,7 @@ pub unsafe extern "C" fn os_hdmi_request(
         return std::ptr::null_mut();
     }
     let (code, body) = match op {
-        0 => (200, Modes::read(&Android).describe()),
+        0 => (200, inspect(&Android)),
         1 if !buf.is_null() && (1..=MAX_REQUEST).contains(&len) => {
             // SAFETY: bounded by MAX_REQUEST, borrowed only during apply.
             apply(&Android, unsafe { std::slice::from_raw_parts(buf, len) })
@@ -373,6 +427,8 @@ mod tests {
     struct Sink<'a> {
         caps: &'a str,
         edid: &'a str,
+        color: &'a str,
+        colors: &'a str,
         current: RefCell<String>,
         writes: RefCell<Vec<String>>,
         plugged: Cell<Option<bool>>,
@@ -383,6 +439,8 @@ mod tests {
         fn read(&self, attr: &str) -> String {
             match attr {
                 "disp_cap" => self.caps.into(),
+                "attr" => self.color.into(),
+                "dc_cap" => self.colors.into(),
                 "current" => self.current.borrow().clone(),
                 "hpd_state" => match self.plugged.get() {
                     Some(true) => "1",
@@ -406,6 +464,55 @@ mod tests {
             }
             !self.refuse
         }
+    }
+
+    #[test]
+    fn monitor_inherits_tv_color_without_authorizing_new_modes_or_writes() {
+        let mut sink = Sink {
+            caps: "1080p60hz\n2160p60hz",
+            plugged: Cell::new(Some(true)),
+            current: RefCell::new("1080p60hz".into()),
+            color: "420,12bit\r\n",
+            colors: "420,12bit\nRGB, 8bit\nrgb,8bit\n444,10bit\nunknown\n2160p50hz",
+            ..Sink::default()
+        };
+        let status = inspect(&sink);
+        assert_eq!(status["color"], "420,12bit");
+        assert_eq!(
+            status["colorFormats"],
+            json!(["420,12bit", "rgb,8bit", "444,10bit"])
+        );
+        assert_eq!(status["modes"], json!(["1080p60hz", "2160p60hz"]));
+        assert!(status["modeHint"].as_str().unwrap().contains("RGB 8"));
+        sink.colors = "420,12bit";
+        assert!(!inspect(&sink)["modeHint"].as_str().unwrap().contains("RGB"));
+        sink.current.replace("2160p60hz".into());
+        assert!(inspect(&sink).get("modeHint").is_none());
+        sink.current.replace("1080p60hz".into());
+        sink.color = "rgb,8bit";
+        assert!(inspect(&sink).get("modeHint").is_none());
+        assert!(sink.writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn disconnected_or_malformed_color_does_not_create_options() {
+        let mut sink = Sink {
+            plugged: Cell::new(Some(true)),
+            current: RefCell::new("1080p60hz".into()),
+            color: "420,12bit\nrgb,8bit",
+            colors: "rgb,8bitjunk\n444,8bit,more\nRGB\n420,7bit",
+            ..Sink::default()
+        };
+        let status = inspect(&sink);
+        assert!(status.get("color").is_none() && status.get("colorFormats").is_none());
+        sink.color = "420,12bit";
+        sink.colors = "rgb,8bit";
+        sink.lose_signal = true;
+        let status = inspect(&sink);
+        assert_eq!(status["connected"], false);
+        assert!(status.get("color").is_none() && status.get("colorFormats").is_none());
+        assert!(status.get("modeHint").is_none());
+        assert!(sink.writes.borrow().is_empty());
     }
 
     #[test]

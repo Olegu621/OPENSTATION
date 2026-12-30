@@ -6,6 +6,7 @@
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/smart_dns.hpp"
 #include "assistant/tls_ws_client.hpp"
+#include "assistant/ws_handshake.hpp"
 #include "net/http_client.hpp"
 #include "platform/device_profile.hpp"
 #include "system/station_helpers.hpp"
@@ -25,7 +26,6 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -47,6 +47,22 @@ namespace {
 constexpr const char* kGeminiHost = "generativelanguage.googleapis.com";
 constexpr const char* kGeminiWsPathPrefix =
     "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=";
+
+struct ProxyBudget {
+    static int64_t now() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    const std::atomic<bool>* stop = nullptr;
+    ws_handshake::Window window{now(), INT32_MAX};
+    int left(int cap = INT32_MAX, ProxyPhase phase = ProxyPhase::Io) const {
+        return os_dns_proxy_ms(window.remaining(now(), cap), phase, stop && stop->load());
+    }
+    ProxyBudget slice(ProxyPhase phase) const {
+        const auto start = now();
+        return {stop, {start, left(INT32_MAX, phase)}};
+    }
+};
 
 std::mutex cache_mu;
 std::string cache_host, cache_address;
@@ -262,7 +278,7 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
                                        int timeout_ms = 2200,
                                        const std::atomic<bool>* abort_req = nullptr,
                                        int* tcp_ms = nullptr) {
-    if (packet.size() > 65000 || sni_host.empty()) return {};
+    if (timeout_ms <= 0 || packet.size() > 65000 || sni_host.empty()) return {};
     if (abort_req && abort_req->load()) return {};
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(timeout_ms);
@@ -378,20 +394,22 @@ std::vector<std::string> query_dns_dot(const std::string& server_ip,
 
 std::vector<std::string> query_dns_doh(const std::string& doh_url,
                                        const std::vector<unsigned char>& question,
-                                       int timeout_ms = 2500,
-                                       const std::atomic<bool>* abort_req = nullptr) {
+                                       const ProxyBudget& budget) {
     if (doh_url.empty() || question.empty()) return {};
-    if (abort_req && abort_req->load()) return {};
     const std::vector<unsigned char> pkt = build_dns_query_packet(0, question);
     const std::string b64 = base64url_encode_nopad(pkt.data(), pkt.size());
     HttpClientRequest req;
     req.method = "GET";
     req.url = doh_url + "?dns=" + b64;
     req.headers["Accept"] = "application/dns-message";
-    req.timeout_ms = timeout_ms;
+    req.timeout_ms = budget.left(2000, ProxyPhase::Doh);
+    if (!req.timeout_ms) return {};
+    req.allow_redirect = [&](const std::string&, std::string&) {
+        return budget.left(2000, ProxyPhase::Doh) > 0;
+    };
     req.max_redirects = 2;
     req.max_body_bytes = 16384;
-    req.abort_req = abort_req;
+    req.abort_req = budget.stop;
     HttpClientResponse resp = http_perform(req);
     if (!resp.ok || resp.status_code != 200 || resp.body.empty()) return {};
     return parse_smart_dns_reply(reinterpret_cast<const unsigned char*>(resp.body.data()),
@@ -404,10 +422,10 @@ std::vector<std::string> query_dns_udp(const std::string& server_ip,
                                        const std::vector<unsigned char>& question,
                                        int timeout_ms = 900,
                                        const std::atomic<bool>* abort_req = nullptr) {
-    if (abort_req && abort_req->load()) return {};
+    if (timeout_ms <= 0 || (abort_req && abort_req->load())) return {};
     sockaddr_in server{};
     if (!build_dns_sockaddr(server_ip, 53, server)) return {};
-    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return {};
     std::vector<std::string> answers;
     if (connect(fd, reinterpret_cast<sockaddr*>(&server), sizeof(server)) == 0 &&
@@ -419,7 +437,7 @@ std::vector<std::string> query_dns_udp(const std::string& server_ip,
                 deadline - std::chrono::steady_clock::now()).count());
             if (rem <= 0) break;
             pollfd pfd{fd, POLLIN, 0};
-            int pr = ::poll(&pfd, 1, std::min(rem, 250));
+            int pr = ::poll(&pfd, 1, std::min(rem, abort_req ? 40 : 250));
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -444,8 +462,9 @@ std::vector<std::string> query_dns_tcp(const std::string& server_ip,
                                        const std::vector<unsigned char>& question,
                                        int timeout_ms = 1100,
                                        const std::atomic<bool>* abort_req = nullptr) {
-    if (packet.size() > 65000) return {};
+    if (timeout_ms <= 0 || packet.size() > 65000) return {};
     if (abort_req && abort_req->load()) return {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     int fd = connect_ipv4_nonblock(server_ip, 53, timeout_ms, abort_req);
     if (fd < 0) return {};
     std::vector<std::string> answers;
@@ -453,9 +472,8 @@ std::vector<std::string> query_dns_tcp(const std::string& server_ip,
     framed[0] = static_cast<unsigned char>(packet.size() >> 8);
     framed[1] = static_cast<unsigned char>(packet.size() & 0xff);
     std::copy(packet.begin(), packet.end(), framed.begin() + 2);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, timeout_ms));
     size_t sent = 0;
-    while (sent < framed.size()) {
+    while (sent < framed.size() && std::chrono::steady_clock::now() < deadline) {
         if (abort_req && abort_req->load()) break;
         ssize_t n = send(fd, framed.data() + sent, framed.size() - sent, MSG_NOSIGNAL);
         if (n > 0) { sent += static_cast<size_t>(n); continue; }
@@ -465,7 +483,7 @@ std::vector<std::string> query_dns_tcp(const std::string& server_ip,
                 deadline - std::chrono::steady_clock::now()).count());
             if (rem <= 0) break;
             pollfd wp{fd, POLLOUT, 0};
-            int pr = ::poll(&wp, 1, std::min(rem, 250));
+            int pr = ::poll(&wp, 1, std::min(rem, abort_req ? 40 : 250));
             if (pr >= 0 || errno == EINTR) continue;
         }
         break;
@@ -479,7 +497,7 @@ std::vector<std::string> query_dns_tcp(const std::string& server_ip,
                 deadline - std::chrono::steady_clock::now()).count());
             if (rem <= 0) break;
             pollfd rp{fd, POLLIN, 0};
-            int pr = ::poll(&rp, 1, std::min(rem, 250));
+            int pr = ::poll(&rp, 1, std::min(rem, abort_req ? 40 : 250));
             if (pr < 0) {
                 if (errno == EINTR) continue;
                 break;
@@ -512,14 +530,14 @@ void append_unique_ip(std::vector<std::string>& dst, const std::string& ip) {
 }
 
 std::vector<std::string> resolve_host_ips(const char* hostname, size_t max_ips,
-                                          const std::atomic<bool>* abort_req) {
+                                          const ProxyBudget& budget) {
     std::vector<std::string> out;
     if (!hostname || !*hostname) return out;
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     addrinfo* results = nullptr;
-    if (resolver::resolve(hostname, "443", hints, &results, 1200, abort_req) != 0 || !results) return out;
+    if (resolver::resolve(hostname, "443", hints, &results, budget.left(1200), budget.stop) != 0 || !results) return out;
     for (auto* p = results; p && out.size() < max_ips; p = p->ai_next) {
         char ip[INET_ADDRSTRLEN]{};
         const void* src = &reinterpret_cast<sockaddr_in*>(p->ai_addr)->sin_addr;
@@ -533,10 +551,11 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
                                                  const std::string& ca_path,
                                                  bool allow_system_resolve,
                                                  bool* out_dot_ok = nullptr,
-                                                 const std::atomic<bool>* abort_req = nullptr,
+                                                 const ProxyBudget& budget = {},
                                                  int* tcp_ms = nullptr) {
     if (out_dot_ok) *out_dot_ok = false;
-    if (abort_req && abort_req->load()) return {};
+    if (!budget.left()) return {};
+    const auto* abort_req = budget.stop;
     const std::vector<unsigned char> question = build_dns_a_question(kGeminiHost);
     const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
     const uint16_t id = static_cast<uint16_t>((ticks ^ static_cast<decltype(ticks)>(getpid())) | 1);
@@ -547,7 +566,7 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
     // Android resolves the provider by hostname. Smart DNS operators rotate
     // endpoints. Prefer their current A records over baked-in bootstrap IPs.
     if (allow_system_resolve || spec.is_smart_dns || !spec.resolver_ips[0]) {
-        for (const auto& ip : resolve_host_ips(spec.host, 2, abort_req))
+        for (const auto& ip : resolve_host_ips(spec.host, 2, budget))
             append_unique_ip(resolved_resolvers, ip);
     }
     for (const char* ip : spec.resolver_ips) {
@@ -562,7 +581,7 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
             // A second address should fit into the same scan budget, not
             // double all TCP and TLS timeouts when a resolver is offline.
             const int timeout = resolved_resolvers.size() > 1 ? 1350 : 2100;
-            dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, timeout, abort_req, tcp_ms);
+            dot_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, budget.left(timeout), abort_req, tcp_ms);
         }
         *out_dot_ok = !dot_answers.empty();
         // Private DNS cannot use a DoH or unencrypted fallback. Stop here
@@ -570,17 +589,17 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
         return dot_answers;
     }
     if (spec.doh_url && *spec.doh_url && dns_answers.empty() && !(abort_req && abort_req->load())) {
-        dns_answers = query_dns_doh(spec.doh_url, question, 2000, abort_req);
+        dns_answers = query_dns_doh(spec.doh_url, question, budget);
     }
     for (size_t i = 0; i < resolved_resolvers.size() && dns_answers.empty() && i < 2; ++i) {
         if (abort_req && abort_req->load()) break;
-        dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, 2000, abort_req);
+        dns_answers = query_dns_dot(resolved_resolvers[i], spec.host, pkt, id, question, ca_path, budget.left(2000), abort_req);
     }
     if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
-        dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, 900, abort_req);
+        dns_answers = query_dns_udp(resolved_resolvers[0], pkt, id, question, budget.left(900), abort_req);
     }
     if (dns_answers.empty() && !resolved_resolvers.empty() && !(abort_req && abort_req->load())) {
-        dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, 1100, abort_req);
+        dns_answers = query_dns_tcp(resolved_resolvers[0], pkt, id, question, budget.left(1100), abort_req);
     }
     // A DNS server's own IP is not proof that its answers lead to Gemini.
     // Keep legacy proxy hints only for the explicit smart-auto connection path.
@@ -596,8 +615,8 @@ std::vector<std::string> query_single_dns_server(const DnsServerSpec& spec,
 // No borrowed context outlives the scan. A system thread limit at boot
 // reduces parallelism instead of taking down the service.
 template<class Work>
-void run_dns_queries(size_t count, const std::atomic<bool>* stop, Work work) {
-    const auto cancelled = [stop] { return stop && stop->load(); };
+void run_dns_queries(size_t count, const ProxyBudget& budget, Work work) {
+    const auto cancelled = [&] { return !budget.left(); };
     auto call = [&](size_t i) noexcept -> uint32_t {
         if (cancelled()) return 0;
         try {
@@ -630,15 +649,15 @@ void run_dns_queries(size_t count, const std::atomic<bool>* stop, Work work) {
 #endif
 }
 
-std::vector<std::string> query_smart_dns(const std::string& ca_path, const std::atomic<bool>* abort_req) {
+std::vector<std::string> query_smart_dns(const std::string& ca_path, const ProxyBudget& budget) {
     const auto& specs = known_dns_servers();
     std::vector<const DnsServerSpec*> smart_specs;
     for (const auto& s : specs) {
         if (s.is_smart_dns && !s.manual_only) smart_specs.push_back(&s);
     }
     std::vector<std::vector<std::string>> per_spec(smart_specs.size());
-    run_dns_queries(smart_specs.size(), abort_req, [&](size_t i) {
-        per_spec[i] = query_single_dns_server(*smart_specs[i], ca_path, true, nullptr, abort_req);
+    run_dns_queries(smart_specs.size(), budget, [&](size_t i) {
+        per_spec[i] = query_single_dns_server(*smart_specs[i], ca_path, true, nullptr, budget);
     });
 
     // Round-robin across Smart DNS providers so no single provider fills the probe cap.
@@ -654,7 +673,8 @@ std::vector<std::string> query_smart_dns(const std::string& ca_path, const std::
 }
 
 bool probe_gemini_endpoint(const std::string& ip, const std::string& ca_path,
-                           int& ms, std::string& error, const std::atomic<bool>* abort_req) {
+                           int& ms, std::string& error, const std::atomic<bool>* abort_req,
+                           int timeout_ms = 2400) {
     ms = -1;
     error.clear();
     if (abort_req && abort_req->load()) {
@@ -663,7 +683,7 @@ bool probe_gemini_endpoint(const std::string& ip, const std::string& ca_path,
     }
     const auto start = std::chrono::steady_clock::now();
     TlsWsClient ws;
-    if (!ws.connect(kGeminiHost, 443, "", ca_path, error, 2400, ip, true, {}, nullptr, false, abort_req))
+    if (!ws.connect(kGeminiHost, 443, "", ca_path, error, timeout_ms, ip, true, {}, nullptr, false, abort_req))
         return false;
     if (gemini_location_ip_rejected(ws.connected_ip())) {
         error = "Gemini rejected this route's location";
@@ -677,10 +697,11 @@ bool probe_gemini_endpoint(const std::string& ip, const std::string& ca_path,
 std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::string& host,
                                                                      const std::string& ca_path,
                                                                      const std::string& exclude,
-                                                                     const std::atomic<bool>* abort_req = nullptr) {
-    if (host.empty() || (abort_req && abort_req->load())) return {};
+                                                                     const ProxyBudget& budget = {}) {
+    if (host.empty() || !budget.left()) return {};
+    const auto dns = budget.slice(ProxyPhase::Dns);
     if (std::time(nullptr) < 1700000000LL) {
-        ensure_sntp_time(1500);
+        ensure_sntp_time(dns.left(1500));
     }
     unsigned char numeric[sizeof(in6_addr)];
     if (inet_pton(AF_INET, host.c_str(), numeric) == 1 ||
@@ -691,12 +712,12 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
 
     std::vector<std::string> addresses;
     if (host == "smart-auto") {
-        addresses = query_smart_dns(ca_path, abort_req);
+        addresses = query_smart_dns(ca_path, dns);
     } else {
-        addresses = resolve_host_ips(host.c_str(), 8, abort_req);
+        addresses = resolve_host_ips(host.c_str(), 8, dns);
     }
 
-    if (abort_req && abort_req->load()) return {};
+    if (!budget.left()) return {};
     std::vector<std::string> all_non_excluded;
     for (const auto& ip : addresses) {
         if (!ip.empty() && ip != exclude && !gemini_location_ip_rejected(ip))
@@ -713,54 +734,25 @@ std::vector<std::pair<std::string, int>> probe_ranked_tls_candidates(const std::
     if (addresses.size() > 16) addresses.resize(16);
     if (addresses.empty()) return {};
 
-    std::vector<long long> latency(addresses.size(), -1);
+    const auto scan = budget.slice(ProxyPhase::Tls);
+    std::vector<int> latency(addresses.size(), -1);
     std::vector<std::string> errors(addresses.size());
-    std::vector<std::thread> threads;
-    std::vector<TlsWsClient> probes(addresses.size());
-    std::mutex done_mu;
-    std::condition_variable done_cv;
-    size_t pending = addresses.size();
-    for (size_t i = 0; i < addresses.size(); ++i) {
-        threads.emplace_back([&, i]() {
-            const auto start = std::chrono::steady_clock::now();
-            auto& probe = probes[i];
-            std::string error;
-            if ((!abort_req || !abort_req->load()) &&
-                probe.connect(kGeminiHost, 443, "", ca_path, error, 2600, addresses[i], true)) {
-                latency[i] = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    std::chrono::steady_clock::now() - start).count();
-            } else {
-                errors[i] = std::move(error);
-            }
-            {
-                std::lock_guard<std::mutex> lk(done_mu);
-                --pending;
-            }
-            done_cv.notify_one();
-        });
-    }
-    if (abort_req) {
-        std::unique_lock<std::mutex> lk(done_mu);
-        while (pending) {
-            if (abort_req->load()) {
-                lk.unlock();
-                for (auto& probe : probes) probe.request_abort();
-                lk.lock();
-            }
-            done_cv.wait_for(lk, std::chrono::milliseconds(40), [&] { return pending == 0; });
-        }
-    }
-    for (auto& t : threads) t.join();
+    run_dns_queries(addresses.size(), scan, [&](size_t i) {
+        const int ms = scan.left(2600);
+        std::string error;
+        if (ms && !probe_gemini_endpoint(addresses[i], ca_path, latency[i], error, scan.stop, ms)
+            && scan.left()) errors[i] = std::move(error);
+    });
     // Cancellation says nothing about endpoint health. Leave the cache intact.
-    if (abort_req && abort_req->load()) return {};
+    if (!budget.left()) return {};
 
     std::vector<std::pair<std::string, int>> ranked;
     for (size_t i = 0; i < addresses.size(); ++i) {
         if (gemini_location_ip_rejected(addresses[i])) continue;
         if (latency[i] >= 0) {
             clear_ip_failed(addresses[i]);
-            ranked.emplace_back(addresses[i], static_cast<int>(latency[i]));
-        } else if (!is_local_offline_error(errors[i])) {
+            ranked.emplace_back(addresses[i], latency[i]);
+        } else if (!errors[i].empty() && !is_local_offline_error(errors[i])) {
             mark_ip_failed(addresses[i], 90);
         }
     }
@@ -990,24 +982,54 @@ std::string select_fast_proxy(const std::string& host, const std::string& ca_pat
     return ranked[0].first;
 }
 
+bool connect_gemini_live(TlsWsClient& client, const std::string& path, const std::string& ca_path,
+                         std::string& error, int timeout_ms, bool allow_primary,
+                         const std::string& proxy_host, const std::string& retry_ip,
+                         WsUpgradeInfo& response, GeminiRefusal& refusal,
+                         const std::atomic<bool>* abort_req) {
+    return gemini_connect(timeout_ms, allow_primary && retry_ip.empty(), [&](bool opengemini, int budget_ms) {
+        error.clear();
+        response = {};
+        refusal = GeminiRefusal::None;
+        if (os_gemini_direct() && (opengemini || !proxy_host.empty() || !retry_ip.empty())) {
+            error = "aborted";
+            return -1;
+        }
+        const bool ok = !opengemini && !proxy_host.empty() && retry_ip.empty()
+            ? connect_best_proxy(client, proxy_host, path, ca_path, error, budget_ms, {}, &refusal, abort_req, &response)
+            : client.connect(kGeminiHost, 443, path, ca_path, error, budget_ms,
+                             opengemini ? kGeminiPrimaryTarget : retry_ip, false, {}, &response, true, abort_req);
+        if ((abort_req && abort_req->load()) || error == "aborted") return -1;
+        if (ok) return 1;
+        return response.status || refusal != GeminiRefusal::None ? -2 : 0;
+    });
+}
+
 bool connect_best_proxy(TlsWsClient& client, const std::string& host,
                         const std::string& path, const std::string& ca_path,
                         std::string& error, int timeout_ms,
                         const std::string& /*model*/, GeminiRefusal* refusal,
-                        const std::atomic<bool>* abort_req) {
+                        const std::atomic<bool>* abort_req, WsUpgradeInfo* upgrade) {
+    const ProxyBudget budget{abort_req, {ProxyBudget::now(), timeout_ms}};
     auto cancelled = [&] {
-        if (!abort_req || !abort_req->load()) return false;
-        error = "aborted";
+        if (budget.left()) return false;
+        error = abort_req && abort_req->load() ? "aborted" : "Proxy connection timed out";
         return true;
     };
     if (refusal) *refusal = GeminiRefusal::None;
+    if (upgrade) *upgrade = {};
     bool provider_error = false;
-    auto try_route = [&](const std::string& ip) {
+    auto try_route = [&](const std::string& ip, ProxyPhase phase) {
+        const auto attempt = budget.slice(phase);
+        const int ms = attempt.left();
+        if (!ms) return false;
         WsUpgradeInfo response;
-        if (client.connect(kGeminiHost, 443, path, ca_path, error, timeout_ms,
-                           ip, false, {}, &response, true)) return true;
-        // Only propagate a classification, never an arbitrary HTML response
-        // or a request URL containing credentials.
+        if (client.connect(kGeminiHost, 443, path, ca_path, error, ms,
+                           ip, false, {}, &response, true, abort_req)) return true;
+        // Only propagate a status and classification. Keep potentially
+        // sensitive response text local to this attempt.
+        if (upgrade) upgrade->status = response.status;
+        if (error == "aborted" || (abort_req && abort_req->load())) return false;
         const auto denial = gemini_free::classify(response.body_prefix);
         if (denial != gemini_free::Denial::none) {
             error = denial == gemini_free::Denial::verification
@@ -1021,6 +1043,10 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
             if (refusal) *refusal = why;
             error = gemini_refusal_message(why);
             provider_error = true;
+        } else if (!os_gemini_transport_retry(0, response.status)) {
+            provider_error = true;
+        } else if (attempt.left() && !is_local_offline_error(error)) {
+            mark_ip_failed(ip, 90);
         }
         return false;
     };
@@ -1034,13 +1060,11 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
     }
     if (cancelled()) return false;
     if (!cached.empty() && !is_ip_recently_failed(cached)) {
-        if (try_route(cached)) return true;
-        if (provider_error || cancelled()) return false;
-        if (!is_local_offline_error(error)) mark_ip_failed(cached, 90);
-        if (error == "aborted") return false;
+        if (try_route(cached, ProxyPhase::Retryable)) return true;
+        if (provider_error || error == "aborted" || cancelled()) return false;
     }
 
-    auto ranked = probe_ranked_tls_candidates(host, ca_path, cached, abort_req);
+    auto ranked = probe_ranked_tls_candidates(host, ca_path, cached, budget);
     if (cancelled()) return false;
     if (ranked.empty()) {
         if (host == "smart-auto") {
@@ -1059,7 +1083,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
         if (cancelled()) return false;
         const std::string& ip = ranked[i].first;
         if (is_ip_recently_failed(ip)) continue;
-        if (try_route(ip)) {
+        if (try_route(ip, i + 1 < limit ? ProxyPhase::Retryable : ProxyPhase::Io)) {
             std::lock_guard<std::mutex> lock(cache_mu);
             if (rejected_locked(ip)) { client.close(); continue; }
             cache_host = host;
@@ -1067,9 +1091,7 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& host,
             cache_until = std::chrono::steady_clock::now() + std::chrono::minutes(5);
             return true;
         }
-        if (provider_error || cancelled()) return false;
-        if (!is_local_offline_error(error)) mark_ip_failed(ip, 90);
-        if (error == "aborted") return false;
+        if (provider_error || error == "aborted" || cancelled()) return false;
     }
     return false;
 }
@@ -1079,7 +1101,7 @@ bool check_private_dns_provider(const std::string& host, const std::string& ca_p
     for (const auto& spec : known_dns_servers()) {
         if (host != spec.host) continue;
         bool ok = false;
-        query_single_dns_server(spec, ca_path, false, &ok, abort_req);
+        query_single_dns_server(spec, ca_path, false, &ok, {abort_req});
         return ok;
     }
     return true;
@@ -1145,7 +1167,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& ca_path,
     // Start the optional direct route early, sharing the same worker limit.
     // Ping is now the TCP/853 connect time for the very same DoT request.
     // No ICMP subprocess, unrelated server address or timer to wait for.
-    run_dns_queries(specs.size() + size_t(check_direct_too), abort_req, [&](size_t job) {
+    run_dns_queries(specs.size() + size_t(check_direct_too), {abort_req}, [&](size_t job) {
         if (check_direct_too && job==0) {
             int ms = -1;
             std::string error;
@@ -1160,7 +1182,7 @@ std::vector<DnsProbeResult> probe_all_dns_for_gemini(const std::string& ca_path,
         res.is_smart_dns = spec.is_smart_dns;
         res.manual_only = spec.manual_only;
         const auto started = std::chrono::steady_clock::now();
-        auto candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok, abort_req, &res.ping_ms);
+        auto candidates = query_single_dns_server(spec, ca_path, false, &res.dot_ok, {abort_req}, &res.ping_ms);
         res.dns_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - started).count());
         if (cancelled()) return;

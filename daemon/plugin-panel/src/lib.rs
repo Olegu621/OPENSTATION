@@ -1,7 +1,12 @@
 //! First-party web surfaces for opt-in Plugin Host v4 extensions.
 //! Only declarative, known views are mounted on the station's origin.
+#[cfg(test)]
+#[path = "web/accessibility/status.rs"]
+mod accessibility_status;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod character;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod gemini_status;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "../../rust/src/catalog/policy.rs"]
 mod models;

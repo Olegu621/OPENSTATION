@@ -1,5 +1,16 @@
 /* Simple and full views share the same controls. */
-.simple-panel .panel details.adv-details,.simple-panel .panel .advanced-only {display:none!important}
+.simple-panel .panel details.adv-details:not(#geminiRoute),.simple-panel .panel .advanced-only {display:none!important}
+#geminiRoute p {margin:0 0 8px;line-height:1.45}
+#geminiRouteState {font-weight:600}
+#geminiRouteInfo:empty {display:none}
+#sysDnsGemini {min-width:0}
+#sysDnsGeminiMethod {width:100%;min-width:0;min-height:44px;text-overflow:ellipsis}
+#sysDnsGemini .hint {margin:6px 0 0;overflow-wrap:anywhere}
+#sysDnsGeminiStatus[data-error] {color:var(--negative)}
+#sysDnsGeminiRefresh {margin-top:8px}
+.platform-one #sysDnsSystem[data-no-auto] {display:none!important}
+#geminiFingerprint {margin-top:16px}
+#geminiFingerprintValue {display:block;overflow-wrap:anywhere;user-select:all;line-height:1.5;margin:0 0 8px}
 .tab-overview .mini-bottom,.tab-overview .mini-side {display:none!important}
 #tab-overview [hidden],.panel-sheet [hidden] {display:none!important}
 .dash-top,.dash-fader,.dash-controls,.tv-tools,.shop-head {display:flex;align-items:center;gap:10px}

@@ -171,6 +171,7 @@ class StationAudioService : Service() {
     private val visualizerLock = Any()
     private val handler = Handler(Looper.getMainLooper())
     private val assistantMusicDuck = AssistantMusicDuck { duck ->
+        MenuNarrator.audioFocus(duck)
         musicPlayer.setDuck(duck)
         radioPlayer.setDuck(duck)
         soundCloudPlayer.setDuck(duck)
@@ -998,6 +999,19 @@ class StationAudioService : Service() {
             when (obj.optString("cmd")) {
                 "render_changed" -> MainActivity.refreshRenderFromService()
                 "panel" -> panel.request(obj,socket,packet.address,packet.port)
+                "menu_narration" -> if (packet.address.isLoopbackAddress && packet.length <= 256) {
+                    handler.post {
+                        if (!running || socket.isClosed) return@post
+                        val reply = MenuNarrator.remote(raw)?.toByteArray() ?: return@post
+                        try {
+                            ymRpcExecutor.execute {
+                                runCatching { socket.send(DatagramPacket(reply, reply.size, packet.address, packet.port)) }
+                            }
+                        } catch (_: java.util.concurrent.RejectedExecutionException) {
+                            // The daemon reports a timeout if the service has stopped.
+                        }
+                    }
+                }
                 "ym_rpc" -> handleYmRpc(obj, socket, packet.address, packet.port)
                 "music_state_sync" -> if (packet.address.isLoopbackAddress) {
                     handler.post { if (running) publishMusicState() }
@@ -1171,7 +1185,7 @@ class StationAudioService : Service() {
                     handler.post { MainActivity.refreshAppsFromService() }
                 }
                 "refresh_a11y_services" -> {
-                    thread(isDaemon = true) { pushAccessibilityServicesToDaemon() }
+                    thread(isDaemon = true) { pushAccessibilityServicesToDaemon(obj.optLong("probe")) }
                 }
                 "startup_show" -> {
                     handler.post { if (!wizardVisible) MainActivity.triggerStartupShow() }
@@ -1267,7 +1281,8 @@ class StationAudioService : Service() {
                     val mood = obj.optString("mood", "any")
                     val seed = obj.optString("seed", "")
                     val openUi = obj.optBoolean("openUi", false)
-                    musicPlayer.playMyWave(mood, seed, openUiOnAuthNeeded = true)
+                    musicPlayer.playMyWave(mood, seed, openUiOnAuthNeeded = true,
+                        requestId = obj.optLong("ymRequestId", 0L))
                     if (openUi) openYandexMusicActivity("wave")
                 }
                 "play_query" -> {
@@ -1275,7 +1290,8 @@ class StationAudioService : Service() {
                     val trackTitle = obj.optString("trackTitle", "")
                     val artist = obj.optString("artist", "")
                     val openUi = obj.optBoolean("openUi", false)
-                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle, artist = artist)
+                    musicPlayer.playQuery(q, openUiOnAuthNeeded = true, trackTitle = trackTitle,
+                        artist = artist, requestId = obj.optLong("ymRequestId", 0L))
                     if (openUi) openYandexMusicActivity("search")
                 }
                 "music_oauth" -> {
@@ -1333,7 +1349,7 @@ class StationAudioService : Service() {
                     val svc = obj.optString("service", "")
                     if (act == "SEEK_BY" || act == "SEEK_TO") {
                         seekMusic(act, svc, obj)
-                    } else if (act.isNotEmpty()) handleMusicAction(act, svc)
+                    } else if (act.isNotEmpty()) handleMusicAction(act, svc, requestId = obj.optLong("ymRequestId", 0L))
                 }
                 "agent_action" -> {
                     if (packet.address.isLoopbackAddress) handler.post {
@@ -1417,7 +1433,8 @@ class StationAudioService : Service() {
                                 newestFirst = newestFirst,
                                 label = label,
                                 mood = mood,
-                                openUiOnAuthNeeded = false
+                                openUiOnAuthNeeded = false,
+                                requestId = req.optLong("ymRequestId", 0L)
                             )
                             if (openUi) openYandexMusicActivity("search")
                             JSONObject().put("ok", true).put("dispatched", true)
@@ -2041,7 +2058,7 @@ class StationAudioService : Service() {
         }
     }
 
-    private fun handleMusicAction(rawAction: String, service: String = "", externalPackage: String = "") {
+    private fun handleMusicAction(rawAction: String, service: String = "", externalPackage: String = "", requestId: Long = 0L) {
         val act = rawAction.trim().uppercase()
         if (act == "PAUSE_OTHERS") {
             val others = MusicActionRouting.otherLocalProviders(service)
@@ -2111,9 +2128,9 @@ class StationAudioService : Service() {
             "REPEAT_OFF" -> musicPlayer.setRepeatMode("off")
             "REPEAT_TRACK", "REPEAT_ONE" -> musicPlayer.setRepeatMode("track")
             "REPEAT_ALL" -> musicPlayer.setRepeatMode("all")
-            "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true)
+            "PLAY_LIKED", "LIKED" -> musicPlayer.playLikedTracks(openUiOnAuthNeeded = true, requestId = requestId)
             "PLAY_CHART", "CHART" -> musicPlayer.playChartTracks()
-            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true)
+            "MY_WAVE", "PLAY_MY_WAVE", "WAVE" -> musicPlayer.playMyWave("any", "", openUiOnAuthNeeded = true, requestId = requestId)
             else -> Log.w(TAG, "Unknown music_action: $rawAction")
         }
     }
@@ -2208,7 +2225,7 @@ class StationAudioService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun pushAccessibilityServicesToDaemon() {
+    private fun pushAccessibilityServicesToDaemon(probe: Long = 0L) {
         try {
             val am = getSystemService(android.view.accessibility.AccessibilityManager::class.java) ?: return
             val pm = packageManager
@@ -2233,7 +2250,17 @@ class StationAudioService : Service() {
                     if (summary.isNotEmpty()) put("summary", summary)
                 })
             }
-            val bytes = arr.toString().toByteArray(Charsets.UTF_8)
+            val bytes = (if (probe == 0L) arr.toString() else JSONObject().apply {
+                put("probe", probe)
+                put("installed", arr)
+                val bound = org.json.JSONArray()
+                for (info in am.getEnabledAccessibilityServiceList(
+                    android.accessibilityservice.AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+                    val service = info.resolveInfo?.serviceInfo ?: continue
+                    bound.put(android.content.ComponentName(service.packageName, service.name).flattenToString())
+                }
+                put("bound", bound)
+            }.toString()).toByteArray(Charsets.UTF_8)
             val conn = (URL("http://127.0.0.1:8080/api/system/accessibility/cache").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 doOutput = true

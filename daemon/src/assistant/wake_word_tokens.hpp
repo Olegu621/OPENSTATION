@@ -84,7 +84,7 @@ public:
         return idle_keywords;
     }
 
-    std::string music_graph(int sensitivity) const {
+    std::string music_graph(int sensitivity, bool include_stop = false) const {
         if (empty()) return {};
         std::string music_keywords;
         // Keep a modest sensitivity bump on music quick-commands so high gain doesn't
@@ -98,6 +98,7 @@ public:
             const auto enc = encode_phrase_line(std::string(phrase) + " " + mod);
             if (!enc.empty()) music_keywords += enc + "\n";
         };
+        if (include_stop) add_music_kw("стоп", 1.50, 0.16, "@music_stop");
         add_music_kw("дальше", 1.10, 0.19, "@music_next");
         add_music_kw("следующая", 1.05, 0.18, "@music_next_s");
         add_music_kw("следующее", 1.05, 0.18, "@music_next_s");
@@ -518,12 +519,12 @@ public:
             return wake_ffi::os_wake_graph(lexicon_.get(), wake_ffi::view(names), 0, sensitivity, score, data, n);
         });
     }
-    std::string music_graph(int sensitivity) const {
+    std::string music_graph(int sensitivity, bool include_stop = false) const {
         // The small bundled vocabulary fits in one pass. Retry only for a
         // replacement vocabulary with longer split spellings.
         std::string result(1536, '\0');
         auto render = [&] {
-            return wake_ffi::os_wake_graph(lexicon_.get(), {}, 1, sensitivity, 0,
+            return wake_ffi::os_wake_graph(lexicon_.get(), {}, include_stop ? 3 : 1, sensitivity, 0,
                 reinterpret_cast<uint8_t*>(result.data()), result.size());
         };
         const auto size = render();

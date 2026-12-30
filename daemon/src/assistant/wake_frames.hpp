@@ -27,6 +27,7 @@ static_assert(sizeof(Store) == samples * capacity * sizeof(float) + 12);
 #ifdef OPENSTATION_RUST_WAKE
 extern "C" void os_wake_push_frame(Store*, const float*);
 extern "C" Range os_wake_context(Store*, uint8_t);
+extern "C" bool os_wake_refresh(Store*, const WakeAddressHistory*, int32_t, float, float, bool, bool, bool);
 extern "C" uint8_t os_wake_speech(Speech*, const WakeIdleGate*, float, float, int32_t, bool, bool);
 #endif
 

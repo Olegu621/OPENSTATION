@@ -133,6 +133,24 @@ pub unsafe extern "C" fn os_tls_connect(
     let total = Duration::from_millis(timeout_ms.min(30000) as u64);
     // SAFETY: both UTF-8/ASCII string buffers are borrowed from the caller.
     let (endpoint, authority) = unsafe { (CStr::from_ptr(endpoint), CStr::from_ptr(authority)) };
+    if endpoint.to_bytes() == b"os-gemini.invalid" {
+        if !verified
+            || port != 443
+            || authority.to_bytes() != b"generativelanguage.googleapis.com"
+            || proxy::os_assistant_tunnel(false) != 0
+            || cancel.stopped()
+        {
+            return DialResult::failed("Gemini route unavailable");
+        }
+        return match crate::opengemini::connect(total, || cancel.stopped()) {
+            Ok(socket) => DialResult {
+                fd: socket.into_raw_fd(),
+                peer: [0; 64],
+                error: [0; 192],
+            },
+            Err(_) => DialResult::failed("Gemini route offline"),
+        };
+    }
     let route = match proxy::route(authority.to_bytes(), port as u16, verified) {
         Ok(None) => return dial(profile, endpoint, port as u16, total, &cancel),
         Ok(Some(route)) => route,

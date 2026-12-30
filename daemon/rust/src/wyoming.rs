@@ -4,6 +4,9 @@ use std::slice;
 
 #[cfg(any(unix, test))]
 mod admission;
+mod caption;
+mod turn;
+mod voice;
 mod wire;
 
 const HISTORY: usize = 9600; // 600 ms of 16 kHz mono
@@ -105,15 +108,18 @@ impl Capture {
         }
     }
 
+    fn accepts(&self, now: u64, flags: u32, detected: u64) -> bool {
+        flags & (MUTED | VOTING | CONTINUOUS | ACTIVE | LOCAL | ELIGIBLE) == LOCAL | ELIGIBLE
+            && detected != 0
+            && detected <= self.end
+            && self.valid <= HISTORY
+            && self.end - detected < self.valid as u64
+            && now >= self.last
+            && now - self.last <= STALE
+    }
+
     fn take(&mut self, now: u64, flags: u32, detected: u64) -> usize {
-        if flags & (MUTED | VOTING | CONTINUOUS | ACTIVE | LOCAL | ELIGIBLE) != (LOCAL | ELIGIBLE)
-            || detected == 0
-            || detected > self.end
-            || self.valid > HISTORY
-            || self.end - detected >= self.valid as u64
-            || now < self.last
-            || now - self.last > STALE
-        {
+        if !self.accepts(now, flags, detected) {
             return 0;
         }
         let count = self.valid.min((self.end - detected) as usize + OVERLAP);
@@ -122,6 +128,21 @@ impl Capture {
         self.deadline = now.saturating_add(6500 * MS);
         count
     }
+}
+
+/// Validate a queued player action against the same capture window as a
+/// wake word, without consuming pre-roll or starting a satellite session.
+///
+/// # Safety
+/// The caller holds the client lock and lends an initialized Capture.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_wyoming_idle(
+    state: *const Capture,
+    now: u64,
+    flags: u32,
+    detected: u64,
+) -> u8 {
+    u8::from(unsafe { state.as_ref() }.is_some_and(|s| s.accepts(now, flags, detected)))
 }
 
 /// # Safety
@@ -169,6 +190,32 @@ mod tests {
             valid: 0,
             history: [0; HISTORY],
         }
+    }
+
+    #[test]
+    fn queued_music_is_read_only_and_bound_to_the_same_idle_capture() {
+        let mut s = empty();
+        let flags = LOCAL | ELIGIBLE;
+        assert_eq!(s.step(1, flags, 800., 400, &[1; 320]), Step::Detect);
+        let hit = s.end;
+        for f in 0..64 {
+            // SAFETY: the capture is borrowed only for this check.
+            assert_eq!(
+                unsafe { os_wyoming_idle(&s, 2, f, hit) },
+                u8::from(f == flags)
+            );
+        }
+        assert!(!s.accepts(1, flags, 0));
+        assert!(!s.accepts(1, flags, hit + 1));
+        assert!(!s.accepts(2 + STALE, flags, hit));
+        assert_eq!((s.started, s.deadline, s.valid), (0, 0, 320));
+        // A microphone pause or new connection invalidates old results.
+        s.valid = 0;
+        assert_eq!(s.step(3, flags, 800., 400, &[2; 320]), Step::Detect);
+        assert!(!s.accepts(3, flags, hit));
+        assert!(s.accepts(3, flags, s.end));
+        assert_eq!(s.take(3, flags, s.end), 320);
+        assert!(!s.accepts(3, flags, s.end));
     }
 
     #[test]

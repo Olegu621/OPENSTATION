@@ -176,6 +176,7 @@ void MusicPlaybackState::update_from_json(const json::Value& v, int64_t now_ms) 
         remote_seq = 0;
         remote_source = in_src;
     }
+    ym_request_id = v.get("ymRequestId") ? v.get("ymRequestId")->as_i64(-1) : -1;
     if (const auto* p = v.get("playing")) playing = p->as_bool(playing);
     if (const auto* p = v.get("paused")) paused = p->as_bool(paused);
     if (const auto* p = v.get("buffering")) buffering = p->as_bool(buffering);
@@ -905,6 +906,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     model = "models/" + gemini_free::live(model);
     const auto tunnel = os_assistant_tunnel();
     std::string proxy_host = tunnel ? std::string() : trim_ws_copy(proxy_host_in);
+    if (os_gemini_direct()) proxy_host.clear();
 
     Value res = Value::make_obj();
     auto has_ctl = [](const std::string& s) {
@@ -948,6 +950,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
     int last_code = 0;
     int64_t last_ms = 0;
 
+    uint64_t connect_until = 0;
     for (size_t idx = 0; idx < targets.size(); ++idx) {
         const std::string& host_override = targets[idx];
         std::string retry_ip;
@@ -963,17 +966,22 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
         TlsWsClient ws;
         auto location_denied = [&](const std::string& message) {
             if (!gemini_location_rejected(message)) return false;
-            reject_gemini_location_ip(ws.connected_ip());
+            if (ws.via_opengemini()) {
+                os_gemini_location_denied();
+                if (targets.size() == 1) targets.emplace_back();
+                return true;
+            }
+            if (!os_gemini_direct()) reject_gemini_location_ip(ws.connected_ip());
             res["locationRejected"] = Value::make_bool(true);
             return true;
         };
         WsUpgradeInfo upgrade;
         std::string err;
         GeminiRefusal refused = GeminiRefusal::None;
-        bool connected = host_override.empty() || !retry_ip.empty()
-            ? ws.connect("generativelanguage.googleapis.com", 443, path,
-                         "/data/local/openstation/cacert.pem", err, 5500, retry_ip, false, {}, &upgrade, true)
-            : connect_best_proxy(ws, host_override, path, "/data/local/openstation/cacert.pem", err, 5500, {}, &refused);
+        const bool connected = connect_gemini_live(ws, path, "/data/local/openstation/cacert.pem", err,
+            os_gemini_next_ms(&connect_until, 5500, idx + 1 < targets.size()),
+            !tunnel && idx == 0 && (proxy_host.empty() || smart_auto), host_override, retry_ip, upgrade, refused);
+        if (ws.via_opengemini()) last_via = "opengemini";
         if (!connected) {
             last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now() - t0).count();
@@ -995,8 +1003,13 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                 res.obj_val.erase("locationRejected");
                 break;
             }
+            if (!os_gemini_transport_retry(connect_until, upgrade.status)) {
+                last_code = upgrade.status;
+                break;
+            }
             continue;
         }
+        connect_until = 0;
         if (!ws.send_text(setup_payload)) {
             ws.close();
             last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1036,7 +1049,7 @@ json::Value probe_gemini_live_json(const std::string& api_key_in,
                 break;
             }
             gemini_free::access.ready(key, true);
-            if (smart_auto) {
+            if (smart_auto && !ws.via_opengemini()) {
                 remember_gemini_setup(ws.connected_ip());
                 if (last_via == proxy_host) set_smart_auto_preferred_ip(ws.connected_ip());
             }
@@ -1661,7 +1674,7 @@ TvScreenCapture capture_tv_screen_for_assistant(int max_width) {
 
 bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
                                const std::string& api_key,
-                               const std::string& proxy_host,
+                               const std::string& proxy_host_in,
                                std::string& out_text,
                                std::string& out_err) {
     out_text.clear();
@@ -1742,11 +1755,13 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
         "gemini-3.5-flash-lite",
     };
 
-    auto try_post = [&](const std::string& url, const std::string& conn_ip) -> HttpClientResponse {
+    const std::string proxy_host = os_gemini_direct() ? std::string{} : proxy_host_in;
+    auto try_post = [&](const std::string& url, const std::string& conn_ip, bool first) -> HttpClientResponse {
         HttpClientRequest req;
         req.method = "POST";
         req.url = url;
         req.connect_host = conn_ip;
+        req.gemini_assistant = first && (proxy_host.empty() || proxy_host == "smart-auto");
         req.headers["Content-Type"] = "application/json";
         req.body = body_str;
         req.timeout_ms = 9000;
@@ -1757,17 +1772,20 @@ bool gemini_transcribe_16k_pcm(const std::vector<int16_t>& pcm,
 
     std::string chosen_ip;
     if (!os_assistant_tunnel() && !proxy_host.empty() && is_proxy_route_preferred()) {
-        chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", false);
+        chosen_ip = proxy_host == "smart-auto" && os_gemini_primary()
+            ? cached_proxy_address(proxy_host)
+            : select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", false);
     }
     HttpClientResponse resp;
     for (const char* model : kSttModels) {
         const std::string url = std::string("https://generativelanguage.googleapis.com/v1beta/models/") +
                                 model + ":generateContent?key=" + key;
-        resp = try_post(url, chosen_ip);
+        resp = try_post(url, chosen_ip, true);
         if (resp.status_code != 200 && gemini_free::access.reject(key, resp.body) != gemini_free::Denial::none) break;
-        if ((!resp.ok || resp.status_code == 400 || resp.status_code == 403) && !os_assistant_tunnel() && !proxy_host.empty() && chosen_ip.empty()) {
+        if (!resp.via_opengemini && (!resp.ok || resp.status_code == 400 || resp.status_code == 403) &&
+            !os_assistant_tunnel() && !proxy_host.empty() && chosen_ip.empty()) {
             chosen_ip = select_fast_proxy(proxy_host, "/data/local/openstation/cacert.pem", true);
-            if (!chosen_ip.empty()) resp = try_post(url, chosen_ip);
+            if (!chosen_ip.empty()) resp = try_post(url, chosen_ip, false);
         }
         if (resp.status_code != 200 && gemini_free::access.reject(key, resp.body) != gemini_free::Denial::none) break;
         if (resp.ok && resp.status_code == 200) break;

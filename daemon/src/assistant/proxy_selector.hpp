@@ -14,6 +14,7 @@ inline constexpr uint64_t os_assistant_tunnel(bool = false) { return 0; }
 inline constexpr const char* os_proxy_dns_pause() { return nullptr; }
 #endif
 class TlsWsClient;
+struct WsUpgradeInfo;
 enum class GeminiRefusal;
 
 // Chooses an address belonging to the configured proxy host. Results are
@@ -43,7 +44,13 @@ bool connect_best_proxy(TlsWsClient& client, const std::string& proxy_host,
                         const std::string& ws_path, const std::string& ca_path,
                         std::string& error, int timeout_ms,
                         const std::string& model = "", GeminiRefusal* refusal = nullptr,
-                        const std::atomic<bool>* abort_req = nullptr);
+                        const std::atomic<bool>* abort_req = nullptr, WsUpgradeInfo* upgrade = nullptr);
+
+bool connect_gemini_live(TlsWsClient& client, const std::string& path, const std::string& ca_path,
+                         std::string& error, int timeout_ms, bool allow_primary,
+                         const std::string& proxy_host, const std::string& retry_ip,
+                         WsUpgradeInfo& response, GeminiRefusal& refusal,
+                         const std::atomic<bool>* abort_req = nullptr);
 
 // Check the selected built-in server with DoT only. Custom servers may
 // intentionally block Gemini and are validated by Android after the change.

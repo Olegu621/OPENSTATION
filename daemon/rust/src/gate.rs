@@ -477,6 +477,36 @@ impl History {
             .map(|i| self.ago(i).level)
             .fold(0., f32::max)
     }
+
+    /// Two strong 32 ms frames after sustained background audio. The guard
+    /// frame between them and the reference may already contain the vowel.
+    /// Retain the full history for the independent mention/command filters.
+    pub(crate) fn foreground_onset(&self) -> bool {
+        if self.len() < 23 {
+            return false;
+        }
+        let a = self.ago(0);
+        let b = self.ago(1);
+        let high = a.level.min(b.level);
+        if !a.above_music_floor
+            || !b.above_music_floor
+            || high < 160.
+            || self.ago(2).level.min(self.ago(3).level) * 2. >= high
+        {
+            return false;
+        }
+        let mut energy = 0.;
+        let mut audible = 0;
+        for i in 3..23 {
+            let f = self.ago(i);
+            if high < f.level * 1.22 {
+                return false;
+            }
+            energy += f.level * f.level;
+            audible += i32::from(f.above_music_floor);
+        }
+        audible >= 8 && high * high > energy * (2.15 * 2.15 / 20.)
+    }
 }
 
 /// The speaker can be playing even when echo cancellation has left only
@@ -500,8 +530,7 @@ pub extern "C" fn os_wake_playback_signal(rms: f32, peak: f32, floor: f32, voice
 /// Prefer a full quiet decoder tail. A single dip between syllables or right
 /// at the last phoneme is too early: the last encoder chunk is still pending.
 /// Keep the original hard upper bound for persistently loud backgrounds.
-#[unsafe(no_mangle)]
-pub extern "C" fn os_wake_rollover(
+pub(crate) fn os_wake_rollover(
     h: &History,
     windows: i32,
     mean: f32,

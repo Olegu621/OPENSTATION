@@ -31,7 +31,7 @@ const MUSIC: &[Phrase] = &[
     Phrase("уменьши громкость", 1.20, 0.17, "quieter_long"),
 ];
 
-fn music(lex: &Lexicon, sensitivity: i32, out: &mut Output<'_>) {
+fn music(lex: &Lexicon, sensitivity: i32, include_stop: bool, out: &mut Output<'_>) {
     if lex.index.is_empty() {
         return;
     }
@@ -40,7 +40,10 @@ fn music(lex: &Lexicon, sensitivity: i32, out: &mut Output<'_>) {
     } else {
         (f64::from(sensitivity - 70) * 0.0006).min(0.015)
     };
-    for &Phrase(text, boost, threshold, tag) in MUSIC {
+    // Voice modes already inherit stop from the base. Wyoming has a neutral
+    // base so stop must be private to playback and never open an HA turn.
+    let stop = include_stop.then_some(Phrase("стоп", 1.50, 0.16, "stop"));
+    for &Phrase(text, boost, threshold, tag) in MUSIC.iter().chain(stop.iter()) {
         let line = format!("{text} :{boost:.2} #{:.2} @music_{tag}", threshold + bump);
         let before = out.required;
         lex.phrase(&line, true, out);
@@ -99,7 +102,8 @@ fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
 }
 
 /// A null output is a sizing pass. Mode 0 calibrates names and mode 1
-/// builds only the music suffix of the idle music stream.
+/// builds only the music suffix of the idle music stream. Mode 2 returns
+/// the neutral base, mode 3 adds a private stop to the music suffix.
 ///
 /// # Safety
 /// Caller keeps the optional lexicon and names readable for this call and
@@ -120,9 +124,10 @@ pub unsafe extern "C" fn os_wake_graph(
         // SAFETY: the owner keeps all inputs live for this call.
         0 => idle(unsafe { names.read() }, sensitivity, name_score, &mut dst),
         // SAFETY: null represents the empty lexicon, otherwise a live handle.
-        1 => music(
+        1 | 3 => music(
             unsafe { value.as_ref() }.unwrap_or(&EMPTY),
             sensitivity,
+            mode == 3,
             &mut dst,
         ),
         // CreateStreamWithKeywords *adds* to the base graph. In name-only
@@ -195,6 +200,16 @@ mod tests {
         ] {
             assert_eq!(run(&Lexicon::parse(raw.as_bytes()), "Макс", 2, 85), "");
         }
+    }
+    #[test]
+    fn satellite_stop_is_private_to_the_playing_stream() {
+        let lex = Lexicon::parse("<blk> 0\n▁сто 1\nп 2\n".as_bytes());
+        let normal = run(&lex, "", 1, 85);
+        assert!(!normal.contains("@music_stop"));
+        let satellite = run(&lex, "", 3, 85);
+        assert_eq!(satellite, normal + "▁сто п :1.50 #0.17 @music_stop\n");
+        assert_eq!(run(&lex, "", 2, 85), "<blk>\n");
+        assert!(run(&EMPTY, "", 3, 85).is_empty());
     }
     #[test]
     fn music_requires_dictionary_and_preserves_every_available_pronunciation() {

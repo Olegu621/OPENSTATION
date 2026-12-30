@@ -1,4 +1,5 @@
 #include "assistant/tls_ws_client.hpp"
+#include "assistant/dns_rust.hpp"
 #include "assistant/ws_handshake.hpp"
 #include "assistant/ca_roots_fallback.hpp"
 #include "assistant/sntp_packet.hpp"
@@ -487,6 +488,7 @@ bool TlsWsClient::connect(const std::string& host,
     close();
     std::lock_guard<std::mutex> lk(state_mu_);
     abort_req_.store(false);
+    via_opengemini_.store(connect_host_override == kGeminiPrimaryTarget);
     connected_ip_.clear();
     const auto cancelled = [&] { return abort_req_.load() || (probe_cancel && probe_cancel->load()); };
     if (cancelled()) { err_out = "aborted"; return false; }
@@ -519,7 +521,8 @@ bool TlsWsClient::connect(const std::string& host,
     const int64_t t_connect0 = steady_now_ms();
     const std::string& tcp_target = connect_host_override.empty() ? host : connect_host_override;
     std::string connected_ip;
-    int fd = connect_tcp_nonblock(tcp_target, tls_probe_only ? std::string() : host, port,
+    const bool dns_probe = tls_probe_only && connect_host_override != kGeminiPrimaryTarget;
+    int fd = connect_tcp_nonblock(tcp_target, dns_probe ? std::string() : host, port,
                                   left(), abort_req_, connected_ip, err_out, probe_cancel);
     if (fd < 0) {
         return false;

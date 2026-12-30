@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Доступ к Gemini · OpenGemini</title>
+  <style>{css}</style>
+</head>
+<body>
+<header>
+  <div class="wrap bar">
+    <div class="brand">
+      <svg viewBox="0 0 36 36" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+        <circle cx="18" cy="18" r="12.5"/>
+        <ellipse cx="18" cy="18" rx="17.5" ry="5.6" transform="rotate(-24 18 18)"/>
+        <path d="M14 15.5Q18 14 18 10q0 4 4 5.5-4 1-4 5-1-4-4-5Z" fill="currentColor" stroke="none"/>
+      </svg>
+      OpenGemini<span>OpenStation</span>
+    </div>
+    <span class="time">Данные на {clock} UTC</span>
+    <a href="{refresh}">
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 5v5h-5M4 19v-5h5M20 10a8 8 0 0 0-14-3M4 14a8 8 0 0 0 14 3"/></svg>
+      Обновить
+    </a>
+  </div>
+</header>
+<main class="wrap">
+  <h1>Доступ к Gemini</h1>
+  <p class="lead">{policy} Откройте строку, чтобы сверить ключ или изменить доступ.</p>
+  <section class="stats" aria-label="Сводка">
+    <div class="grants">
+      <h2>С доступом</h2>
+      <strong style="--online:{percent}%">{granted}</strong>
+      <dl>
+        <dt>В сети</dt><dd>{online}</dd>
+        <dt>Не в сети</dt><dd>{offline}</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 10v4m5-9v14m5-17v20m5-15v10m5-7v4"/></svg>
+        Сейчас подключено
+      </h2>
+      <dl>
+        <dt>Клиентов</dt><dd>{active}</dd>
+        <dt>Сеансов</dt><dd>{sessions}</dd>
+      </dl>
+    </div>
+    <div class="history">
+      <h2>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5"/><path d="m11 12 9-9m-4 4 3 3m-1-5 3 3"/></svg>
+        Регистрации
+      </h2>
+      <dl>
+        <dt>Уникальных ключей</dt><dd>{total}</dd>
+        <dt>Сверено вручную</dt><dd>{confirmed}</dd>
+      </dl>
+    </div>
+    <div>
+      <h2>
+        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h17m-4-4 4 4-4 4M21 17H4m4-4-4 4 4 4"/></svg>
+        Все подключения
+      </h2>
+      <dl>
+        <dt>Принято</dt><dd>{accepted}</dd>
+        <dt>Отклонено</dt><dd>{rejected}</dd>
+      </dl>
+    </div>
+  </section>
+
+  <section aria-labelledby="registry">
+    <div class="heading"><h2 id="registry">Ключи установок</h2>{jump}</div>
+    <p class="note">Модель и версию указывает клиент. Автоматический доступ не подтверждает подлинность станции.</p>
+    <nav class="filters" aria-label="Фильтр по доступу">{filters}</nav>
+    <div class="rows">
+      <div class="columns" aria-hidden="true">
+        <span>Модель</span><span>ID установки</span><span>Доступ</span><span>Статус</span>
+        <span>Последняя связь</span><span>Сеансы</span>
+      </div>
+      {rows}
+      <div class="empty">
+        <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="4"/><circle cx="12" cy="14" r="4"/><path d="M11 6h2"/></svg>
+        {empty}
+      </div>
+    </div>
+    {pages}
+  </section>
+  <footer>
+    <p>Регистрации за всё время включают отозванные ключи. По ним нельзя определить число прошивок. При смене ключа та же станция учитывается заново.</p>
+    <p>«Не в сети» означает, что у клиента нет открытых сеансов и {offline_reason}. У одного клиента может быть несколько сеансов, включая проверку связи и ожидание команды.</p>
+  </footer>
+</main>
+</body>
+</html>

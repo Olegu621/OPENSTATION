@@ -23,6 +23,9 @@
 namespace openstation {
 namespace music {
 using json::Value;
+#ifdef OPENSTATION_RUST_PLAYER
+extern "C" uint8_t os_ym_pending(uint8_t, uint8_t, uint8_t, uint8_t, uint8_t, uint8_t);
+#endif
 inline const Value& field(const Value& v,const char* k){static const Value empty;auto p=v.get(k);return p?*p:empty;}
 inline std::string str(const Value& v,const char* k){return field(v,k).as_str();}
 inline Value error(const std::string& code,const std::string& message){Value v=Value::make_obj();v["ok"]=Value::make_bool(false);v["error"]=Value::make_str(message);v["code"]=Value::make_str(code);v["silent"]=Value::make_bool(false);v["stopSession"]=Value::make_bool(true);return v;}
@@ -296,6 +299,13 @@ public:
 #endif
   try { result=s.execute(action,args,abort); } catch(...) { result=error("execution_failed","Сервис не подтвердил выполнение команды. Повторять автоматически нельзя"); }result["service"]=Value::make_str(target);
   const auto executed=Clock::now();
+#ifdef OPENSTATION_RUST_PLAYER
+  if(target=="yandex" && os_ym_pending(success(result),field(result,"accepted").as_bool(),
+      field(result,"pending").as_bool(),field(result,"buffering").as_bool(),
+      field(result,"confirmed").as_bool(),field(result,"authRequired").as_bool())){
+   std::lock_guard<std::mutex> lk(mu_);cache_.erase(target);return result;
+  }
+#endif
   // Do not trust a shell exit code or accepted=true as confirmation of playback.
   bool confirmed=success(result)&&field(result,"confirmed").as_bool();
   if(success(result)&&!confirmed&&(action=="like"||action=="seek"||action=="shuffle"||action=="shuffle_on"||action=="shuffle_off"||action=="repeat"||action=="repeat_off"||action=="repeat_track"||action=="repeat_all")){

@@ -41,6 +41,7 @@ fn current() -> bool {
     })
 }
 fn refresh() {
+    super::accessibility::hydrate();
     super::persona::hydrate();
     super::phrases::hydrate();
     super::proxy::hydrate();
@@ -133,9 +134,14 @@ pub fn observe() {
             let _ = observer.observe_with_options(&el, &classes);
         }
     }
-    for el in ["aliceExtrasMount", "instantVoiceMount", "serviceProxyMount"]
-        .into_iter()
-        .filter_map(|id| doc().get_element_by_id(id))
+    for el in [
+        "aliceExtrasMount",
+        "instantVoiceMount",
+        "serviceProxyMount",
+        "systemExtrasMount",
+    ]
+    .into_iter()
+    .filter_map(|id| doc().get_element_by_id(id))
     {
         let changes = MutationObserverInit::new();
         changes.set_child_list(true);

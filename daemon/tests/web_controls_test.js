@@ -415,7 +415,7 @@ test("Pulsar is opt-in and Wyoming saves the local wake settings atomically", as
   assert.equal(Number(n.wyoVad.value), 0);
   await save();
   assert.deepEqual(posts, [["/api/config", "POST", { wyoming: {
-    enabled: true, deviceName: "Макс", alwaysStream: false, useLocalKws: false, vadThreshold: 0,
+    enabled: true, deviceName: "Макс", alwaysStream: false, useLocalKws: false, quickMusicCommands: false, vadThreshold: 0,
     pulsarNearest: true, pulsarName: "station-max", pulsarOffsetDb: 0
   } }]]);
   // Reloading a contradictory stored configuration cannot re-enable streaming.

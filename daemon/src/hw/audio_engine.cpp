@@ -2335,14 +2335,14 @@ void AudioEngine::play_pcm(const int16_t* samples, size_t frame_count, int sampl
     play_pcm_impl(samples, frame_count, sample_rate, channels, hold, hold_id, clocked, room_session, false);
 }
 
-void AudioEngine::start_wyoming_tts() {
+void AudioEngine::start_wyoming_tts(double voice_gain) {
     std::lock_guard<std::mutex> lk(dsp_play_mu_);
+    wyoming_voice_gain_ = voice_gain;
     playback_dsp_.start_utterance();
 }
 
 void AudioEngine::play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels) {
-    // Keep normal queueing and gain. Clocked audio can drop chunks, and hold IDs
-    // are reserved for the assistant's response ledger and volume control.
+    // Clocked audio can drop chunks. Hold IDs belong to direct replies only.
     play_pcm_impl(samples, frame_count, sample_rate, channels, false, 0, false, -1, true);
 }
 
@@ -2382,6 +2382,7 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
     chunk.hold = hold;
     chunk.hold_id = hold_id; // tagged replies are counted even when hold is off
     chunk.clocked = clocked;
+    chunk.wyoming = wyoming;
 
     // Drop overflowing clocked chunks BEFORE acquiring dsp_play_mu_ so dropped ConnectRoom
     // frames never burn CPU or corrupt stateful Pro-C 2 / Pro-L 2 / resampler history.
@@ -2406,7 +2407,7 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
             playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
         }
         const PlaybackContext playback{cur_epoch, hold_id, playback_was_idle, clocked,
-                                       room_session >= 0, wyoming, tts_gain_.load()};
+                                       room_session >= 0, wyoming, wyoming ? wyoming_voice_gain_ : tts_gain_.load()};
         StudioDspTelemetry levels;
         if (!playback_dsp_.render(samples, frame_count, sample_rate, channels, sdsp,
                                   playback, chunk.samples_48k_stereo, levels) ||
@@ -2642,6 +2643,14 @@ uint64_t AudioEngine::played_hold_frames_48k(uint32_t hold_id) const {
 size_t AudioEngine::playback_queue_depth() const {
     std::lock_guard<std::mutex> lk(play_mu_);
     return play_q_.size();
+}
+
+uint64_t AudioEngine::wyoming_queued_frames() const {
+    std::lock_guard<std::mutex> lk(play_mu_);
+    uint64_t frames = 0;
+    for (const auto& packet : play_q_)
+        if (packet.wyoming) frames += packet.samples_48k_stereo.size() / 2;
+    return frames;
 }
 
 bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {

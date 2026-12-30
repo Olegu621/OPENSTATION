@@ -91,6 +91,7 @@
     hide("btnQuickBt");
     hide("btnOpenWizard");
     hide("btnSmartOpenWizard");
+    hideClosest("astAnnounceMusic", ".form-row");
     // Music: drop the hardcoded Yandex provider buttons immediately; syncMusicProvider()
     // will then fill the real filtered service list from /api/music/provider.
     const group = $("musicProvider");
@@ -143,6 +144,7 @@
     hideClosest("wifiAdbBadge", ".row-between");
     hideClosest("wifiAdbEnabled", ".form-row");
     hideClosest("wyoUseLocalKws", ".form-row");
+    hideClosest("wyoQuickMusic", ".form-row");
     hideClosest("wyoPulsarNearest", ".form-row");
     const dnsLabel = [...document.querySelectorAll("#tab-system label")]
       .find((l) => l.textContent.trim() === "Защищённый DNS");
@@ -1267,6 +1269,7 @@
       if (nearest) $("wyoUseLocalKws").checked = false;
       $("wyoUseLocalKws").disabled = nearest;
     }
+    if ($("wyoQuickMusic")) $("wyoQuickMusic").disabled = !$("wyoUseLocalKws")?.checked || !!$("wyoAlways")?.checked;
     if ($("wyoVad")) {
       if (nearest) $("wyoVad").value = "0";
       $("wyoVad").disabled = nearest;
@@ -1279,6 +1282,7 @@
     if ($("wyoVad")) $("wyoVad").value = cfg.vadThreshold ?? 450;
     if ($("wyoAlways")) $("wyoAlways").checked = !!cfg.alwaysStream;
     if ($("wyoUseLocalKws")) $("wyoUseLocalKws").checked = !!cfg.useLocalKws;
+    if ($("wyoQuickMusic")) $("wyoQuickMusic").checked = cfg.quickMusicCommands === true;
     if ($("wyoPulsarNearest")) $("wyoPulsarNearest").checked = cfg.pulsarNearest === true;
     const name = $("wyoPulsarName");
     if (name) {
@@ -1300,6 +1304,7 @@
       vadThreshold: nearest ? 0 : Number.isFinite(vad) ? Math.max(0, Math.min(32767, vad)) : 450,
       alwaysStream: !nearest && !!$("wyoAlways")?.checked,
       useLocalKws: !nearest && !!$("wyoUseLocalKws")?.checked,
+      quickMusicCommands: $("wyoQuickMusic")?.checked,
       pulsarNearest: nearest,
       pulsarName: PULSAR_NAME.test(value) ? value : name?.defaultValue || "station-max",
       pulsarOffsetDb: pulsarOffsetDb($("wyoPulsarOffsetDb")?.value)
@@ -1355,7 +1360,7 @@
     }
   });
 
-  ["wyoEn", "wyoName", "wyoVad", "wyoAlways", "wyoUseLocalKws", "wyoPulsarNearest", "wyoPulsarName", "wyoPulsarOffsetDb"].forEach(id => {
+  ["wyoEn", "wyoName", "wyoVad", "wyoAlways", "wyoUseLocalKws", "wyoQuickMusic", "wyoPulsarNearest", "wyoPulsarName", "wyoPulsarOffsetDb"].forEach(id => {
     const field = $(id);
     field?.addEventListener("change", () => {
       if (id === "wyoPulsarName") {
@@ -2865,6 +2870,7 @@
     }
     if (!isMidi && (d.platform === "midi" || d.hasAndroid === false)) applyMidiUi();
     if (!isOne && d.platform === "one") applyOneUi();
+    window.osMusicPreference?.(d.config?.assistant?.announceMusic, d.settingsReadFailed);
     const hw = d.hardware || {};
     const cfg = d.config || {};
     const au = d.audio || {};
@@ -6336,6 +6342,7 @@
   }
 
   window.openstationAcceptStatus = acceptStatus;
+  window.osSyncMusicPreference = () => window.osMusicPreference?.(state?.config?.assistant?.announceMusic, state?.settingsReadFailed);
   window.osRefreshChatGpt = () => {
     if (state?.config?.assistant && !saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener) {
       window.osChatGptOptions?.(state.assistant?.chatgptOAuth, effectiveAssistantConfig(state), voicesForProvider("openai"), isChatGptOAuthActive());

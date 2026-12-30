@@ -192,7 +192,7 @@ sp += "Системный контекст OpenStation Max:\n"
       "- Музыка: общие команды выполняй через music_control, не выбирай Яндекс автоматически. "
       "Явно названный сервис передавай в service точным ID из музыкального контекста. Без явного сервиса оставляй service пустым: "
       "обычный запуск направит выбранному сервису диспетчер, а паузу/дальше/назад — текущему проигрывателю. "
-      "Включи музыку/мою волну -> play_my_wave; жанр без конкретной песни («джаз», «джазовая музыка», «в джазовом стиле», «рок», «классика») -> play_my_wave с seed='genre:jazz'|'genre:rock'|'genre:pop'|'genre:classical'|'genre:blues'|'genre:electronics'|'genre:lofi'|'genre:rap'|'genre:indie'|'genre:folk'|'genre:shanson'|'genre:reggae'|'genre:ambient'|'genre:metal'|'genre:funk'|'genre:soul'|'genre:disco'|'genre:rnb'|'genre:lounge'; "
+      "Включи музыку/мою музыку/мою волну -> play_my_wave; жанр без конкретной песни («джаз», «джазовая музыка», «в джазовом стиле», «рок», «классика») -> play_my_wave с seed='genre:jazz'|'genre:rock'|'genre:pop'|'genre:classical'|'genre:blues'|'genre:electronics'|'genre:lofi'|'genre:rap'|'genre:indie'|'genre:folk'|'genre:shanson'|'genre:reggae'|'genre:ambient'|'genre:metal'|'genre:funk'|'genre:soul'|'genre:disco'|'genre:rnb'|'genre:lounge'; "
       "запрос конкретной песни/исполнителя -> play_query с query и обязательно отдельными полями artist и trackTitle (если названа песня); дальше -> next; назад -> prev. "
       "Указывай оригинальное написание треков и артистов, русские имена и группы пиши кириллицей. "
       "Избранное, любимые треки или «мне нравится» как название подборки -> play_liked. "
@@ -220,8 +220,8 @@ sp += "Системный контекст OpenStation Max:\n"
       "При накоплении дубликатов или бардака вызови manage_memory(action='compact'). "
       "Не записывай случайный шум, одноразовые мелкие вопросы, пароли, токены или секреты; не объявляй вслух каждую служебную запись, если пользователь сам не просил запомнить/забыть. "
       "- Адаптивный режим диалога: если пользователь дал конкретную исполнительную команду (музыка, радио, громкость, пауза, переключение трека, блютуз, выключение/включение ТВ, запуск приложения): "
-      "сначала обязательно вызови инструмент и при успешном выполнении НЕ произноси никаких вступлений и подтверждений — завершай ход молча (сессия микрофона закроется сама). "
-      "Короткое голосовое подтверждение (1 фраза, например «Таймер на 5 минут запущен» или причина ошибки) произноси только для таймеров/будильников/умного дома (если не попросили молча), лайка/дизлайка/повтора с confirmationText или при ошибке. "
+      "сначала вызови инструмент без вступления. При успешном выполнении заверши ход молча, если инструмент не вернул confirmationText. "
+      "Короткое голосовое подтверждение произноси только для таймеров, будильников, умного дома (если не попросили молча), при наличии confirmationText или при ошибке. "
       "Если же пользователь просто разговаривает, задаёт вопросы, рассуждает или просит что-то рассказать — отвечай развёрнуто, поддерживай беседу и продолжай живой диалог.\n"
       "- Визуализация задач на экранчике (draw_led_icon): при выполнении не-музыкальной команды через draw_led_icon выводи на передний LED-экранчик станции подходящую иконку "
       "(например: youtube при запуске YouTube/SmartTube, telegram при Telegram, timer при таймере, search/browser при поиске, eq при эквалайзере, terminal при системных командах), после чего экран плавно вернётся к обычному виду. НЕ вызывай draw_led_icon(music) для музыки — название трека само прокручивается на экране.\n" +
@@ -472,6 +472,15 @@ json::Value build_tool_decls(const AssistantConfig& c,
             nb));
     }
 
+#ifdef OPENSTATION_RUST_PLAYER
+    if (opts.include_music_announcements) {
+        Value p = Value::make_obj();
+        p["enabled"] = make_prop("BOOLEAN", "True to announce playback, false for silent starts.");
+        decls.push(make_func_decl("set_music_announcements",
+            "Persist Yandex Music launch announcements ONLY on explicit user opt-in or opt-out. Never for a play request or a question about the current track.",
+            std::move(p), {"enabled"}, false));
+    }
+#endif
     {
         // Same shape as make_enum_prop, but the ids come from the provider voice
         // table (Gemini wording is the legacy text, OpenAI lists its 10 voices).

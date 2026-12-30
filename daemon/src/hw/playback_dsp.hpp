@@ -189,7 +189,7 @@ public:
             levels.pro_l2_short_term_lufs = -70.0;
         }
         // Dedicated assistant TTS gain (keeps system hardware volume untouched while speaking!).
-        if (!ctx.measurement && ctx.hold_id != 0 && !ctx.clocked && out_frames > 0) {
+        if (!ctx.measurement && (ctx.hold_id != 0 || ctx.wyoming) && !ctx.clocked && out_frames > 0) {
             const double tg = ctx.voice;
             if (std::abs(tg - 1.0) > 0.01) {
                 auto soft_lim = [](double x) -> double {
@@ -253,7 +253,7 @@ public:
         const uint32_t source = ctx.measurement ? 3U : ctx.wyoming ? 2U : (ctx.hold_id || ctx.clocked) ? 1U : 0U;
         const studio::Profile profile{
             s.eq16_bands, s.pre_gain_db, s.pro_c2_amount, s.pro_l2_ceiling_dbtp,
-            ctx.hold_id && !ctx.clocked ? ctx.voice : 1.,
+            !ctx.clocked && (ctx.hold_id || ctx.wyoming) ? ctx.voice : 1.,
             static_cast<uint32_t>(s.pro_c2_style), static_cast<uint32_t>(s.pro_l2_style),
             flags, source, ctx.epoch,
         };

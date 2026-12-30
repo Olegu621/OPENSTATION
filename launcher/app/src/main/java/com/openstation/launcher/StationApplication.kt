@@ -15,13 +15,15 @@ import org.json.JSONObject
 class StationApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        MenuNarrator.init(this)
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityResumed(activity: Activity) {
                 if (activity !is DisplaySettingsActivity) ScreenPreferences.applyTo(activity)
+                MenuNarrator.resume(activity)
             }
             override fun onActivityCreated(a: Activity, saved: Bundle?) = Unit
             override fun onActivityStarted(a: Activity) = Unit
-            override fun onActivityPaused(a: Activity) = Unit
+            override fun onActivityPaused(a: Activity) = MenuNarrator.pause(a)
             override fun onActivityStopped(a: Activity) = Unit
             override fun onActivityDestroyed(a: Activity) = Unit
             override fun onActivitySaveInstanceState(a: Activity, state: Bundle) = Unit

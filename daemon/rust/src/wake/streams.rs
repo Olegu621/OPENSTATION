@@ -22,10 +22,35 @@ const MUSIC: u32 = 2;
 const STOP: u32 = 4;
 const EXTRA: u32 = 8;
 
+/// One snapshot for detector configuration and queued actions. The global
+/// music preference is checked separately by the assistant in both modes.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wyoming_local_mode(
+    satellite: bool,
+    name: bool,
+    enabled: bool,
+    local: bool,
+    pulsar: bool,
+    continuous: bool,
+    opt_in: bool,
+) -> u32 {
+    if satellite && name && enabled && local && !pulsar && !continuous {
+        WYOMING | if opt_in { MEDIA } else { 0 }
+    } else {
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_streams(flags: u32) -> u32 {
     if flags & WYOMING != 0 {
-        return if flags & NAME != 0 { KWS } else { 0 };
+        // The satellite owns all turns. Only its local wake stream may
+        // borrow the music vocabulary while the player is running.
+        return match flags & (NAME | MEDIA) {
+            NAME => KWS,
+            both if both == NAME | MEDIA => KWS | MUSIC,
+            _ => 0,
+        };
     }
     if flags & VOICE == 0 {
         return 0;
@@ -77,6 +102,29 @@ fn feed(flags: u32, instant: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn satellite_commands_need_a_local_name_and_both_permissions() {
+        for mask in 0u32..256 {
+            let bit = |index: u32| mask & (1 << index) != 0;
+            let mode =
+                os_wyoming_local_mode(bit(0), bit(1), bit(2), bit(3), bit(4), bit(5), bit(6));
+            let local = mask & 63 == 15;
+            assert_eq!(mode != 0, local);
+            assert_eq!(mode & MEDIA != 0, local && bit(6));
+            let flags = (mode & WYOMING) | NAME | (if bit(7) { mode & MEDIA } else { 0 });
+            let graphs = os_wake_streams(flags);
+            assert_eq!(graphs & KWS != 0, local);
+            assert_eq!(graphs & MUSIC != 0, local && bit(6) && bit(7));
+            assert_eq!(graphs & (EXTRA | STOP), 0);
+        }
+        // Even when short commands are disabled, keep playback acoustics
+        // for the user's full name so music cannot veto a call via VAD.
+        assert_eq!(
+            os_wake_feed(WYOMING | NAME | TRACK | IDLE),
+            FEED | MUSIC_ENV
+        );
+    }
 
     #[test]
     fn opt_in_uses_the_existing_idle_stream_without_enabling_the_wake_word() {
@@ -131,7 +179,21 @@ mod tests {
             os_wake_feed(IDLE | REPLY | NAME | TRACK | MEDIA),
             FEED | CHECK_ECHO
         );
-        assert_eq!(os_wake_streams(WYOMING | NAME | MEDIA | BARGE), KWS);
-        assert_eq!(os_wake_streams(WYOMING | MEDIA), 0);
+    }
+
+    #[test]
+    fn satellite_only_adds_music_to_an_opted_in_local_name() {
+        for extra in [0, VOICE, BARGE | SECOND, VOICE | BARGE | SECOND | STOCK] {
+            let satellite = WYOMING | extra;
+            assert_eq!(os_wake_streams(satellite), 0);
+            assert_eq!(os_wake_streams(satellite | MEDIA), 0);
+            assert_eq!(os_wake_streams(satellite | NAME), KWS);
+            assert_eq!(os_wake_streams(satellite | NAME | MEDIA), KWS | MUSIC);
+        }
+        let flags = WYOMING | NAME | MEDIA;
+        assert_eq!(os_wake_feed(flags | TRACK), 0);
+        assert_eq!(os_wake_feed(flags | IDLE), FEED);
+        assert_eq!(os_wake_feed(flags | IDLE | TRACK), FEED | MUSIC_ENV);
+        assert_eq!(os_wake_feed(flags | IDLE | TRACK | RINGING) & MUSIC_ENV, 0);
     }
 }

@@ -1,6 +1,25 @@
 //! Decide what actually started and whether the launcher still needs to open it.
 //! Do not treat a successful dispatch to a plugin as confirmation of playback.
 
+mod start;
+mod voice;
+
+use std::ffi::{CString, c_char};
+
+fn owned(text: String) -> *mut c_char {
+    CString::new(text).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+
+/// # Safety
+/// Only accepts null or a string returned by one of the music functions once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_music_string_free(p: *mut c_char) {
+    if !p.is_null() {
+        // SAFETY: the C++ owner returns the original allocation once.
+        drop(unsafe { CString::from_raw(p) });
+    }
+}
+
 #[repr(C)]
 pub struct Bytes {
     data: *const u8,
@@ -8,6 +27,19 @@ pub struct Bytes {
 }
 
 impl Bytes {
+    #[cfg(test)]
+    fn of(text: &str) -> Self {
+        Self {
+            data: text.as_ptr(),
+            size: text.len(),
+        }
+    }
+
+    unsafe fn text(&self) -> &str {
+        // SAFETY: inherited from the borrowed view.
+        std::str::from_utf8(unsafe { self.read() }).unwrap_or("")
+    }
+
     // SAFETY: see the borrowing contract of both entry points.
     unsafe fn read(&self) -> &[u8] {
         if self.size == 0 || self.size > isize::MAX as usize || self.data.is_null() {
@@ -15,6 +47,17 @@ impl Bytes {
         }
         // SAFETY: the C++ owner keeps this allocation alive through the call.
         unsafe { core::slice::from_raw_parts(self.data, self.size) }
+    }
+}
+
+#[cfg(test)]
+fn consume(p: *mut c_char) -> String {
+    assert!(!p.is_null());
+    // SAFETY: tests transfer a freshly returned string exactly once.
+    unsafe {
+        let value = std::ffi::CStr::from_ptr(p).to_str().unwrap().to_owned();
+        os_music_string_free(p);
+        value
     }
 }
 

@@ -1698,6 +1698,9 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
                     std::vector<uint8_t> cie_w{0x10, 0x00, 0xF0}; // WriteAttributes CIE addr (0x0010, type=IEEE 0xF0)
                     zigbee::write_le64(cie_w, coord_ieee_);
                     send_zcl_frame(dev, ep, 0x0500, 0x00, 0x02, cie_w);
+#ifdef OPENSTATION_RUST_ZIGBEE
+                    read_zone_locked(dev, ep);
+#endif
                 }
             }
         }
@@ -1955,6 +1958,12 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         if (occupied >= 0)
             updates.push_back({cluster_id, src_ep, "occupancy", true, false, false, occupied != 0, 0.0, ""});
     }
+    // Apply ZoneType to the whole response even when ZoneStatus arrived first.
+    if (cluster_id == 0x0500) {
+        for (const auto& u : updates)
+            if (u.key == "zone_type") dev.zone_type = static_cast<int32_t>(u.num_val);
+    }
+    const auto zone = dev.sensor();
 #endif
     if (cluster_id == 0x0300) {
         apply_color_report(dev, src_ep, updates);
@@ -1964,8 +1973,17 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             send_zcl_frame(dev, src_ep, 0x0300, 0x00, 0x06,
                            zigbee::build_zcl_configure_reporting_color_payload(dev.color_caps()));
         }
-    } else for (const auto& u : updates) {
+    } else for (auto& u : updates) {
         if (cluster_id == 0xEF00 && dev.hobeian_switch() && u.key != "on" && u.key != "occupancy") continue;
+#ifdef OPENSTATION_RUST_ZIGBEE
+        const auto change = zigbee::os_zb_change(zone, cluster_id, dev.rx_on_when_idle,
+                                                  u.key.data(), u.key.size(), u.bool_val);
+        if (change.drop) continue;
+        if (change.rename) {
+            u.key = change.rename;
+            u.bool_val = change.value;
+        }
+#endif
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
             (cluster_id == 0x0008 && u.key == "brightness")) {
 #ifdef OPENSTATION_RUST_ZIGBEE
@@ -2154,10 +2172,27 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         dev.has_brightness = true;
     }
     update_device_category_locked(dev);
+#ifdef OPENSTATION_RUST_ZIGBEE
+    if (dev.zone_type < 0 && dev.has_cluster(0x0500))
+        read_zone_locked(dev, cluster_id == 0x0500 ? src_ep : 0);
+#endif
     configure_button_locked(dev);
     if (!was_multi_gang && dev.multi_gang()) restore_reporting_locked(dev);
     db_dirty_ = true;
 }
+
+#ifdef OPENSTATION_RUST_ZIGBEE
+void ZigbeeManager::read_zone_locked(ZigbeeDevice& dev, uint8_t ep) {
+    const bool pending = dev.has_pending_link_key || (tclk_pending_.count(dev.ieee) && tclk_pending_.at(dev.ieee));
+    const auto probe = zigbee::os_zb_probe({dev.next_zone_read_ms, dev.zone_reads, dev.zone_ep, 0},
+        steady_ms_now(), dev.zone_type >= 0, dev.has_cluster(0x0500), pending, ep,
+        dev.endpoints.empty() ? 0 : dev.endpoints.front());
+    dev.next_zone_read_ms = probe.due_ms;
+    dev.zone_reads = probe.attempts;
+    dev.zone_ep = probe.endpoint;
+    if (probe.request) send_zcl_frame(dev, probe.request, 0x0500, 0x00, 0x00, {1, 0, 2, 0});
+}
+#endif
 
 void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
     if (!zigbee::is_aqara_t1_button(dev.model) || !zigbee::is_valid_device_short_addr(dev.short_addr)) return;
@@ -2175,6 +2210,24 @@ void ZigbeeManager::configure_button_locked(ZigbeeDevice& dev, bool force) {
 }
 
 void ZigbeeManager::update_device_category_locked(ZigbeeDevice& d) {
+#ifdef OPENSTATION_RUST_ZIGBEE
+    const auto zone = d.sensor();
+    if (zone.sensor) {
+        const auto s = zigbee::os_zb_signals(zone, {d.has_contact, d.contact, d.has_occupancy, d.occupancy,
+            d.has_on, d.on_state}, d.has_cluster(0x0006));
+        d.has_contact = s.has_contact;
+        d.contact = s.contact;
+        d.has_occupancy = s.has_motion;
+        d.occupancy = s.motion;
+        d.has_on = s.has_on;
+        d.on_state = s.on;
+        d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
+        if (zone.info) {
+            d.category = zone.motion ? "motion" : "contact";
+            return;
+        }
+    }
+#endif
     if (d.hobeian_switch()) {
         d.has_hvac_mode = d.has_target_temp = d.tuya_setpoint_known = false;
         d.category = "switch";
@@ -2687,7 +2740,11 @@ bool ZigbeeManager::control_device(const std::string& id_or_name,
             d->has_on = d->on_state = true;
         };
         const std::string cmd = normalize_ascii_lower(command);
-        if (d->hobeian_switch() && (cmd == "target_temp" || cmd == "setpoint" ||
+        if ((d->hobeian_switch()
+#ifdef OPENSTATION_RUST_ZIGBEE
+             || d->sensor().sensor
+#endif
+            ) && (cmd == "target_temp" || cmd == "setpoint" ||
             cmd == "temperature" || cmd == "hvac_mode")) {
             if (error_out) *error_out = "unsupported_command";
             return false;
@@ -3210,6 +3267,9 @@ json::Value ZigbeeManager::get_status_json() const {
         o["manufacturer"] = Value::make_str(d.manufacturer);
         o["model"] = Value::make_str(d.model);
         o["category"] = Value::make_str(d.category);
+#ifdef OPENSTATION_RUST_ZIGBEE
+        if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
+#endif
         // A newly paired dimmable lamp may not have reported its current level yet.
         o["supportsBrightness"] = Value::make_bool(d.has_cluster(0x0008) || d.has_brightness);
         o["supportsColor"] = Value::make_bool(d.supports_color());
@@ -3407,6 +3467,11 @@ bool ZigbeeManager::load_network_db() {
             if (auto* ocls = item.get("outClusters"); ocls && ocls->is_arr()) {
                 for (const auto& cv : ocls->arr_val) d.out_clusters.push_back(static_cast<uint16_t>(cv.as_int()));
             }
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (const auto* zone = item.get("zoneType"); zone && zone->is_num())
+                d.zone_type = zigbee::os_zb_zone_type(zone->as_int(-1));
+            if (d.sensor().sensor) update_device_category_locked(d);
+#endif
             if (d.hobeian_switch()) update_device_category_locked(d);
             if (zigbee::is_aqara_t1_button(d.model) || zigbee::is_tuya_ts0044_button(d.model, d.manufacturer)) {
                 d.has_on = false;
@@ -3477,6 +3542,9 @@ bool ZigbeeManager::save_network_db(bool force) {
                 }
             }
             if (d.tuya_ep) o["tuyaEp"] = Value::make_int(d.tuya_ep);
+#ifdef OPENSTATION_RUST_ZIGBEE
+            if (d.zone_type >= 0) o["zoneType"] = Value::make_int(d.zone_type);
+#endif
             if (d.tuya_setpoint_known) {
                 o["tuyaSetpointDp"] = Value::make_int(d.tuya_setpoint_dp);
                 o["tuyaSetpointScale"] = Value::make_int(d.tuya_setpoint_scale);

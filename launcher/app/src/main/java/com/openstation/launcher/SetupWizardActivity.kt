@@ -36,6 +36,7 @@ class SetupWizardActivity : Activity() {
     private external fun stopSetup(handle: Long)
 
     private var handle = 0L
+    internal val narrationHandle get() = handle
     private lateinit var root: FrameLayout
     private var film: VideoView? = null
     private var cancelSearch: (() -> Unit)? = null
@@ -104,6 +105,9 @@ class SetupWizardActivity : Activity() {
         handle = 0L
         super.onDestroy()
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        MenuNarrator.key(event, hasWindowFocus()) || super.dispatchKeyEvent(event)
 
     override fun onKeyDown(code: Int, event: KeyEvent): Boolean {
         if (!keySetup(handle, code, event.unicodeChar, event.repeatCount)) return super.onKeyDown(code, event)

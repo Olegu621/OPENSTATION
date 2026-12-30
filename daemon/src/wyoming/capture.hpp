@@ -39,6 +39,7 @@ static_assert(std::is_standard_layout_v<Capture> && offsetof(Capture, history) =
 #if defined(OPENSTATION_RUST_WAKE)
 extern "C" Step os_wyoming_step(Capture*, uint64_t, uint32_t, float, int32_t, const int16_t*, size_t);
 extern "C" size_t os_wyoming_take(Capture*, uint64_t, uint32_t, uint64_t);
+extern "C" uint8_t os_wyoming_idle(const Capture*, uint64_t, uint32_t, uint64_t);
 #endif
 
 #if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_WAKE_PARITY)
@@ -84,10 +85,13 @@ inline Step step(Capture& c, uint64_t now, uint32_t flags, float rms, int thresh
     if (!active) return Step::Ignore;
     return voting ? Step::AwaitReply : Step::Stop;
 }
+inline bool accepts(const Capture& c, uint64_t now, uint32_t flags, uint64_t detected) {
+    return (flags & Local) && (flags & Eligible) && !(flags & (Active|Muted|Continuous|Voting)) &&
+        detected && detected <= c.end && c.valid <= history_samples && c.end - detected < c.valid &&
+        now >= c.last && now - c.last <= 200 * ms;
+}
 inline size_t take(Capture& c, uint64_t now, uint32_t flags, uint64_t detected) {
-    if (!(flags & Local) || !(flags & Eligible) || (flags & (Active|Muted|Continuous|Voting)) ||
-        !detected || detected > c.end || c.valid > history_samples || c.end - detected >= c.valid ||
-        now < c.last || now - c.last > 200 * ms) return 0;
+    if (!accepts(c, now, flags, detected)) return 0;
     size_t keep = std::min(c.valid, size_t(c.end - detected) + 1600);
     c.begin(now, 6500);
     if (c.deadline < now) c.deadline = UINT64_MAX;
@@ -95,6 +99,14 @@ inline size_t take(Capture& c, uint64_t now, uint32_t flags, uint64_t detected) 
 }
 } // namespace reference
 #endif
+
+inline bool accepts(const Capture& c, uint64_t now, uint32_t flags, uint64_t detected) {
+#ifdef OPENSTATION_RUST_WAKE
+    return os_wyoming_idle(&c, now, flags, detected) != 0;
+#else
+    return reference::accepts(c, now, flags, detected);
+#endif
+}
 
 inline Step step(Capture& c, uint64_t now, uint32_t flags, float rms, int threshold,
                  const int16_t* pcm, size_t count) {

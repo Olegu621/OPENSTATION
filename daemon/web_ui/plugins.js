@@ -2009,200 +2009,58 @@
     const card = document.createElement("section");
     card.className = "pl-card" + (pl.enabled ? " enabled" : "");
     card.dataset.pluginId = pl.id;
-    card.setAttribute("aria-label", pl.name || "Спецвозможности (экранный диктор)");
+    card.setAttribute("aria-labelledby", "plA11yTitle");
+    card.setAttribute("data-a11y-card", "");
 
     card.innerHTML = `
       <div class="pl-card-head">
         <div class="pl-card-id">
           <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/shield.svg"))}" alt="" aria-hidden="true" /></div>
           <div>
-            <h3 class="pl-name" style="margin:0;">${esc(pl.name || "Спецвозможности (экранный диктор)")}</h3>
-            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · Доступность · TalkBack / FocusReader</div>
+            <h3 id="plA11yTitle" class="pl-name" style="margin:0;">${esc(pl.name || "Спецвозможности (экранный диктор)")}</h3>
+            <div class="pl-meta">v${esc(pl.version || "1.0.0")} · OpenStation и Android</div>
           </div>
         </div>
-        <label class="pl-switch" for="plA11yEnabledToggle" title="Включить или выключить автовосстановление экранного диктора">
-          <input type="checkbox" id="plA11yEnabledToggle" class="js-a11y-toggle" aria-label="Удерживать выбранные службы спецвозможностей активными" ${pl.enabled ? "checked" : ""} />
-          <span class="pl-slider" aria-hidden="true"></span>
-        </label>
       </div>
-      <p class="hint" id="plA11yHint" style="margin:8px 0;">Пакет платформы Яндекса остаётся включённым, но может сбрасывать список служб спецвозможностей. Включите плагин и выберите диктор — он будет восстанавливаться автоматически после перезагрузки и при сбросе в фоне без компьютера.</p>
-      <div class="status-banner js-a11y-status" role="status" aria-live="polite">Загрузка списка служб…</div>
-      <fieldset style="border:1px solid rgba(148,163,184,.25); border-radius:12px; padding:10px 12px; margin:10px 0;">
-        <legend style="font-size:.86rem; font-weight:600; padding:0 6px;">Установленные службы AccessibilityService</legend>
-        <div class="stack js-a11y-list" style="gap:8px;"></div>
+      <fieldset>
+        <legend>Меню OpenStation</legend>
+        <div class="toggle-row">
+          <label for="plA11yNarration">Озвучивать меню OpenStation</label>
+          <input type="checkbox" id="plA11yNarration" disabled aria-describedby="plA11yNarrationHint plA11yNarrationStatus" />
+        </div>
+        <p id="plA11yNarrationHint" class="hint">Станция читает пункты меню при навигации с пульта. Переключить озвучивание можно и с пульта — быстро нажмите «Назад» пять раз. Настройки служб Android сохранятся.</p>
+        <p id="plA11yNarrationStatus" class="status-banner" role="status" aria-atomic="true">Получаем состояние озвучивания…</p>
+        <p class="hint">Для чтения пунктов меню нужен отдельный синтезатор речи. Он не входит в комплект.
+          <a href="https://k2-fsa.github.io/sherpa/onnx/tts/all/Russian/vits-piper-ru_RU-irina-medium.html" hreflang="en" target="_blank" rel="noopener noreferrer">Sherpa-ONNX с русским голосом Ирина для Android — инструкция на английском (новая вкладка)</a>
+        </p>
+        <button type="button" class="btn btn-sm" id="plA11yVoiceRefresh">Обновить состояние озвучивания</button>
       </fieldset>
-      <details class="adv-details" style="margin:8px 0;">
-        <summary style="font-size:.86rem; cursor:pointer;">Добавить службу вручную (package/service)</summary>
-        <div class="form-row" style="margin-top:8px;">
-          <div class="input-send-row">
-            <input type="text" id="plA11yManual" class="js-a11y-manual" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
-            <button type="button" class="btn btn-sm js-a11y-add">Добавить</button>
-          </div>
+      <fieldset>
+        <legend>Службы специальных возможностей Android</legend>
+        <div class="toggle-row">
+          <label for="plA11yEnabledToggle">Автоматически восстанавливать выбранные службы</label>
+          <input type="checkbox" id="plA11yEnabledToggle" disabled aria-describedby="plA11yHint plA11yVerification" />
         </div>
-      </details>
-      <div class="btn-row">
-        <button type="button" class="btn btn-sm btn-accent js-a11y-save">Сохранить и применить</button>
-        <button type="button" class="btn btn-sm js-a11y-refresh">Обновить список</button>
-        <button type="button" class="btn btn-sm btn-danger js-a11y-disable">Отключить диктор и автовосстановление</button>
-      </div>
-      <p class="hint" style="margin:8px 0 0;">При включённой службе спецвозможностей главное меню OpenStation остаётся доступным для пульта и озвучивания даже без подключённого HDMI-телевизора. Быстрый выбор: <code>ru.local.maxguide/ru.local.maxguide.FocusReader</code> или <code>com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService</code>.</p>
+        <p class="hint" id="plA11yHint">Выберите службы, например TalkBack или FocusReader. При включении автовосстановления станция сохранит выбор и проверит подключение. После нескольких неудачных попыток проверка остановится.</p>
+        <p class="status-banner" id="plA11yVerification" role="status" aria-atomic="true">Получаем состояние служб…</p>
+        <button type="button" id="plA11yRetry" class="btn btn-sm" aria-describedby="plA11yVerification" disabled>Обновить состояние служб</button>
+        <div id="plA11yList"></div>
+        <details class="adv-details">
+          <summary>Добавить службу вручную</summary>
+          <label for="plA11yManual">Компонент Android (пакет/служба)</label>
+          <div class="input-send-row">
+            <input type="text" id="plA11yManual" maxlength="220" placeholder="ru.local.maxguide/ru.local.maxguide.FocusReader" autocomplete="off" spellcheck="false" />
+            <button type="button" id="plA11yAdd" class="btn btn-sm" disabled>Добавить</button>
+          </div>
+        </details>
+        <p id="plA11yEdit" class="hint" role="status" aria-atomic="true"></p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-sm btn-accent" id="plA11ySave" disabled>Сохранить выбор</button>
+          <button type="button" class="btn btn-sm" id="plA11yRefresh">Обновить список</button>
+          <button type="button" class="btn btn-sm btn-danger" id="plA11yDisable" disabled>Отключить сохранённые службы и автовосстановление</button>
+        </div>
+      </fieldset>
     `;
-
-    const toggleEl = card.querySelector(".js-a11y-toggle");
-    const statusEl = card.querySelector(".js-a11y-status");
-    const listEl = card.querySelector(".js-a11y-list");
-    const manualInp = card.querySelector(".js-a11y-manual");
-    let customComponents = [];
-    let lastData = null;
-
-    const renderList = (data) => {
-      if (!listEl) return;
-      const installed = Array.isArray(data?.installed) ? data.installed : [];
-      const configured = Array.isArray(data?.services) ? data.services : [];
-      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
-      const activeSet = new Set(active);
-      const cfgSet = new Set(configured);
-      const byComp = new Map();
-      installed.forEach((item) => byComp.set(item.component, item));
-      [...configured, ...customComponents].forEach((comp) => {
-        if (comp && !byComp.has(comp)) {
-          byComp.set(comp, { component: comp, label: comp, enabled: activeSet.has(comp), configured: cfgSet.has(comp), missing: true });
-        }
-      });
-      listEl.replaceChildren();
-      if (!byComp.size) {
-        const p = document.createElement("p");
-        p.className = "hint";
-        p.textContent = "Службы AccessibilityService не найдены. Установите TalkBack или диктор и нажмите «Обновить список», либо добавьте компонент вручную.";
-        listEl.appendChild(p);
-        return;
-      }
-      byComp.forEach((item) => {
-        const row = document.createElement("div");
-        row.className = "form-row toggle-row";
-        row.style.margin = "0";
-        const id = "pl_a11y_" + item.component.replace(/[^a-zA-Z0-9_]/g, "_");
-        const lbl = document.createElement("label");
-        lbl.htmlFor = id;
-        const title = item.label && item.label !== item.component ? `${item.label} (${item.component})` : item.component;
-        const badges = [];
-        if (item.enabled || activeSet.has(item.component)) badges.push("активна");
-        if (item.missing) badges.push("не найдена среди установленных");
-        lbl.textContent = badges.length ? `${title} — ${badges.join(", ")}` : title;
-        const cb = document.createElement("input");
-        cb.type = "checkbox";
-        cb.id = id;
-        cb.dataset.a11yComponent = item.component;
-        cb.checked = cfgSet.has(item.component) || customComponents.includes(item.component);
-        row.append(lbl, cb);
-        listEl.appendChild(row);
-      });
-    };
-
-    const applyState = (data) => {
-      lastData = data;
-      const keep = Boolean(data?.keepEnabled);
-      if (toggleEl) toggleEl.checked = keep;
-      card.classList.toggle("enabled", keep);
-      const active = Array.isArray(data?.activeServices) ? data.activeServices : [];
-      const parts = [
-        keep ? "Автовосстановление: включено" : "Автовосстановление: выключено",
-        `accessibility_enabled=${data?.accessibilityEnabled ? "1" : "0"}`,
-        active.length ? `Активны: ${active.join(", ")}` : "Активных служб нет"
-      ];
-      if ((data?.restoreCount || 0) > 0) parts.push(`Восстановлений: ${data.restoreCount}`);
-      if (data?.lastError) parts.push(`Ошибка: ${data.lastError}`);
-      if (statusEl) statusEl.textContent = parts.join(" · ");
-      renderList(data);
-    };
-
-    const collectSelected = () => {
-      const selected = [];
-      listEl?.querySelectorAll('input[type="checkbox"][data-a11y-component]').forEach((cb) => {
-        if (cb.checked) selected.push(cb.dataset.a11yComponent);
-      });
-      return selected;
-    };
-
-    const loadStatus = async () => {
-      try {
-        const data = await reqJson("/api/system/accessibility");
-        applyState(data);
-      } catch (err) {
-        if (statusEl) statusEl.textContent = "Не удалось загрузить службы: " + err.message;
-      }
-    };
-
-    toggleEl?.addEventListener("change", async (e) => {
-      const next = Boolean(e.target.checked);
-      e.target.disabled = true;
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", {
-          keepEnabled: next,
-          services: collectSelected(),
-          mergeCurrent: next,
-          applyNow: next
-        });
-        applyState(data);
-        toast(next ? "Автовосстановление диктора включено" : "Автовосстановление приостановлено");
-      } catch (err) {
-        e.target.checked = !next;
-        toast(err.message, true);
-      } finally {
-        e.target.disabled = false;
-      }
-    });
-
-    card.querySelector(".js-a11y-refresh")?.addEventListener("click", async () => {
-      await loadStatus();
-      setTimeout(loadStatus, 1100);
-    });
-
-    card.querySelector(".js-a11y-add")?.addEventListener("click", () => {
-      const raw = (manualInp?.value || "").trim();
-      if (!/^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)+\/[A-Za-z0-9_.$]+$/.test(raw)) {
-        toast("Укажите компонент в формате package/service", true);
-        manualInp?.focus();
-        return;
-      }
-      const prev = collectSelected();
-      if (!customComponents.includes(raw)) customComponents.push(raw);
-      manualInp.value = "";
-      renderList({
-        installed: lastData?.installed || [],
-        services: [...new Set([...prev, raw])],
-        activeServices: lastData?.activeServices || []
-      });
-      toast("Компонент добавлен — нажмите «Сохранить и применить»");
-    });
-
-    card.querySelector(".js-a11y-save")?.addEventListener("click", async () => {
-      const services = collectSelected();
-      const keepEnabled = Boolean(toggleEl?.checked);
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", {
-          keepEnabled,
-          services,
-          mergeCurrent: keepEnabled,
-          applyNow: keepEnabled
-        });
-        customComponents = [];
-        applyState(data);
-        toast(keepEnabled ? "Настройки диктора сохранены и применены" : "Настройки диктора сохранены");
-      } catch (err) { toast(err.message, true); }
-    });
-
-    card.querySelector(".js-a11y-disable")?.addEventListener("click", async () => {
-      try {
-        const data = await reqJson("/api/system/accessibility", "POST", { disableNow: true });
-        customComponents = [];
-        applyState(data);
-        toast("Автовосстановление и выбранные службы отключены");
-      } catch (err) { toast(err.message, true); }
-    });
-
-    if (pl.runtime && typeof pl.runtime === "object") applyState(pl.runtime);
-    loadStatus();
     return card;
   }
 
@@ -3085,7 +2943,13 @@
       if (onlyUpdateSp) {
         syncStereoPairCard(existingSp, spPlugin);
       } else {
-        extraMounts.forEach((m) => m.replaceChildren());
+        // Keep the Rust accessibility form mounted across background renders.
+        // Replacing it would discard keyboard focus, edits and live regions.
+        const reader = $("systemExtrasMount")?.querySelector("[data-a11y-card]");
+        const retained = reader && customs.find(p => p.id === reader.dataset.pluginId);
+        extraMounts.forEach((m) => {
+          if (!retained || m !== reader.parentElement) m.replaceChildren();
+        });
         const expanded = new Set(Array.from(customGrid.querySelectorAll(".pl-settings-row[open]"), row => row.dataset.module));
         const activeRow = document.activeElement?.closest(".pl-settings-row > summary")?.parentElement;
         customGrid.replaceChildren();
@@ -3096,6 +2960,10 @@
         customs.forEach((p) => {
           const dest = targetForPlugin(p);
           if (!dest) return;
+          if (p === retained) {
+            modules.push({plugin:p, mount:dest});
+            return;
+          }
           const card = buildPluginCard(p);
           if (dest !== customGrid) {
             modules.push({plugin:p, mount:dest});

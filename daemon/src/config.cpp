@@ -272,7 +272,7 @@ void DaemonConfig::sanitize_and_validate() {
     if (led_screen.color.empty()) led_screen.color = "#ffffff";
     led_screen.brightness = std::clamp(led_screen.brightness, 0, 100);
     led_screen.auto_brightness_sensitivity = std::clamp(led_screen.auto_brightness_sensitivity, 25, 300);
-    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 1, 100);
+    led_screen.scroll_speed = std::clamp(led_screen.scroll_speed, 0, 100);
 
     if (!is_one_of(audio.output_route, {"auto", "speakers", "headphones", "both", "hdmi"})) {
         audio.output_route = "speakers";
@@ -907,6 +907,7 @@ json::Value DaemonConfig::to_json() const {
     ast["agentModel"] = Value::make_str(assistant.agent_model);
     ast["quickCommands"] = Value::make_bool(assistant.quick_commands);
     ast["quickMusicCommands"] = Value::make_bool(assistant.quick_music_commands);
+    ast["announceMusic"] = Value::make_bool(assistant.announce_music);
     ast["voiceVolumeStep"] = Value::make_int(assistant.voice_volume_step);
     ast["geminiProxyHost"] = Value::make_str(assistant.gemini_proxy_host);
     ast["voiceName"] = Value::make_str(assistant.voice_name);
@@ -962,6 +963,7 @@ json::Value DaemonConfig::to_json() const {
     wy["deviceName"] = Value::make_str(wyoming.device_name);
     wy["alwaysStream"] = Value::make_bool(wyoming.always_stream);
     wy["useLocalKws"] = Value::make_bool(wyoming.use_local_kws);
+    wy["quickMusicCommands"] = Value::make_bool(wyoming.quick_music_commands);
     wy["vadThreshold"] = Value::make_int(wyoming.vad_threshold);
     wy["pulsarNearest"] = Value::make_bool(wyoming.pulsar_nearest);
     wy["pulsarName"] = Value::make_str(wyoming.pulsar_name);
@@ -1301,6 +1303,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
+        if (auto* x = ast->get("announceMusic"); x && x->is_bool()) assistant.announce_music = x->as_bool();
         if (auto* x = ast->get("voiceVolumeStep"); x && x->is_num()) assistant.voice_volume_step = x->as_int(10);
         if (auto* x = ast->get("name"); x && x->is_str()) assistant.name = x->as_str();
         if (auto* x = ast->get("wakePhrase"); x && x->is_str()) assistant.wake_phrase = x->as_str();
@@ -1416,6 +1419,7 @@ void DaemonConfig::from_json(const json::Value& v) {
         if (auto* x = wy->get("deviceName"); x && x->is_str()) wyoming.device_name = x->as_str();
         if (auto* x = wy->get("alwaysStream"); x && x->is_bool()) wyoming.always_stream = x->as_bool();
         if (auto* x = wy->get("useLocalKws"); x && x->is_bool()) wyoming.use_local_kws = x->as_bool();
+        if (auto* x = wy->get("quickMusicCommands"); x && x->is_bool()) wyoming.quick_music_commands = x->as_bool();
         if (auto* x = wy->get("vadThreshold"); x && x->is_num()) wyoming.vad_threshold = x->as_int();
         if (auto* x = wy->get("pulsarNearest"); x && x->is_bool()) wyoming.pulsar_nearest = x->as_bool();
         if (auto* x = wy->get("pulsarName"); x && x->is_str()) wyoming.pulsar_name = x->as_str();

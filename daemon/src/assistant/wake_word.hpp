@@ -22,7 +22,7 @@ namespace openstation {
 class WakeWordEngine {
 public:
     using WakeCallback = std::function<void(const std::string& keyword, uint64_t end_sample)>;
-    using MusicCallback = std::function<void(const std::string& action, uint32_t ticket)>;
+    using MusicCallback = std::function<void(const std::string& action, uint32_t ticket, uint64_t end_sample)>;
 
     WakeWordEngine() = default;
     ~WakeWordEngine();
