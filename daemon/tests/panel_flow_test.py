@@ -779,6 +779,54 @@ def assistant_connection(browser):
         print("OK assistant retry, key, subscription, wizard and reload", w, h)
 
 
+def external_mcp(browser):
+    for w, h in ((320, 640), (1280, 900)):
+        ui = Panel(browser, w, h)
+        p = ui.page
+        servers, writes = [], []
+
+        def endpoint(route):
+            if route.request.method == "POST":
+                body = route.request.post_data_json
+                writes.append(body)
+                if body["op"] == "add":
+                    servers.append({"id": body["id"], "url": body["url"], "status": "checking",
+                                    "allowed": [], "tools": []})
+                elif body["op"] == "select":
+                    servers[0]["allowed"] = body["allowed"]
+                elif body["op"] == "remove":
+                    servers.clear()
+            elif servers:
+                servers[0].update(status="ready", tools=["printer_status", "spoolman_inventory"])
+            route.fulfill(json={"revision": str(len(writes)), "servers": servers})
+
+        p.route("**/api/mcp", endpoint)
+        ui.navigate("home")
+        p.locator("#mcpCard > summary").click()
+        p.fill("#mcpId", "qidi")
+        p.fill("#mcpUrl", "http://192.0.2.10:8765/mcp")
+        p.fill("#mcpKey", "test-bearer")
+        p.click("#mcpSubmit")
+        check = p.locator("#mcpList input").first
+        check.wait_for()
+        assert not check.is_checked() and not p.input_value("#mcpKey")
+        assert writes == [{"op": "add", "revision": "0", "id": "qidi",
+                           "url": "http://192.0.2.10:8765/mcp", "token": "test-bearer"}]
+        check.check()
+        p.locator("#mcpList button").first.click()
+        p.locator("#mcpMessage").filter(has_text="Сохранено").wait_for()
+        assert writes[-1] == {"op": "select", "id": "qidi", "revision": "1", "allowed": ["printer_status"]}
+        assert check.is_checked() and not p.locator("#mcpList input").last.is_checked()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
+        p.once("dialog", lambda dialog: dialog.accept())
+        p.locator("#mcpList .btn-danger").click()
+        check.wait_for(state="detached")
+        assert writes[-1] == {"op": "remove", "id": "qidi", "revision": "2"}
+        assert not ui.writes("config")
+        ui.close()
+        print("OK external MCP", w)
+
+
 def response_services(browser):
     for w, h, model in ((320, 568, "one"), (390, 844, "max"), (1280, 800, "max")):
         ui = Panel(browser, w, h, model)
@@ -1121,6 +1169,7 @@ def main():
             dashboard_playback(browser)
             music_volume(browser)
             track_wave_from_search(browser)
+            external_mcp(browser)
             response_services(browser)
             yandex_devices(browser)
             ring_and_volume(browser)

@@ -2324,6 +2324,36 @@
             </details>
           </div>
         </details>
+        <details class="card house-service" id="mcpCard">
+          <summary><strong>Серверы MCP</strong><span class="badge" id="mcpCount">Для ассистента</span></summary>
+          <p class="hint">Подключайте только доверенные серверы. Ассистент сможет вызывать отмеченные команды и передавать их результаты вашей модели.</p>
+          <div id="mcpList"></div>
+          <details class="ha-responses" id="mcpNew" open>
+            <summary>Новый сервер</summary>
+            <form id="mcpAdd">
+              <div class="grid-2-tight">
+                <div class="form-row">
+                  <label for="mcpId">Имя сервера</label>
+                  <input id="mcpId" required pattern="[a-z0-9]{1,16}" maxlength="16" title="Строчные латинские буквы и цифры" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="qidi">
+                </div>
+                <div class="form-row">
+                  <label for="mcpUrl">Адрес Streamable HTTP</label>
+                  <input id="mcpUrl" type="url" required maxlength="512" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://example.org/mcp">
+                </div>
+              </div>
+              <div class="form-row">
+                <label for="mcpKey">Токен Bearer, если нужен</label>
+                <input id="mcpKey" type="password" maxlength="2048" autocomplete="off" placeholder="Без префикса Bearer">
+              </div>
+              <p class="hint">У каждого сервера свой токен. HTTP передаёт его открыто. Используйте доверенную сеть.</p>
+              <button type="submit" class="btn btn-sm btn-accent" id="mcpSubmit" disabled>Добавить сервер</button>
+            </form>
+          </details>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" id="mcpRefresh">Обновить список</button>
+          </div>
+          <p class="hint" id="mcpMessage" role="status" aria-live="polite"></p>
+        </details>
         <details class="card house-service" id="tuyaCard">
           <summary><strong>Tuya и Smart Life</strong><span class="badge" id="tuyaBadge">Не настроен</span></summary>
           <p class="hint" style="margin-bottom:10px;">

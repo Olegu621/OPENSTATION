@@ -10,6 +10,8 @@ mod bridge;
 #[cfg(test)]
 mod exchange;
 #[cfg(any(test, target_os = "android", target_os = "linux"))]
+mod external;
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
 mod outcome;
 #[cfg(any(test, target_os = "android", target_os = "linux"))]
 mod schema;

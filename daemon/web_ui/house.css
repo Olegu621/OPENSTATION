@@ -179,6 +179,12 @@
 #tab-home .ha-responses > summary {display:flex;align-items:center;gap:8px;cursor:pointer;padding:14px 0;min-height:48px;font-weight:600;list-style:none}
 #tab-home .ha-responses > summary .hint {display:block;margin:0 0 0 auto;font-weight:400;text-align:right}
 #tab-home .ha-responses > summary .hint:empty {display:block!important}
+#tab-home #mcpList section {padding:12px 0 20px}
+#tab-home #mcpList input[type="checkbox"] {width:22px;flex-shrink:0}
+#tab-home #mcpList .toggle-row span {min-width:0;overflow-wrap:anywhere}
+#tab-home #mcpAdd {margin-bottom:14px}
+#tab-home #mcpNew[hidden] {display:none}
+#tab-home #mcpNew > summary {justify-content:space-between}
 #tab-home #haMcpSummary {white-space:nowrap}
 #tab-home #haMcpServer > summary {display:flex;align-items:center;gap:8px;list-style:none}
 #tab-home #haMcpServer > summary::-webkit-details-marker {display:none}

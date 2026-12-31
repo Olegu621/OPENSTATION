@@ -97,7 +97,7 @@ impl Schema<'_> {
                         if key.is_empty()
                             || key.len() > 128
                             || key.chars().any(char::is_control)
-                            || key.contains(self.token)
+                            || (!self.token.is_empty() && key.contains(self.token))
                         {
                             return None;
                         }
@@ -127,7 +127,7 @@ impl Schema<'_> {
                     let mut options = Vec::new();
                     for entry in values.as_array()?.iter().filter(|v| !v.is_null()) {
                         let word = entry.as_str()?;
-                        if word.contains(self.token) {
+                        if !self.token.is_empty() && word.contains(self.token) {
                             return None;
                         }
                         self.charge(word.len() + 3)?;
@@ -205,7 +205,7 @@ pub(super) fn accepts(schema: &Value, args: &Value) -> bool {
 pub(super) struct Catalog(pub BTreeMap<String, (String, Value)>);
 
 impl Catalog {
-    pub fn from_rows(rows: Vec<Value>, token: &str, scope: u64) -> Self {
+    pub fn from_rows(rows: Vec<Value>, token: &str, scope: u64, prefix: &str) -> Self {
         use sha2::{Digest, Sha256};
         let mut budget = 64 * 1024usize;
         let mut map = BTreeMap::new();
@@ -217,7 +217,7 @@ impl Catalog {
             if name.trim().is_empty()
                 || name.len() > 256
                 || name.chars().any(char::is_control)
-                || name.contains(token)
+                || (!token.is_empty() && name.contains(token))
                 || !seen.insert(name.to_owned())
             {
                 continue;
@@ -231,7 +231,7 @@ impl Catalog {
                         '_'
                     }
                 })
-                .take(43)
+                .take(51 - prefix.len())
                 .collect();
             // Always disambiguate shortened, case-folded and colliding local
             // plugin names, independently of page or discovery order.
@@ -242,7 +242,7 @@ impl Catalog {
                     .chain_update(name)
                     .finalize()
             );
-            let alias = format!("ha_mcp_{stem}_{}", &digest[..12]);
+            let alias = format!("{prefix}{stem}_{}", &digest[..12]);
             let Some(parameters) = convert(&row["inputSchema"], token) else {
                 continue;
             };

@@ -444,6 +444,8 @@ struct DaemonConfig {
     NightSchedule night;
     std::vector<AlarmEntry> alarms;
     HomeAssistantConfig home_assistant;
+    // Private snapshot. Only the dedicated MCP handler may change it.
+    json::Value mcp_servers = json::Value::make_arr();
     YandexIotConfig yandex_iot;
     TuyaConfig tuya;
     IntercomConfig intercom;
