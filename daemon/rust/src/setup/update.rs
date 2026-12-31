@@ -1,5 +1,5 @@
-//! Only a check requested in this session or the verified result of the
-//! pinned install can open the gate. Never trust a client's version or progress.
+//! Only a verified install can show release notes. An owner may defer a failed
+//! attempt and keep the running version, never interrupt a write or a trial boot.
 use super::{Effect, Flow, Stage, flag, json, number, text};
 use serde_json::Value;
 
@@ -80,12 +80,15 @@ pub(super) struct Attempt {
     failures: u8,
     pub(super) retry_at: u64,
     recovered: bool,
+    pub(super) reboot_until: u64,
 }
 
 impl Attempt {
     pub(super) fn fail(&mut self, now: u64) {
         self.job = Job::Idle;
-        let delay = (3000u64 << self.failures.min(5)).min(60_000);
+        // Give the user time to hear all three actions and choose one with a remote.
+        // A manual retry is immediate. The automatic interval is capped at one minute.
+        let delay = (12_000u64 << self.failures.min(3)).min(60_000);
         self.retry_at = now.saturating_add(delay);
         self.failures = self.failures.saturating_add(1);
     }
@@ -96,12 +99,35 @@ fn reserved(ota: &Value) -> bool {
 }
 
 impl Flow {
+    pub(super) fn can_resume_boot(&self, f: &Value, now: u64) -> bool {
+        let ota = &f["ota"];
+        !self.manual
+            && flag(f, "otaReady")
+            && flag(ota, "canResumeBoot")
+            && flag(ota, "awaitingBoot")
+            && !flag(ota, "busy")
+            && text(ota, "state") == "error"
+            && now >= self.attempt.reboot_until
+    }
+
     pub(super) fn can_change_network(&self, f: &Value) -> bool {
         !reserved(&f["ota"]) && self.attempt.job == Job::Idle
     }
 
     pub(super) fn can_retry(&self, f: &Value) -> bool {
         self.can_change_network(f) && self.attempt.failures > 0
+    }
+
+    pub(super) fn can_defer(&self, f: &Value, now: u64) -> bool {
+        let ota = &f["ota"];
+        self.can_retry(f)
+            && flag(f, "otaReady")
+            && !text(ota, "installedVersion").is_empty()
+            && now >= self.attempt.reboot_until
+            && matches!(
+                text(ota, "state"),
+                "idle" | "error" | "available" | "up_to_date"
+            )
     }
 
     pub(super) fn poll_update(&mut self, f: &Value, now: u64) -> Effect {
@@ -180,10 +206,12 @@ impl Flow {
     pub(super) fn update_view(&self, f: &Value, now: u64) -> Value {
         let o = &f["ota"];
         let state = text(o, "state");
-        let phase = if flag(o, "awaitingBoot") {
-            "confirming"
-        } else if state == "restarting" {
+        let phase = if self.can_resume_boot(f, now) {
+            "interrupted"
+        } else if now < self.attempt.reboot_until || state == "restarting" {
             "restarting"
+        } else if flag(o, "awaitingBoot") {
+            "confirming"
         } else if self.attempt.job == Job::Install || flag(o, "busy") {
             match state {
                 "downloading" | "verifying" | "installing" => state,
@@ -207,6 +235,8 @@ impl Flow {
             } else { 0 },
             "retryMs":self.attempt.retry_at.saturating_sub(now),
             "canRetry":self.can_retry(f),
+            "canDefer":self.can_defer(f, now),
+            "canResumeBoot":phase == "interrupted",
             "canChangeNetwork":self.can_change_network(f),
             "targetVersion":self.saved.target.as_ref().map_or("",|t|&t.version)
         })

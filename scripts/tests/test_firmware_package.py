@@ -13,7 +13,6 @@ REQUIRED = {
     "bootlogod": "bootlogod",
     "launcher": "OpenStationLauncher.apk",
     "ime": "OpenStationIME.apk",
-    "bootanimation": "bootanimation.zip",
     "bootlogo": "logo.img",
 }
 
@@ -45,6 +44,9 @@ class FirmwarePackageTest(unittest.TestCase):
 
     def test_release_files(self):
         files = self.manifest["files"]
+        keys = set(files).intersection(("bootanimation", "optionalBootanimation"))
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(files[keys.pop()]["fileName"], "bootanimation.zip")
         self.assertEqual({key: files[key]["fileName"] for key in REQUIRED}, REQUIRED)
         names = set()
         for key, entry in files.items():

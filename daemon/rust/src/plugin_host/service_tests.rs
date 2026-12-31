@@ -62,6 +62,9 @@ impl Files {
 impl Drop for Files {
     fn drop(&mut self) {
         self.close();
+        let _ = fs::remove_file(self.0.join("installed/test-calendar/test-server"));
+        let _ = fs::remove_file(self.0.join("trusted/test-calendar.sha256"));
+        let _ = fs::remove_dir(self.0.join("installed/test-calendar"));
         for path in [self.pin(), self.binary()] {
             let _ = fs::remove_file(path);
         }
@@ -94,6 +97,82 @@ fn receive(ws: &mut WebSocket<TcpStream>) -> Value {
 }
 fn call(req: Value) -> Reply {
     ffi::request(Some(req.to_string().as_bytes()), true)
+}
+
+#[test]
+#[ignore = "requires host UID and host-sdk echo37 fixture"]
+fn device_two_services_interop_v1_and_revocation() {
+    let _guard = ffi::TEST_LOCK.lock().unwrap();
+    assert_eq!(unsafe { libc::getuid() }, 0);
+    let files = Files::new();
+    let digest = files.contract().service.unwrap().digest;
+    let provider = "test-calendar";
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(files.0.join("installed/test-calendar"))
+        .unwrap();
+    fs::copy(
+        files.binary(),
+        files.0.join("installed/test-calendar/test-server"),
+    )
+    .unwrap();
+    for id in [ID, provider] {
+        let pin = files.0.join(format!("trusted/{id}.sha256"));
+        fs::write(&pin, &digest).unwrap();
+        fs::set_permissions(pin, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut m = manifest();
+    m["files"][0]["sha256"] = json!(digest);
+    m["pluginHost"]["service"]["http"] = json!(["agenda-fixture", "burst-fixture"]);
+    m["pluginHost"]["interop"] = json!({"version":1,"dependencies":{"test-calendar":{
+        "minVersion":"1.0","actions":["next"],"events":["changed"]}}});
+    let client = Contract::parse(&m).unwrap();
+    m["id"] = json!(provider);
+    m["pluginHost"]["service"]["http"] = json!([]);
+    m["pluginHost"]["interop"] = json!({"version":1,"actions":{"next":[ID]},
+        "publish":{"changed":[ID]}});
+    let calendar = Contract::parse(&m).unwrap();
+    let token = {
+        let mut h = ffi::host();
+        assert!(h.extensions.is_empty());
+        h.runtime.root = Some(files.0.clone());
+        h.transition(INSTALL, ID, Some(client), true);
+        assert!(!h.extensions[ID].enabled);
+        h.transition(INSTALL, provider, Some(calendar), true);
+        login(&mut h, ffi::now())
+    };
+    let req = json!({"id":ID,"token":token,"op":"request","route":"agenda-fixture","params":{}});
+    let mut spoof = req.clone();
+    spoof["route"] = json!("host-action");
+    spoof["params"] = json!({"caller":"test-screen","action":"erase"});
+    assert_eq!(call(spoof).status, 403);
+    let response = call(req.clone());
+    assert_eq!(response.status, 200, "{}", response.body);
+    let data = &response.body["result"];
+    assert_eq!(data["calendar"]["actions"], json!(["next"]), "{data}");
+    assert_eq!(data["denied"], "action_denied");
+    assert_eq!(data["result"]["caller"], ID);
+    assert_eq!(data["result"]["args"], json!({"days":2}));
+    assert_ne!(data["caller"], data["result"]["provider"]);
+    assert_eq!(data["result"]["sent"], 1);
+    let event = &data["events"]["events"][0];
+    assert_eq!(event["plugin_id"], provider);
+    assert_eq!(event["topic"], "changed");
+    assert_eq!(event["data"]["revision"], 17);
+    let mut burst = req.clone();
+    burst["route"] = json!("burst-fixture");
+    let limited = call(burst);
+    assert_eq!(limited.body["result"]["error"], "rate_limited");
+    assert_eq!(limited.body["result"]["pid"], data["caller"]);
+    std::thread::sleep(std::time::Duration::from_millis(1050));
+    let resumed = call(req.clone());
+    assert_eq!(resumed.body["result"]["caller"], data["caller"]);
+    assert_eq!(resumed.body["result"]["result"]["sent"], 1);
+    ffi::host().transition(DISABLE, provider, None, false);
+    assert_eq!(call(req.clone()).status, 404);
+    ffi::host().transition(ENABLE, provider, None, true);
+    assert_eq!(call(req).status, 403);
+    files.close();
 }
 
 #[test]

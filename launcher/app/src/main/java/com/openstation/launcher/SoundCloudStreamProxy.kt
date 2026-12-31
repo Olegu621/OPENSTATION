@@ -15,11 +15,11 @@ import java.net.URL
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.Callable
-import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -493,7 +493,7 @@ class SoundCloudStreamProxy {
     private val prefetchPool: ExecutorService = daemonPool("sc-proxy-pre", 3)
     private val chunkPool: ExecutorService = daemonPool("sc-proxy-chk", 6)
     private val chunkedHosts = Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
-    private val inFlightSegments = ConcurrentHashMap<String, CompletableFuture<ByteArray?>>()
+    private val inFlightSegments = ConcurrentHashMap<String, FutureTask<ByteArray?>>()
 
     fun start(): Int {
         synchronized(acceptLock) {
@@ -581,7 +581,7 @@ class SoundCloudStreamProxy {
     fun invalidateStreams() {
         entries.clear()
         for (fut in inFlightSegments.values) {
-            fut.complete(null)
+            fut.cancel(false)
         }
         inFlightSegments.clear()
         synchronized(segCacheLock) { segCache.clear() }
@@ -1004,22 +1004,20 @@ class SoundCloudStreamProxy {
         synchronized(segCacheLock) {
             segCache[cacheKey]?.let { return it }
         }
-        val created = CompletableFuture<ByteArray?>()
+        // FutureTask is available on API 23. Only the owner runs the blocking
+        // request, on its existing worker. Concurrent readers await that task.
+        val created = FutureTask<ByteArray?> { loadAndDecryptSegment(entry, parsed, segKey, cacheKey) }
         val existing = inFlightSegments.putIfAbsent(cacheKey, created)
-        if (existing != null) {
-            return try {
-                existing.get(25, TimeUnit.SECONDS)
-            } catch (_: Throwable) {
-                null
-            }
-        }
-        var result: ByteArray? = null
-        try {
-            result = loadAndDecryptSegment(entry, parsed, segKey, cacheKey)
-            return result
+        return try {
+            if (existing == null) created.run()
+            (existing ?: created).get(25, TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            null
+        } catch (_: Exception) {
+            null
         } finally {
-            inFlightSegments.remove(cacheKey, created)
-            created.complete(result)
+            if (existing == null) inFlightSegments.remove(cacheKey, created)
         }
     }
 

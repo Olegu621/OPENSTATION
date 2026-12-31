@@ -117,6 +117,7 @@ enum Effect {
     Welcome,
     Check,
     Install,
+    ResumeBoot,
     CloseNotes,
     Complete,
 }
@@ -128,6 +129,7 @@ impl Effect {
             Self::Welcome => "welcome",
             Self::Check => "check",
             Self::Install => "install",
+            Self::ResumeBoot => "resume_boot",
             Self::CloseNotes => "close_notes",
             Self::Complete => "complete",
         }
@@ -247,6 +249,14 @@ impl Flow {
                 Ok(Effect::None)
             }
             (Update, "wifi") if self.can_change_network(f) => Ok(self.go(Network)),
+            // Persist Panel before replying. This cancels only the wizard's
+            // backoff. It neither confirms an OTA nor disables future checks.
+            (Update, "defer_update") if self.can_defer(f, now) => Ok(self.go(Panel)),
+            (Update, "resume_boot") if self.can_resume_boot(f, now) => {
+                // One deliberate button press, even if several clients are open.
+                self.attempt.reboot_until = now.saturating_add(15_000);
+                Ok(Effect::ResumeBoot)
+            }
             (Update, "retry") if self.can_retry(f) => {
                 self.attempt.retry_at = now;
                 Ok(Effect::None)

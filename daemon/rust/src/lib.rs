@@ -5,6 +5,8 @@
 mod accessibility;
 mod audio_recovery;
 mod catalog;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod child;
 mod compressor;
 #[cfg(any(test, target_os = "android"))]
 mod display;
@@ -31,6 +33,8 @@ mod mixer_repair;
 mod network;
 #[cfg(any(test, target_os = "android"))]
 mod one_install;
+#[cfg(any(test, target_os = "android"))]
+mod one_vqe;
 mod onset;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod opengemini;
@@ -41,13 +45,17 @@ mod outputs;
 mod pcm;
 mod persona;
 mod player;
+mod playout;
 mod plugin_host;
 mod proxy;
 mod recording;
 mod resampler;
+mod service;
 mod setup;
 mod speech_gain;
 mod startup_volume;
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+mod stereo;
 mod studio;
 mod timing;
 mod wake;

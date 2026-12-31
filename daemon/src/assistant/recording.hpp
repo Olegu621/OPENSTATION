@@ -21,6 +21,12 @@ struct ChatTick {
     bool follow, remote, end;
 };
 enum class RecordResult : uint32_t { Wait, Finish, Discard };
+// Per-worker Rust state. Only the first cloud utterance owns a cue.
+struct WakeWindow {
+    uint64_t ticket = 0;
+    int64_t cue_start = 0, anchor = 0, ignore_through = 0, cutoff = 0;
+    bool retry = false;
+};
 
 #ifdef OPENSTATION_RUST_WAKE
 namespace recording_ffi {
@@ -38,6 +44,8 @@ extern "C" {
     void os_pcm_drop_prefix(Pcm*, size_t);
     void os_pcm_waiting(Pcm*, bool);
     uint32_t os_pcm_record(Pcm*, const Pcm*, const ChatTick*);
+    uint32_t os_pcm_wake_record(WakeWindow*, Pcm*, const Pcm*, const ChatTick*, int64_t);
+    void os_wake_retry(WakeWindow*);
 }
 struct Drop {
     void operator()(Pcm* p) const noexcept { os_pcm_free(p); }
@@ -96,6 +104,9 @@ public:
     void waiting(bool allow) { os_pcm_waiting(pcm_.get(), allow); }
     RecordResult record(const VoicePcm& batch, const ChatTick& t) {
         return static_cast<RecordResult>(os_pcm_record(pcm_.get(), batch.pcm_.get(), &t));
+    }
+    RecordResult record_address(WakeWindow& w, const VoicePcm& batch, const ChatTick& t, int64_t heard) {
+        return static_cast<RecordResult>(recording_ffi::os_pcm_wake_record(&w, pcm_.get(), batch.pcm_.get(), &t, heard));
     }
 #else
 private:

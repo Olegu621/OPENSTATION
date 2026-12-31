@@ -7,6 +7,8 @@ use crate::timing::{
 };
 use std::collections::VecDeque;
 
+mod wake_window;
+
 const RATE: usize = 16000;
 const CONNECTING: usize = RATE * 20;
 const STREAMING: usize = RATE * 5;
@@ -94,16 +96,17 @@ impl Pcm {
         true
     }
 
-    fn record(&mut self, batch: &Self, t: &ChatTick) -> u32 {
-        let n = batch
-            .data
-            .len()
-            .min(RECORDING.saturating_sub(self.data.len()));
+    fn collect(&mut self, batch: &Self, limit: usize) {
+        let n = batch.data.len().min(limit.saturating_sub(self.data.len()));
         // Use the two contiguous slices directly even after the input wrapped.
         let (a, b) = batch.data.as_slices();
         let first = n.min(a.len());
         self.data.extend(&a[..first]);
         self.data.extend(&b[..n - first]);
+    }
+
+    fn record(&mut self, batch: &Self, t: &ChatTick) -> u32 {
+        self.collect(batch, RECORDING);
         let now = t.now;
         let elapsed = now.saturating_sub(t.start);
         if t.remote {

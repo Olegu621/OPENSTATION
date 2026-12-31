@@ -291,11 +291,13 @@ impl Page {
             self.clock(ms);
         }
         let c = &self.client;
+        let paused = c.stage == Stage::Update && yes(&c.data["update"], "canResumeBoot");
         if changed
             || dirty
             || resized
-            || (!self.reduced && !matches!(c.stage, Stage::Changes | Stage::Ready))
-            || (!self.reduced && c.age(ms) < 4500)
+            || (!self.reduced
+                && !paused
+                && (!matches!(c.stage, Stage::Changes | Stage::Ready) || c.age(ms) < 4500))
         {
             if let Some(p) = self.canvas.as_mut() {
                 p.frame(c, ms, self.reduced);
@@ -420,6 +422,27 @@ impl Page {
             ),
             Stage::Network => self.network_list(),
             Stage::Update => {
+                let resume = yes(&c.data["update"], "canResumeBoot");
+                let defer = yes(&c.data["update"], "canDefer");
+                self.text(
+                    "heading",
+                    if resume {
+                        "Нужна перезагрузка"
+                    } else if defer {
+                        "Обновление"
+                    } else {
+                        views::title(s)
+                    },
+                );
+                self.visible("resume-boot", resume);
+                self.visible("defer-update", defer);
+                self.text("up-advice", if resume {
+                    "После перезагрузки станция проверит обновление и при необходимости вернёт предыдущую версию службы."
+                } else if defer {
+                    "Обновиться позже можно в разделе «Система»."
+                } else {
+                    "Оставьте станцию включённой. После перезагрузки настройка продолжится сама."
+                });
                 self.visible("retry", yes(&c.data["update"], "canRetry"));
                 self.visible("wifi-change", yes(&c.data["update"], "canChangeNetwork"));
                 let u = &c.data["update"];
@@ -507,7 +530,11 @@ impl Page {
                 }
                 self.visible("counter", sec != 0);
             }
-            Stage::Update => self.text("up-phase", &c.update_hint(ms)),
+            Stage::Update => {
+                let (phase, detail) = c.update_parts(ms);
+                self.text("up-phase", phase);
+                self.text("up-detail", &detail);
+            }
             Stage::Panel => self.visible("join-controls", c.age(ms) > 3200),
             _ => {}
         }
@@ -796,6 +823,8 @@ impl Page {
             "scan" => c.scan(true),
             "wifi" => c.action("wifi"),
             "retry" => c.action("retry"),
+            "defer_update" if yes(&c.data["update"], "canDefer") => c.action("defer_update"),
+            "resume_boot" if yes(&c.data["update"], "canResumeBoot") => c.action("resume_boot"),
             "skip_changes" => c.action("skip_changes"),
             "join" => c.action("join"),
             "assistant" => c.action("assistant"),

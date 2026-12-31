@@ -33,6 +33,7 @@ struct ToolCatalogOptions {
     bool include_tv_hdmi_cec = true;
     bool include_new_year_mood = true;
     bool include_music_announcements = true;
+    uint8_t home_assistant_mode = 0; // 0 REST, 1 MCP, 2 both
 };
 
 // Body of the system instruction: persona/gender rules, personalized custom

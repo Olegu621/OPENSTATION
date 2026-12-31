@@ -30,9 +30,13 @@
 #include "assistant/sntp_packet.hpp"
 #include "assistant/smart_dns.hpp"
 #include "config.hpp"
+#include "assistant/model_config.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/alsa_mixer.hpp"
 #include "hw/audio_engine.hpp"
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+#include "hw/one_stock_vqe.hpp"
+#endif
 #include "hw/pcm_duck_proxy.hpp"
 #include "hw/hdmi_route_worker.hpp"
 #ifdef OPENSTATION_RUST_DISPLAY
@@ -54,6 +58,7 @@ extern "C" void os_hdmi_release(char*);
 #include "hw/yst1_dsp_shm.hpp"
 #include "net/adb_manager.hpp"
 #include "net/ha_client.hpp"
+#include "net/ha_mcp.hpp"
 #include "net/yandex_iot.hpp"
 #include "net/yandex_iot_oauth.hpp"
 #include "net/tuya_client.hpp"
@@ -125,13 +130,19 @@ struct Update { int32_t level, target, resume; char save[48]; };
 struct Desired {
     int32_t ti, woofer, tweeter, headphone, analog, digital, channel, speakers, jack, hdmi_mute;
 };
-struct Report { uint32_t attempted, failed, loopback; };
+struct Applied { int32_t levels[7]; };
+struct Report { uint32_t attempted, failed, loopback; Applied applied; };
+static_assert(sizeof(Report) == 40 && sizeof(Applied) == 28);
 struct SpeechGain { double gain, delta_db; int32_t target, system, offset; uint32_t mode; };
 extern "C" SpeechGain os_speech_gain(int32_t, int32_t, int32_t, int32_t, int32_t, bool, int32_t(*)(int32_t));
 extern "C" Memory os_output_boot(const char*, const char*, int32_t, int32_t);
 extern "C" int32_t os_output_resume(Memory);
 extern "C" Update os_output_update(Memory*, const char*, int32_t, uint8_t, Limits);
 extern "C" uint8_t os_volume_needs_apply(int32_t, int32_t, uint8_t, uint8_t);
+extern "C" bool os_volume_save(const char*, uint8_t(*)(const char*));
+extern "C" bool os_volume_finish();
+extern "C" Applied os_mixer_apply_gains(void*, uint8_t(*)(void*, const char*, int32_t),
+    const Desired*, Applied, bool);
 extern "C" Report os_mixer_repair(void*, int32_t(*)(void*, const char*),
     uint8_t(*)(void*, const char*, int32_t), const Desired*, int32_t, int64_t);
 }
@@ -197,7 +208,7 @@ extern "C" int os_menu_voice(bool, const char*, size_t, char*, size_t);
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.50";
+constexpr const char* kFirmwareVersion = "2.0.51";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -450,6 +461,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "--ota-control") == 0) {
         const auto& profile = openstation::platform::current_profile();
         if (argc != 3 || !profile.has_android) return 2;
+        signal(SIGCHLD, SIG_DFL);
         return openstation::ota_rust::os_ota_control(argv[2], kFirmwareVersion,
             profile.kind == openstation::platform::DeviceKind::One);
     }
@@ -749,8 +761,7 @@ int main(int argc, char** argv) {
         if (!trial_boot_id.empty() && sep != std::string::npos && trial.substr(0, sep) != trial_boot_id) {
             trial_boot = trial.substr(sep + 1) == kFirmwareVersion;
 #if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
-            spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion,
-                            dev_prof.daemon_bin_path});
+            spawn_detached({dev_prof.daemon_bin_path, "--ota-control", "guard"});
 #else
             spawn_detached({"/system/bin/sh", "-c", kTrialGuard, "ota-check", kFirmwareVersion});
 #endif
@@ -1344,6 +1355,9 @@ int main(int argc, char** argv) {
     openstation::chatgpt_oauth::ChatGptOAuthManager chatgpt_oauth;
     chatgpt_oauth.init();
     AssistantManager assistant;
+#ifdef OPENSTATION_RUST_HA
+    ha_mcp::configure(cfg.home_assistant);
+#endif
     DictationManager dictation;
     TimerManager timers;
 #ifdef OPENSTATION_RUST_WAKE
@@ -1812,6 +1826,17 @@ int main(int argc, char** argv) {
     }
 
     std::mutex vol_apply_mu;
+    const auto save_volume = [](const char* record) {
+        const auto write = [](const char* value) -> uint8_t {
+            if (write_text_file_atomic(kVolumeTargetPath, value)) return 1;
+            LOGW("Audio", "Could not persist volume");
+            return 0;
+        };
+#ifdef OPENSTATION_RUST_VOLUME
+        if (output_ffi::os_volume_save(record, write)) return;
+#endif
+        write(record);
+    };
     std::atomic<bool> alarm_vol_override_active{false};
     auto effective_vol_cap = [&]() {
         return alarm_vol_override_active.load() ? 100 : night_cap.load();
@@ -1819,7 +1844,11 @@ int main(int argc, char** argv) {
     int last_applied_woo = -1;
     int last_applied_twe = -1;
     int last_applied_hp = -1;
+#ifdef OPENSTATION_RUST_VOLUME
+    output_ffi::Applied last_amp{{-1, -1, -1, -1, -1, -1, -1}};
+#else
     int last_applied_sy_ch = -1;
+#endif
     bool has_last_mute_state = false;
     bool last_applied_muted = false;
     std::atomic<bool> first_vol_state_seen{false};
@@ -2031,7 +2060,6 @@ int main(int argc, char** argv) {
         if (is_one) {
             const bool plugged = hw::read_yst1_hdmi_plugged();
             const bool use_hdmi = enabled && plugged;
-            leds.set_hdmi_output(use_hdmi);
             const std::string want_prop = use_hdmi ? "hdmi" : "speakers";
             if (want_prop != last_yst1_route_prop) {
                 const auto sr = run_argv_with_timeout({"/system/bin/setprop", "sys.yst1_audio_route", want_prop}, 2, 128);
@@ -2042,10 +2070,12 @@ int main(int argc, char** argv) {
                     LOGW("Audio", "Station 1 setprop sys.yst1_audio_route=%s failed (rc=%d)", want_prop.c_str(), sr.exit_code);
                 }
             }
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+            os_one_reference_route(use_hdmi && last_yst1_route_prop == "hdmi");
+#endif
             return;
         }
         const int desired = enabled ? 1 : 0;
-        leds.set_hdmi_output(enabled);
         if (hdmi_requested_state.exchange(desired) != desired) {
             hdmi_policy_failed.store(false);
         }
@@ -2057,6 +2087,11 @@ int main(int argc, char** argv) {
     }
 
     // Must hold vol_apply_mu; preserves lock order vol_apply_mu -> cfg_mu -> mixer::mu_.
+#ifdef OPENSTATION_RUST_VOLUME
+    const auto write_alsa = [](void* m, const char* key, int32_t value) -> uint8_t {
+        return static_cast<AlsaMixer*>(m)->set_int(key, value, -1);
+    };
+#endif
     auto apply_curve_unlocked = [&](int pct,
                                     bool force = false,
                                     bool manage_route_switches = true,
@@ -2088,6 +2123,9 @@ int main(int argc, char** argv) {
             return;
         }
         if (is_one) {
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+            os_one_vqe_volume(p);
+#endif
             std::string route_snap;
             {
                 std::lock_guard<std::mutex> clk(cfg_mu);
@@ -2130,7 +2168,17 @@ int main(int argc, char** argv) {
         bool hp_plugged = inputs.headphone_plugged();
         bool want_muted = (p <= 0);
         const bool mute_changed = has_last_mute_state && last_applied_muted != want_muted;
-        auto set_amp_vols = [&](int w, int t, int h, bool force_w, bool force_t, bool force_h) {
+        auto set_amp_vols = [&]() {
+#ifdef OPENSTATION_RUST_VOLUME
+            const output_ffi::Desired desired{
+                ti_codec, woo, twe, hp, kTas5825mAnalogUnityReg, kTas5825mDigitalUnityReg,
+                openstation::sy6045s_channel_reg_for_pct(sy_channel_reg.load(), p), 0, 0, 0
+            };
+            last_amp = output_ffi::os_mixer_apply_gains(&mixer, write_alsa, &desired,
+                last_amp, force || force_route_apply);
+#else
+            const int w = woo, t = twe, h = hp;
+            const bool force_w = force, force_t = force, force_h = force;
             if (ti_codec) {
                 if (force_w || force_t) {
                     mixer.set_int("Woofer Analog Playback Volume", kTas5825mAnalogUnityReg, -1);
@@ -2181,6 +2229,7 @@ int main(int argc, char** argv) {
                     last_applied_hp = h;
                 }
             }
+#endif
         };
         if (want_muted) {
             if (force_route_apply) {
@@ -2205,9 +2254,9 @@ int main(int argc, char** argv) {
                 last_applied_muted = true;
                 has_last_mute_state = true;
             }
-            set_amp_vols(woo, twe, hp, force, force, force);
+            set_amp_vols();
         } else {
-            set_amp_vols(woo, twe, hp, force, force, force);
+            set_amp_vols();
             if (force_route_apply || (manage_route_switches && (!has_last_mute_state || last_applied_muted))) {
                 mixer.apply_output_route(route_snap, hp_plugged, false);
                 last_applied_muted = false;
@@ -2253,9 +2302,7 @@ int main(int argc, char** argv) {
             startup_volume_target.store(update.target);
             pre_mute_volume_pct.store(update.resume);
             if (!limits.pending) startup_ramp_cancel.store(true);
-            if (update.save[0] && !write_text_file_atomic(kVolumeTargetPath, update.save)) {
-                LOGW("Audio", "Could not persist output volumes");
-            }
+            if (update.save[0]) save_volume(update.save);
         }
         return update.level;
     };
@@ -2290,9 +2337,7 @@ int main(int argc, char** argv) {
 
     auto reconcile_unlocked = [&]() {
         if (is_midi || is_one) return;
-        if (last_applied_woo < 0 || last_applied_twe < 0 || last_applied_hp < 0) {
-            return;
-        }
+        if (!has_last_mute_state) return;
         int cur_pct = volume_osd_pct.load();
         int exp_woo = 3, exp_twe = 3, exp_hp = 0;
         std::string route_snap;
@@ -2336,9 +2381,8 @@ int main(int argc, char** argv) {
                 long value = 0;
                 return static_cast<AlsaMixer*>(m)->get_int(key, value) ? static_cast<int32_t>(value) : INT32_MIN;
             },
-            [](void* m, const char* key, int32_t value) -> uint8_t {
-                return static_cast<AlsaMixer*>(m)->set_int(key, value, -1);
-            }, &desired, lb, steady_ms_now());
+            write_alsa, &desired, lb, steady_ms_now());
+        last_amp = report.applied;
         if (report.attempted) {
             const bool lb_error = report.loopback && !mixer.set_enum("Loopback tmdin lb source", want_lb);
             ++mixer_repairs;
@@ -2435,11 +2479,11 @@ int main(int argc, char** argv) {
                 mixer.apply_output_route(route_snap, hp_plugged, want_muted);
             }
         }
-#endif
         last_applied_woo = exp_woo;
         last_applied_twe = exp_twe;
-        last_applied_hp = exp_hp;
+        last_applied_hp = ti_codec ? std::clamp(exp_hp, 0, 63) : exp_hp;
         if (!ti_codec) last_applied_sy_ch = sy_ch;
+#endif
         last_applied_muted = want_muted;
         has_last_mute_state = true;
     };
@@ -2788,7 +2832,7 @@ int main(int argc, char** argv) {
         }
 #endif
         if (startup_volume_target.exchange(clamped) != clamped) {
-            write_text_file_atomic(kVolumeTargetPath, std::to_string(clamped) + "\n");
+            save_volume((std::to_string(clamped) + "\n").c_str());
         }
     };
 
@@ -2825,7 +2869,9 @@ int main(int argc, char** argv) {
             if (source == AndroidVolumeWrite::User) note_user_volume(clamped);
             last_daemon_vol_cmd_ms.store(steady_ms_now());
             volume_osd_pct.store(clamped);
-            apply_curve_unlocked(clamped, true, true, false, out_woo, out_twe, out_hp);
+            apply_curve_unlocked(clamped, source == AndroidVolumeWrite::Internal ||
+                                 source == AndroidVolumeWrite::AlarmAlert, true, false,
+                                 out_woo, out_twe, out_hp);
             if (is_udp_port_bound(8086)) {
                 json::Value vcmd = json::Value::make_obj();
                 vcmd["cmd"] = json::Value::make_str("volume_set");
@@ -2911,7 +2957,7 @@ int main(int argc, char** argv) {
             clamped = std::clamp(prev + delta_pct, 0, effective_vol_cap());
             note_user_volume(clamped);
             volume_osd_pct.store(clamped);
-            apply_curve_unlocked(clamped, true, true, false, out_woo, out_twe, out_hp);
+            apply_curve_unlocked(clamped, false, true, false, out_woo, out_twe, out_hp);
             if (is_udp_port_bound(8086)) {
                 json::Value vcmd = json::Value::make_obj();
                 vcmd["cmd"] = json::Value::make_str("volume_set");
@@ -4787,9 +4833,13 @@ int main(int argc, char** argv) {
     acb.total_hold_written_48k = [&]() -> uint64_t {
         return audio.total_hold_written_48k();
     };
-    acb.is_alarm_ringing = [&]() -> bool {
+    acb.is_alarm_ringing = [&]() -> uint8_t {
         std::lock_guard<std::mutex> lk(alarm_mu);
+#ifdef OPENSTATION_RUST_WAKE
+        return wake_ffi::os_alert_kind(alarm_ringing, ringing_alarm.is_timer);
+#else
         return alarm_ringing;
+#endif
     };
     acb.active_timer_count = [&]() -> size_t {
         return timers.active_count();
@@ -4803,6 +4853,22 @@ int main(int argc, char** argv) {
         if (ringing) audio.clear_playback_queue();
         audio.play_wake_chime();
     };
+#ifdef OPENSTATION_RUST_WAKE
+    acb.play_cloud_cue = [&]() {
+        bool ringing;
+        { std::lock_guard<std::mutex> lk(alarm_mu); ringing = alarm_ringing; }
+        if (ringing) audio.clear_playback_queue();
+        const auto id = audio.begin_output();
+        audio.play_wake_chime(id);
+        audio.seal_output(id);
+        return id;
+    };
+    acb.presentation_time = [&](uint64_t id) { return audio.output_time(id); };
+    acb.speech_output = audio.speech_output();
+    acb.speech_block = [&](uint64_t id, const int16_t* pcm, size_t frames, uint32_t rate) {
+        return audio.speech_block(id, pcm, frames, rate);
+    };
+#endif
     if (!room_light::mapping().lines.empty()) acb.switch_room_lights = [&](unsigned mask,bool on) {
         int sent=0;
         return room_light::dispatch({mask,on},zigbee.list_devices(),[&](uint64_t id,bool state){
@@ -6445,10 +6511,15 @@ int main(int argc, char** argv) {
                 return "Громкость " + std::to_string(applied) +
                     (applied < intent.number ? "%. Действует ограничение ночного режима." : "%");
             }
-            case Kind::Timer:
-                timers.set_timer(intent.number,"");
+            case Kind::Software:
+                return local_voice::software(kFirmwareVersion, intent.number);
+            case Kind::StopMusicTimer:
+            case Kind::Timer: {
+                const bool music = intent.kind == Kind::StopMusicTimer;
+                timers.set_timer(intent.number, intent.text, music ? TimerMode::StopMusic : TimerMode::Alert);
                 leds.trigger_task_icon("timer",255,185,64,3500);
-                return "Таймер на " + openstation::spoken_timer_duration(intent.number);
+                return (music ? "Остановлю музыку через " : "Таймер на ") + openstation::spoken_timer_duration(intent.number);
+            }
             case Kind::CancelTimer: {
                 RingingAlarm ring;
                 if (stop_ringing_alarm(ring, {AlarmTarget::Timer, {}})) return "Сигнал выключен";
@@ -6536,6 +6607,7 @@ int main(int argc, char** argv) {
         msg["id"]=json::Value::make_int(id);
         auto short_text=answer;
         utf8_truncate(short_text,1300);
+        msg["cut"]=json::Value::make_bool(short_text.size() != answer.size());
         msg["text"]=json::Value::make_str(short_text);
         return send_udp_json(8086,msg.dump(-1));
     };
@@ -6567,6 +6639,7 @@ int main(int argc, char** argv) {
         std::string eff_city = !c.location.city.empty() ? c.location.city : c.location.resolved_city;
         if (eff_city.empty()) eff_city = c.location.has_coords() ? "по координатам" : "не задан";
         std::string ctx = "Текущее состояние колонки:\n";
+        ctx += "- " + local_voice::software(kFirmwareVersion) + "\n";
         ctx += "- Местоположение: " + eff_city +
                (c.location.uses_ip() ? " (авто по IP)" : " (указано вручную)") + "\n";
         {
@@ -6612,6 +6685,11 @@ int main(int argc, char** argv) {
         }
         ctx += ")\n";
         if (!c.home_assistant.url.empty() && !c.home_assistant.token.empty()) {
+#ifdef OPENSTATION_RUST_HA
+            if (ha_mcp::os_ha_mcp_mode()) {
+                ctx += "- Home Assistant работает через MCP. Используй имена и комнаты из доступных инструментов ha_mcp_*. Если исход команды неизвестен, не повторяй действие.\n";
+            } else
+#endif
             ctx += "- Home Assistant подключён (" + c.home_assistant.url + "): для получения списка устройств/датчиков/сцен и их состояний ВСЕГДА вызывай ha_get_states, для управления — ha_call_service, а для истории/расхода за период — ha_get_history / ha_get_statistics (с change/totalChange и локальным смещением времени).\n";
         } else {
             ctx += "- Home Assistant не настроен (URL/токен не заданы в разделе «Умный дом»).\n";
@@ -6834,6 +6912,22 @@ int main(int argc, char** argv) {
         }
         return parsed;
     };
+    auto assistant_extensions = [&](std::vector<std::string>* home_tools) -> json::Value {
+        auto tools = plugins.get_assistant_tool_decls();
+#ifdef OPENSTATION_RUST_HA
+        auto ha = ha_mcp::take(ha_mcp::os_ha_mcp_tools());
+        if (ha.is_arr()) {
+            if (!tools.is_arr()) tools = json::Value::make_arr();
+            for (auto& tool : ha.arr_val) {
+                const auto* name = tool.get("name");
+                if (!name || !name->is_str() || plugins.has_tool(name->as_str())) continue;
+                if (home_tools) home_tools->push_back(name->as_str());
+                tools.push(std::move(tool));
+            }
+        }
+#endif
+        return tools;
+    };
     auto build_agent_exec_cfg = [&]() -> openstation::AgentExecConfig {
         openstation::AgentExecConfig ac;
         ac.display_action = display_action;
@@ -6849,7 +6943,10 @@ int main(int argc, char** argv) {
                 ac.google_connect_host = host;
             }
         }
-        ac.plugin_tools = plugins.get_assistant_tool_decls();
+        ac.plugin_tools = assistant_extensions(&ac.home_tools);
+#ifdef OPENSTATION_RUST_HA
+        ac.tool_options.home_assistant_mode = ha_mcp::os_ha_mcp_mode();
+#endif
         {
             const bool cec_ok = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
                                 (!is_one || hw::read_yst1_hdmi_plugged());
@@ -7145,6 +7242,8 @@ int main(int argc, char** argv) {
 
         // --- System & Root Speaker Control ---
         if (name == "get_device_status") {
+            res["firmwareVersion"] = Value::make_str(kFirmwareVersion);
+            res["software"] = Value::make_str(local_voice::software(kFirmwareVersion));
             DaemonConfig c;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -7189,6 +7288,8 @@ int main(int argc, char** argv) {
         }
 
         if (name == "system_info") {
+            res["firmwareVersion"] = Value::make_str(kFirmwareVersion);
+            res["software"] = Value::make_str(local_voice::software(kFirmwareVersion));
             DaemonConfig c;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
@@ -9461,6 +9562,10 @@ int main(int argc, char** argv) {
             return res;
         }
 
+#ifdef OPENSTATION_RUST_HA
+        if (auto* denied = ha_mcp::os_ha_mcp_rest(ha_policy::bytes(name), assistant.session_number()))
+            return ha_mcp::take(denied);
+#endif
         if (name == "ha_get_states") {
             HomeAssistantConfig ha;
             {
@@ -9526,7 +9631,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 yiot = cfg.yandex_iot;
             }
-            auto info = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, &g_stop);
+            auto info = openstation::yandex_iot_fetch_info_with(yiot, openstation::http_perform, abort);
             if (const auto* devs = info.body.get("devices"); devs && devs->is_arr()) {
                 std::lock_guard<std::mutex> lk(yiot_types_mu);
                 for (const auto& d : devs->arr_val) {
@@ -9544,22 +9649,46 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 yiot = cfg.yandex_iot;
             }
+#ifdef OPENSTATION_RUST_IOT
+            if (!yiot.enabled || yiot.token.empty()) return yandex_iot_detail::disconnected(yiot).body;
+            YandexIotResult list;
+            const auto target = yandex_iot_voice_target(yiot, args, [&] {
+                list = yandex_iot_fetch_info_with(yiot, openstation::http_perform, abort,
+                                                  /*manage=*/false, /*addresses_only=*/true);
+                return list.http_status == 200;
+            });
+            if (target.error) return yandex_iot_detail::err_result_body(target.error);
+            if (!target.id[0]) return list.body;
+            // A name lookup may have crossed a configuration change.
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                const auto& current = cfg.yandex_iot;
+                if (!current.enabled || current.token != yiot.token ||
+                    current.disabled_device_ids != yiot.disabled_device_ids || abort->load())
+                    return yandex_iot_detail::err_result_body("Команда отменена. Доступ или запрос изменился.");
+            }
+            const std::string scenario_id = target.scenario ? target.id : "";
+            const std::string device_id = target.id;
+            const auto action = static_cast<yiot_policy::Action>(target.action);
+            const auto number = target.value;
+#else
             const std::string scenario_id = args.get("scenario_id") ? args.get("scenario_id")->as_str() : "";
+            const std::string device_id = args.get("device_id") ? args.get("device_id")->as_str() : "";
+            const std::string command = args.get("command") ? args.get("command")->as_str() : "";
+            const auto* arg = args.get("value");
+            const auto number = arg ? arg->as_double(0.0) : 0.0;
+            const auto action = yiot_policy::action(command, number);
+#endif
             if (!scenario_id.empty()) {
-                auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, &g_stop);
+                auto r = openstation::yandex_iot_run_scenario_with(yiot, openstation::http_perform, scenario_id, abort);
                 if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
                     leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
                     r.body["stopSession"] = Value::make_bool(true);
                 }
                 return r.body;
             }
-            const std::string device_id = args.get("device_id") ? args.get("device_id")->as_str() : "";
-            const std::string command = args.get("command") ? args.get("command")->as_str() : "";
             std::string cap_type, instance;
             Value val;
-            const auto* arg = args.get("value");
-            const auto number = arg ? arg->as_double(0.0) : 0.0;
-            const auto action = yiot_policy::action(command, number);
             if (action == yiot_policy::On || action == yiot_policy::Off) {
                 cap_type = "devices.capabilities.on_off";
                 instance = "on";
@@ -9578,7 +9707,7 @@ int main(int argc, char** argv) {
                 return res;
             }
             auto r = openstation::yandex_iot_control_with(
-                yiot, openstation::http_perform, device_id, cap_type, instance, val, &g_stop);
+                yiot, openstation::http_perform, device_id, cap_type, instance, val, abort);
             if (r.body.get("ok") && r.body.get("ok")->as_bool(false)) {
                 if (!trigger_yiot_led_scene(device_id, instance, val)) {
                     leds.trigger_task_icon("sparkle", 120, 200, 255, 3600);
@@ -9802,6 +9931,10 @@ int main(int argc, char** argv) {
             }
             return plugins.execute_tool(name, args, abort);
         }
+#ifdef OPENSTATION_RUST_HA
+        if (name.rfind("ha_mcp_",0) == 0)
+            return ha_mcp::invoke(assistant.session_number(), name, args, abort);
+#endif
 
         res["ok"] = Value::make_bool(false);
         res["error"] = Value::make_str("unknown tool");
@@ -9893,14 +10026,15 @@ int main(int argc, char** argv) {
             assistant.announce_text(msg, "agent");
         }
     });
-    acb.get_plugin_tools = [&]() -> json::Value {
-        return plugins.get_assistant_tool_decls();
-    };
+    acb.get_plugin_tools = [&] { return assistant_extensions(nullptr); };
     acb.get_plugin_instructions = [&]() -> std::string {
         return plugins.get_assistant_prompt_suffix();
     };
     acb.get_tool_options = [&]() -> openstation::ToolCatalogOptions {
         openstation::ToolCatalogOptions opts;
+#ifdef OPENSTATION_RUST_HA
+        opts.home_assistant_mode = ha_mcp::os_ha_mcp_mode();
+#endif
         opts.include_tv_hdmi_cec = !is_midi && (::access("/sys/class/cec/cmd", W_OK) == 0) &&
                                    (!is_one || hw::read_yst1_hdmi_plugged());
         opts.include_new_year_mood = (new_year_plugin != nullptr && new_year_plugin->current_state().enabled);
@@ -11458,9 +11592,16 @@ fi
         public_config["assistant"]["cloudKeySet"] = Value::make_bool(!c.assistant.cloud_api_key.empty());
         {
             Value saved_provs = Value::make_arr();
+#ifdef OPENSTATION_RUST_CATALOG
+            for (const auto& [id, profile] : c.assistant.cloud_profiles.obj_val) {
+                if (auto* key = profile.get("keySet"); key && key->as_bool())
+                    saved_provs.push(Value::make_str(id));
+            }
+#else
             for (const auto& kv : c.assistant.cloud_api_keys) {
                 if (!kv.second.empty()) saved_provs.push(Value::make_str(kv.first));
             }
+#endif
             public_config["assistant"]["cloudSavedKeyProviders"] = std::move(saved_provs);
         }
         public_config["assistant"]["geminiApiKey"] = Value::make_str("");
@@ -11819,6 +11960,9 @@ fi
             case 2: return ota.check_now();
             case 3: return ota.start_install(false, track, ver, build).accepted;
             case 4: return ::unlink(kPostOtaWizardPath) == 0 || errno == ENOENT;
+#if defined(OPENSTATION_RUST_OTA) && defined(__ANDROID__)
+            case 6: return openstation::ota_rust::os_ota_resume_boot();
+#endif
             case 5: {
                 std::scoped_lock lk(cfg_mu, save_mu);
                 auto next = cfg;
@@ -12051,7 +12195,9 @@ fi
                 }
                 return HttpResponse::json(status.dump(-1));
             }
-            if (req.method == "POST" && req.path == "/api/assistant/cloud_models") {
+            if (req.method == "POST" && (req.path == "/api/assistant/cloud_models" ||
+                req.path == "/api/assistant/stt_check" || req.path == "/api/assistant/tts_check" ||
+                req.path == "/api/assistant/tts_preview")) {
                 if (!req.origin.empty() && req.origin != "http://" + req.host && req.origin != "https://" + req.host) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"origin mismatch\"}", 403);
                 }
@@ -12067,6 +12213,23 @@ fi
                     std::lock_guard<std::mutex> lk(cfg_mu);
                     cur_ast = cfg.assistant;
                 }
+#ifdef OPENSTATION_RUST_CATALOG
+                if (req.path != "/api/assistant/cloud_models") {
+                    const auto src = model_config::speech_data(cur_ast);
+                    const auto mode = req.path == "/api/assistant/stt_check" ? 0 :
+                                      req.path == "/api/assistant/tts_check" ? 1 : 2;
+                    auto result = model_config::result(model_config::os_speech_probe(
+                        model_config::view(src), model_config::view(req.body), mode));
+                    return HttpResponse::json(result.dump(-1), result["ok"].as_bool() ? 200 : 400);
+                }
+                auto plan = model_config::prepare(model_config::Models, cur_ast, v);
+                if (const auto* e = plan.get("error")) return json_err(e->as_str());
+                const auto provider = plan["provider"].as_str();
+                const auto api_key = plan["key"].as_str();
+                const auto models_url = plan["url"].as_str();
+                const bool use_gemini = plan["gemini"].as_bool();
+#else
+                if (req.path != "/api/assistant/cloud_models") return json_err("Сервис речи недоступен.");
                 std::string provider = v.get("provider") && v.get("provider")->is_str()
                                            ? v.get("provider")->as_str()
                                            : cur_ast.cloud_provider;
@@ -12079,14 +12242,9 @@ fi
                 std::string api_key = v.get("apiKey") && v.get("apiKey")->is_str()
                                           ? openstation::cloud_chat::sanitize_key(v.get("apiKey")->as_str())
                                           : "";
-                if (api_key.empty()) {
-                    auto it = cur_ast.cloud_api_keys.find(provider);
-                    if (it != cur_ast.cloud_api_keys.end()) {
-                        api_key = it->second;
-                    } else if (provider == cur_ast.cloud_provider) {
-                        api_key = cur_ast.cloud_api_key;
-                    }
-                }
+                if (api_key.empty() && provider == cur_ast.cloud_provider &&
+                    workspace == cur_ast.cloud_workspace && base_url == cur_ast.cloud_base_url)
+                    api_key = cur_ast.cloud_api_key;
                 const std::string eff_base =
                     openstation::cloud_chat::effective_base_url(provider, workspace, base_url);
                 const std::string models_url =
@@ -12098,12 +12256,14 @@ fi
                 if (need_key && !openstation::cloud_chat::valid_key(api_key)) {
                     return HttpResponse::json("{\"ok\":false,\"error\":\"Сначала введите ключ API для этого провайдера\"}", 400);
                 }
+                const bool use_gemini = provider == "gemini_openai" && base_url.empty();
+#endif
                 openstation::HttpClientRequest mreq;
                 mreq.method = "GET";
                 mreq.url = models_url;
-                mreq.gemini_assistant = provider == "gemini_openai" && base_url.empty();
+                mreq.gemini_assistant = use_gemini;
                 mreq.timeout_ms = 10000;
-                mreq.max_redirects = 1;
+                mreq.max_redirects = 0;
                 mreq.max_body_bytes = 768 * 1024;
                 if (openstation::cloud_chat::valid_key(api_key)) {
                     mreq.headers["Authorization"] = "Bearer " + api_key;
@@ -12225,7 +12385,7 @@ fi
                     req.path == "/api/panel" ||
                     req.path.rfind("/api/yandex-iot", 0) == 0 ||
                     req.path == "/api/led/calibrate" ||
-                    req.path == "/api/ha/local" || req.path.rfind("/api/ha/", 0) == 0;
+                    req.path == "/api/ha/local";
                 if (android_only_endpoint) {
                     using json::Value;
                     Value err = Value::make_obj();
@@ -12529,6 +12689,10 @@ fi
                 return response;
             }
             if (req.path == "/api/ha/local") return local_home_assistant.handle(req);
+#ifdef OPENSTATION_RUST_HA
+            if (req.path == "/api/ha/mcp" && (req.method == "GET" || req.method == "POST"))
+                return HttpResponse::json(ha_mcp::take(ha_mcp::os_ha_mcp_status(req.method == "POST")).dump(-1), 200);
+#endif
             if (req.path == "/api/music/receivers" && req.method == "GET") {
                 return HttpResponse::json(media_receivers.get_all_status().dump(-1));
             }
@@ -12709,9 +12873,29 @@ fi
                         services && !HomeAssistantConfig::valid_services(*services))
                         return HttpResponse::json("{\"error\":\"Укажите до 16 сервисов в формате домен.сервис\"}", 400);
                 }
+#ifdef OPENSTATION_RUST_HA
+                auto validate_ha = [&]() -> uint8_t {
+                    std::lock_guard<std::mutex> lk(cfg_mu);
+                    return ha_mcp::validate(cfg.home_assistant, *v.get("homeAssistant"));
+                };
+                if (v.get("homeAssistant")) {
+                    switch (validate_ha()) {
+                        case 0: break;
+                        case 2: return json_err("Сервер изменился. Введите токен Home Assistant заново.");
+                        case 3: return json_err("Адрес MCP должен совпадать с сервером Home Assistant по протоколу, хосту и порту.");
+                        case 4: return json_err("Настройки Home Assistant уже изменились. Обновите страницу.",409);
+                        default: return json_err("Проверьте адрес, токен и режим Home Assistant.");
+                    }
+                }
+#endif
                 if (const auto* iot = v.get("yandexIot"); iot && iot->is_obj() &&
                     (iot->get("enabled") || iot->get("token") || iot->get("clearToken"))) yiot_pairing.invalidate();
                 std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+#ifdef OPENSTATION_RUST_HA
+                // Pairing can commit under its own lock. Never invert that order.
+                if (v.get("homeAssistant") && validate_ha())
+                    return json_err("Настройки Home Assistant уже изменились. Обновите страницу.",409);
+#endif
                 DaemonConfig c;
                 bool assistant_name_changed = false;
                 {
@@ -12742,7 +12926,7 @@ fi
                         if (!mute->as_bool() && inputs.mic_hardware_muted())
                             return HttpResponse::json("{\"error\":\"Сначала отпустите кнопку отключения микрофона на станции\"}", 409);
                     }
-                    c.from_json(v);
+                    if (const auto error = c.from_json(v); !error.empty()) return json_err(error);
 #ifdef OPENSTATION_RUST_SETUP
                     c.setup_completed = cfg.setup_completed;
 #endif
@@ -12767,6 +12951,9 @@ fi
                     const bool dns_changed = dns_settings_changed(c, cfg);
                     if (!cfg.commit(c))
                         return HttpResponse::json("{\"error\":\"Не удалось сохранить настройки\"}", 500);
+#ifdef OPENSTATION_RUST_HA
+                    if (v.get("homeAssistant")) ha_mcp::configure(cfg.home_assistant);
+#endif
                     if (dns_changed) dns_jobs.cancel(dns_auto_abort);
                     if (const auto* ty = v.get("tuya"); ty && ty->is_obj()) tuya_runtime.reset();
                     if (mute && mute->is_bool()) mic_muted_by_assistant.store(false);
@@ -12852,6 +13039,9 @@ fi
                             def_ast.openai_oauth_proxy = c.assistant.openai_oauth_proxy;
                             def_ast.cloud_api_key = c.assistant.cloud_api_key;
                             def_ast.cloud_api_keys = c.assistant.cloud_api_keys;
+                            def_ast.cloud_profiles = c.assistant.cloud_profiles;
+                            def_ast.speech_options = c.assistant.speech_options;
+                            def_ast.speech_keys = c.assistant.speech_keys;
                             def_ast.cloud_provider = c.assistant.cloud_provider;
                             def_ast.cloud_workspace = c.assistant.cloud_workspace;
                             def_ast.cloud_base_url = c.assistant.cloud_base_url;
@@ -12919,6 +13109,9 @@ fi
                         return HttpResponse::json("{\"ok\":false,\"error\":\"Не удалось сохранить настройки\"}", 500);
                     }
                     if (wanted.count("smart_home")) tuya_runtime.reset();
+#ifdef OPENSTATION_RUST_HA
+                    if (wanted.count("smart_home")) ha_mcp::configure(cfg.home_assistant);
+#endif
                 }
 
                 if (wanted.count("assistant") && !keep_secrets) {
@@ -14500,7 +14693,11 @@ fi
                 return HttpResponse::json(out.dump(-1));
             }
             if (req.method == "GET" && req.path == "/api/ota/status") {
-                return HttpResponse::json(ota.get_status_json().dump(-1));
+                auto result = ota.get_status_json();
+#ifdef OPENSTATION_RUST_OTA
+                result["installerNote"] = json::Value::make_str(openstation::ota_rust::os_ota_diagnose());
+#endif
+                return HttpResponse::json(result.dump(-1));
             }
             if (req.method == "POST" && req.path == "/api/ota/check") {
                 json::Value v = json::Value::make_obj();
@@ -14704,7 +14901,7 @@ fi
                         if (output_ffi::os_volume_needs_apply(previous_pct, pct, first_sync, show_osd || user_event))
 #endif
                         {
-                            apply_curve_unlocked(pct, show_osd || first_sync, true, false);
+                            apply_curve_unlocked(pct, first_sync, true, false);
                             reconcile_unlocked();
                         }
                         applied_pct = pct;
@@ -17190,8 +17387,17 @@ fi
                     if (json::Parser::parse(std::string(ubuf, static_cast<size_t>(n)), v)) {
                         const json::Value* cmd_v = v.get("cmd");
                         if (cmd_v && cmd_v->as_str()=="local_speech_done" && v.get("id"))
-                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()));
+                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()),
+                                v.get("played") && v.get("played")->is_bool() && v.get("played")->as_bool());
+                        if (cmd_v && cmd_v->as_str()=="local_speech_part" && v.get("id") && v.get("index")
+                            && v.get("index")->as_i64() > 0)
+                            assistant.local_speech_done(static_cast<uint64_t>(v.get("id")->as_i64()),
+                                false, v.get("index")->as_i64());
                         if (cmd_v && cmd_v->as_str() == "mix_active") {
+#ifdef OPENSTATION_RUST_WAKE
+                            if (const auto* ver = v.get("launcherVersion"); ver && ver->is_str())
+                                local_voice::os_note_launcher(spoken_ffi::bytes(ver->as_str()));
+#endif
                             if (v.get("say") && v.get("say")->as_bool(false))
                                 speech_ready_until.store(steady_ms_now() + 3500);
                             const bool playing = v.get("playing") && v.get("playing")->as_bool(false);
@@ -17243,6 +17449,9 @@ fi
             if (ext_music_playing.exchange(false)) update_led_music_playing();
         }
         auto now = std::chrono::steady_clock::now();
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+        if (is_one) os_one_vqe_poll_hdmi();
+#endif
         static auto last_fast_reconcile_tp = now;
         const bool in_boot_audio_window =
             std::chrono::duration_cast<std::chrono::seconds>(now - start_tp).count() < 20;
@@ -17496,5 +17705,8 @@ fi
     leds.stop();
     uinput.close();
     mixer.close();
+#ifdef OPENSTATION_RUST_VOLUME
+    if (!output_ffi::os_volume_finish()) LOGW("Audio", "Last volume could not be saved");
+#endif
     return exit_code;
 }

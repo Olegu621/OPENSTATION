@@ -1249,6 +1249,61 @@ html[data-osm-theme="light"] #yandexIotCard { --yiot-tile:#edf0f6; --yiot-button
 #tab-alice .service-title > .toggle-row { min-height:30px; gap:10px; margin:0; }
 #tab-alice #assistantRoute .provider-fields .form-row { margin-bottom:6px; }
 #tab-alice #astRouteStatus { margin:6px 0; color:var(--muted); }
+#astSpeechSources {
+  container: speech / inline-size;
+  margin-top: 16px;
+  border-bottom: 1px solid var(--stroke);
+}
+#astSpeechSources .speech-fold {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  border-top: 1px solid var(--stroke);
+  background: transparent;
+}
+#astSpeechSources summary {
+  display: grid;
+  grid-template-columns: minmax(0,auto) minmax(0,1fr) 12px;
+  align-items: center;
+  min-height: 56px;
+  gap: 12px;
+  margin: 0;
+  padding: 10px 4px 10px 0;
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+#astSpeechSources summary::-webkit-details-marker { display:none; }
+#astSpeechSources summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: translateY(-2px) rotate(45deg);
+}
+#astSpeechSources [open] summary::after { transform: translateY(2px) rotate(225deg); }
+#astSpeechSources .speech-summary { font-size: .87rem; text-align:right; font-weight:400; color:var(--muted); }
+#astSpeechSources .speech-body { padding: 2px 0 16px; }
+#astSpeechSources .speech-body > :last-child { margin-bottom: 0; }
+#astSpeechSources p:empty, #astSpeechSources .speech-body :empty.hint { display:none; }
+#astSpeechSources .speech-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+#astSpeechSources .speech-actions .btn { flex: 1 1 auto; min-height:44px; white-space: normal; }
+#astSpeechSources audio { width:100%; margin-top:12px; }
+#astSpeechSources [role="status"] { margin-top: 10px; }
+#astSpeechSources [data-error] { color:var(--negative); }
+#astSpeechSources .speech-fold:focus-within { scroll-margin-block: 90px; }
+@container speech (width < 300px) {
+  #astSpeechSources summary { grid-template-columns:1fr 12px; gap:3px 8px; }
+  #astSpeechSources summary::after { grid-area:1 / 2 / span 2; }
+  #astSpeechSources .speech-summary { text-align:left; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  #astSpeechSources summary::after { transition:transform 150ms ease; }
+}
 #tab-alice .assistant-options .settings-fold { border-color:var(--stroke); }
 #tab-alice .assistant-options .settings-fold .hint { line-height:1.45; }
 #tab-alice #aliceHistory:has(#aliceEmptyHint) {

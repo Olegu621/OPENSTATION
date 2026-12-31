@@ -154,6 +154,7 @@ fn stale_and_spoofed_state_never_skip_an_update() {
     );
     for op in [
         "start",
+        "defer_update",
         "skip_changes",
         "skip_assistant",
         "join",
@@ -190,7 +191,7 @@ fn fresh_check_required_even_if_cache_claims_current() {
 fn failing_install_retries_forever_with_capped_backoff() {
     let mut r = Rig::new();
     r.install();
-    for wait in [3000, 6000, 12000, 24000, 48000, 60000, 60000, 60000] {
+    for wait in [12000, 24000, 48000, 60000, 60000, 60000] {
         r.f["ota"]["state"] = json!("error");
         let u = r.tick(5);
         assert_eq!(u["view"]["update"]["retryMs"], wait);
@@ -199,6 +200,100 @@ fn failing_install_retries_forever_with_capped_backoff() {
         r.available();
         assert_eq!(r.tick(5)["effect"], "install");
     }
+}
+
+#[test]
+fn failed_update_can_be_deferred_once_across_clients_and_restart() {
+    for (client, install) in [("web", false), ("mobile", true), ("tv", true)] {
+        let mut r = Rig::new();
+        if install {
+            r.install()
+        } else {
+            r.check()
+        }
+        r.f["ota"]["state"] = json!("error");
+        let mut a = r.request("defer_update");
+        a["client"] = json!(client);
+        a["canDefer"] = json!(true);
+        assert_eq!(
+            r.ctl.call(&r.f, Some(&a), r.now)["view"]["error"],
+            "wrong_step"
+        );
+        let failure = r.tick(5);
+        assert_eq!(failure["view"]["update"]["canDefer"], true);
+        let v = r.ctl.call(&r.f, Some(&a), r.now);
+        assert_eq!(v["effect"], "");
+        assert_eq!(v["view"]["stage"], "panel");
+        assert_eq!(v["view"]["version"], "1.0");
+        assert!(v["view"].get("changes").is_none());
+        assert!(r.ctl.flow.saved.target.is_none());
+        assert_eq!(r.ctl.call(&r.f, Some(&a), r.now)["view"]["error"], "stale");
+        r.reboot();
+        assert_eq!(r.tick(120_000)["view"]["stage"], "panel");
+        r.ok("join", "assistant");
+    }
+}
+
+#[test]
+fn retry_and_pending_install_invalidate_a_defer_button() {
+    let mut r = Rig::new();
+    r.check();
+    r.f["ota"]["state"] = json!("error");
+    r.tick(5);
+    for (k, v) in [
+        ("busy", json!(true)),
+        ("awaitingBoot", json!(true)),
+        ("installedVersion", json!("")),
+        ("state", json!("restarting")),
+        ("state", json!("downloading")),
+        ("state", json!("checking")),
+        ("state", json!("verifying")),
+        ("state", json!("installing")),
+        ("state", json!("unknown")),
+    ] {
+        let old = r.f["ota"][k].take();
+        r.f["ota"][k] = v;
+        assert!(!flag(&r.view()["update"], "canDefer"));
+        assert_eq!(r.act("defer_update")["view"]["error"], "wrong_step");
+        r.f["ota"][k] = old;
+    }
+    assert_eq!(r.tick(12000)["effect"], "check");
+    assert_eq!(r.act("defer_update")["view"]["error"], "wrong_step");
+    r.available();
+    assert_eq!(r.tick(5)["effect"], "install");
+    assert_eq!(r.act("defer_update")["view"]["error"], "wrong_step");
+}
+
+#[test]
+fn interrupted_trial_needs_an_explicit_single_reboot_and_cannot_be_bypassed() {
+    let mut r = Rig::new();
+    r.boot();
+    r.f["ota"]["awaitingBoot"] = json!(true);
+    r.f["ota"]["state"] = json!("error");
+    // Neither a client-provided flag nor a generic rollback error is enough.
+    let mut fake = r.request("resume_boot");
+    fake["canResumeBoot"] = json!(true);
+    assert_eq!(r.ctl.call(&r.f, Some(&fake), r.now)["effect"], "");
+    r.f["ota"]["canResumeBoot"] = json!(true);
+    r.f["ota"]["busy"] = json!(true);
+    assert_eq!(r.act("resume_boot")["effect"], "");
+    r.f["ota"]["busy"] = json!(false);
+    let result = r.tick(98_000);
+    assert_eq!(result["effect"], "");
+    let u = &result["view"]["update"];
+    assert_eq!(u["phase"], "interrupted");
+    assert!(flag(u, "canResumeBoot"));
+    assert!(!flag(u, "canDefer"));
+    assert_eq!(r.act("defer_update")["view"]["error"], "wrong_step");
+    assert!(!flag(u, "canRetry") && !flag(u, "canChangeNetwork"));
+    assert_eq!(r.act("wifi")["view"]["stage"], "update");
+    assert_eq!(r.act("retry")["effect"], "");
+    assert_eq!(r.act("resume_boot")["effect"], "resume_boot");
+    assert_eq!(r.act("resume_boot")["effect"], "");
+    assert_eq!(r.tick(14_999)["view"]["update"]["phase"], "restarting");
+    assert_eq!(r.tick(1)["view"]["update"]["phase"], "interrupted");
+    r.f["ota"]["awaitingBoot"] = json!(false);
+    assert_eq!(r.act("resume_boot")["effect"], "");
 }
 
 #[test]
@@ -264,9 +359,11 @@ fn unhealthy_release_cannot_create_a_reboot_loop() {
     r.f["rolledBack"] = json!(false);
     r.reboot();
     r.tick(1);
-    assert_eq!(r.tick(8000)["effect"], "check");
+    assert_eq!(r.tick(11_999)["effect"], "");
+    assert_eq!(r.tick(1)["effect"], "check");
     assert_eq!(r.tick(1)["effect"], "");
-    assert_eq!(r.tick(8000)["effect"], "check");
+    assert_eq!(r.tick(23_999)["effect"], "");
+    assert_eq!(r.tick(1)["effect"], "check");
     r.f["ota"]["latestBuildTime"] = json!("new build");
     assert_eq!(r.tick(1)["effect"], "install");
 }

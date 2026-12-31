@@ -24,7 +24,12 @@ inline std::string yandex_iot_assistant_summary(const YandexIotConfig& cfg) {
     if (cfg.token.empty()) return "- Дом с Алисой (Яндекс) не подключён.\n";
     if (!cfg.enabled) return "- Дом с Алисой (Яндекс) выключен. Для включения открой «Умный дом» в пульте. Повторный вход не нужен.\n";
     return "- Дом с Алисой (Яндекс) включён. Доступ настроен отдельно от Home Assistant и Zigbee. "
+#ifdef OPENSTATION_RUST_IOT
+           "Для команды по имени сразу вызови yandex_iot_control с device_name и комнатой room, если она названа. "
+           "Состояние и список сценариев запрашивай через yandex_iot_devices. "
+#else
            "Проверяй приборы и сценарии через yandex_iot_devices, управляй ими через yandex_iot_control по полученному ID. "
+#endif
            "Не запрашивай токен. Перед ответом, что устройства нет, проверь список Яндекса.\n";
 }
 
@@ -93,6 +98,13 @@ inline bool action_done(const json::Value& response, const std::string& id,
     return false;
 }
 
+#ifdef OPENSTATION_RUST_IOT
+inline std::string blocked_ids(const YandexIotConfig& cfg) {
+    std::string ids;
+    for (const auto& id : cfg.disabled_device_ids) ids.append(id).push_back('\n');
+    return ids;
+}
+#else
 inline json::Value normalize_user_info(const json::Value& raw, const YandexIotConfig& cfg, bool manage) {
     using json::Value;
     Value out = Value::make_obj();
@@ -234,6 +246,7 @@ inline json::Value normalize_user_info(const json::Value& raw, const YandexIotCo
     out["scenarios"] = std::move(scenarios);
     return out;
 }
+#endif
 
 } // namespace yandex_iot_detail
 
@@ -241,7 +254,8 @@ template <typename HttpFn>
 inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
                                                   HttpFn http_fn,
                                                   const std::atomic<bool>* abort_req = nullptr,
-                                                  bool manage = false) {
+                                                  bool manage = false,
+                                                  [[maybe_unused]] bool addresses_only = false) {
     YandexIotResult res;
     if (!cfg.enabled || cfg.token.empty()) return yandex_iot_detail::disconnected(cfg);
     HttpClientRequest req;
@@ -255,6 +269,21 @@ inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
     req.max_redirects = 0;
     req.abort_req = abort_req;
 
+#ifdef OPENSTATION_RUST_IOT
+    const auto ticket = yiot_policy::os_iot_ticket();
+    const auto blocked = yandex_iot_detail::blocked_ids(cfg);
+    const yiot_policy::Account account{cfg.token, blocked};
+    HttpClientResponse resp = http_fn(req);
+    const bool ok = resp.ok && !resp.truncated && resp.status_code == 200;
+    using Projection = yiot_policy::Projection;
+    auto* data = yiot_policy::os_iot_inventory(account, ticket,
+        ok ? std::string_view(resp.body) : std::string_view(),
+        addresses_only ? Projection::Addresses : manage ? Projection::Manage : Projection::Devices);
+    if (!ok) return yandex_iot_detail::api_error(resp);
+    const bool parsed = data && json::Parser::parse(data, res.body) && res.body.is_obj();
+    yiot_policy::os_iot_free(data);
+    if (!parsed) return {502, yandex_iot_detail::err_result_body("Яндекс не вернул список устройств. Попробуйте обновить его позже.")};
+#else
     HttpClientResponse resp = http_fn(req);
     if (!resp.ok || resp.truncated || resp.status_code != 200) return yandex_iot_detail::api_error(resp);
     json::Value parsed;
@@ -267,8 +296,21 @@ inline YandexIotResult yandex_iot_fetch_info_with(const YandexIotConfig& cfg,
     }
     res.http_status = 200;
     res.body = yandex_iot_detail::normalize_user_info(parsed, cfg, manage);
+#endif
     return res;
 }
+
+#ifdef OPENSTATION_RUST_IOT
+template <typename Read>
+inline yiot_policy::Route yandex_iot_voice_target(const YandexIotConfig& cfg,
+                                                 const json::Value& args, Read&& refresh) {
+    const auto blocked = yandex_iot_detail::blocked_ids(cfg);
+    const auto raw = args.dump(-1);
+    return yiot_policy::os_iot_route({cfg.token, blocked}, raw, &refresh, [](void* context) {
+        return (*static_cast<decltype(&refresh)>(context))();
+    });
+}
+#endif
 
 template <typename HttpFn>
 inline YandexIotResult yandex_iot_control_with(const YandexIotConfig& cfg,

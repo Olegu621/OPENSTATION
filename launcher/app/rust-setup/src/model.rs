@@ -319,24 +319,39 @@ impl Client {
             .is_some_and(|t| now.saturating_sub(t) > 2500)
     }
     pub fn update_hint(&self, now: u64) -> String {
+        let (phase, detail) = self.update_parts(now);
+        format!("{phase}{detail}")
+    }
+
+    // Keep progress and the countdown outside the live region for screen readers.
+    pub fn update_parts(&self, now: u64) -> (&'static str, String) {
         let v = &self.data["update"];
         if self.disconnected(now) {
-            return "Восстанавливаем связь со станцией…".into();
+            return ("Восстанавливаем связь со станцией…", String::new());
         }
         let retry = num(v, "retryMs")
             .saturating_sub(now.saturating_sub(self.last_seen.unwrap_or(now)))
             .div_ceil(1000);
-        match txt(v, "phase") {
-            "downloading" => format!("Загрузка  ·  {}%", num(v, "progressPct").min(100)),
-            "verifying" => "Проверяем файлы…".into(),
-            "installing" => "Устанавливаем обновление…".into(),
-            "restarting" => "Станция перезагружается…".into(),
-            "confirming" => "Проверяем запуск станции…".into(),
-            "offline" => "Нет связи с сетью. Подключите Wi-Fi.".into(),
-            "retry" if retry > 0 => format!("Не удалось обновить. Повтор через {retry} с"),
-            "rollback" => "Ищем новую сборку после отката…".into(),
-            _ => "Проверяем версию…".into(),
-        }
+        let phase = match txt(v, "phase") {
+            "downloading" => {
+                return (
+                    "Загрузка",
+                    format!("  ·  {}%", num(v, "progressPct").min(100)),
+                );
+            }
+            "verifying" => "Проверяем файлы…",
+            "installing" => "Устанавливаем обновление…",
+            "interrupted" => "Установка прервалась",
+            "restarting" => "Перезапускаем станцию…",
+            "confirming" => "Проверяем запуск станции…",
+            "offline" => "Нет связи с сетью. Подключите Wi-Fi.",
+            "retry" if retry > 0 => {
+                return ("Не удалось обновить.", format!(" Повтор через {retry} с"));
+            }
+            "rollback" => "Ищем новую сборку после отката…",
+            _ => "Проверяем версию…",
+        };
+        (phase, String::new())
     }
 
     fn enqueue(&mut self, kind: Kind, url: &'static str, body: Option<Value>) {

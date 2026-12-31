@@ -16,6 +16,7 @@ const COMMAND: u32 = 1024;
 const REPLY: u32 = 2048;
 const REFERENCE: u32 = 4096;
 const NAMED_TURN: u32 = 8192;
+const LOCAL_ALERT: u32 = 16384;
 
 const KWS: u32 = 1;
 const MUSIC: u32 = 2;
@@ -81,6 +82,11 @@ pub extern "C" fn os_wake_feed(flags: u32) -> u32 {
 }
 
 fn feed(flags: u32, instant: bool) -> u32 {
+    // Never switch graphs mid-utterance when the name starts a cloud turn.
+    // During a ring the dedicated vocabulary wins over player shortcuts.
+    if flags & (LOCAL_ALERT | RINGING) == LOCAL_ALERT | RINGING {
+        return FEED | CHECK_ECHO;
+    }
     let alarm = flags & (IDLE | RINGING) == IDLE | RINGING && flags & (NAME | MEDIA) != 0;
     let music = flags & (IDLE | TRACK | NAME | RINGING | REPLY) == IDLE | TRACK | NAME;
     let local_name = flags & (IDLE | NAME) == IDLE | NAME
@@ -102,6 +108,20 @@ fn feed(flags: u32, instant: bool) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ringing_keeps_its_graph_and_reference_through_a_wake() {
+        for state in [
+            IDLE | TRACK | NAME,
+            NAMED_TURN,
+            COMMAND | REPLY,
+            REFERENCE,
+            0,
+        ] {
+            assert_eq!(feed(state | LOCAL_ALERT | RINGING, true), FEED | CHECK_ECHO);
+            assert_eq!(feed(state | LOCAL_ALERT, false), feed(state, false));
+        }
+    }
 
     #[test]
     fn satellite_commands_need_a_local_name_and_both_permissions() {

@@ -2,6 +2,7 @@
 #include "ota/ota_release_track.hpp"
 #include "system/accessibility_component.hpp"
 #include "assistant/cloud_chat.hpp"
+#include "assistant/model_config.hpp"
 #include "assistant/assistant_voices.hpp"
 #include "assistant/catalog_rust.hpp"
 #include "hw/face_styles.hpp"
@@ -340,7 +341,7 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_back_long, "stop_alarm", true, false);
     norm_action(input.remote_play_double, "next", true, false);
 
-    if (!is_one_of(assistant.routing, {"live", "pc", "cloud", "chatgpt_oauth"})) assistant.routing = "live";
+    if (!is_one_of(assistant.routing, {"live", "pc", "cloud", "chatgpt_oauth", "kvant_local"})) assistant.routing = "live";
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);
@@ -861,32 +862,7 @@ json::Value DaemonConfig::to_json() const {
     Value ast = Value::make_obj();
     ast["enabled"] = Value::make_bool(assistant.enabled);
     ast["mode"] = Value::make_str(assistant.mode);
-    ast["routing"] = Value::make_str(assistant.routing);
-    ast["pcAddress"] = Value::make_str(assistant.pc_address);
-    ast["pcModel"] = Value::make_str(assistant.pc_model);
-    ast["cloudProvider"] = Value::make_str(assistant.cloud_provider);
-    ast["cloudWorkspace"] = Value::make_str(assistant.cloud_workspace);
-    ast["cloudBaseUrl"] = Value::make_str(assistant.cloud_base_url);
-    ast["cloudModel"] = Value::make_str(assistant.cloud_model);
-    ast["deepseekVoice"] = Value::make_bool(assistant.deepseek_voice);
-    ast["cloudApiKey"] = Value::make_str(assistant.cloud_api_key);
-    {
-        Value ckeys = Value::make_obj();
-        for (const auto& kv : assistant.cloud_api_keys) {
-            if (!kv.second.empty()) ckeys[kv.first] = Value::make_str(kv.second);
-        }
-        ast["cloudApiKeys"] = std::move(ckeys);
-        Value cpresets = Value::make_arr();
-        for (const auto& p : assistant.cloud_custom_presets) {
-            Value po = Value::make_obj();
-            po["id"] = Value::make_str(p.id);
-            po["label"] = Value::make_str(p.label);
-            po["baseUrl"] = Value::make_str(p.base_url);
-            po["model"] = Value::make_str(p.model);
-            cpresets.push(std::move(po));
-        }
-        ast["cloudCustomPresets"] = std::move(cpresets);
-    }
+    model_config::write(ast, assistant);
     ast["listener"] = Value::make_str(assistant.listener);
     auto names=Value::make_arr();
     names.push(Value::make_str(assistant.listener));
@@ -1025,6 +1001,8 @@ json::Value DaemonConfig::to_json() const {
     Value ha = Value::make_obj();
     ha["url"] = Value::make_str(home_assistant.url);
     ha["token"] = Value::make_str(home_assistant.token);
+    ha["mcpMode"] = Value::make_str(home_assistant.mcp_mode);
+    ha["mcpUrl"] = Value::make_str(home_assistant.mcp_url);
     ha["responseServices"] = Value::make_arr();
     for (const auto& id : home_assistant.response_services)
         ha["responseServices"].push(Value::make_str(id));
@@ -1101,8 +1079,16 @@ json::Value DaemonConfig::to_json() const {
     return root;
 }
 
-void DaemonConfig::from_json(const json::Value& v) {
-    if (!v.is_obj()) return;
+std::string DaemonConfig::from_json(const json::Value& v, bool disk) {
+    if (!v.is_obj()) return "Некорректный формат настроек.";
+#ifdef OPENSTATION_RUST_CATALOG
+    if (const auto* ast = v.get("assistant"); ast && ast->is_obj()) {
+        auto error = model_config::read(assistant, *ast, disk);
+        if (!error.empty()) return error;
+    }
+#else
+    (void)disk;
+#endif
     if (auto* x = v.get("webPort"); x && x->is_num()) web_port = x->as_int(web_port);
     if (auto* x = v.get("deviceHostname"); x && x->is_str()) device_hostname = x->as_str(device_hostname);
     if (auto* x = v.get("setupCompleted"); x && x->is_bool()) setup_completed = x->as_bool(setup_completed);
@@ -1239,6 +1225,7 @@ void DaemonConfig::from_json(const json::Value& v) {
 
     if (auto* ast = v.get("assistant"); ast && ast->is_obj()) {
         if (auto* x = ast->get("enabled"); x && x->is_bool()) assistant.enabled = x->as_bool();
+#ifndef OPENSTATION_RUST_CATALOG
         if (auto* x = ast->get("routing"); x && x->is_str()) assistant.routing = x->as_str();
         if (auto* x = ast->get("pcAddress"); x && x->is_str()) assistant.pc_address = x->as_str();
         if (auto* x = ast->get("pcModel"); x && x->is_str()) assistant.pc_model = x->as_str();
@@ -1300,6 +1287,7 @@ void DaemonConfig::from_json(const json::Value& v) {
                 assistant.cloud_api_keys.erase(assistant.cloud_provider);
             }
         }
+#endif
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();
@@ -1498,6 +1486,8 @@ void DaemonConfig::from_json(const json::Value& v) {
         const auto old_url = home_assistant.url;
         const auto old_token = home_assistant.token;
         if (auto* x = ha->get("url"); x && x->is_str()) home_assistant.url = x->as_str();
+        if (auto* x = ha->get("mcpMode"); x && x->is_str()) home_assistant.mcp_mode = x->as_str();
+        if (auto* x = ha->get("mcpUrl"); x && x->is_str()) home_assistant.mcp_url = x->as_str();
         if (auto* clr = ha->get("clearToken"); clr && clr->is_bool() && clr->as_bool()) {
             home_assistant.token.clear();
         } else if (auto* x = ha->get("token"); x && x->is_str() && !x->as_str().empty()) {
@@ -1624,6 +1614,7 @@ void DaemonConfig::from_json(const json::Value& v) {
     }
 
     sanitize_and_validate();
+    return {};
 }
 
 bool DaemonConfig::load_at_startup() {
@@ -1660,7 +1651,11 @@ bool DaemonConfig::load() {
         return false;
     }
     read_state = ReadState::Ready;
-    from_json(v);
+    if (!from_json(v, true).empty()) {
+        read_state = ReadState::Malformed;
+        LOGE("Config", "Cannot read assistant settings, preserving existing file");
+        return false;
+    }
     saved_listeners.clear();
     assistant.listener = "Общий";
     if (auto* a = v.get("assistant"); a && a->get("listener")) {
@@ -1715,6 +1710,7 @@ bool DaemonConfig::save() const {
         return false;
     }
     auto persisted = to_json();
+    model_config::write_speech_keys(persisted["assistant"], assistant);
     for (const auto& [name,prefs] : saved_listeners) {
         auto& p = persisted["savedListeners"][name];
         p["voice"] = json::Value::make_str(prefs.voice);

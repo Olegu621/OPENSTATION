@@ -40,7 +40,7 @@ struct StereoPairConfig {
     std::string peer_ip;           // optional manual target IP; empty = auto-discover any peer
     int port = 10710;              // audio UDP port (discovery/control uses port + 1)
     std::string channel = "left";  // left | right | stereo (dictated by master)
-    int delay_ms = 0;              // 0..100 ms alignment (buffered on slave; >0 adds delay)
+    int delay_ms = 0;              // 0..120 ms alignment on receiver
     bool sync_volume = true;
 };
 
@@ -214,6 +214,7 @@ private:
     // Slave RX thread owned solely by discovery_thread_ (joined on shutdown after discovery_thread_ stops).
     std::mutex slave_mu_;
     std::atomic<bool> slave_stop_{false};
+    std::atomic<int> rx_delay_ms_{0};
     int slave_sock_ = -1;
     int slave_wake_fd_ = -1;
     std::thread slave_thread_;

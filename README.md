@@ -4,7 +4,7 @@
 
 # OpenStation
 
-**OpenStation 2.0.50** · [Что изменилось](https://github.com/Olegu621/OPENSTATION/releases/tag/v2.0.50) · [Первый запуск](docs/first-run-rust.md) · [Настройка ChatGPT](docs/CHATGPT.md) · [Расширения для плагинов](docs/plugin-host-v4.md)
+**OpenStation 2.0.51** · [Что изменилось](https://github.com/Olegu621/OPENSTATION/releases/tag/v2.0.51) · [Первый запуск](docs/first-run-rust.md) · [Настройка ChatGPT](docs/CHATGPT.md) · [Расширения для плагинов](docs/plugin-host-v4.md)
 
 ### Свободная прошивка для Яндекс Станций: Max (стабильно), Midi (бета) и One (бета)
 
@@ -44,7 +44,7 @@
       <h3>📲 2. Пульт управления на телефон (v1.1.4)</h3>
       <p><b>Установите на Android-телефон после прошивки!</b><br/>Приложение <b>само находит любую из трёх станций</b> (Max, Midi, One) в сети и по Bluetooth (на Максе — даже сразу после прошивки без Wi-Fi) и автоматически подстраивает кнопки и разделы под конкретную модель колонки.</p>
       <p>
-        <a href="https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50/OpenStationMobile-1.1.4.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
+        <a href="https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.51/OpenStationMobile-1.1.4.apk"><img src="docs/images/btn_download_mobile_remote.svg" alt="Скачать мобильный пульт OpenStation Mobile (APK)" height="58" /></a>
       </p>
       <p><sub>💡 <i>Обновляется прямо из приложения (с проверкой SHA-256). В браузере: <code>http://station-max.local:8080</code>, <code>http://station-midi.local:8080</code> или <code>http://station-one.local:8080</code>.</i></sub></p>
     </td>

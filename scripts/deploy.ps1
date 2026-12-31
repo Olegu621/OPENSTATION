@@ -523,6 +523,9 @@ if ($UseFirmware) {
         throw "Не найден файл $manifestPath. Выполните .\scripts\build_firmware.ps1 или передайте -UsePrebuilt."
     }
     $manifest = Get-Content -Raw $manifestPath -Encoding UTF8 | ConvertFrom-Json
+    if ($manifest.files.PSObject.Properties['optionalBootanimation']) {
+        $manifest.files | Add-Member -NotePropertyName bootanimation -NotePropertyValue $manifest.files.optionalBootanimation -Force
+    }
     Write-Host ("  Версия прошивки: {0} ({1}, autonomous={2})" -f $manifest.version, $manifest.device, $manifest.autonomous) -ForegroundColor Gray
 
     foreach ($key in @("daemon", "launcher", "ime", "bootanimation", "bootlogod", "bootlogo")) {
@@ -576,7 +579,7 @@ if ($UsePrebuilt -and -not $UseFirmware) {
         @{ Key = "bootlogod"; Out = $BootLogodBin; Required = $false },
         @{ Key = "ime"; Out = $ImeApk; Required = $true },
         @{ Key = "launcher"; Out = $LauncherApk; Required = $true },
-        @{ Key = "bootanimation"; Out = $BootAnimZip; Required = $false },
+        @{ Key = $(if ($remoteManifest.files.PSObject.Properties['optionalBootanimation']) { "optionalBootanimation" } else { "bootanimation" }); Out = $BootAnimZip; Required = $false },
         @{ Key = "bootlogo"; Out = $BootLogoImg; Required = $false }
     )
     foreach ($item in $dlMap) {

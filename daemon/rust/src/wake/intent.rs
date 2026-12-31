@@ -3,6 +3,8 @@
 mod duration;
 mod local;
 mod media;
+mod schedule;
+mod software;
 use super::{Bytes, Output};
 
 #[repr(i32)]
@@ -23,6 +25,9 @@ enum Kind {
     Time,
     Invalid,
     Scene,
+    Software,
+    StopMusicTimer,
+    Alarm,
 }
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -145,10 +150,11 @@ fn single(q: &str, limit: usize) -> bool {
     true
 }
 
+/// 0 = media only, 1 = local request, 2/3 = exact timer/alarm tool arguments.
 /// # Safety
 /// Both input views must remain readable and immutable for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn os_parse_spoken(input: Bytes, name: Bytes, local: u8) -> Reply {
+pub unsafe extern "C" fn os_parse_spoken(input: Bytes, name: Bytes, mode: u8) -> Reply {
     // SAFETY: the C++ caller lends its string views for this call.
     let (a, b) = unsafe { (input.read(), name.read()) };
     let (Ok(text), Ok(name)) = (core::str::from_utf8(a), core::str::from_utf8(b)) else {
@@ -157,10 +163,11 @@ pub unsafe extern "C" fn os_parse_spoken(input: Bytes, name: Bytes, local: u8) -
     if text.contains('\0') {
         return Reply::new(Kind::Unknown);
     }
-    if local != 0 {
-        local::parse(text, name)
-    } else {
-        media::parse(text)
+    match mode {
+        0 => media::parse(text),
+        1 => local::parse(text, name),
+        2 | 3 => schedule::tool(local::parse(text, name), mode == 3),
+        _ => Reply::new(Kind::Unknown),
     }
 }
 

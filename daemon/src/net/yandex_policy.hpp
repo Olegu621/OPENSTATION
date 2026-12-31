@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace openstation::yiot_policy {
@@ -71,6 +72,25 @@ inline Action action(std::string_view op, double n) {
 #endif
 
 #ifdef OPENSTATION_RUST_IOT
+struct View {
+    const char* data;
+    std::size_t size;
+    View(std::string_view s): data(s.data()), size(s.size()) {}
+    View(const std::string& s): View(std::string_view(s)) {}
+};
+struct Account { View token, disabled; };
+struct Route {
+    double value;
+    const char* error;
+    uint32_t action;
+    bool scenario;
+    char id[129];
+};
+extern "C" uint64_t os_iot_ticket() noexcept;
+enum class Projection : uint32_t { Devices, Manage, Addresses };
+extern "C" char* os_iot_inventory(Account, uint64_t, View, Projection) noexcept;
+extern "C" void os_iot_free(char*) noexcept;
+extern "C" Route os_iot_route(Account, View, void*, bool(*)(void*)) noexcept;
 extern "C" uint32_t os_iot_field(uint32_t, const char*, std::size_t) noexcept;
 extern "C" uint32_t os_iot_retry(int32_t, uint32_t, const char*, std::size_t, uint32_t) noexcept;
 extern "C" uint32_t os_iot_action(const char*, std::size_t, double) noexcept;

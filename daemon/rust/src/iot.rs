@@ -2,6 +2,14 @@
 //! commands. The network layer owns the bytes and keeps the secrets.
 use std::slice;
 
+mod directory;
+mod inventory;
+mod voice;
+mod wire;
+
+#[cfg(test)]
+mod tests_voice;
+
 const APP_ID: u32 = 1;
 const SECRET: u32 = 2;
 const DEVICE: u32 = 3;

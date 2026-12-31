@@ -4,28 +4,28 @@
   "channel": "midi",
   "device": "cucumber",
   "isBeta": true,
-  "version": "2.0.50",
+  "version": "2.0.51",
   "autonomous": true,
-  "changelog": "Станция Миди (бета). Добавили OpenGemini с автоматическим резервом. Обновили веб-пульт, обработку ответов Home Assistant через Wyoming и передачу показаний датчиков Zigbee в MQTT.",
-  "buildTimeUtc": "2026-12-30T03:36:58Z",
+  "changelog": "Миди (бета). Добавили голосовое управление через MCP Home Assistant, отдельные настройки распознавания и озвучки и возможность отложить обновление в мастере после ошибки. Доработали таймеры и взаимодействие плагинов.",
+  "buildTimeUtc": "2026-12-31T03:56:34Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 17209936,
-      "sha256": "9a0bf04fb971b9ee3f3a9fe60299014bbabb18239561c6fa3d9a2881f4b45202",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50-midi/openstationd"
+      "size": 18049200,
+      "sha256": "7f200a3451f6e3b92b3eebebf647bd5b94dc4e1153bfbc22ced705993661a64d",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.51-midi/openstationd"
     },
     "midi_alice_wake": {
       "fileName": "midi_alice_wake",
       "size": 436572,
       "sha256": "ea8b604d3de808ac0d5497149ae48891bc632bcc09d4c067c5aa843bceeed8f4",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50-midi/midi_alice_wake"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.51-midi/midi_alice_wake"
     },
     "install_script": {
       "fileName": "install_midi.sh",
       "size": 15178,
       "sha256": "53f6a707967ff5c35a0ee350a8dffc6de21f9a6ed6d8ab3d9ce2d48da077cd1d",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.50-midi/install_midi.sh"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.51-midi/install_midi.sh"
     }
   }
 }

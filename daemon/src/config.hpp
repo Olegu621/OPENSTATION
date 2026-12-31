@@ -180,6 +180,9 @@ struct AssistantConfig {
     std::string cloud_model;
     std::string cloud_api_key;
     std::map<std::string, std::string> cloud_api_keys;
+    json::Value cloud_profiles = json::Value::make_obj(); // public per-server settings, no secrets
+    json::Value speech_options = json::Value::make_obj(); // validated by the Rust speech adapter
+    json::Value speech_keys = json::Value::make_obj();    // private storage only
     std::vector<CloudCustomPreset> cloud_custom_presets;
     bool deepseek_voice = false; // Explicit permission to send voice input to DeepSeek
     std::string listener = "Общий";
@@ -318,6 +321,8 @@ struct HomeAssistantConfig {
     std::string url;   // e.g. http://192.168.1.10:8123 (no trailing slash)
     std::string token; // long-lived access token; never exposed via status JSON
     std::set<std::string> response_services{};
+    std::string mcp_mode = "rest";
+    std::string mcp_url;
 
     static bool valid_services(const json::Value& v) {
         if (!v.is_arr() || v.arr_val.size() > ha_policy::MaxServices) return false;
@@ -446,7 +451,7 @@ struct DaemonConfig {
     AccessibilityConfig accessibility;
 
     json::Value to_json() const;
-    void from_json(const json::Value& v);
+    std::string from_json(const json::Value& v, bool disk = false);
     void sanitize_and_validate();
     bool load();
     bool load_at_startup();

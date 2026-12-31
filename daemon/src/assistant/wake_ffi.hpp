@@ -6,9 +6,18 @@
 
 namespace openstation::wake_ffi {
 
+extern "C" bool os_wake_cue_guard(bool, int64_t, int64_t, bool, bool);
+extern "C" uint8_t os_alert_kind(bool, bool);
+extern "C" uint8_t os_alert_stop(bool, bool, bool, bool);
+extern "C" uint8_t os_alert_stream(uint8_t, bool, bool, bool);
+extern "C" bool os_alert_bell_only(const int16_t*, size_t);
+
 // All byte ranges are borrowed only during the call. Rust does not hold a
 // pointer into a C++ string or allocate the returned string.
 struct Bytes { const uint8_t* data; size_t size; };
+extern "C" uint8_t os_wake_replay_profile(Bytes, bool, bool, bool, uint8_t);
+enum class Address : uint8_t { Command, ListenAgain, End };
+extern "C" Address os_wake_address(Bytes, Bytes, bool, bool);
 inline Bytes view(const std::string& value) {
     return {reinterpret_cast<const uint8_t*>(value.data()), value.size()};
 }

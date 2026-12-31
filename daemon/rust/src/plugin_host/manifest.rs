@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Service {
+    pub interop: bool,
     pub executable: String,
     pub digest: String,
     pub uid: u32,
@@ -24,7 +25,9 @@ pub(super) struct Contract {
     pub section: String,
     pub layout: String,
     pub viewer: String,
+    pub icon: String,
     pub service: Option<Service>,
+    pub interop: Option<super::interop::Policy>,
 }
 
 fn word(value: &Value, max: usize) -> Option<&str> {
@@ -106,6 +109,7 @@ impl Service {
             return None;
         }
         Some(Self {
+            interop: false,
             executable: executable.into(),
             digest: digest.to_ascii_lowercase(),
             uid: uid as u32,
@@ -158,9 +162,27 @@ impl Contract {
             }
             _ => return None,
         };
-        let service = match host.get("service") {
+        let mut service = match host.get("service") {
             None => None,
             Some(v) => Some(Service::parse(v, &m["files"])?),
+        };
+        let interop = match host.get("interop") {
+            None => None,
+            Some(raw) => {
+                let policy = super::interop::Policy::parse(id, raw, service.is_some())?;
+                if let Some(spec) = service.as_mut() {
+                    if spec
+                        .http
+                        .iter()
+                        .chain(&spec.websocket)
+                        .any(|s| s == "host-action")
+                    {
+                        return None;
+                    }
+                    spec.interop = true;
+                }
+                Some(policy)
+            }
         };
         let (section, layout, viewer, title) = match host.get("ui") {
             None => ("plugins", "panel", "status", word(&m["name"], 100)?),
@@ -185,12 +207,19 @@ impl Contract {
             section: section.into(),
             layout: layout.into(),
             viewer: viewer.into(),
+            icon: host["ui"]["icon"]
+                .as_str()
+                .filter(|s| matches!(*s, "calendar" | "notes" | "mail" | "tasks" | "voice"))
+                .unwrap_or("extension")
+                .into(),
             ttl,
             service,
+            interop,
         })
     }
     pub fn public(&self) -> Value {
         json!({"id":self.id,"version":self.version,"title":self.title,"section":self.section,
-               "layout":self.layout,"view":self.viewer,"ttlMs":self.ttl,"service":self.service.is_some()})
+               "layout":self.layout,"view":self.viewer,"icon":self.icon,
+               "ttlMs":self.ttl,"service":self.service.is_some()})
     }
 }

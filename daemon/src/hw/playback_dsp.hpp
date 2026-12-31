@@ -48,6 +48,9 @@ struct PlaybackContext {
     bool measurement;
     bool wyoming;
     double voice;
+    bool speech_stream = false;
+
+    bool voice_stream() const noexcept { return hold_id != 0 || speech_stream; }
 
     bool valid() const noexcept {
         if (measurement && wyoming) return false;
@@ -95,7 +98,7 @@ public:
                                     play_dsp_l_, play_dsp_r_);
         } else {
             // Interleaved 48 kHz system chimes must not wipe 24 kHz TTS filter history.
-            const bool is_streamed = (ctx.hold_id != 0) || ctx.clocked;
+            const bool is_streamed = ctx.voice_stream() || ctx.clocked;
             auto& resampler = is_streamed ? play_resampler_ : play_resampler_oneshot_;
             resampler.process_to_48k(samples, frame_count, sample_rate, channels,
                                      play_dsp_l_, play_dsp_r_, !ctx.measurement && is_streamed);
@@ -189,7 +192,7 @@ public:
             levels.pro_l2_short_term_lufs = -70.0;
         }
         // Dedicated assistant TTS gain (keeps system hardware volume untouched while speaking!).
-        if (!ctx.measurement && (ctx.hold_id != 0 || ctx.wyoming) && !ctx.clocked && out_frames > 0) {
+        if (!ctx.measurement && (ctx.voice_stream() || ctx.wyoming) && !ctx.clocked && out_frames > 0) {
             const double tg = ctx.voice;
             if (std::abs(tg - 1.0) > 0.01) {
                 auto soft_lim = [](double x) -> double {
@@ -250,10 +253,10 @@ public:
             (s.pro_c2_enabled ? 2U : 0U) | (s.pro_l2_enabled ? 4U : 0U) |
             (s.pro_l2_true_peak ? 8U : 0U) | (s.pro_l2_oversampling >= 8 ? 16U : 0U) |
             (ctx.idle ? 32U : 0U) | (new_utterance_ ? 64U : 0U);
-        const uint32_t source = ctx.measurement ? 3U : ctx.wyoming ? 2U : (ctx.hold_id || ctx.clocked) ? 1U : 0U;
+        const uint32_t source = ctx.measurement ? 3U : ctx.wyoming ? 2U : (ctx.voice_stream() || ctx.clocked) ? 1U : 0U;
         const studio::Profile profile{
             s.eq16_bands, s.pre_gain_db, s.pro_c2_amount, s.pro_l2_ceiling_dbtp,
-            !ctx.clocked && (ctx.hold_id || ctx.wyoming) ? ctx.voice : 1.,
+            !ctx.clocked && (ctx.voice_stream() || ctx.wyoming) ? ctx.voice : 1.,
             static_cast<uint32_t>(s.pro_c2_style), static_cast<uint32_t>(s.pro_l2_style),
             flags, source, ctx.epoch,
         };

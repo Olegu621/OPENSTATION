@@ -118,6 +118,8 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             in_flight_ = 0;
             write_slot_ = 0;
+            read_slot_ = 0;
+            consumed_ = 0;
         }
         if ((*bq_)->RegisterCallback(bq_, &OpenSlEsOutput::bq_callback, this) != SL_RESULT_SUCCESS ||
             (*play_)->SetPlayState(play_, SL_PLAYSTATE_PLAYING) != SL_RESULT_SUCCESS) {
@@ -131,6 +133,11 @@ public:
     }
 
     bool is_open() const { return open_; }
+
+    uint64_t consumed_frames() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return consumed_;
+    }
 
     size_t enqueue_step(const int16_t* stereo_48k, size_t max_frames,
                         const std::function<bool()>& keep_going) {
@@ -150,6 +157,7 @@ public:
             });
             if (!ready || (keep_going && !keep_going())) return 0;
             slot = write_slot_;
+            lengths_[slot] = take;
             write_slot_ = (write_slot_ + 1) % kNumBuffers;
             ++in_flight_;
         }
@@ -223,7 +231,11 @@ private:
         if (!self) return;
         {
             std::lock_guard<std::mutex> lk(self->mu_);
-            if (self->in_flight_ > 0) --self->in_flight_;
+            if (self->in_flight_ > 0) {
+                self->consumed_ += self->lengths_[self->read_slot_];
+                self->read_slot_ = (self->read_slot_ + 1) % kNumBuffers;
+                --self->in_flight_;
+            }
         }
         self->cv_.notify_all();
     }
@@ -241,6 +253,9 @@ private:
     std::condition_variable cv_;
     size_t in_flight_ = 0;
     size_t write_slot_ = 0;
+    size_t read_slot_ = 0;
+    uint64_t consumed_ = 0;
+    std::array<size_t, kNumBuffers> lengths_{};
     std::array<std::array<int16_t, kBufferFrames * 2>, kNumBuffers> buffers_{};
 };
 

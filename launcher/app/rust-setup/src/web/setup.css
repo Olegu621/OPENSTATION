@@ -167,6 +167,12 @@ progress::-webkit-progress-value{background:var(--accent);border-radius:8px;tran
   #shell[data-stage=assistant].custom-model .note{margin-top:12px}
 }
 @media (max-width:850px) and (max-height:708px) {
+  #shell:is([data-stage=changes],[data-stage=update]) .visual{width:min(50vw,23vh)}
+  #shell[data-stage=update] .visual{width:min(44vw,19vh)}
+  #shell[data-stage=update] .actions{margin-top:16px}
+  #shell:is([data-stage=changes],[data-stage=update]) article{margin-top:8px}
+  #shell:is([data-stage=changes],[data-stage=update]) main{padding-block:6px 12px}
+  #shell:is([data-stage=changes],[data-stage=update]) h1{font-size:clamp(26px,7vw,34px)}
   #shell[data-stage=assistant].custom-model {padding-block:max(8px,env(safe-area-inset-top)) max(12px,env(safe-area-inset-bottom))}
   #shell[data-stage=assistant].custom-model h1{font-size:clamp(24px,6.6vw,32px)}
   #shell[data-stage=assistant].custom-model :is(#content,label,.actions){margin-top:8px}

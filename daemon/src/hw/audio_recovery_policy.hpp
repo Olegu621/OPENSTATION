@@ -366,6 +366,7 @@ struct Errnos {
 inline constexpr Errnos codes{ENOENT, ENODEV, ENXIO, EBUSY, EAGAIN, EACCES, EPERM};
 extern "C" {
 void os_capture_inspect(const int16_t*, size_t, CaptureChunkStats*);
+void os_capture_levels(float*, const double*, int, size_t, const float*);
 void os_capture_reset(CaptureSignalMonitor*);
 bool os_capture_feed(CaptureSignalMonitor*, const CaptureChunkStats*, bool);
 bool os_capture_stalled(const CaptureSignalMonitor*, int, bool);

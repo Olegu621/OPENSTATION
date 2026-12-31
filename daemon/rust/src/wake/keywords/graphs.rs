@@ -1,4 +1,4 @@
-//! Build the two optional Sherpa streams when configuration changes.
+//! Build the optional Sherpa streams when configuration changes.
 //! The base and echo-reference streams must not inherit music triggers.
 use super::{Bytes, EMPTY, Lexicon, Output};
 use crate::gate::os_gate_confidence;
@@ -74,6 +74,52 @@ fn music(lex: &Lexicon, sensitivity: i32, include_stop: bool, out: &mut Output<'
     }
 }
 
+/// Use complete spellings exclusively. The base already contains the
+/// canonical stop keyword. Don't make "таймер" alone cancel a timer.
+fn alert(lex: &Lexicon, names: &[u8], timer: bool, out: &mut Output<'_>) {
+    out.push(names);
+    if !names.is_empty() && !names.ends_with(b"\n") {
+        out.push(b"\n");
+    }
+    let subject = if timer {
+        "таймер"
+    } else {
+        "будильник"
+    };
+    for action in ["останови", "выключи", "отключи", "отмени", "убери"]
+    {
+        if let Some(tokens) = super::custom::tokens(lex, &format!("{action} {subject}")) {
+            // The streaming model emits "▁оста но ви" in connected speech,
+            // while greedy tokenisation yields "▁оста нов и". Both keep the
+            // whole verb and object. Neither accepts a suffix on its own.
+            for path in std::iter::once(tokens.as_str())
+                .chain(super::custom::alternate(lex, &tokens).as_deref())
+            {
+                out.push(path.as_bytes());
+                out.push(" :1.65 #0.12 @стоп\n".as_bytes());
+            }
+        }
+    }
+    let canonical = super::custom::tokens(lex, "стоп");
+    for variant in [
+        "▁сто п",
+        "▁ст оп",
+        "▁ст о п",
+        "▁с то п",
+        "▁с т о п",
+        "▁ сто п",
+    ] {
+        if canonical.as_deref() != Some(variant)
+            && variant
+                .split_ascii_whitespace()
+                .all(|s| lex.contains(s.as_bytes()))
+        {
+            out.push(variant.as_bytes());
+            out.push(" :1.50 #0.13 @стоп\n".as_bytes());
+        }
+    }
+}
+
 fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
     for line in names.split(|&v| v == b'\n').filter(|l| !l.is_empty()) {
         // Keep explicit calibration and custom label bytes exactly as supplied.
@@ -104,6 +150,7 @@ fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
 /// A null output is a sizing pass. Mode 0 calibrates names and mode 1
 /// builds only the music suffix of the idle music stream. Mode 2 returns
 /// the neutral base, mode 3 adds a private stop to the music suffix.
+/// Modes 4 and 5 add local commands only during a timer or alarm.
 ///
 /// # Safety
 /// Caller keeps the optional lexicon and names readable for this call and
@@ -135,6 +182,15 @@ pub unsafe extern "C" fn os_wake_graph(
         // The transducer never traverses an arc for blank (index 0).
         // SAFETY: null is an absent dictionary, otherwise a live handle.
         2 if unsafe { value.as_ref() }.is_some_and(|lex| lex.blank_zero) => dst.push(b"<blk>\n"),
+        // SAFETY: both borrows are limited to construction of the stream.
+        4 | 5 => unsafe {
+            alert(
+                value.as_ref().unwrap_or(&EMPTY),
+                names.read(),
+                mode == 4,
+                &mut dst,
+            )
+        },
         _ => return 0,
     }
     dst.required
@@ -200,6 +256,36 @@ mod tests {
         ] {
             assert_eq!(run(&Lexicon::parse(raw.as_bytes()), "Макс", 2, 85), "");
         }
+    }
+    #[test]
+    fn alert_requires_a_verb_and_the_correct_complete_subject() {
+        let lex = Lexicon::parse(
+            "▁останови 0\n▁таймер 1\n▁будильник 2\n▁сто 3\nп 4\n▁ст 5\nоп 6\n▁выкл 7\n".as_bytes(),
+        );
+        let name = "▁а ли са @алиса";
+        for (mode, subject) in [(4, "таймер"), (5, "будильник")] {
+            let graph = run(&lex, name, mode, 80);
+            assert_eq!(
+                graph,
+                format!(
+                    "{name}\n▁останови ▁{subject} :1.65 #0.12 @стоп\n▁ст оп :1.50 #0.13 @стоп\n"
+                )
+            );
+        }
+        assert_eq!(run(&EMPTY, name, 5, 85), format!("{name}\n"));
+    }
+
+    #[test]
+    fn bundled_russian_timer_supports_both_segmentations() {
+        let lex = Lexicon::parse(include_bytes!(
+            "../../../../../assets/alice/models/ru-vosk-small/tokens.txt"
+        ));
+        let text = run(&lex, "", 4, 85);
+        for action in ["▁оста нов и", "▁оста но ви"] {
+            assert!(text.contains(&format!("{action} ▁та й мер :")), "{text}");
+        }
+        assert!(!text.lines().any(|line| line.starts_with("▁та й мер")));
+        assert!(!run(&lex, "", 5, 85).contains("▁та й мер"));
     }
     #[test]
     fn satellite_stop_is_private_to_the_playing_stream() {

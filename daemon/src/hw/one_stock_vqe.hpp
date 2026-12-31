@@ -10,6 +10,72 @@
 
 namespace openstation {
 
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+// Borrowed until the next call on the same capture thread.
+struct OneVqeBlock {
+    const int16_t* samples;
+    size_t count;
+    float levels[10];
+    bool empty() const { return count == 0; }
+    const int16_t* data() const { return samples; }
+    size_t size() const { return count; }
+};
+struct OneVqeError { char text[256]; };
+struct OneVqeStatus {
+    int32_t doa, speaker;
+    bool active, has_signal;
+    float rms;
+    int32_t estimated_ms;
+    float correlation;
+    int32_t delay_ms;
+};
+static_assert(sizeof(OneVqeStatus) == 28);
+extern "C" {
+    void* os_one_vqe_open(OneVqeError*);
+    bool os_one_vqe_feed(void*, const int16_t*, size_t, OneVqeBlock*, OneVqeError*);
+    void os_one_vqe_gap(void*);
+    void os_one_vqe_close(void*);
+    void os_one_vqe_volume(int32_t percent);
+    void os_one_vqe_suspend();
+    void os_one_vqe_poll_hdmi();
+    bool os_one_vqe_status(bool live, OneVqeStatus*);
+    double os_one_vqe_heading(bool listening);
+    void os_one_reference_route(bool enabled);
+    void os_one_reference_write(const int16_t* stereo, size_t frames);
+    void os_one_reference_end();
+}
+class OneStockVqe {
+    void* stream_{};
+public:
+    OneStockVqe() = default;
+    OneStockVqe(const OneStockVqe&) = delete;
+    OneStockVqe& operator=(const OneStockVqe&) = delete;
+    ~OneStockVqe() { os_one_vqe_close(stream_); }
+    bool ready() const { return stream_ != nullptr; }
+    bool init(std::string& err) {
+        os_one_vqe_close(stream_);
+        OneVqeError e;
+        stream_ = os_one_vqe_open(&e);
+        if (!stream_) err = e.text;
+        return ready();
+    }
+    void gap() { os_one_vqe_gap(stream_); }
+    bool feed(const int16_t* input, size_t frames, OneVqeBlock& out,
+              float& feedback, float* levels, std::string& err) {
+        OneVqeError e;
+        if (!os_one_vqe_feed(stream_, input, frames, &out, &e)) {
+            os_one_vqe_close(stream_);
+            stream_ = nullptr;
+            err = e.text;
+            return false;
+        }
+        std::copy_n(out.levels, 10, levels);
+        feedback = levels[7];
+        return true;
+    }
+};
+#else
+using OneVqeBlock = std::vector<int16_t>;
 // Opt-in adapter for Yandex Station 1 (YNDX-0001 / tulip-d1) stock libyandex_evil.so.
 // Dynamically loads the pre-installed system libraries without redistributing any
 // proprietary blobs, using the verified 5-argument YandexVqeC_Create ABI with preset
@@ -189,5 +255,6 @@ private:
     std::vector<float> ref_buf_;
     std::vector<int16_t> accum_;
 };
+#endif
 
 } // namespace openstation

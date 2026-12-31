@@ -20,6 +20,7 @@ libc = "0.2"
 ring = "0.17.14"
 openstation-plugin-ipc = { path = "host-sdk" }
 tungstenite = "0.24"
+webpki-roots = "1"
 
 # The subscription client is off the audio path. Use the same provider on
 # Android, embedded Linux and the host's network tests.
@@ -32,6 +33,14 @@ features = ["rustls-no-provider", "rustls-webpki-roots"]
 version = "0.23"
 default-features = false
 features = ["std", "ring", "tls12"]
+
+# Exercise the exact station HTTP implementation against loopback servers
+# in Windows host tests too. These are not shipped with desktop tools.
+[target.'cfg(windows)'.dev-dependencies]
+tungstenite = "0.24"
+webpki-roots = "1"
+ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 
 [lib]
 # CMake links the static library. Device integration tests link the same

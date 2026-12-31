@@ -68,11 +68,21 @@ impl Narrator {
     }
 
     fn state(&self) -> &'static str {
-        if !self.enabled { return "off"; }
-        if self.env.spoken { return "blocked"; }
-        if self.env.dialogue { return "busy"; }
-        if !self.env.installed { return "missing"; }
-        if !self.visible { return "standby"; }
+        if !self.enabled {
+            return "off";
+        }
+        if self.env.spoken {
+            return "blocked";
+        }
+        if self.env.dialogue {
+            return "busy";
+        }
+        if !self.env.installed {
+            return "missing";
+        }
+        if !self.visible {
+            return "standby";
+        }
         match self.engine {
             Engine::Off | Engine::Starting(_) => "loading",
             Engine::Ready => "ready",
@@ -101,7 +111,9 @@ impl Narrator {
         self.visible = true;
         self.gesture = Gesture::default();
         self.back_timer = None;
-        if self.enabled { out.push(Action::Refocus); }
+        if self.enabled {
+            out.push(Action::Refocus);
+        }
     }
 
     fn blur(&mut self, out: &mut Vec<Action>) {
@@ -122,8 +134,15 @@ impl Narrator {
 
     // A manually opened wizard also uses Back to close. Give a second
     // press time to arrive before forwarding a single Back to the scene.
-    fn key(&mut self, now: u64, back: bool, action: i32, eligible: bool, manual: bool,
-           out: &mut Vec<Action>) -> (bool, bool) {
+    fn key(
+        &mut self,
+        now: u64,
+        back: bool,
+        action: i32,
+        eligible: bool,
+        manual: bool,
+        out: &mut Vec<Action>,
+    ) -> (bool, bool) {
         self.back_timer = None;
         let eligible = self.visible && eligible;
         let fired = self.gesture.key(now, back, action, eligible);
@@ -136,7 +155,9 @@ impl Narrator {
     }
 
     fn apply(&mut self, enabled: bool, out: &mut Vec<Action>) {
-        if self.enabled == enabled { return; }
+        if self.enabled == enabled {
+            return;
+        }
         self.enabled = enabled;
         self.gesture = Gesture::default();
         self.back_timer = None;
@@ -145,22 +166,32 @@ impl Narrator {
         self.explain_missing = enabled && self.visible;
         self.stage_pending = enabled && self.stage.is_some();
         out.push(Action::Save(enabled));
-        if enabled { out.push(Action::Refocus); }
+        if enabled {
+            out.push(Action::Refocus);
+        }
     }
 
     fn environment(&mut self, next: Environment, out: &mut Vec<Action>) {
-        if self.env == next { return; }
+        if self.env == next {
+            return;
+        }
         let was_blocked = self.env.spoken || self.env.dialogue;
         let old = self.env;
         self.env = next;
-        if !self.enabled && self.playing.is_none() { return; }
+        if !self.enabled && self.playing.is_none() {
+            return;
+        }
         if next.spoken || next.installed != old.installed {
             self.release(out);
         } else if next.dialogue && !old.dialogue {
             self.stop(out);
         }
-        if self.enabled && self.visible && (was_blocked || old.installed != next.installed)
-            && !next.spoken && !next.dialogue {
+        if self.enabled
+            && self.visible
+            && (was_blocked || old.installed != next.installed)
+            && !next.spoken
+            && !next.dialogue
+        {
             out.push(Action::Refocus);
         }
     }
@@ -170,15 +201,24 @@ impl Narrator {
     }
 
     fn focus(&mut self, value: Option<String>, now: u64, out: &mut Vec<Action>) {
-        if !self.available() { return; }
+        if !self.available() {
+            return;
+        }
         if let Some(text) = &value {
-            if self.pending.as_ref() == Some(text) || self.last.as_ref().is_some_and(|(s,t)| {
-                s == text && now.saturating_sub(*t) < 1400
-            }) { return; }
+            if self.pending.as_ref() == Some(text)
+                || self
+                    .last
+                    .as_ref()
+                    .is_some_and(|(s, t)| s == text && now.saturating_sub(*t) < 1400)
+            {
+                return;
+            }
         }
         self.pending = value;
         self.focus_timer = None;
-        if self.speaker.take().is_some() { out.push(Action::Stop); }
+        if self.speaker.take().is_some() {
+            out.push(Action::Stop);
+        }
         if self.pending.is_some() {
             let token = self.token();
             self.focus_timer = Some(token);
@@ -186,28 +226,50 @@ impl Narrator {
         }
     }
 
-    fn wizard(&mut self, stage: Stage, selected: Option<Control>, editing: bool, now: u64, out: &mut Vec<Action>) {
+    fn wizard(
+        &mut self,
+        stage: Stage,
+        selected: Option<Control>,
+        editing: bool,
+        now: u64,
+        out: &mut Vec<Action>,
+    ) {
         let clip = match stage {
-            Stage::Welcome => Some("welcome"), Stage::Remote => Some("remote"),
-            Stage::Network => Some("network"), Stage::Update => Some("update"),
-            Stage::Panel => Some("panel"), Stage::Assistant => Some("assistant"),
-            Stage::Music => Some("music"), Stage::Ready => Some("ready"),
+            Stage::Welcome => Some("welcome"),
+            Stage::Remote => Some("remote"),
+            Stage::Network => Some("network"),
+            Stage::Update => Some("update"),
+            Stage::Panel => Some("panel"),
+            Stage::Assistant => Some("assistant"),
+            Stage::Music => Some("music"),
+            Stage::Ready => Some("ready"),
             Stage::Changes | Stage::Waiting | Stage::Done => None,
         };
         if self.stage != clip {
             self.stage = clip;
             self.stage_pending = self.enabled && clip.is_some();
-            if self.playing.is_some_and(|(clip,_)| !matches!(clip, "on" | "off" | "missing")) {
+            if self
+                .playing
+                .is_some_and(|(clip, _)| !matches!(clip, "on" | "off" | "missing"))
+            {
                 self.stop(out);
             }
         }
         // Never speak what the person is typing or the names of nearby networks.
-        let label = if editing { None } else {
+        let label = if editing {
+            None
+        } else {
             match selected {
                 Some(Control::Op("remote")) => Some("Пульт уже подключён"),
                 Some(Control::Op("network" | "assistant" | "music")) => Some("Продолжить"),
                 Some(Control::Op("skip_assistant")) => Some("Настроить позже"),
                 Some(Control::Op("retry")) => Some("Попробовать ещё раз"),
+                Some(Control::Op("defer_update")) => {
+                    Some("Обновить позже. Продолжить настройку на текущей версии")
+                }
+                Some(Control::Op("resume_boot")) => {
+                    Some("Установка прервалась. Перезагрузить станцию для проверки")
+                }
                 Some(Control::Op("wifi")) => Some("Сменить сеть"),
                 Some(Control::Op("skip_changes")) => Some("Обновление установлено. Продолжить"),
                 Some(Control::Search) => Some("Найти пульт"),
@@ -226,7 +288,9 @@ impl Narrator {
     }
 
     fn initialized(&mut self, token: u64, ready: bool, out: &mut Vec<Action>) {
-        if self.engine != Engine::Starting(token) { return; }
+        if self.engine != Engine::Starting(token) {
+            return;
+        }
         if ready {
             self.engine = Engine::Ready;
             self.explain_missing = false;
@@ -237,7 +301,7 @@ impl Narrator {
     }
 
     fn finished(&mut self, token: u64, ok: bool, out: &mut Vec<Action>) {
-        if self.playing.is_some_and(|(_,id)| id == token) {
+        if self.playing.is_some_and(|(_, id)| id == token) {
             self.playing = None;
         } else if self.speaker == Some(token) {
             self.speaker = None;
@@ -254,8 +318,12 @@ impl Narrator {
             self.gesture = Gesture::default();
             out.push(Action::WizardBack);
         }
-        if self.focus_timer == Some(token) { self.focus_timer = None; }
-        if self.engine == Engine::Starting(token) { self.initialized(token, false, out); }
+        if self.focus_timer == Some(token) {
+            self.focus_timer = None;
+        }
+        if self.engine == Engine::Starting(token) {
+            self.initialized(token, false, out);
+        }
         if self.playing.is_some_and(|(_, id)| id == token) {
             self.playing = None;
             out.push(Action::Stop);
@@ -264,16 +332,22 @@ impl Narrator {
 
     fn clip(&mut self, name: &'static str, out: &mut Vec<Action>) {
         let id = self.token();
-        self.playing = Some((name,id));
-        out.push(Action::Clip(name,id));
+        self.playing = Some((name, id));
+        out.push(Action::Clip(name, id));
         out.push(Action::Timer(id, 12_000));
     }
 
     fn pump(&mut self, now: u64, out: &mut Vec<Action>) {
-        if !self.visible || self.env.dialogue { return; }
+        if !self.visible || self.env.dialogue {
+            return;
+        }
         if self.env.spoken {
             if let Some(on) = self.confirmation.take() {
-                out.push(Action::Announce(if on { "Озвучка меню включена. Сейчас работают специальные возможности Android." } else { "Озвучка меню выключена." }));
+                out.push(Action::Announce(if on {
+                    "Озвучка меню включена. Сейчас работают специальные возможности Android."
+                } else {
+                    "Озвучка меню выключена."
+                }));
             }
             return;
         }
@@ -283,12 +357,16 @@ impl Narrator {
             out.push(Action::Start(id));
             out.push(Action::Timer(id, 18_000));
         }
-        if self.playing.is_some() { return; }
+        if self.playing.is_some() {
+            return;
+        }
         if let Some(on) = self.confirmation.take() {
             self.clip(if on { "on" } else { "off" }, out);
             return;
         }
-        if !self.enabled { return; }
+        if !self.enabled {
+            return;
+        }
         if self.explain_missing && (!self.env.installed || self.engine == Engine::Failed) {
             self.explain_missing = false;
             self.clip("missing", out);
@@ -303,10 +381,10 @@ impl Narrator {
         }
         if self.engine == Engine::Ready && self.focus_timer.is_none() {
             if let Some(label) = self.pending.take() {
-                self.last = Some((label.clone(),now));
+                self.last = Some((label.clone(), now));
                 let id = self.token();
                 self.speaker = Some(id);
-                out.push(Action::Speak(label,id));
+                out.push(Action::Speak(label, id));
             }
         }
     }

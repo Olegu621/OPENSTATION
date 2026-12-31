@@ -8,6 +8,16 @@ use std::path::Path;
 #[cfg(target_os = "android")]
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod command;
+mod finalize;
+mod package;
+mod plan;
+mod recovery;
+
+#[cfg(target_os = "android")]
+pub(crate) use android::apply::handoff_state;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Which {
     Live,
@@ -96,6 +106,8 @@ fn is_one_manifest(blob: &[u8], version: &str) -> bool {
 
 #[cfg(target_os = "android")]
 mod android {
+    pub(super) mod apply;
+    mod files;
     use super::*;
     use std::{
         ffi::{CStr, c_char},
@@ -272,12 +284,26 @@ mod android {
         let d = Path::new(D);
         let mut s = System::open(d, one)?;
         let me = fs::read_link("/proc/self/exe")?;
+        if cmd == b"apply" {
+            return if me == s.target {
+                apply::run(&mut s, d, one)
+            } else {
+                Ok(2)
+            };
+        }
         let prev = d.join("openstationd.prev");
         if !regular(&prev) {
             return Ok(2);
         }
         let boot = text(Path::new("/proc/sys/kernel/random/boot_id"))?;
         let boot = boot.trim_end();
+        if cmd == b"guard" {
+            return if me == s.target {
+                apply::guard::watch(&mut s, d, one, boot, ver)
+            } else {
+                Ok(2)
+            };
+        }
         if cmd == b"handoff" {
             return Ok(if one && me == s.target && handoff(&mut s, d, boot, ver)? {
                 0

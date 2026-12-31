@@ -236,6 +236,19 @@ fn update(p: &mut impl Path, t: f32, percent: Option<u8>) {
     p.line([-78., 93., 78., 93.], 12., CYAN);
 }
 
+// A stationary restart glyph makes it clear the installer is awaiting a
+// decision. Never leave the "downloading" spinner running above this action.
+pub fn resume_boot(p: &mut impl Path) {
+    p.glow([0., 0.], 332., 0x605467ea);
+    p.glow([-72., -72.], 213., 0x392cd9e9);
+    p.arc([0., 0.], 200., [0., 360.], 3., 0x526daae8);
+    p.arc([0., 0.], 118., [-30., 300.], 17., CYAN);
+    p.line([-44., -157., 0., -118.], 17., CYAN);
+    p.line([-44., -79., 0., -118.], 17., CYAN);
+    p.line([0., -36., 0., 11.], 17., TEXT);
+    p.circle(0., 46., 10., TEXT);
+}
+
 pub fn hero(p: &mut impl Path, stage: Stage, t: f32, pct: Option<u8>) {
     match stage {
         Stage::Remote => remote(p, t),

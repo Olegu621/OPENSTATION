@@ -108,6 +108,7 @@ private:
     std::string progress_text_;
     std::string error_;
     std::string last_ota_error_;
+    std::string previous_ota_error_;
     int64_t last_check_epoch_ = 0;
     std::vector<std::string> changed_components_;
 

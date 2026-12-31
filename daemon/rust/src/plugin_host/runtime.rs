@@ -60,6 +60,13 @@ pub(super) struct Worker {
 pub(super) struct Request(Arc<Shared>);
 
 impl Worker {
+    pub(super) fn owns(&self, request: &Request) -> bool {
+        Arc::ptr_eq(&self.shared, &request.0)
+            && !matches!(
+                *self.shared.state.lock().unwrap_or_else(|e| e.into_inner()),
+                State::Stopped | State::Failed(_)
+            )
+    }
     fn stopping(&self, event: &'static str) {
         let _ = self.stop.send(event);
         self.shared.set(State::Stopped);
@@ -166,7 +173,7 @@ fn supervise(
     root: &Path,
     id: &str,
     spec: &Service,
-    shared: &Shared,
+    shared: &Arc<Shared>,
     stop: mpsc::Receiver<&'static str>,
     first: &'static str,
 ) {
@@ -188,6 +195,18 @@ fn supervise(
                 shared.set(State::Failed(reason));
                 return;
             }
+        };
+        let bridge = match process.broker.take() {
+            Some(socket) => {
+                match super::interop::link::spawn(socket, id, Request(shared.clone())) {
+                    Ok(link) => Some(link),
+                    Err(_) => {
+                        shared.set(State::Failed("interop_start_failed"));
+                        return;
+                    }
+                }
+            }
+            None => None,
         };
         send_event(&process, event, id);
         shared.set(State::Active(process.endpoint.clone()));
@@ -217,6 +236,7 @@ fn supervise(
                 Err(_) => break false,
             }
         };
+        drop(bridge);
         if start.elapsed() >= Duration::from_secs(60) {
             failures = 0;
         }

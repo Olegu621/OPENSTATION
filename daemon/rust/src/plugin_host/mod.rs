@@ -2,6 +2,7 @@
 //! confirmation, short leases, and the lifetime of the installed package are
 //! separate checks. No timers, files, or tasks are needed when idle.
 mod ffi;
+mod interop;
 mod lifecycle;
 mod manifest;
 mod package;
@@ -46,6 +47,7 @@ struct Extension {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     worker: Option<runtime::Worker>,
     contract: Contract,
+    requested: bool,
     enabled: bool,
     generation: u64,
     events: VecDeque<(u64, &'static str)>,
@@ -57,6 +59,7 @@ struct Host {
     sequence: u64,
     extensions: BTreeMap<String, Extension>,
     access: Access,
+    bus: interop::Bus,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     runtime: runtime::Runtime,
 }
@@ -76,6 +79,7 @@ impl Host {
         if matches!(op, START | INSTALL | UPDATE) {
             let Some(contract) = manifest.filter(|m| m.id == id) else {
                 self.extensions.remove(id);
+                self.reconcile(id);
                 return;
             };
             self.generation = self.generation.wrapping_add(1);
@@ -83,7 +87,8 @@ impl Host {
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 worker: None,
                 contract,
-                enabled,
+                requested: enabled,
+                enabled: false,
                 generation: self.generation,
                 events: VecDeque::new(),
             };
@@ -93,30 +98,20 @@ impl Host {
             return;
         };
         if matches!(op, ENABLE | DISABLE) {
-            if current.enabled == (op == ENABLE) {
+            if current.requested == (op == ENABLE) {
                 return;
             }
-            current.enabled = op == ENABLE;
+            current.requested = op == ENABLE;
         }
         self.sequence = self.sequence.wrapping_add(1);
         if current.events.len() >= 16 {
             current.events.pop_front();
         }
         current.events.push_back((self.sequence, event));
-        #[cfg(any(target_os = "android", target_os = "linux"))]
-        if current.enabled
-            && matches!(op, START | INSTALL | UPDATE | ENABLE)
-            && current
-                .contract
-                .service
-                .as_ref()
-                .is_some_and(|p| p.autostart)
-        {
-            let _ = self.runtime.ensure(current);
-        }
         if matches!(op, STOP | REMOVE) {
             self.extensions.remove(id);
         }
+        self.reconcile(id);
     }
 
     fn discover(&self, now: u64) -> Value {
@@ -125,7 +120,7 @@ impl Host {
             .values()
             .filter(|p| p.enabled)
             .map(|p| {
-                let mut item = p.contract.public();
+                let mut item = self.public_item(p);
                 item["generation"] = json!(p.generation);
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 if let Some(w) = &p.worker {
@@ -134,7 +129,8 @@ impl Host {
                 item
             })
             .collect::<Vec<_>>();
-        json!({"ok":true,"version":4,"items":entries,"rendering":self.access.remaining(now)>0})
+        json!({"ok":true,"version":4,"items":entries,"rendering":self.access.remaining(now)>0,
+            "interopVersion":interop::VERSION, "blocked":self.blocked()})
     }
 
     fn call(

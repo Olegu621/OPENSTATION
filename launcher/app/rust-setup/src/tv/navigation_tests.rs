@@ -11,6 +11,36 @@ fn scene(names: &[&str]) -> Scene {
 }
 
 #[test]
+fn failed_update_allows_deferral_but_never_turns_a_stale_press_into_a_reboot() {
+    for changed in [false, true] {
+        let mut s = scene(&[]);
+        s.client.stage = Stage::Update;
+        s.client.data = json!({"revision":4,"update":{
+            "phase":"retry","canRetry":true,"canChangeNetwork":true,"canDefer":true
+        }});
+        s.step(50);
+        assert_eq!(s.selected(), Some(Control::Op("retry")));
+        s.key(Key::Right, false, 60);
+        s.key(Key::Right, false, 80);
+        assert_eq!(s.selected(), Some(Control::Op("defer_update")));
+        if changed {
+            s.client.data = json!({"revision":5,"update":{"canResumeBoot":true}});
+            s.client.dirty = true;
+        }
+        s.key(Key::Enter, false, 100);
+        if changed {
+            assert_eq!(s.selected(), Some(Control::Op("resume_boot")));
+            assert!(s.client.busy.is_none());
+        } else {
+            assert_eq!(
+                s.client.busy,
+                Some(crate::model::Kind::Action("defer_update"))
+            );
+        }
+    }
+}
+
+#[test]
 fn ensure_enter_follows_same_ssid_and_security_after_reordering() {
     let mut s = scene(&["Дом", "Гости", "Дом"]);
     s.key(Key::Down, false, 10);

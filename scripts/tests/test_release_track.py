@@ -141,7 +141,7 @@ class ReleaseTrackTests(unittest.TestCase):
                 for filename in ONE_HELPERS:
                     self.assertTrue((base / filename).is_file(), filename)
             else:
-                expected.update(("bootanimation", "bootlogo"))
+                expected.update(("optionalBootanimation", "bootlogo"))
         self.assertEqual(set(manifest["files"]), expected)
         for key, entry in manifest["files"].items():
             filename = entry["fileName"]

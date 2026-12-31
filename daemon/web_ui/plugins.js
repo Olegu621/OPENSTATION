@@ -1758,6 +1758,7 @@
   function syncStereoPairCard(card, pl) {
     const rt = pl.runtime || {};
     const s = pl.settings || {};
+    card.dataset.spRole = rt.effectiveRole || "off";
     const state = pl.enabled ? (rt.state || "searching") : "off";
     card.classList.toggle("enabled", Boolean(pl.enabled));
     card.classList.toggle("connected", state === "connected");
@@ -1786,11 +1787,11 @@
           (rt.peerVersion ? ` · v${rt.peerVersion}` : "") +
           (Number(rt.rttMs) >= 0 ? ` · задержка сети ${rt.rttMs} мс` : "");
       } else if (state === "connecting") {
-        titleEl.textContent = "Подключение к второй станции…";
-        subEl.textContent = rt.peerIp ? `Рукопожатие с ${rt.peerIp}` : "Согласование ролей и каналов…";
+        titleEl.textContent = "Подключение ко второй станции…";
+        subEl.textContent = rt.peerIp ? `Ждём ответа от ${rt.peerIp}` : "Распределяем левый и правый каналы…";
       } else if (state === "error") {
         titleEl.textContent = "Ошибка стереопары";
-        subEl.textContent = rt.error || "Не удалось подключиться к второй станции.";
+        subEl.textContent = rt.error || "Не удалось подключиться ко второй станции.";
       } else {
         titleEl.textContent = "Поиск станций в локальной сети…";
         subEl.textContent = rt.configuredPeerIp
@@ -1826,7 +1827,7 @@
     if (peersWrap) {
       const peers = Array.isArray(rt.discoveredPeers) ? rt.discoveredPeers : [];
       if (!peers.length) {
-        peersWrap.innerHTML = `<div class="hint" style="margin:0;">${pl.enabled ? "Пока другие станции с включённой стереопарой не ответили." : "Включите модуль, чтобы начать автопоиск."}</div>`;
+        peersWrap.innerHTML = `<div class="hint" style="margin:0;">${pl.enabled ? "Других доступных станций пока нет." : "Включите стереопару на обеих станциях."}</div>`;
       } else {
         peersWrap.innerHTML = peers.map((p) => `
           <div class="sp-peer-row${p.connected ? " connected" : ""}">
@@ -1855,7 +1856,7 @@
     }
 
     card.querySelectorAll("[data-sp-key]").forEach((el) => {
-      if (document.activeElement === el) return;
+      if (document.activeElement === el || el.hasAttribute("data-sp-edited")) return;
       const k = el.dataset.spKey;
       const raw = (k in s) ? s[k] : (k === "role" ? "auto" : k === "channel" ? "left" : k === "delayMs" ? 0 : k === "port" ? 10710 : k === "syncVolume" ? true : "");
       if (el.type === "checkbox") el.checked = Boolean(raw);
@@ -1884,11 +1885,11 @@
           <div class="pl-ico"><img class="pl-ico-img" src="${esc(safeIcon(pl.icon, "/sprites/dsp.svg"))}" alt="" aria-hidden="true" /></div>
           <div>
             <div class="pl-name">${esc(pl.name || "Стереопара")}</div>
-            <div class="pl-meta">v${esc(pl.version || "2.0.0")} · Автопоиск в LAN · <span class="js-sp-local">UDP :10710</span></div>
+            <div class="pl-meta">Две станции в одной сети</div>
           </div>
         </div>
         <label class="pl-switch" title="Включить автопоиск и стереопару">
-          <input type="checkbox" class="js-sp-toggle" ${pl.enabled ? "checked" : ""} />
+          <input type="checkbox" class="js-sp-toggle" aria-label="Стереопара" ${pl.enabled ? "checked" : ""} />
           <span class="pl-slider"></span>
         </label>
       </div>
@@ -1896,60 +1897,79 @@
         <div class="alerts-status-title js-sp-status-title">Выключена</div>
         <div class="alerts-status-sub js-sp-status-sub"></div>
       </div>
-      <div class="dsp-f64-meters advanced-only">
-        <div class="dsp-meter-pill"><span>Роль сейчас</span><strong class="js-sp-role">—</strong></div>
-        <div class="dsp-meter-pill"><span>Канал</span><strong class="js-sp-ch">—</strong></div>
-        <div class="dsp-meter-pill"><span>RTT сети</span><strong class="js-sp-rtt">—</strong></div>
-        <div class="dsp-meter-pill"><span>TX пакеты</span><strong class="js-sp-tx">0</strong></div>
-        <div class="dsp-meter-pill"><span>RX пакеты</span><strong class="js-sp-rx">0</strong></div>
-        <div class="dsp-meter-pill"><span>Потери</span><strong class="js-sp-drop">0</strong></div>
-      </div>
-      <div class="btn-row sp-actions">
-        <button type="button" class="btn btn-sm btn-accent js-sp-act" data-act="scan">Найти станции</button>
-        <button type="button" class="btn btn-sm js-sp-act" data-act="auto_connect">Автоподключение</button>
-        <button type="button" class="btn btn-sm js-sp-act" data-act="swap_channels">Поменять L/R</button>
-        <button type="button" class="btn btn-sm js-sp-act" data-act="test_left">Тест L</button>
-        <button type="button" class="btn btn-sm js-sp-act" data-act="test_right">Тест R</button>
-        <button type="button" class="btn btn-sm js-sp-act" data-act="disconnect">Отключить</button>
-      </div>
-      <div class="alerts-grid">
-        <div class="alerts-subcard">
-          <h3>Найденные станции в сети</h3>
+      <div class="sp-sections">
+        <div class="sp-connection">
+          <h3>Вторая станция</h3>
           <div class="sp-peers js-sp-peers"></div>
+          <div class="sp-actions">
+            <button type="button" class="btn btn-sm btn-accent js-sp-act" data-act="scan">Найти</button>
+            <button type="button" class="btn btn-sm js-sp-act" data-act="auto_connect">Автовыбор</button>
+            <button type="button" class="btn btn-sm js-sp-act" data-act="disconnect">Сбросить пару и искать заново</button>
+          </div>
+          <h3>Проверка каналов</h3>
+          <div class="sp-actions">
+            <button type="button" class="btn btn-sm js-sp-act" aria-label="Проверить левый канал" data-act="test_left">Левый</button>
+            <button type="button" class="btn btn-sm js-sp-act" aria-label="Проверить правый канал" data-act="test_right">Правый</button>
+            <button type="button" class="btn btn-sm js-sp-act" data-act="swap_channels">Поменять каналы местами</button>
+          </div>
+          <details class="sp-figures">
+            <summary>Состояние связи</summary>
+            <p class="pl-meta js-sp-local">UDP :10710</p>
+            <dl>
+              <dt>Роль станции</dt><dd class="js-sp-role">—</dd>
+              <dt>Канал</dt><dd class="js-sp-ch">—</dd>
+              <dt>Отклик сети</dt><dd class="js-sp-rtt">—</dd>
+              <dt>Пакетов отправлено</dt><dd class="js-sp-tx">0</dd>
+              <dt>Получено</dt><dd class="js-sp-rx">0</dd>
+              <dt>Потеряно</dt><dd class="js-sp-drop">0</dd>
+              <dt>Версия плагина</dt><dd>${esc(pl.version || "2.0.0")}</dd>
+            </dl>
+          </details>
         </div>
-        <div class="alerts-subcard">
-          <h3>Настройки</h3>
-          <div class="form-row"><label>Роль станции</label>
-            <select data-sp-key="role">
-              <option value="auto">Авто (рекомендуется)</option>
-              <option value="master">Ведущая (отправляет канал)</option>
-              <option value="slave">Ведомая (принимает канал)</option>
+        <div class="sp-adjust">
+          <div class="sp-delay">
+            <label for="spDelay">Задержка приёма</label>
+            <output class="js-sp-delay-out" for="spDelay" aria-live="off">${Math.round(Number(s.delayMs || 0))} мс</output>
+            <div class="sp-delay-controls">
+              <button type="button" class="btn js-sp-minus" aria-label="Уменьшить задержку на 1 мс" hidden>−</button>
+              <div class="sp-track"><input id="spDelay" aria-describedby="spDelayHelp" type="range" data-sp-key="delayMs" min="0" max="120" step="1" value="${esc(s.delayMs ?? 0)}" /></div>
+              <button type="button" class="btn js-sp-plus" aria-label="Увеличить задержку на 1 мс" hidden>+</button>
+            </div>
+            <div id="spDelayHelp">
+              <span class="sp-master-note">Сейчас эта станция передаёт звук. Значение пригодится при смене ролей. Чтобы сдвинуть звук сейчас, откройте настройки второй станции.</span>
+              <span class="sp-local-note">Если эта станция играет раньше второй, увеличьте задержку.</span>
+              <span class="sp-automatic" hidden>Сохраняется автоматически.</span>
+            </div>
+          </div>
+          <label class="alerts-toggle"><input type="checkbox" data-sp-key="syncVolume" ${s.syncVolume !== false ? "checked" : ""} /><span>Общая громкость с ведущей станцией</span></label>
+          <div class="form-row"><label for="spRole">Роль этой станции</label>
+            <select id="spRole" data-sp-key="role">
+              <option value="auto">Автоматически</option>
+              <option value="master">Ведущая · передаёт звук</option>
+              <option value="slave">Ведомая · принимает звук</option>
             </select>
           </div>
-          <div class="form-row"><label>Канал ведущей станции</label>
-            <select data-sp-key="channel">
+          <div class="form-row"><label for="spChannel">Канал ведущей станции</label>
+            <select id="spChannel" data-sp-key="channel">
               <option value="left">Левый (L)</option>
               <option value="right">Правый (R)</option>
-              <option value="stereo">Стерео-дубль (оба)</option>
+              <option value="stereo">Оба канала</option>
             </select>
           </div>
-          <label class="alerts-toggle"><input type="checkbox" data-sp-key="syncVolume" ${s.syncVolume !== false ? "checked" : ""} /><span>Синхронизировать громкость с ведущей</span></label>
           <details class="adv-details" style="margin-top:8px;">
-            <summary style="font-size:.86rem; cursor:pointer;">Ручной IP, порт и задержка</summary>
+            <summary style="font-size:.86rem; cursor:pointer;">Адрес и порт</summary>
             <div class="adv-details-body" style="padding-top:8px; display:grid; gap:8px;">
-              <div class="form-row"><label>Задержка ведомой <output class="js-sp-delay-out">${Math.round(Number(s.delayMs || 0))} мс</output></label>
-                <input type="range" data-sp-key="delayMs" min="0" max="120" step="5" value="${esc(s.delayMs ?? 0)}" />
+              <div class="form-row"><label for="spPeer">IP второй станции</label>
+                <input id="spPeer" type="text" data-sp-key="peerIp" value="${esc(s.peerIp || "")}" placeholder="Автопоиск" />
               </div>
-              <div class="form-row"><label>IP второй станции (пусто = автопоиск)</label>
-                <input type="text" data-sp-key="peerIp" value="${esc(s.peerIp || "")}" placeholder="Автопоиск в Wi-Fi" />
-              </div>
-              <div class="form-row"><label>UDP-порт звука</label>
-                <input type="number" data-sp-key="port" min="1024" max="65534" step="1" value="${esc(s.port ?? 10710)}" />
+              <div class="form-row"><label for="spPort">UDP-порт звука</label>
+                <input id="spPort" type="number" data-sp-key="port" min="1024" max="65534" step="1" value="${esc(s.port ?? 10710)}" />
               </div>
             </div>
           </details>
           <div class="btn-row" style="margin-top:8px;">
             <button type="button" class="btn btn-sm btn-accent js-sp-save">Сохранить</button>
+            <span class="sp-receipt" role="status" aria-live="polite"></span>
           </div>
         </div>
       </div>`;
@@ -1975,7 +1995,9 @@
       if (out) out.textContent = `${Math.round(Number(e.target.value || 0))} мс`;
     });
 
+    card.addEventListener("os-sp-saved", () => refresh());
     card.querySelector(".js-sp-save")?.addEventListener("click", async () => {
+      if (card.hasAttribute("data-sp-managed")) return;
       const out = {};
       card.querySelectorAll("[data-sp-key]").forEach((el) => {
         const k = el.dataset.spKey;
@@ -2939,7 +2961,8 @@
       const spPlugin = customs.find((p) => p.uiMode === "stereo_pair" || p.id === "stereo_pair");
       const spMount = spPlugin ? targetForPlugin(spPlugin) : null;
       const existingSp = spMount ? spMount.querySelector('[data-plugin-id="stereo_pair"]') : null;
-      const onlyUpdateSp = existingSp && spPlugin &&
+      const keepSp = existingSp && existingSp.parentElement === spMount && spMount !== customGrid;
+      const onlyUpdateSp = !keepSp && existingSp && spPlugin &&
         document.activeElement && existingSp.contains(document.activeElement);
       if (onlyUpdateSp) {
         syncStereoPairCard(existingSp, spPlugin);
@@ -2949,7 +2972,9 @@
         const reader = $("systemExtrasMount")?.querySelector("[data-a11y-card]");
         const retained = reader && customs.find(p => p.id === reader.dataset.pluginId);
         extraMounts.forEach((m) => {
-          if (!retained || m !== reader.parentElement) m.replaceChildren();
+          if (keepSp && m === spMount) {
+            for (const other of Array.from(m.children)) if (other !== existingSp) other.remove();
+          } else if (!retained || m !== reader.parentElement) m.replaceChildren();
         });
         const expanded = new Set(Array.from(customGrid.querySelectorAll(".pl-settings-row[open]"), row => row.dataset.module));
         const activeRow = document.activeElement?.closest(".pl-settings-row > summary")?.parentElement;
@@ -2961,6 +2986,11 @@
         customs.forEach((p) => {
           const dest = targetForPlugin(p);
           if (!dest) return;
+          if (keepSp && p === spPlugin) {
+            syncStereoPairCard(existingSp, p);
+            modules.push({plugin:p, mount:dest});
+            return;
+          }
           if (p === retained) {
             modules.push({plugin:p, mount:dest});
             return;

@@ -7,6 +7,7 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Read, Seek};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -87,36 +88,6 @@ fn checked_executable(mut file: File, expected: &str) -> io::Result<File> {
     Ok(file)
 }
 
-// The rest of the daemon also contains native libraries. In particular,
-// inherited sockets cannot be assumed to have FD_CLOEXEC set. Only affect
-// the forked child and leave the stdio mapping and exec error pipe intact.
-fn private_fds(limit: i32) -> io::Result<()> {
-    // Pre-5.11 Android kernels do not support CLOSE_RANGE_CLOEXEC.
-    #[cfg(target_os = "linux")]
-    if unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        )
-    } == 0
-    {
-        return Ok(());
-    }
-    for fd in 3..limit {
-        // SAFETY: F_SETFD takes a single integer flags argument and is
-        // async-signal-safe. Unused descriptor numbers return EBADF.
-        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EBADF) {
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(super) mod engine;
 
 fn isolate(cmd: &mut Command) -> io::Result<()> {
@@ -130,7 +101,7 @@ fn isolate(cmd: &mut Command) -> io::Result<()> {
     let parent = std::process::id() as libc::pid_t;
     unsafe {
         cmd.pre_exec(move || {
-            private_fds(limit as i32)?;
+            crate::child::private_fds(limit as i32)?;
             if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0
                 || libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) < 0
             {
@@ -147,6 +118,7 @@ fn isolate(cmd: &mut Command) -> io::Result<()> {
 
 pub(super) struct Process {
     pub endpoint: Arc<Endpoint>,
+    pub broker: Option<UnixDatagram>,
     child: Child,
     reaped: bool,
 }
@@ -156,6 +128,17 @@ impl Process {
         let file = verified(root, id, spec)?;
         let (endpoint, listener) = openstation_plugin_ipc::channel()?;
         let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        // The extra channel is never enabled for existing v4 packages.
+        // For opted-in binaries fd 1 is reserved for framed requests to the
+        // host. No path, network port or process-wide bearer secret exists.
+        let broker = if spec.interop {
+            let (ours, theirs) = UnixDatagram::pair()?;
+            cmd.stdout(Stdio::from(OwnedFd::from(theirs)));
+            Some(ours)
+        } else {
+            cmd.stdout(Stdio::null());
+            None
+        };
         cmd.arg0(&spec.executable)
             .env_clear()
             .env("PATH", "/system/bin:/usr/bin:/bin")
@@ -166,11 +149,14 @@ impl Process {
             .gid(spec.gid)
             .uid(spec.uid)
             .stdin(Stdio::from(OwnedFd::from(listener)))
-            .stdout(Stdio::null())
             .stderr(Stdio::null());
+        if spec.interop {
+            cmd.env("OPENSTATION_INTEROP_API", "1");
+        }
         isolate(&mut cmd)?;
         let child = cmd.spawn()?;
         Ok(Self {
+            broker,
             child,
             endpoint: Arc::new(endpoint),
             reaped: false,

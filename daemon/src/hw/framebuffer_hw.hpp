@@ -47,7 +47,6 @@ public:
     void set_voice_state(VoiceVisualState st);
     void set_mic_muted(bool muted);
     void set_music_playing(bool playing);
-    void set_hdmi_output(bool active);
     void set_music_track_title(const std::string& title);
     void set_ota_progress(bool active, int percent);
     void set_timer_countdown(int remaining_sec);
@@ -180,11 +179,9 @@ private:
     double scr_override_speed_ = 22.0;
 
     bool music_playing_ = false;
-    std::atomic<bool> hdmi_output_{false};
     std::string music_track_title_;
     std::chrono::steady_clock::time_point track_scroll_start_tp_{};
     std::chrono::steady_clock::time_point last_music_banner_tp_{};
-    std::chrono::steady_clock::time_point last_nonzero_spec_tp_{};
     std::chrono::steady_clock::time_point music_stop_grace_until_{};
     std::chrono::steady_clock::time_point weather_until_{};
     std::chrono::steady_clock::time_point weather_start_{};
@@ -241,7 +238,6 @@ private:
     float prev_bass_energy_ = 0.0f;
     double last_screen_render_t_ = 0.0;
     std::array<float, 24> smoothed_spec_{};
-    bool stock_bars_input_ = false;
     std::array<float, 24> binary_bit_glow_{};
     std::array<float, 32> vis_peak_y_{};
     double vis_last_beat_t_ = -10.0;

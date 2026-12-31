@@ -2,6 +2,7 @@
 mod admin;
 mod dashboard;
 mod registry;
+mod summary;
 #[path = "../../../daemon/rust/src/opengemini/wire.rs"]
 mod wire;
 use registry::Registry;

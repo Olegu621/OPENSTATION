@@ -1,6 +1,6 @@
 //! Local, fully spoken requests. Keep dictation verbatim. Questions may
 //! read a clock but must not be reinterpreted as a request to operate hardware.
-use super::{Kind, Reply, duration, media, prefix, request, single, suffix};
+use super::{Kind, Reply, duration, media, prefix, request, schedule, single, software, suffix};
 use std::borrow::Cow;
 
 fn clean(s: &str) -> &str {
@@ -166,36 +166,6 @@ fn polite(s: &str) -> Cow<'_, str> {
     Cow::Borrowed(s)
 }
 
-fn timer(s: &str) -> Option<Reply> {
-    let mut q = s;
-    for start in [
-        "таймер",
-        "поставь таймер",
-        "заведи таймер",
-        "установи таймер",
-        "запусти таймер",
-        "включи таймер",
-    ] {
-        if let Some(tail) = s
-            .strip_prefix(start)
-            .filter(|q| q.is_empty() || q.starts_with(' '))
-        {
-            q = tail;
-            break;
-        }
-    }
-    if q == s {
-        return None;
-    }
-    let q = q.strip_prefix(' ').unwrap_or(q);
-    Some(
-        match duration::seconds(q.strip_prefix("на ").unwrap_or(q), 86400) {
-            Some(n) => Reply::value(Kind::Timer, n),
-            None => Reply::message(Kind::Invalid, 0, "Уточните длительность таймера."),
-        },
-    )
-}
-
 fn volume(s: &str) -> Option<Reply> {
     let q = if let Some(q) = prefix(s, &["сделай звук на ", "поставь звук на "])
     {
@@ -245,6 +215,9 @@ pub(super) fn parse(text: &str, name: &str) -> Reply {
     let spaced = words(s);
     let polite = polite(&spaced);
     let s = polite.as_ref();
+    if let Some(field) = software::question(s) {
+        return Reply::value(Kind::Software, field);
+    }
     if matches!(
         s,
         "который час" | "сколько времени" | "сколько сейчас времени"
@@ -269,7 +242,7 @@ pub(super) fn parse(text: &str, name: &str) -> Reply {
         | "убери таймер" => return Reply::new(Kind::CancelTimer),
         _ => {}
     }
-    if let Some(r) = timer(s).or_else(|| volume(s)) {
+    if let Some(r) = schedule::parse(s).or_else(|| volume(s)) {
         return r;
     }
     for start in [

@@ -229,7 +229,9 @@ $sources = @(
     @{ Key = "bootlogod";     FileName = "bootlogod";               Src = "$buildDir\bootlogod" },
     @{ Key = "launcher";      FileName = "OpenStationLauncher.apk"; Src = "$RootDir\launcher\app\build\outputs\apk\release\app-release.apk" },
     @{ Key = "ime";           FileName = "OpenStationIME.apk";      Src = $imeSrcPath },
-    @{ Key = "bootanimation"; FileName = "bootanimation.zip";       Src = "$RootDir\firmware\bootanimation.zip" },
+    # Older installers abort the firmware swap if /system/media is read-only.
+    # Leave this optional asset invisible to them, including on a forced update.
+    @{ Key = "optionalBootanimation"; FileName = "bootanimation.zip"; Src = "$RootDir\firmware\bootanimation.zip" },
     @{ Key = "bootlogo";      FileName = "logo.img";                Src = "$RootDir\firmware\logo.img" }
 )
 

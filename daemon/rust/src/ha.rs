@@ -1,6 +1,7 @@
-//! Home Assistant service requests. The transport owns the access token.
-//! Only individual names and targets cross this boundary, never the token.
+//! Home Assistant REST access policies and opt-in MCP transport.
 use std::slice;
+
+mod mcp;
 
 const UI: &[&[u8]] = &[
     b"light",

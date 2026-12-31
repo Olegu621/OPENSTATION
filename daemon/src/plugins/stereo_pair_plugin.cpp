@@ -24,6 +24,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#if defined(OPENSTATION_RUST_MEDIA) && (defined(__ANDROID__) || defined(__linux__))
+#define OS_STEREO_RX_RUST
+extern "C" bool os_stereo_receive(int, int, const char*, void*,
+                                  int (*)(void*, uint32_t, uint32_t),
+                                  void (*)(void*, const int16_t*, size_t, int));
+#endif
+
 namespace openstation {
 
 namespace {
@@ -39,7 +46,9 @@ constexpr int64_t kBeaconConnectedMs = 3000;
 constexpr int64_t kPingIntervalMs = 2000;
 constexpr int64_t kHelloRetryMs = 450;
 constexpr int64_t kSweepIntervalMs = 12000;
+#ifndef OS_STEREO_RX_RUST
 constexpr size_t kMaxSlaveBatchFrames = 4800; // 100 ms max coalesce per play_pcm call
+#endif
 
 inline void put_u16_le(uint8_t* p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v & 0xFFu);
@@ -1306,6 +1315,33 @@ void StereoPairPlugin::discovery_loop(int disc_sock, int wake_fd, int disc_port)
 }
 
 void StereoPairPlugin::slave_loop(int sock, int wake_fd, int delay_ms, std::string allowed_peer_ip) {
+#ifdef OS_STEREO_RX_RUST
+    (void)delay_ms;
+    const bool ok = os_stereo_receive(sock, wake_fd, allowed_peer_ip.c_str(), this,
+        [](void* ctx, uint32_t accepted, uint32_t dropped) -> int {
+            auto& rx = *static_cast<StereoPairPlugin*>(ctx);
+            if (rx.slave_stop_.load()) return -1;
+            if (accepted) {
+                rx.rx_packets_.fetch_add(accepted, std::memory_order_relaxed);
+                rx.last_rx_ms_.store(steady_ms(), std::memory_order_relaxed);
+            }
+            if (dropped) rx.rx_dropped_.fetch_add(dropped, std::memory_order_relaxed);
+            return rx.rx_delay_ms_.load(std::memory_order_acquire);
+        },
+        [](void* ctx, const int16_t* data, size_t frames, int rate) {
+            auto& rx = *static_cast<StereoPairPlugin*>(ctx);
+            decltype(rx.host_.play_pcm) play;
+            {
+                std::lock_guard<std::mutex> lk(rx.mu_);
+                play = rx.host_.play_pcm;
+            }
+            if (play && !rx.slave_stop_.load()) play(data, frames, rate, 1);
+        });
+    if (!ok && !slave_stop_.load()) {
+        std::lock_guard<std::mutex> lk(mu_);
+        last_error_ = "Приём звука прерван. Переподключите стереопару.";
+    }
+#else
     struct BufChunk {
         std::vector<int16_t> samples;
         int sample_rate = 48000;
@@ -1403,6 +1439,7 @@ void StereoPairPlugin::slave_loop(int sock, int wake_fd, int delay_ms, std::stri
             drain_eventfd(wake_fd);
         }
     }
+#endif
 }
 
 void StereoPairPlugin::on_master_loopback_pcm(const float* stereo, size_t frames, int sample_rate) {
@@ -1612,6 +1649,7 @@ bool StereoPairPlugin::on_init(const std::map<std::string, json::Value>& setting
     {
         std::lock_guard<std::mutex> lk(mu_);
         cfg_ = parse_settings(settings, enabled);
+        rx_delay_ms_.store(cfg_.delay_ms, std::memory_order_release);
     }
     restart_workers();
     return true;
@@ -1635,6 +1673,9 @@ bool StereoPairPlugin::on_set_enabled(bool enabled, std::string& /*out_error*/) 
 bool StereoPairPlugin::on_settings_changed(std::map<std::string, json::Value>& io_settings,
                                            std::string& out_error) {
     StereoPairConfig next;
+#ifdef OS_STEREO_RX_RUST
+    bool keep_connection = false;
+#endif
     bool allow_loopback = false;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1650,8 +1691,22 @@ bool StereoPairPlugin::on_settings_changed(std::map<std::string, json::Value>& i
         io_settings["delayMs"] = json::Value::make_int(next.delay_ms);
         io_settings["port"] = json::Value::make_int(next.port);
         io_settings["syncVolume"] = json::Value::make_bool(next.sync_volume);
+#ifdef OS_STEREO_RX_RUST
+        // Only topology changes require negotiation. A volume or delay edit
+        // must not send BYE or replace an active UDP socket.
+        keep_connection = cfg_.enabled == next.enabled && cfg_.role == next.role &&
+            cfg_.peer_ip == next.peer_ip && cfg_.port == next.port && cfg_.channel == next.channel;
+#endif
         cfg_ = next;
+        rx_delay_ms_.store(cfg_.delay_ms, std::memory_order_release);
     }
+#ifdef OS_STEREO_RX_RUST
+    if (keep_connection) {
+        std::lock_guard<std::mutex> slk(slave_mu_);
+        if (slave_wake_fd_ >= 0) wake_eventfd(slave_wake_fd_);
+        return true;
+    }
+#endif
     send_bye_best_effort();
     restart_workers();
     return true;

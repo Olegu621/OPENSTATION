@@ -1617,7 +1617,10 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         if (!native_ptr) {
             it->settings = std::move(updated_settings);
             it->updated_at = static_cast<int64_t>(std::time(nullptr));
-            save_state_locked();
+            if (!save_state_locked()) {
+                out_error = "Не удалось записать настройки плагина на станцию";
+                return false;
+            }
         }
         on_changed = cb_.on_plugins_changed;
     }
@@ -1646,7 +1649,10 @@ bool PluginManager::update_settings(const std::string& plugin_id,
                 rec.updated_at = rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
                 rec.last_status = "ok";
                 rec.last_error.clear();
-                save_state_locked();
+                if (!save_state_locked()) {
+                    out_error = "Настройки применены только до перезапуска. Не удалось записать их на станцию";
+                    return false;
+                }
                 break;
             }
         }

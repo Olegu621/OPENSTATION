@@ -42,9 +42,10 @@ inline void push(Store& store, const float* frame) {
 #endif
 }
 
-inline Range context(Store& store, Context which, [[maybe_unused]] bool music = false) {
+inline Range context(Store& store, Context which, [[maybe_unused]] bool music = false,
+                     [[maybe_unused]] uint8_t profile = 0) {
 #ifdef OPENSTATION_RUST_WAKE
-    return os_wake_context(&store, uint8_t(which) | (uint8_t(music) << 7));
+    return os_wake_context(&store, uint8_t(which) | (uint8_t(music) << 7) | profile);
 #else
     uint32_t skip = 0, n = store.filled;
     if (which == Context::Preceding) {
@@ -62,8 +63,8 @@ inline Range context(Store& store, Context which, [[maybe_unused]] bool music = 
 // Boundaries are measured in whole 512-sample frames. Borrow the storage only
 // during the call, including at the circular wrap. No intermediate PCM copy.
 template<class Accept>
-inline size_t replay(Store& store, Context which, Accept accept, bool music = false) {
-    const auto span = context(store, which, music);
+inline size_t replay(Store& store, Context which, Accept accept, bool music = false, uint8_t profile = 0) {
+    const auto span = context(store, which, music, profile);
     const auto first = std::min(span.count, capacity - span.start);
     if (first) accept(store.pcm.data() + span.start * samples, int32_t(first * samples));
     if (span.count > first) accept(store.pcm.data(), int32_t((span.count - first) * samples));

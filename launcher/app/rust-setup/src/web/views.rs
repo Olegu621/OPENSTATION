@@ -84,12 +84,14 @@ pub fn body(s: Stage) -> &'static str {
         }
         Stage::Update => {
             r#"
-            <h2 id="up-phase" aria-live="polite"></h2>
-            <progress hidden max="100" value="0" id="progress"></progress>
-            <p>Оставьте станцию включённой. После перезагрузки настройка продолжится сама.</p>
+            <h2><span id="up-phase" aria-live="polite"></span><span id="up-detail"></span></h2>
+            <progress hidden max="100" value="0" id="progress" aria-label="Ход обновления"></progress>
+            <p id="up-advice">Оставьте станцию включённой. После перезагрузки настройка продолжится сама.</p>
             <div class="actions">
+              <button data-do="resume_boot" class="primary" id="resume-boot" hidden>Перезагрузить станцию</button>
               <button data-do="retry" class="primary" id="retry" hidden>Повторить сейчас</button>
               <button data-do="wifi" id="wifi-change" hidden>Сменить сеть</button>
+              <button data-do="defer_update" id="defer-update" hidden>Обновить позже</button>
             </div>"#
         }
         Stage::Changes => {

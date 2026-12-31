@@ -4,6 +4,8 @@
 use std::ffi::{CStr, c_char};
 use std::io::Read;
 
+mod save;
+
 const UNKNOWN: i32 = -1;
 const SPEAKER: usize = 0;
 const HDMI: usize = 1;

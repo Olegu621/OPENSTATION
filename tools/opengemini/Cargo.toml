@@ -9,6 +9,7 @@ rust-version = "1.85"
 ring = "0.17.14"
 libc = "0.2"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 rustls = {version = "0.23.49", default-features = false, features = ["std","ring"]}
 
 [profile.release]

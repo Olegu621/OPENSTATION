@@ -37,6 +37,7 @@ struct Lab {
     retries: u32,
     checks: u32,
     latest: bool,
+    interrupt: bool,
     installing: Option<u64>,
     started: Instant,
     reboot: bool,
@@ -68,6 +69,7 @@ impl Lab {
             retries: if has("--fail-once") && !second { 1 } else { 0 },
             checks: 0,
             latest: has("--latest") || second,
+            interrupt: has("--interrupt") && !second,
             installing: None,
             started: Instant::now(),
             reboot: false,
@@ -94,7 +96,13 @@ impl Lab {
                 _ => "restarting",
             });
             ota["progressPct"] = json!((age / 55).min(100));
-            if age >= 7000 {
+            if age >= 7000 && self.interrupt {
+                self.installing = None;
+                ota["awaitingBoot"] = json!(true);
+                ota["canResumeBoot"] = json!(true);
+                ota["state"] = json!("error");
+                ota["busy"] = json!(false);
+            } else if age >= 7000 {
                 self.reboot = true;
             }
         }
@@ -170,6 +178,7 @@ impl Lab {
                 o["busy"] = json!(true);
             }
             5 => self.f["completed"] = json!(true),
+            6 if self.interrupt && o["canResumeBoot"] == true => self.reboot = true,
             _ => {}
         }
         if self.view["stage"] != v["stage"] || op != 0 || code != 200 {

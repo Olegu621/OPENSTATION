@@ -3,6 +3,18 @@
 use std::cmp::Ordering;
 use std::ffi::c_long;
 
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+mod branding;
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod handoff;
+#[cfg(any(test, target_os = "android", target_os = "linux"))]
+mod report;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod staging;
+#[cfg(any(target_os = "android", target_os = "linux"))]
+mod status;
+
 #[repr(C)]
 pub struct View {
     data: *const u8,
@@ -12,7 +24,7 @@ pub struct View {
 impl View {
     // All FFI arguments are borrowed std::strings represented by their byte ranges.
     // The returned slice is tied to the argument, never stored or passed back by address.
-    fn get(&self) -> &[u8] {
+    pub(crate) fn get(&self) -> &[u8] {
         if self.size == 0 || self.size > isize::MAX as usize || self.data.is_null() {
             return &[];
         }

@@ -22,6 +22,11 @@ pub trait Service: Send + Sync + 'static {
     /// Routes are relative names without a leading slash. 'lifecycle' is
     /// reserved for the station. No credentials accompany these requests.
     fn post(&self, route: &str, params: Value) -> Value;
+    /// Only a mutually granted action delivered by the station. A browser
+    /// cannot choose this route or provide the caller identity.
+    fn action(&self, _caller: &str, _action: &str, _args: Value) -> io::Result<Value> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
     fn stream(&self, route: &str, params: Value, socket: &mut Stream) -> io::Result<()>;
     /// Wake any long-lived capture loops before the service waits for them.
     fn stopping(&self) {}
@@ -93,7 +98,20 @@ fn handle(mut sock: UnixStream, service: &impl Service) -> io::Result<()> {
     match first {
         b'P' => {
             let (path, params) = post(&mut sock)?;
-            let json = service.post(&path, params).to_string();
+            let json = if path == "host-action" && super::interop::available() {
+                if params["version"].as_u64() != Some(super::interop::VERSION) {
+                    return Err(invalid());
+                }
+                let caller = params["caller"].as_str().ok_or_else(invalid)?;
+                let action = params["action"].as_str().ok_or_else(invalid)?;
+                if !params["args"].is_object() {
+                    return Err(invalid());
+                }
+                service.action(caller, action, params["args"].clone())?
+            } else {
+                service.post(&path, params)
+            }
+            .to_string();
             if json.len() > REPLY {
                 return Err(invalid());
             }
