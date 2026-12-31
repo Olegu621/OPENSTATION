@@ -24,8 +24,8 @@ android {
         targetSdk = 28
         // Stage 1 bridge stays below the 32 MiB OTA limit in Max <= 2.0.18 while
         // keeping versionCode strictly above v2.0.51 (140) to prevent downgrades.
-        versionCode = if (bridgeLauncher == "true") 141 else 142
-        versionName = "2.0.52"
+        versionCode = if (bridgeLauncher == "true") 141 else 143
+        versionName = "2.0.53"
     }
 
     if (bridgeLauncher == "true") {

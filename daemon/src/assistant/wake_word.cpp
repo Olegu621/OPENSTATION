@@ -377,9 +377,9 @@ json::Value WakeWordEngine::get_status_json() {
 void WakeWordEngine::worker_loop() {
     name_worker("os.wake");
     // A continuous music graph runs inference even between utterances.
-    // Keep it at normal priority on One so it cannot preempt mediaserver DSP.
-    const bool station_one = platform::current_profile().kind == platform::DeviceKind::One;
-    setpriority(PRIO_PROCESS, 0, station_one ? 0 : -10);
+    // Keep it at normal priority on all stations so it cannot preempt
+    // mediaserver/audioserver playback and cause audio crackling under load.
+    setpriority(PRIO_PROCESS, 0, 0);
     auto set_status = [&](const std::string& st) {
         std::lock_guard<std::mutex> lk(stat_mu_);
         status_str_ = st;

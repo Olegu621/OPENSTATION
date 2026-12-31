@@ -208,7 +208,7 @@ extern "C" int os_menu_voice(bool, const char*, size_t, char*, size_t);
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.52";
+constexpr const char* kFirmwareVersion = "2.0.53";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -11117,12 +11117,15 @@ fi
             // Only routing flags are needed on this audio callback.
             bool to_assistant = false;
             bool to_wyoming = false;
+            bool wyo_mode = false;
             bool local_wake = false;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 local_wake = wyoming_local_wake(cfg);
-                to_assistant = local_wake || (cfg.assistant.enabled && is_voice_mode(cfg.assistant.mode));
-                to_wyoming = cfg.wyoming.enabled && (cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled);
+                wyo_mode = cfg.assistant.mode == "wyoming" || !cfg.assistant.enabled;
+                const bool wyo_turn = cfg.wyoming.enabled && !wyo_mode && wyoming.is_streaming();
+                to_wyoming = cfg.wyoming.enabled && (wyo_mode || wyo_turn);
+                to_assistant = !wyo_turn && (local_wake || (cfg.assistant.enabled && is_voice_mode(cfg.assistant.mode)));
             }
             const uint64_t wyoming_end = to_wyoming
                 ? wyoming.feed_audio_16k(pcm, count, rms, local_wake && !audio.is_playback_or_tail_active()) : 0;
@@ -11131,7 +11134,7 @@ fi
                 assistant.feed_audio_16k(pcm, count, rms, audio.processed_noise_level(), echo_ready,
                                          raw_rms, raw_noise, audio.echo_reference_aligned(), wyoming_end);
             }
-            if (to_wyoming) {
+            if (to_wyoming && wyo_mode) {
                 pulsar_wake.feed(pcm, count, pre_gain, audio.processed_noise_level(),
                                   audio.is_playback_or_tail_active(100));
             }

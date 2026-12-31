@@ -46,7 +46,7 @@ class FirmwarePackageTest(unittest.TestCase):
                 source = (ROOT / path).read_text(encoding="utf-8-sig")
                 self.assertEqual(re.findall(r'\b' + key + r'\s*=\s*"([^"]+)"', source), [version])
 
-    def _check_max_manifest(self, manifest, required_files, max_bytes):
+    def _check_max_manifest(self, manifest, required_files, max_bytes, check_local=True):
         files = manifest["files"]
         keys = set(files).intersection(("bootanimation", "optionalBootanimation"))
         self.assertEqual(len(keys), 1)
@@ -59,11 +59,12 @@ class FirmwarePackageTest(unittest.TestCase):
                 self.assertRegex(name, r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
                 self.assertNotIn(name.casefold(), names)
                 names.add(name.casefold())
-                path = FIRMWARE / name
-                self.assertTrue(path.is_file())
                 self.assertGreater(entry["size"], 0)
-                self.assertEqual(path.stat().st_size, entry["size"])
-                self.assertEqual(sha256(path), entry["sha256"])
+                if check_local:
+                    path = FIRMWARE / name
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(path.stat().st_size, entry["size"])
+                    self.assertEqual(sha256(path), entry["sha256"])
                 expected = "https://github.com/Olegu621/OPENSTATION/releases/download"
                 self.assertEqual(entry["url"], f"{expected}/v{manifest['version']}/{name}")
                 if key in ("daemon", "launcher", "ime"):
@@ -74,11 +75,22 @@ class FirmwarePackageTest(unittest.TestCase):
 
     def test_max_legacy_32mib_bridge(self):
         bridge_required = dict(REQUIRED, launcher="OpenStationLauncherBridge.apk")
-        self._check_max_manifest(self.bridge, bridge_required, 32 * 1024**2)
+        same_ver = self.manifest["version"] == self.bridge["version"]
+        self._check_max_manifest(self.bridge, bridge_required, 32 * 1024**2, check_local=same_ver)
         self.assertEqual(self.bridge["version"], "2.0.52")
+        self.assertEqual(self.bridge["files"]["daemon"]["sha256"],
+                         "8f0ddf5aef375f42ff2a15cca2e795be148529031ef321c09c4d73d858ec90a7")
+        self.assertEqual(self.bridge["files"]["launcher"]["sha256"],
+                         "5fc58c4a8521d8dcf7b0bcd4979645fceb77e6e8ee2e083fc0b171cf005e89c7")
         self.assertNotEqual(self.bridge["files"]["launcher"]["sha256"],
                             self.manifest["files"]["launcher"]["sha256"])
-        if self.manifest["version"] == self.bridge["version"]:
+        if not same_ver:
+            # Verify the bridge APK that stays in firmware/ matches the pinned release entry.
+            bridge_apk = FIRMWARE / "OpenStationLauncherBridge.apk"
+            self.assertTrue(bridge_apk.is_file())
+            self.assertEqual(bridge_apk.stat().st_size, self.bridge["files"]["launcher"]["size"])
+            self.assertEqual(sha256(bridge_apk), self.bridge["files"]["launcher"]["sha256"])
+        if same_ver:
             self.assertGreaterEqual(self.manifest["buildTimeUtc"], self.bridge["buildTimeUtc"])
             different = {key for key, entry in self.manifest["files"].items()
                          if entry["sha256"] != self.bridge["files"][key]["sha256"]}
