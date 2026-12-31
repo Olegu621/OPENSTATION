@@ -835,6 +835,21 @@ class StationAudioService : Service() {
     }
 
     @TargetApi(Build.VERSION_CODES.P)
+    private fun initializeFlatPreEq(dp: DynamicsProcessing) {
+        try {
+            val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
+            val eq = DynamicsProcessing.Eq(true, true, cutoffs.size)
+            for (i in cutoffs.indices) {
+                eq.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], 0f))
+            }
+            dp.setPreEqAllChannelsTo(eq)
+            dp.setInputGainAllChannelsTo(0f)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to initialize flat PreEq: ${t.message}")
+        }
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
     private fun activateDynamicsProcessing(dp: DynamicsProcessing, label: String): Boolean {
         val rc = dp.setEnabled(true)
         val ok = rc == AudioEffect.SUCCESS && dp.enabled && dp.hasControl()
@@ -844,8 +859,10 @@ class StationAudioService : Service() {
                 "DynamicsProcessing ($label) did not gain control (priority=$GLOBAL_EFFECT_PRIORITY rc=$rc enabled=${dp.enabled} hasControl=${dp.hasControl()})"
             )
             try { dp.release() } catch (_: Throwable) {}
+            return false
         }
-        return ok
+        initializeFlatPreEq(dp)
+        return true
     }
 
     @TargetApi(Build.VERSION_CODES.P)
@@ -904,10 +921,19 @@ class StationAudioService : Service() {
         if (dspRecoverAttempted) return null
         dspRecoverAttempted = true
         Log.w(TAG, "Recovering global audio effect ($reason)")
+        val prevSent = dspSent
         DspEffectMapper.invalidate(dynProc)
         releaseEffects()
         initEqualizer()
-        return dynProc as? DynamicsProcessing
+        val dp = dynProc as? DynamicsProcessing ?: return null
+        if (prevSent != null) {
+            try {
+                DspEffectMapper.applyToDynamicsProcessing(dp, prevSent, dynHasFullDsp, currentPreEqHeadroomDb)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to re-apply DSP profile after recovery: ${t.message}")
+            }
+        }
+        return dp
     }
 
     private fun releaseEffects() {
@@ -941,7 +967,8 @@ class StationAudioService : Service() {
         val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
         val eq = DynamicsProcessing.Eq(true, true, cutoffs.size)
         for (i in cutoffs.indices) {
-            val gain = if (i < effectiveBands.size) effectiveBands[i] else 0f
+            val raw = if (i < effectiveBands.size) effectiveBands[i] else 0f
+            val gain = if (raw.isFinite()) raw.coerceIn(-12f, 12f) else 0f
             eq.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], gain))
         }
         dp.setPreEqAllChannelsTo(eq)

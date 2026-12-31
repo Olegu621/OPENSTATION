@@ -450,11 +450,15 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
 
 void FramebufferHw::set_spectrum(const std::array<float, 24>& bands) {
     std::lock_guard<std::mutex> lk(mu_);
-    last_spectrum_tp_ = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    last_spectrum_tp_ = now;
     matrix_input_ = bands;
+    float peak = 0.0f;
     for (size_t i = 0; i < 24; ++i) {
         spectrum_[i] = spectrum_[i] * 0.45f + bands[i] * 0.55f;
+        peak = std::max(peak, bands[i]);
     }
+    if (peak > 0.02f) last_nonzero_spec_tp_ = now;
 }
 
 void FramebufferHw::set_voice_state(VoiceVisualState st) {
@@ -496,6 +500,10 @@ void FramebufferHw::set_mic_muted(bool muted) {
         }
     }
     if (notify) cv_.notify_all();
+}
+
+void FramebufferHw::set_hdmi_output(bool active) {
+    hdmi_output_.store(active, std::memory_order_relaxed);
 }
 
 void FramebufferHw::set_music_playing(bool playing) {
@@ -1561,10 +1569,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         stock_volume = stock_volume_osd_;
         vstate = voice_state_;
         playing = music_playing_;
-        // Two missing 30 ms packets plus scheduling jitter: release a stale
-        // peak through the same envelope as an explicit silent FFT frame.
-        spec = now - last_spectrum_tp_ <= std::chrono::milliseconds(75)
+        // Hold briefly through A53 scheduler jitter (~180 ms, ~5 packets at 33 ms)
+        // before releasing stale peaks through the envelope.
+        const auto live = now - last_spectrum_tp_ <= std::chrono::milliseconds(180)
             ? matrix_input_ : std::array<float, 24>{};
+        spec = live;
         osd_active = now < osd_until_;
         osd_pct = osd_volume_pct_;
         ota_active = ota_active_;
@@ -1591,6 +1600,26 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         if (track_scroll_start_tp_.time_since_epoch().count() > 0) {
             track_scroll_elapsed = std::max(0.0, std::chrono::duration<double>(now - track_scroll_start_tp_).count());
         }
+        // HDMI audio on Amlogic bypasses Android Visualizer(0) PCM capture; if music is playing
+        // on HDMI and spectrum stayed silent >1.5s, synthesize gentle ambient EQ bars so visualizers react.
+        if (music_playing_ && hdmi_output_.load(std::memory_order_relaxed)) {
+            float max_s = 0.0f;
+            for (float b : spec) max_s = std::max(max_s, b);
+            const bool stale_spec = (last_nonzero_spec_tp_.time_since_epoch().count() == 0) ||
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_nonzero_spec_tp_).count() > 1500;
+            if (max_s < 0.02f && stale_spec) {
+                for (size_t i = 0; i < 24; ++i) {
+                    const double fi = static_cast<double>(i);
+                    const double beat = 0.5 + 0.5 * std::sin(t_sec * 4.2 + fi * 0.48);
+                    const double wave = 0.5 + 0.5 * std::sin(t_sec * 7.6 - fi * 0.72);
+                    const double shimmer = 0.5 + 0.5 * std::cos(t_sec * 2.3 + fi * 0.91);
+                    const double bass_bias = (i < 6) ? 1.18 : ((i < 15) ? 0.95 : 0.76);
+                    spec[i] = static_cast<float>(std::clamp((0.20 + 0.36 * beat + 0.24 * wave + 0.14 * shimmer) * bass_bias, 0.08, 0.92));
+                }
+            }
+        }
+        // stock_bars renders measured FFT samples only, never the ambient fallback.
+        if (cfg.visualizer_style == "stock_bars") spec = live;
         if (now < weather_until_) {
             weather_active = true;
             weather_temp = weather_temp_c_;

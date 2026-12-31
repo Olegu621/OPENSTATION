@@ -2289,6 +2289,9 @@ class MainActivity : Activity() {
             )
             else -> listOf(
                 QuickMix("Моя волна", "Под вас", R.drawable.ic_wave) { playWave("any") },
+                QuickMix("Плейлист дня", "На сегодня", R.drawable.ic_chart) {
+                    player()?.playExact("playlist_of_the_day", label = "Плейлист дня", openUiOnAuthNeeded = true) ?: launchYandexMusic()
+                },
                 QuickMix("Мне нравится", "Ваши лайки", R.drawable.ic_heart_filled) {
                     player()?.playLikedTracks() ?: launchYandexMusic()
                 },

@@ -26,7 +26,8 @@ internal class MusicStageHero(
     private val openMoods: () -> Unit,
     private val openLikes: () -> Unit,
     private val openRadio: () -> Unit,
-    private val openActions: (YmTrack) -> Unit
+    private val openActions: (YmTrack) -> Unit,
+    private val openPlaylistOfDay: () -> Unit = {}
 ) : FrameLayout(context) {
     private val native = service == "yandex"
     private val radio = service == "radio"
@@ -111,17 +112,26 @@ internal class MusicStageHero(
             setOnClickListener { action() }
         }
 
-    private fun shortcut(drawable: Int, title: String, buttonWidth: Int, accent: Boolean = false, action: () -> Unit) =
-        label(22, TvStage.WHITE, true).apply {
+    private fun shortcut(
+        drawable: Int,
+        title: String,
+        buttonWidth: Int,
+        accent: Boolean = false,
+        textSizePx: Int = 22,
+        iconPx: Int = 28,
+        gapPx: Int = 11,
+        action: () -> Unit
+    ) =
+        label(textSizePx, TvStage.WHITE, true).apply {
             text = title
             gravity = Gravity.CENTER
             isFocusable = true
             SpatialUiKit.disableSystemHighlight(this)
             val mark = context.getDrawable(drawable)?.mutate()
-            mark?.setBounds(0, 0, px(28), px(28))
+            mark?.setBounds(0, 0, px(iconPx), px(iconPx))
             setCompoundDrawables(mark, null, null, null)
-            compoundDrawablePadding = px(11)
-            val inset = ((px(buttonWidth) - px(39) - paint.measureText(title)) / 2f).toInt().coerceAtLeast(0)
+            compoundDrawablePadding = px(gapPx)
+            val inset = ((px(buttonWidth) - px(iconPx + gapPx) - paint.measureText(title)) / 2f).toInt().coerceAtLeast(0)
             setPadding(inset, 0, inset, 0)
             fun style(focused: Boolean) {
                 background = rounded(if (focused) TvStage.WHITE else 0x1dffffff, 36)
@@ -145,11 +155,15 @@ internal class MusicStageHero(
     }
     private val next = transport(R.drawable.ic_next, "Следующая подборка") { move(1) }
     val transportRow: List<View> = listOf(previous, play, next)
-    val shortcuts: List<View> = listOf(
-        shortcut(R.drawable.ic_wave, when { native -> "Моя волна"; radio -> "Станции"; else -> "Подборка" }, 208, action = openMoods),
-        shortcut(R.drawable.ic_heart_filled, if (native) "Мне нравится" else "Избранное", 207, true, openLikes),
-        if (native) shortcut(R.drawable.ic_sp_antenna, "Радио", 206, action = openRadio)
-        else shortcut(R.drawable.ic_sp_pin, "Плееры", 206, action = openRadio)
+    val shortcuts: List<View> = if (native) listOf(
+        shortcut(R.drawable.ic_wave, "Моя волна", 164, textSizePx = 18, iconPx = 22, gapPx = 8, action = openMoods),
+        shortcut(R.drawable.ic_chart, "Плейлист дня", 184, textSizePx = 18, iconPx = 22, gapPx = 8, action = openPlaylistOfDay),
+        shortcut(R.drawable.ic_heart_filled, "Мне нравится", 176, true, textSizePx = 18, iconPx = 22, gapPx = 8, action = openLikes),
+        shortcut(R.drawable.ic_sp_antenna, "Радио", 124, textSizePx = 18, iconPx = 22, gapPx = 8, action = openRadio)
+    ) else listOf(
+        shortcut(R.drawable.ic_wave, if (radio) "Станции" else "Подборка", 208, action = openMoods),
+        shortcut(R.drawable.ic_heart_filled, "Избранное", 207, true, action = openLikes),
+        shortcut(R.drawable.ic_sp_pin, "Плееры", 206, action = openRadio)
     )
 
     init {
@@ -160,9 +174,16 @@ internal class MusicStageHero(
         place(previous, 126, 443, 88, 88)
         place(play, 276, 440, 94, 94)
         place(next, 433, 443, 88, 88)
-        place(shortcuts[0], 0, 564, 208, 66)
-        place(shortcuts[1], 220, 564, 207, 66)
-        place(shortcuts[2], 439, 564, 206, 66)
+        if (native) {
+            place(shortcuts[0], 0, 564, 164, 66)
+            place(shortcuts[1], 174, 564, 184, 66)
+            place(shortcuts[2], 368, 564, 176, 66)
+            place(shortcuts[3], 554, 564, 124, 66)
+        } else {
+            place(shortcuts[0], 0, 564, 208, 66)
+            place(shortcuts[1], 220, 564, 207, 66)
+            place(shortcuts[2], 439, 564, 206, 66)
+        }
         place(track, 2, 374, 642, 4)
         place(progress, 2, 374, 642, 4)
         progress.pivotX = 0f

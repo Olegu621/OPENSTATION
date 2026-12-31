@@ -208,7 +208,7 @@ extern "C" int os_menu_voice(bool, const char*, size_t, char*, size_t);
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.53";
+constexpr const char* kFirmwareVersion = "2.0.54";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2060,6 +2060,7 @@ int main(int argc, char** argv) {
         if (is_one) {
             const bool plugged = hw::read_yst1_hdmi_plugged();
             const bool use_hdmi = enabled && plugged;
+            leds.set_hdmi_output(use_hdmi);
             const std::string want_prop = use_hdmi ? "hdmi" : "speakers";
             if (want_prop != last_yst1_route_prop) {
                 const auto sr = run_argv_with_timeout({"/system/bin/setprop", "sys.yst1_audio_route", want_prop}, 2, 128);
@@ -2076,6 +2077,7 @@ int main(int argc, char** argv) {
             return;
         }
         const int desired = enabled ? 1 : 0;
+        leds.set_hdmi_output(enabled);
         if (hdmi_requested_state.exchange(desired) != desired) {
             hdmi_policy_failed.store(false);
         }
