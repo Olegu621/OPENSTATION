@@ -140,6 +140,10 @@ fn edid_has_4k(text: &str) -> bool {
 trait Driver {
     fn read(&self, attr: &str) -> String;
     fn set(&self, name: &str) -> bool;
+    fn set_color(&self, color: &str) -> bool {
+        let _ = color;
+        false
+    }
 }
 struct Android;
 impl Driver for Android {
@@ -164,6 +168,14 @@ impl Driver for Android {
         OpenOptions::new()
             .write(true)
             .open(OUTPUT)
+            .and_then(|mut f| f.write(line.as_bytes()))
+            .is_ok_and(|n| n == line.len())
+    }
+    fn set_color(&self, color: &str) -> bool {
+        let line = format!("{color}\n");
+        OpenOptions::new()
+            .write(true)
+            .open(format!("{TX}/attr"))
             .and_then(|mut f| f.write(line.as_bytes()))
             .is_ok_and(|n| n == line.len())
     }
@@ -280,6 +292,16 @@ fn color_token(raw: &str) -> Option<String> {
     }
 }
 
+fn supported_colors(hw: &impl Driver) -> Vec<String> {
+    let mut supported = Vec::new();
+    for token in hw.read("dc_cap").lines().filter_map(color_token) {
+        if !supported.contains(&token) {
+            supported.push(token);
+        }
+    }
+    supported
+}
+
 fn inspect(hw: &impl Driver) -> Value {
     let modes = Modes::read(hw);
     let mut out = modes.describe();
@@ -287,12 +309,7 @@ fn inspect(hw: &impl Driver) -> Value {
         return out;
     }
     let color = color_token(&hw.read("attr"));
-    let mut supported = Vec::new();
-    for token in hw.read("dc_cap").lines().filter_map(color_token) {
-        if !supported.contains(&token) {
-            supported.push(token);
-        }
-    }
+    let supported = supported_colors(hw);
     // Discard the mixed snapshot if the output changed during discovery.
     // Never use colour capabilities to grant a mode or write a sysfs node.
     if hw.read("hpd_state") != "1" || hw.read("current") != modes.current {
@@ -326,27 +343,92 @@ fn apply(hw: &impl Driver, body: &[u8]) -> (u32, Value) {
     let Ok(data) = serde_json::from_slice::<Value>(body) else {
         return problem(400, "missing mode");
     };
-    let Some(name) = data["mode"].as_str().map(str::trim).filter(|s| name_ok(s)) else {
-        return problem(400, "missing mode");
+    let req_color = match data.get("color") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(raw) = v.as_str().map(str::trim) else {
+                return problem(400, "invalid color format");
+            };
+            if raw.is_empty() {
+                None
+            } else {
+                let Some(tok) = color_token(raw) else {
+                    return problem(400, "invalid color format");
+                };
+                Some(tok)
+            }
+        }
     };
+    let req_mode = match data.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let Some(s) = v.as_str().map(str::trim) else {
+                return problem(400, "missing mode");
+            };
+            if s.is_empty() { None } else { Some(s) }
+        }
+    };
+    if req_mode.is_none() && req_color.is_none() {
+        return problem(400, "missing mode");
+    }
     let Ok(_lock) = SWITCH.try_lock() else {
         return problem(409, "display busy");
     };
     let caps = Modes::read(hw);
-    if !caps.available.iter().any(|s| s == name) || hw.read("hpd_state") == "0" {
+    if hw.read("hpd_state") == "0" {
         return problem(400, "mode not available on connected display");
     }
-    if caps.current != name && !hw.set(name) {
+    let name = match req_mode {
+        Some(s) if name_ok(s) => s.to_owned(),
+        Some(_) => return problem(400, "missing mode"),
+        None if name_ok(&caps.current) => caps.current.clone(),
+        None => return problem(400, "missing mode"),
+    };
+    let mode_ok =
+        caps.available.iter().any(|s| s == &name) || (req_color.is_some() && name == caps.current);
+    if !mode_ok {
+        return problem(400, "mode not available on connected display");
+    }
+    let prev_color = color_token(&hw.read("attr"));
+    if let Some(ref color) = req_color {
+        let supported = supported_colors(hw);
+        if !supported.contains(color) {
+            return problem(400, "color format not available on connected display");
+        }
+        if prev_color.as_deref() != Some(color.as_str()) && !hw.set_color(color) {
+            return problem(500, "color write failed");
+        }
+    }
+    // Re-apply the timing after changing attr so Amlogic amhdmitx renegotiates output.
+    if (caps.current != name || req_color.is_some()) && !hw.set(&name) {
+        if let (Some(color), Some(prev)) = (&req_color, &prev_color)
+            && prev != color
+        {
+            let _ = hw.set_color(prev);
+        }
         return problem(500, "write failed");
     }
     let active = hw.read("current");
     let applied =
-        active == name || Timing::parse(name).is_some_and(|t| Some(t) == Timing::parse(&active));
-    (
-        200,
-        json!({"ok":true,"mode":name,"activeMode":active,"activeLabel":label(&active),
-        "appliedNow":applied,"rebootHint":!applied}),
-    )
+        active == name || Timing::parse(&name).is_some_and(|t| Some(t) == Timing::parse(&active));
+    let active_color = color_token(&hw.read("attr"));
+    let mut out = json!({
+        "ok": true,
+        "mode": name,
+        "activeMode": active,
+        "activeLabel": label(&active),
+        "appliedNow": applied,
+        "rebootHint": !applied,
+    });
+    if let Some(color) = req_color {
+        let color_applied = active_color.as_deref() == Some(color.as_str());
+        out["color"] = json!(color);
+        out["colorAppliedNow"] = json!(color_applied);
+    }
+    if let Some(c) = active_color {
+        out["activeColor"] = json!(c);
+    }
+    (200, out)
 }
 
 fn show_native_settings() -> (u32, Value) {
@@ -423,14 +505,17 @@ pub unsafe extern "C" fn os_hdmi_release(value: *mut c_char) {
 mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+    static TEST_APPLY_MU: Mutex<()> = Mutex::new(());
     #[derive(Default)]
     struct Sink<'a> {
         caps: &'a str,
         edid: &'a str,
         color: &'a str,
+        color_state: RefCell<String>,
         colors: &'a str,
         current: RefCell<String>,
         writes: RefCell<Vec<String>>,
+        color_writes: RefCell<Vec<String>>,
         plugged: Cell<Option<bool>>,
         lose_signal: bool,
         refuse: bool,
@@ -439,7 +524,14 @@ mod tests {
         fn read(&self, attr: &str) -> String {
             match attr {
                 "disp_cap" => self.caps.into(),
-                "attr" => self.color.into(),
+                "attr" => {
+                    let st = self.color_state.borrow();
+                    if st.is_empty() {
+                        self.color.into()
+                    } else {
+                        st.clone()
+                    }
+                }
                 "dc_cap" => self.colors.into(),
                 "current" => self.current.borrow().clone(),
                 "hpd_state" => match self.plugged.get() {
@@ -461,6 +553,13 @@ mod tests {
             self.writes.borrow_mut().push(name.into());
             if !self.refuse {
                 self.current.replace(name.into());
+            }
+            !self.refuse
+        }
+        fn set_color(&self, color: &str) -> bool {
+            self.color_writes.borrow_mut().push(color.into());
+            if !self.refuse {
+                self.color_state.replace(color.into());
             }
             !self.refuse
         }
@@ -591,6 +690,7 @@ mod tests {
     }
     #[test]
     fn caps_and_hotplug_are_authoritative() {
+        let _guard = TEST_APPLY_MU.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = Sink {
             caps: "1080p60hz\nnull edid\n../bad\n2160p60hz420\n4k2k-50hz",
             ..Sink::default()
@@ -628,6 +728,39 @@ mod tests {
         s.refuse = true;
         assert_eq!(send(&s, "1080p60hz").0, 500);
         assert_eq!(s.read("current"), "2160p60hz420");
+    }
+
+    #[test]
+    fn color_format_switch_validates_dc_cap_and_reapplies_mode() {
+        let _guard = TEST_APPLY_MU.lock().unwrap_or_else(|e| e.into_inner());
+        let s = Sink {
+            caps: "1080p60hz\n2160p60hz",
+            colors: "420,12bit\nrgb,8bit\n444,8bit",
+            color_state: RefCell::new("420,12bit".into()),
+            current: RefCell::new("1080p60hz".into()),
+            plugged: Cell::new(Some(true)),
+            ..Sink::default()
+        };
+        assert_eq!(apply(&s, json!({"color":"444,12bit"}).to_string().as_bytes()).0, 400);
+        assert_eq!(apply(&s, json!({"color":"../bad"}).to_string().as_bytes()).0, 400);
+        assert!(s.color_writes.borrow().is_empty());
+        let (code, body) = apply(&s, json!({"color":"rgb,8bit"}).to_string().as_bytes());
+        assert_eq!(code, 200);
+        assert_eq!(body["color"], "rgb,8bit");
+        assert_eq!(body["colorAppliedNow"], true);
+        assert_eq!(&*s.color_writes.borrow(), &["rgb,8bit"]);
+        assert_eq!(&*s.writes.borrow(), &["1080p60hz"]);
+        let (code2, body2) = apply(
+            &s,
+            json!({"mode":"2160p60hz","color":"444,8bit"}).to_string().as_bytes(),
+        );
+        assert_eq!(code2, 200);
+        assert_eq!(body2["appliedNow"], true);
+        assert_eq!(body2["colorAppliedNow"], true);
+        assert_eq!(&*s.color_writes.borrow(), &["rgb,8bit", "444,8bit"]);
+        assert_eq!(&*s.writes.borrow(), &["1080p60hz", "2160p60hz"]);
+        s.plugged.set(Some(false));
+        assert_eq!(apply(&s, json!({"color":"rgb,8bit"}).to_string().as_bytes()).0, 400);
     }
 
     #[test]
