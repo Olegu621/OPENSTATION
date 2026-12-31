@@ -310,16 +310,30 @@ internal object DspEffectMapper {
     }
 
     @TargetApi(Build.VERSION_CODES.P)
-    fun verifyEffect(dp: DynamicsProcessing, cmd: DspCommand, full: Boolean, headroom: Float): Boolean {
-        if (!dp.enabled || !dp.hasControl()) return false
+    fun diagnoseEffect(dp: DynamicsProcessing, cmd: DspCommand, full: Boolean, headroom: Float): String? {
+        if (!dp.enabled) return "enabled=false"
+        if (!dp.hasControl()) return "hasControl=false"
+        val expectedInput = (cmd.preGainDb + headroom).coerceIn(-18f, 12f)
         for (channel in 0..1) {
             val input = dp.getInputGainByChannelIndex(channel)
             val eq = if (full) dp.getPostEqByChannelIndex(channel) else null
             val gains = if (eq == null) FloatArray(0) else FloatArray(eq.bandCount) { eq.getBand(it).gain }
-            if (!DspReceipt.matches(cmd, headroom, input, full, eq?.isEnabled == true, gains)) return false
+            if (!DspReceipt.matches(cmd, headroom, input, full, eq?.isEnabled == true, gains)) {
+                val postActive = cmd.enabled && cmd.postEqBands.any { kotlin.math.abs(it.gainDb) > 0.02f }
+                val bandDiff = if (full && eq != null && eq.bandCount == cmd.postEqBands.size) {
+                    val idx = gains.indices.firstOrNull { i ->
+                        !gains[i].isFinite() || kotlin.math.abs(gains[i] - cmd.postEqBands[i].gainDb) > 0.1f
+                    }
+                    if (idx != null) " band[$idx]=${gains[idx]} expected=${cmd.postEqBands[idx].gainDb}" else ""
+                } else ""
+                return "ch$channel input=$input expected=$expectedInput full=$full postEn=${eq?.isEnabled} expectedPostEn=$postActive bands=${gains.size} expectedBands=${cmd.postEqBands.size}$bandDiff"
+            }
         }
-        return true
+        return null
     }
+
+    fun verifyEffect(dp: DynamicsProcessing, cmd: DspCommand, full: Boolean, headroom: Float): Boolean =
+        diagnoseEffect(dp, cmd, full, headroom) == null
 
     @TargetApi(Build.VERSION_CODES.P)
     fun applyToDynamicsProcessing(

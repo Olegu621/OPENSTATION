@@ -187,6 +187,11 @@ class SetupWizardActivity : Activity() {
             view.setOnPreparedListener { player ->
                 if (view === film && pos > 0) player.seekTo(pos)
             }
+            if (resources.getIdentifier(name, "raw", packageName) == 0) {
+                videoReady(handle, false)
+                screen.invalidate()
+                return@post
+            }
             view.setVideoURI(Uri.parse("android.resource://$packageName/raw/$name"))
             view.start()
         }

@@ -1,0 +1,49 @@
+{
+  "name": "OpenStation Max",
+  "edition": "OpenStation Max",
+  "channel": "max",
+  "device": "yandexstation_2",
+  "isBeta": false,
+  "version": "2.0.52",
+  "autonomous": true,
+  "changelog": "OpenStation Max 2.0.52: добавлен двухшаговый переход со старых версий (2.0.18 и ниже) через manifest.json → manifest-v2.json. Исправлен контроль глобального DynamicsProcessing/эквалайзера на Session 0 (приоритет, проверка setEnabled/hasControl, однократное восстановление и диагностика readback).",
+  "buildTimeUtc": "2026-12-31T12:34:19Z",
+  "files": {
+    "daemon": {
+      "fileName": "openstationd",
+      "size": 22987760,
+      "sha256": "8f0ddf5aef375f42ff2a15cca2e795be148529031ef321c09c4d73d858ec90a7",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/openstationd"
+    },
+    "bootlogod": {
+      "fileName": "bootlogod",
+      "size": 672128,
+      "sha256": "b0000bafefd38ff408b9b5539fecf54a013ebe9e8fa3f89d52ea26a5c7fd42a8",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/bootlogod"
+    },
+    "launcher": {
+      "fileName": "OpenStationLauncher.apk",
+      "size": 44096820,
+      "sha256": "a63789d8847357c5af433878edae893c6cdb16b1d42a3f20f2f451cfcacab95a",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/OpenStationLauncher.apk"
+    },
+    "ime": {
+      "fileName": "OpenStationIME.apk",
+      "size": 685999,
+      "sha256": "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/OpenStationIME.apk"
+    },
+    "optionalBootanimation": {
+      "fileName": "bootanimation.zip",
+      "size": 6709382,
+      "sha256": "8fa9b41c8cefc5597c87f4bec33eb7dfa6889fea0b9a327ae6c8a3b4aa8c0b86",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/bootanimation.zip"
+    },
+    "bootlogo": {
+      "fileName": "logo.img",
+      "size": 2252608,
+      "sha256": "349bfd8074c83e7ddc8ef51bc88b9d3d93a3118871e1442866f1e82f17ffc444",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.52/logo.img"
+    }
+  }
+}

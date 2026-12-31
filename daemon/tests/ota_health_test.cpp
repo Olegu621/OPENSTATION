@@ -17,10 +17,13 @@ static void check_release_tracks() {
                                 model == DeviceKind::One ? "firmware/one" : "firmware/midi";
         const std::string suffix = model == DeviceKind::Max ? "" :
                                    model == DeviceKind::One ? "-one" : "-midi";
+        const bool uses_v2_manifest = model == DeviceKind::One || model == DeviceKind::Max;
         assert(ota_track::manifest_path(profile, "stable") ==
-               dir + (model == DeviceKind::One ? "/manifest-v2.json" : "/manifest.json"));
-        if (model == DeviceKind::One) {
+               dir + (uses_v2_manifest ? "/manifest-v2.json" : "/manifest.json"));
+        if (uses_v2_manifest) {
             assert(std::string(profile.ota_manifest_rel_path) == dir + "/manifest.json");
+        }
+        if (model == DeviceKind::One) {
             assert(!should_flag_ota_apk_component(false, "old", "old", 1));
             assert(should_flag_ota_apk_component(true, "old", "new", 0));
             assert(!should_flag_ota_apk_component(false, "new", "new", 0));

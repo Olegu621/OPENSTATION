@@ -125,8 +125,8 @@ internal class SaverBackdrop(context: Context) : FrameLayout(context) {
         if (warming == id) return
         val token = ++generation
         when (id) {
-            ScreensaverScenes.SCENE_PLANET_EARTH -> changeVideo(id, R.raw.saver_earth, token)
-            ScreensaverScenes.SCENE_FIREPLACE -> changeVideo(id, R.raw.saver_fireplace, token)
+            ScreensaverScenes.SCENE_PLANET_EARTH -> changeVideo(id, rawResId("saver_earth"), token)
+            ScreensaverScenes.SCENE_FIREPLACE -> changeVideo(id, rawResId("saver_fireplace"), token)
             else -> loadPhoto(id, token)
         }
     }
@@ -288,7 +288,17 @@ internal class SaverBackdrop(context: Context) : FrameLayout(context) {
         showingVideo = false
     }
 
+    private fun rawResId(name: String): Int =
+        resources.getIdentifier(name, "raw", context.packageName)
+
     private fun changeVideo(id: String, res: Int, token: Long) {
+        if (res == 0) {
+            if (token != generation) return
+            busy = false
+            if (goal == id) goal = ScreensaverScenes.SCENE_AURORA
+            advance()
+            return
+        }
         fun start() {
             if (token != generation) return
             video.onFirstFrameReady = {

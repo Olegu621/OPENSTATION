@@ -71,7 +71,7 @@
 
 | Модель | Бренд | Статус | Адрес в сети | Канал OTA | Инструкция |
 |---|---|---|---|---|---|
-| **Яндекс Станция Макс** (`yandexstation_2`: `0008`, `00052`, `00053`) | **OpenStation Max** | **СТАБИЛЬНО** | `station-max.local:8080` | `max` (`firmware/manifest.json`) | [фото-гайд](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) |
+| **Яндекс Станция Макс** (`yandexstation_2`: `0008`, `00052`, `00053`) | **OpenStation Max** | **СТАБИЛЬНО** | `station-max.local:8080` | `max` (`firmware/manifest-v2.json`; мост для `<= 2.0.18` — `firmware/manifest.json`) | [фото-гайд](https://telegra.ph/Ustanovka-OpenStation-Max-2010-s-telefona-12-19) |
 | **Яндекс Станция Миди** (`YNDX-00054` / `cucumber`) | **OpenStation Midi** | **БЕТА** | `station-midi.local:8080` | `midi` (`firmware/midi/manifest.json`) | [docs/STATION_MIDI.md](docs/STATION_MIDI.md) |
 | **Яндекс Станция 1** (`YNDX-0001` / `tulip-d1`, Android 6.0.1) | **OpenStation One** | **БЕТА** | `station-one.local:8080` | `one` (`firmware/one/manifest-v2.json`) | [docs/STATION_ONE.md](docs/STATION_ONE.md) |
 
