@@ -134,6 +134,8 @@ impl Listener {
     }
 }
 #[cfg(feature = "server")]
+pub mod interop;
+#[cfg(feature = "server")]
 pub mod server;
 
 #[cfg(test)]

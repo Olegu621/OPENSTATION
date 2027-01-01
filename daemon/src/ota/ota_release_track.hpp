@@ -45,9 +45,13 @@ inline std::string directory(const platform::DeviceProfile& profile, const std::
 inline std::string manifest_path(const platform::DeviceProfile& profile, const std::string& track) {
     // One 2.0.46 cannot install a changed launcher on Android 6. The original
     // stable URL remains a daemon-only bridge with the 2.0.46 launcher hash.
-    // Once upgraded, the API 23 installer can safely finish the APK update.
+    // Max <= 2.0.18 rejects OTA artifacts larger than 32 MiB. Its original
+    // stable URL serves a compact (< 32 MiB) bridge launcher + new daemon;
+    // once upgraded, the 64 MiB installer fetches the full APK from manifest-v2.json.
     if (track == "beta") return directory(profile, track) + "/manifest.json";
-    if (profile.kind == platform::DeviceKind::One) return directory(profile, track) + "/manifest-v2.json";
+    if (profile.kind == platform::DeviceKind::One || profile.kind == platform::DeviceKind::Max) {
+        return directory(profile, track) + "/manifest-v2.json";
+    }
     return profile.ota_manifest_rel_path;
 }
 

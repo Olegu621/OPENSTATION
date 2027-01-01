@@ -2,7 +2,6 @@ package com.openstation.launcher
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Handler
 import android.os.Looper
@@ -11,16 +10,21 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.HttpURLConnection
-import java.net.InetAddress
 import java.net.URL
-import java.net.URLEncoder
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
+
+// All events arrive on the main looper. Rust tracks ordered completion and
+// sends receipts off the UI thread, without the text of the utterance.
+private object LocalSpeechEvents {
+    init { System.loadLibrary("openstation_setup") }
+    external fun begin(id: Long, truncated: Boolean)
+    external fun online(id: Long, text: String): Array<String>?
+    external fun loaded(id: Long, index: Int, ok: Boolean): Int
+    external fun played(id: Long, index: Int, ok: Boolean): Int
+    external fun end(id: Long, kind: Int)
+}
 
 /**
  * Main-thread owner for non-Live spoken replies (PC, Cloud, ChatGPT OAuth fallback, local alerts).
@@ -49,10 +53,11 @@ internal class LocalSpeech(private val context: Context) {
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
 
-    fun say(id: Long, text: String, pc: Boolean) {
+    fun say(id: Long, text: String, pc: Boolean, truncated: Boolean) {
         if (closed || id <= 0) return
         stop()
         current = id
+        LocalSpeechEvents.begin(id, truncated)
         phrase = text
         isPc = pc
         val gen = generation.incrementAndGet()
@@ -92,7 +97,13 @@ internal class LocalSpeech(private val context: Context) {
                     if (ready) {
                         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                             override fun onStart(utteranceId: String?) {}
-                            override fun onDone(utteranceId: String?) { handler.post { finish(utteranceId?.toLongOrNull() ?: 0) } }
+                            override fun onDone(utteranceId: String?) {
+                                handler.post {
+                                    if (onlineStartedGen != generation.get()) {
+                                        finish(utteranceId?.toLongOrNull() ?: 0, ENGINE_DONE)
+                                    }
+                                }
+                            }
                             @Deprecated("Deprecated in Java")
                             override fun onError(utteranceId: String?) { handler.post { fallbackOrOnline(utteranceId?.toLongOrNull() ?: 0) } }
                             override fun onError(utteranceId: String?, errorCode: Int) { handler.post { fallbackOrOnline(utteranceId?.toLongOrNull() ?: 0) } }
@@ -135,79 +146,36 @@ internal class LocalSpeech(private val context: Context) {
         if (onlineStartedGen == gen) return
         onlineStartedGen = gen
         handler.removeCallbacks(timeout)
-        val chunks = splitTtsChunks(rawText)
+        val chunks = LocalSpeechEvents.online(id, rawText) ?: return fallbackClip(id)
         if (chunks.isEmpty()) return fallbackClip(id)
 
-        val futures = Array(chunks.size) { CompletableFuture<File?>() }
         thread(isDaemon = true, name = "LocalSpeechTts-$id") {
-            try {
-                val firstFile = downloadTtsChunk(id, 0, chunks[0], gen)
-                futures[0].complete(firstFile)
-                if (firstFile == null) {
-                    for (i in 1 until futures.size) futures[i].complete(null)
-                    handler.post {
-                        if (generation.get() == gen && current == id && !closed) {
-                            fallbackClip(id)
-                        }
-                    }
-                    return@thread
-                }
-
+            for ((index, url) in chunks.withIndex()) {
+                if (generation.get() != gen || closed) return@thread
+                val file = downloadTtsChunk(id, index, url, gen)
                 handler.post {
-                    if (generation.get() != gen || current != id || closed) {
-                        runCatching { firstFile.delete() }
-                        return@post
+                    if (generation.get() == gen && current == id && !closed) {
+                        onMediaAction(id, gen, LocalSpeechEvents.loaded(id, index, file != null))
+                    } else {
+                        runCatching { file?.delete() }
                     }
-                    playChunkIndex(id, gen, futures, 0)
                 }
-
-                // Sequentially prefetch remaining chunks; each slot resolves independently.
-                for (i in 1 until chunks.size) {
-                    if (generation.get() != gen || closed) break
-                    val f = downloadTtsChunk(id, i, chunks[i], gen)
-                    futures[i].complete(f)
-                }
-            } finally {
-                for (fut in futures) {
-                    if (!fut.isDone) fut.complete(null)
-                }
+                if (file == null) return@thread
             }
         }
     }
 
-    private fun playChunkIndex(
-        id: Long,
-        gen: Long,
-        futures: Array<CompletableFuture<File?>>,
-        index: Int,
-    ) {
-        if (generation.get() != gen || current != id || closed) return
-        if (index >= futures.size) return finish(id)
+    private fun ttsFile(id: Long, gen: Long, index: Int) =
+        File(context.cacheDir, "os_tts_${id}_${gen}_${index}.mp3")
 
-        val fut = futures[index]
-        if (fut.isDone) {
-            val file = runCatching { fut.getNow(null) }.getOrNull()
-            if (file != null) playFileChunk(id, gen, futures, index, file)
-            else if (index == 0) fallbackClip(id)
-            else playChunkIndex(id, gen, futures, index + 1)
-            return
-        }
-
-        thread(isDaemon = true, name = "LocalSpeechWait-$id") {
-            val file = try {
-                fut.get(10_500L, TimeUnit.MILLISECONDS)
-            } catch (_: Exception) {
-                null
-            }
-            handler.post {
-                if (generation.get() != gen || current != id || closed) {
-                    if (file != null) runCatching { file.delete() }
-                    return@post
-                }
-                if (file != null) playFileChunk(id, gen, futures, index, file)
-                else if (index == 0) fallbackClip(id)
-                else playChunkIndex(id, gen, futures, index + 1)
-            }
+    // Rust hands the looper the next file index or a terminal action.
+    private fun onMediaAction(id: Long, gen: Long, action: Int) {
+        when (action) {
+            -1 -> Unit
+            -2 -> finish(id, MEDIA_DONE)
+            -3 -> fallbackClip(id)
+            -4 -> finish(id)
+            else -> playFileChunk(id, gen, action, ttsFile(id, gen, action))
         }
     }
 
@@ -223,7 +191,6 @@ internal class LocalSpeech(private val context: Context) {
     private fun playFileChunk(
         id: Long,
         gen: Long,
-        futures: Array<CompletableFuture<File?>>,
         index: Int,
         file: File,
     ) {
@@ -246,54 +213,55 @@ internal class LocalSpeech(private val context: Context) {
                 try {
                     readyMp.start()
                 } catch (e: Exception) {
-                    Log.w(TAG, "Online TTS start failed on chunk $index: ${e.message}")
+                    Log.w(TAG, "Online TTS start failed on chunk $index: ${e.javaClass.simpleName}")
                     if (player === readyMp) player = null
                     runCatching { readyMp.release() }
                     runCatching { file.delete() }
                     if (generation.get() == gen && current == id && !closed) {
-                        if (index == 0) fallbackClip(id) else playChunkIndex(id, gen, futures, index + 1)
+                        onMediaAction(id, gen, LocalSpeechEvents.played(id, index, false))
                     }
                 }
             }
             mp.setOnCompletionListener {
-                if (player === mp) player = null
+                if (player !== mp) return@setOnCompletionListener
+                player = null
                 runCatching { mp.release() }
                 runCatching { file.delete() }
                 if (generation.get() == gen && current == id && !closed) {
-                    playChunkIndex(id, gen, futures, index + 1)
+                    onMediaAction(id, gen, LocalSpeechEvents.played(id, index, true))
                 }
             }
             mp.setOnErrorListener { _, _, _ ->
-                if (player === mp) player = null
+                if (player !== mp) return@setOnErrorListener true
+                player = null
                 runCatching { mp.release() }
                 runCatching { file.delete() }
                 if (generation.get() == gen && current == id && !closed) {
-                    if (index == 0) fallbackClip(id) else playChunkIndex(id, gen, futures, index + 1)
+                    onMediaAction(id, gen, LocalSpeechEvents.played(id, index, false))
                 }
                 true
             }
             player = mp
             mp.prepareAsync()
         } catch (e: Exception) {
-            Log.w(TAG, "Online TTS playback failed on chunk $index: ${e.message}")
+            Log.w(TAG, "Online TTS playback failed on chunk $index: ${e.javaClass.simpleName}")
             if (player === mp) player = null
             runCatching { mp.release() }
             runCatching { file.delete() }
             if (generation.get() == gen && current == id && !closed) {
-                if (index == 0) fallbackClip(id) else playChunkIndex(id, gen, futures, index + 1)
+                onMediaAction(id, gen, LocalSpeechEvents.played(id, index, false))
             }
         }
     }
 
-    private fun downloadTtsChunk(id: Long, index: Int, text: String, gen: Long): File? {
+    private fun downloadTtsChunk(id: Long, index: Int, urlStr: String, gen: Long): File? {
         if (generation.get() != gen || closed) return null
-        val encoded = try { URLEncoder.encode(text, "UTF-8") } catch (_: Exception) { return null }
-        val lang = if (containsCyrillic(text)) "ru" else "en"
-        val urlStr = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=$lang&q=$encoded"
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
+                instanceFollowRedirects = false
+                useCaches = false
                 connectTimeout = 4000
                 readTimeout = 6000
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 9; OpenStationMax)")
@@ -305,7 +273,7 @@ internal class LocalSpeech(private val context: Context) {
             }
             val ctype = conn.contentType?.lowercase().orEmpty()
             if (ctype.isNotEmpty() && !ctype.contains("audio/") && !ctype.contains("octet-stream")) {
-                Log.w(TAG, "TTS unexpected Content-Type '$ctype' on chunk $index")
+                Log.w(TAG, "TTS unexpected Content-Type on chunk $index")
                 return null
             }
             val buf = ByteArrayOutputStream(16 * 1024)
@@ -324,7 +292,7 @@ internal class LocalSpeech(private val context: Context) {
             }
             val bytes = buf.toByteArray()
             if (bytes.size < 256 || generation.get() != gen || closed) return null
-            val out = File(context.cacheDir, "os_tts_${id}_${gen}_${index}.mp3")
+            val out = ttsFile(id, gen, index)
             out.writeBytes(bytes)
             val keep = synchronized(tempFiles) {
                 if (generation.get() == gen && !closed) {
@@ -340,7 +308,7 @@ internal class LocalSpeech(private val context: Context) {
             }
             out
         } catch (e: Exception) {
-            Log.w(TAG, "TTS fetch failed on chunk $index: ${e.message}")
+            Log.w(TAG, "TTS fetch failed on chunk $index: ${e.javaClass.simpleName}")
             null
         } finally {
             conn?.disconnect()
@@ -431,7 +399,7 @@ internal class LocalSpeech(private val context: Context) {
         }
     }
 
-    private fun finish(id: Long) {
+    private fun finish(id: Long, kind: Int = 0) {
         if (id <= 0 || current != id) return
         current = 0L
         phrase = ""
@@ -440,12 +408,7 @@ internal class LocalSpeech(private val context: Context) {
         runCatching { engine?.stop() }
         releaseCurrentPlayer()
         cleanupTempFiles()
-        thread(isDaemon = true, name = "LocalSpeechDone") {
-            try {
-                val data = "{\"cmd\":\"local_speech_done\",\"id\":$id}".toByteArray()
-                DatagramSocket().use { it.send(DatagramPacket(data, data.size, InetAddress.getByName("127.0.0.1"), 8087)) }
-            } catch (_: Exception) {}
-        }
+        LocalSpeechEvents.end(id, kind)
     }
 
     fun stop() {
@@ -467,66 +430,9 @@ internal class LocalSpeech(private val context: Context) {
     }
 
     companion object {
+        private const val ENGINE_DONE = 1
+        private const val MEDIA_DONE = 2
         private const val TAG = "LocalSpeech"
-        private const val MAX_CHUNKS = 12
         private const val MAX_MP3_BYTES = 512 * 1024
-        private val MD_LINK_RE = Regex("\\[([^\\]]+)]\\([^)]+\\)")
-        private val MD_NOISE_RE = Regex("[*_`~#]+")
-        private val SPACE_RE = Regex("\\s+")
-
-        internal fun containsCyrillic(text: String): Boolean =
-            text.any { it in '\u0400'..'\u04FF' }
-
-        internal fun cleanSpokenText(raw: String): String {
-            var s = MD_LINK_RE.replace(raw, "$1")
-            s = MD_NOISE_RE.replace(s, "")
-            s = s.replace("\r\n", ". ").replace('\n', ' ')
-            return SPACE_RE.replace(s, " ").trim()
-        }
-
-        internal fun splitTtsChunks(raw: String, maxLen: Int = 180): List<String> {
-            val clean = cleanSpokenText(raw)
-            if (clean.isEmpty()) return emptyList()
-            val limit = maxLen.coerceIn(40, 200)
-            val out = mutableListOf<String>()
-            var pos = 0
-            while (pos < clean.length && out.size < MAX_CHUNKS) {
-                while (pos < clean.length && clean[pos] == ' ') pos++
-                if (pos >= clean.length) break
-                val rem = clean.length - pos
-                if (rem <= limit) {
-                    val tail = clean.substring(pos).trim()
-                    if (tail.isNotEmpty()) out.add(tail)
-                    break
-                }
-                val end = pos + limit
-                var cut = -1
-                for (i in end downTo pos + limit / 3) {
-                    val ch = clean[i - 1]
-                    if ((ch == '.' || ch == '!' || ch == '?') && (i >= clean.length || clean[i] == ' ')) {
-                        cut = i
-                        break
-                    }
-                }
-                if (cut < 0) {
-                    for (i in end downTo pos + limit / 2) {
-                        val ch = clean[i - 1]
-                        if ((ch == ',' || ch == ';' || ch == ':' || ch == '—') && (i >= clean.length || clean[i] == ' ')) {
-                            cut = i
-                            break
-                        }
-                    }
-                }
-                if (cut < 0) {
-                    val sp = clean.lastIndexOf(' ', end)
-                    if (sp > pos) cut = sp
-                }
-                if (cut <= pos) cut = end
-                val piece = clean.substring(pos, cut).trim()
-                if (piece.isNotEmpty()) out.add(piece)
-                pos = cut
-            }
-            return out
-        }
     }
 }

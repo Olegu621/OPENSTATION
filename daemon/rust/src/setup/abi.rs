@@ -1,5 +1,5 @@
-//! The C++ shell supplies local device facts and four already existing system
-//! operations. No request body is ever merged into the trusted snapshot.
+//! The C++ shell supplies local device facts and dispatches system operations.
+//! No request body is ever merged into the trusted snapshot.
 use super::{Controller, Effect, Stage, flag, json, number, text};
 use serde_json::Value;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -110,6 +110,11 @@ fn schedule(
                 response["view"]["ok"] = json!(false);
                 response["view"]["error"] = json!("storage");
             }
+        } else if !accepted && kind == Effect::ResumeBoot.id() {
+            c.flow.attempt.reboot_until = 0;
+            response = c.call(&f, None, now);
+            response["view"]["ok"] = json!(false);
+            response["view"]["error"] = json!("reboot");
         } else if !accepted && matches!(kind, "check" | "install") {
             f["rejected"] = json!(true);
             response = c.call(&f, None, now);
@@ -192,6 +197,7 @@ pub unsafe extern "C" fn os_setup_call(
     let fn_apply = apply.unwrap();
     let call = |op: &str, t: &Value| {
         let id = match op {
+            "resume_boot" => 6,
             "welcome" => 1,
             "check" => 2,
             "install" => 3,
@@ -373,7 +379,8 @@ mod tests {
         assert_eq!(OP.load(Ordering::Relaxed), 2);
         assert_eq!(retry["update"]["phase"], "retry");
         assert_eq!(retry["stage"], "update");
-        assert!(os_setup_due(11400));
+        assert!(!os_setup_due(20399));
+        assert!(os_setup_due(20400));
         fs::remove_dir_all(dir).unwrap();
     }
 

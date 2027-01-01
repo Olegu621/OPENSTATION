@@ -139,6 +139,7 @@ impl Paint {
                 self.arc([0., 0.], 163., [0., 360.], 7., 0x3fcaeaff);
                 self.arc([0., 0.], 163., [(t * 150.) % 360., 110.], 8., CYAN);
             }
+            Stage::Update if txt(u, "phase") == "interrupted" => art::resume_boot(self),
             _ => art::hero(self, c.stage, t, pct),
         }
     }

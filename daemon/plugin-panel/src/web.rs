@@ -7,11 +7,16 @@ mod controls;
 mod discovery;
 mod form;
 mod gemini_route;
+mod ha_mcp;
 mod metrics;
 mod music;
+mod ota;
 mod persona;
 mod phrases;
 mod proxy;
+mod speech;
+mod stereo;
+mod studio;
 mod video;
 mod view;
 
@@ -28,7 +33,10 @@ use web_sys::{Element, Event, HtmlInputElement, ShadowRoot};
 #[wasm_bindgen(start)]
 pub fn start() {
     music::install();
+    ota::install();
     gemini_route::install();
+    ha_mcp::install();
+    speech::install();
     catalog::install();
     discovery::observe();
 }
@@ -38,6 +46,7 @@ struct Panel {
     generation: u64,
     section: String,
     monitor: bool,
+    subtitle: RefCell<String>,
     holder: Element,
     root: ShadowRoot,
     listeners: RefCell<Vec<Listener>>,
@@ -71,28 +80,45 @@ impl Panel {
         let title = info["title"].as_str()?;
         let holder = doc().create_element("div").ok()?;
         holder.set_attribute("data-station-plugin", id).ok()?;
-        let root = view::mount(&holder)?;
+        if let Some(parent) = info["parent"].as_str() {
+            holder.set_attribute("data-module-of", parent).ok()?;
+        }
         let monitor = info["view"] == "monitor";
+        let icon = if monitor {
+            "monitor"
+        } else {
+            info["icon"].as_str().unwrap_or_default()
+        };
+        let root = view::mount(&holder, icon)?;
         let tab = info["layout"] == "tab";
-        text(&root, "name", title);
         text(
             &root,
-            "sub",
-            if monitor {
-                "Смотрите экран и управляйте станцией"
+            "name",
+            if tab && !monitor {
+                "Состояние службы"
             } else {
-                "Статус и события расширения"
+                title
             },
         );
+        if !monitor {
+            holder.set_attribute("data-status", "").ok()?;
+            text(&root, "open", "Журнал");
+            element(&root, "open")
+                .set_attribute("aria-label", &format!("Журнал событий, {title}"))
+                .ok()?;
+        }
         if tab {
             holder.set_attribute("data-plugin-layout", "tab").ok()?;
-            text(&root, "open", "Открыть");
+            if monitor {
+                text(&root, "open", "Открыть");
+            }
         }
         let p = Rc::new(Self {
             id: id.into(),
             generation: info["generation"].as_u64()?,
             section: section.into(),
             monitor,
+            subtitle: RefCell::default(),
             holder,
             root,
             listeners: RefCell::default(),
@@ -142,6 +168,7 @@ impl Panel {
                         } else {
                             p.close();
                             let _ = p.holder.set_attribute("hidden", "");
+                            discovery::close_hidden();
                         }
                         let _ = button
                             .set_attribute("aria-expanded", if opening { "true" } else { "false" });
@@ -155,8 +182,37 @@ impl Panel {
                 .insert_before(&p.holder, container.first_child().as_ref())
                 .ok()?;
         }
+        p.describe(info);
         p.wire();
         Some(p)
+    }
+    fn describe(&self, info: &Value) {
+        let next = if self.monitor {
+            "Смотрите экран и управляйте станцией".into()
+        } else {
+            let state = match info["state"].as_str() {
+                Some("starting") => "Запускается",
+                Some("ready") => "Работает",
+                Some("stopped") => "Остановлено",
+                Some("missing_service_or_pin" | "service_not_trusted") => {
+                    "Проверьте разрешение на запуск"
+                }
+                Some(_) => "Ошибка запуска",
+                None if info["service"] == true => "По запросу",
+                None => "Включено",
+            };
+            if let Some(version) = info["version"].as_str() {
+                format!("{state} · {version}")
+            } else {
+                state.into()
+            }
+        };
+        if *self.subtitle.borrow() != next {
+            if !self.active.get() {
+                text(&self.root, "sub", &next);
+            }
+            self.subtitle.replace(next);
+        }
     }
     fn detached(&self) {
         self.close();
@@ -312,7 +368,7 @@ impl Panel {
     }
     fn visible(&self) -> bool {
         self.holder.is_connected()
-            && !self.holder.has_attribute("hidden")
+            && self.holder.closest("[hidden]").is_ok_and(|v| v.is_none())
             && !doc().hidden()
             && doc()
                 .get_element_by_id(&format!("tab-{}", self.section))
@@ -405,15 +461,7 @@ impl Panel {
         let _ = element(&self.root, "processes").remove_attribute("open");
         self.banner(false);
         self.notice("", false);
-        text(
-            &self.root,
-            "sub",
-            if self.monitor {
-                "Смотрите экран и управляйте станцией"
-            } else {
-                "Статус и события расширения"
-            },
-        );
+        text(&self.root, "sub", &self.subtitle.borrow());
     }
 
     fn pair(self: &Rc<Self>) {

@@ -514,6 +514,11 @@ public:
             return wake_ffi::os_wake_graph(lexicon_.get(), {}, 2, 0, 0, data, n);
         });
     }
+    std::string alert_graph(const std::string& names, uint8_t kind) const {
+        return wake_ffi::render([&](uint8_t* data, size_t n) {
+            return wake_ffi::os_wake_graph(lexicon_.get(), wake_ffi::view(names), 3 + kind, 0, 0, data, n);
+        });
+    }
     std::string idle_graph(const std::string& names, int sensitivity, float score) const {
         return wake_ffi::render([&](uint8_t* data, size_t n) {
             return wake_ffi::os_wake_graph(lexicon_.get(), wake_ffi::view(names), 0, sensitivity, score, data, n);

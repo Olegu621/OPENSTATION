@@ -440,6 +440,8 @@ impl Scene {
                 Control::Op("remote") => "Пульт уже работает",
                 Control::Search => "Искать ещё раз",
                 Control::Op("retry") => "Повторить",
+                Control::Op("defer_update") => "Обновить позже",
+                Control::Op("resume_boot") => "Перезагрузить",
                 Control::Op("wifi") => "Выбрать сеть",
                 Control::Op("assistant" | "music") => "Продолжить",
                 Control::Op("skip_assistant") => "Пропустить",
@@ -506,6 +508,8 @@ impl Scene {
             p.glow([0., 0.], 370., 0x4c3b9eff);
             p.rect([-224., -224., 224., 224.], 32., 0xffffffff);
             p.qr(url, [0., 0.], 425.);
+        } else if self.stage == Stage::Update && yes(&c.data["update"], "canResumeBoot") {
+            art::resume_boot(p);
         } else {
             let hero = if self.stage == Stage::Panel {
                 Stage::Network
@@ -580,9 +584,29 @@ impl Scene {
             Stage::Update => {
                 let hint = c.update_hint(now);
                 p.text(&hint, [0., 509.], 41., true, CYAN);
-                p.text("Оставьте станцию включённой.", [0., 610.], 39., false, SUB);
+                let resume = yes(&c.data["update"], "canResumeBoot");
+                let defer = yes(&c.data["update"], "canDefer");
                 p.text(
-                    "Настройка продолжится автоматически.",
+                    if resume {
+                        "Перезагрузите станцию."
+                    } else if defer {
+                        "Можно продолжить настройку"
+                    } else {
+                        "Оставьте станцию включённой."
+                    },
+                    [0., 610.],
+                    39.,
+                    false,
+                    SUB,
+                );
+                p.text(
+                    if resume {
+                        "Она проверит обновление."
+                    } else if defer {
+                        "и обновить станцию позже."
+                    } else {
+                        "Настройка продолжится автоматически."
+                    },
                     [0., 665.],
                     39.,
                     false,

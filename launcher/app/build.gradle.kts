@@ -11,6 +11,9 @@ if (keystorePropsFile.exists()) {
     keystorePropsFile.inputStream().use { keystoreProps.load(it) }
 }
 
+val bridgeLauncher = providers.gradleProperty("openstationBridgeLauncher").getOrElse("false")
+require(bridgeLauncher == "true" || bridgeLauncher == "false") { "Expected -PopenstationBridgeLauncher=true or false" }
+
 android {
     namespace = "com.openstation.launcher"
     compileSdk = 34
@@ -19,8 +22,33 @@ android {
         applicationId = "com.openstation.launcher"
         minSdk = 23
         targetSdk = 28
-        versionCode = 139
-        versionName = "2.0.50"
+        // Stage 1 bridge stays below the 32 MiB OTA limit in Max <= 2.0.18 while
+        // keeping versionCode strictly above v2.0.51 (140) to prevent downgrades.
+        versionCode = if (bridgeLauncher == "true") 141 else 144
+        versionName = "2.0.54"
+    }
+
+    if (bridgeLauncher == "true") {
+        // Omit large optional MP4 clips in the stage-1 bridge APK; full APK restores them via manifest-v2.json.
+        sourceSets.getByName("main").res.setSrcDirs(emptyList<Any>())
+        val fullRes = file("src/main/res")
+        val bridgeRes = layout.buildDirectory.dir("generated/bridgeRes").get().asFile
+        sourceSets.getByName("main").res.srcDir(bridgeRes)
+        val prepareBridgeRes = tasks.register<Sync>("prepareBridgeRes") {
+            from(fullRes) {
+                exclude(
+                    "raw/saver_earth.mp4",
+                    "raw/saver_fireplace.mp4",
+                    "raw/setup_ready.mp4",
+                    "raw/setup_updated.mp4",
+                    "raw/setup_welcome.mp4"
+                )
+            }
+            into(bridgeRes)
+        }
+        tasks.matching { it.name == "preBuild" }.configureEach {
+            dependsOn(prepareBridgeRes)
+        }
     }
 
     buildFeatures {

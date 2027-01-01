@@ -824,8 +824,8 @@
                 <option value="gemini">Gemini Live</option>
                 <option value="openai">ChatGPT по API-ключу</option>
                 <option value="chatgpt_oauth">ChatGPT по подписке</option>
-                <option value="pc">Модель на домашнем ПК</option>
-                <option value="cloud">Другая модель по API</option>
+                <option value="kvant_local" hidden>Kvant · на станции</option>
+                <option value="cloud">Свой сервер или API</option>
                 <option value="wyoming">Home Assistant (Wyoming)</option>
                 <option value="off">Выключен</option>
               </select>
@@ -850,52 +850,31 @@
               </div>
               <p class="hint">SearXNG запрашивается по адресу <code>searxngUrl/search?q=…&amp;format=json</code> без API-ключей и перенаправлений (лимит 4.5 с). На сервере SearXNG обязательно должен быть включён формат JSON (<code>format=json</code> в <code>settings.yml</code>): если сервер не разрешает JSON или возвращает <strong>403</strong> / ошибку / таймаут, колонка автоматически использует бесплатный встроенный поиск. Адрес берётся только из настроек (параметры URL от модели игнорируются). По <code>http://</code> поисковый запрос передаётся по локальной сети без шифрования.</p>
             </div>
-            <div id="astPcFields" hidden>
-              <div class="form-row">
-                <label for="astPcAddress">Адрес ПК и порт</label>
-                <input type="text" id="astPcAddress" placeholder="192.168.1.20:1234" autocomplete="off" />
-              </div>
-              <div class="form-row">
-                <label for="astPcModel">Название модели на ПК</label>
-                <input type="text" id="astPcModel" placeholder="Имя из списка моделей сервера" autocomplete="off" />
-              </div>
-              <p class="hint">Нужен совместимый с OpenAI сервер в доверенной домашней сети. Станция добавит /v1/chat/completions. Модели с поддержкой вызова функций могут управлять станцией и устройствами. Текст, сведения о станции и результаты команд передаются по HTTP без шифрования.</p>
-            </div>
             <div id="astCloudFields" hidden>
-              <div class="cloud-custom-tabs-bar">
-                <div id="astCloudCustomTabs" class="cloud-custom-tabs"></div>
-                <button type="button" class="cloud-tab-add" id="btnAstCloudAddPreset" title="Сохранить свой пресет провайдера">+</button>
-              </div>
-              <div class="cloud-preset-box">
-                <div id="astCloudPresetGrid" class="cloud-preset-grid">
-                  <button type="button" class="cloud-preset-chip" data-cprov="openai">OpenAI</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="openrouter">OpenRouter</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="groq">Groq</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="gemini_openai">Google Gemini</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="deepseek">DeepSeek</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="glm">GLM (Z.ai)</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="kimi">Kimi</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="qwen">Qwen</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="ollama">Ollama</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="lmstudio">LM Studio</button>
-                  <button type="button" class="cloud-preset-chip" data-cprov="custom">Своё</button>
-                </div>
-              </div>
-              <div class="form-row" hidden>
-                <label for="astCloudProvider">Провайдер</label>
+              <div class="form-row">
+                <label for="astCloudProvider">Сервис или свой сервер</label>
                 <select id="astCloudProvider">
-                  <option value="deepseek">DeepSeek</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="openrouter">OpenRouter</option>
-                  <option value="groq">Groq</option>
-                  <option value="gemini_openai">Google Gemini (OpenAI API)</option>
-                  <option value="glm">GLM (Z.ai)</option>
-                  <option value="kimi">Kimi (Moonshot AI)</option>
-                  <option value="qwen">Qwen (Alibaba Cloud)</option>
-                  <option value="ollama">Ollama</option>
-                  <option value="lmstudio">LM Studio</option>
-                  <option value="custom">Своё</option>
+                  <optgroup id="astCloudSavedGroup" label="Мои модели" hidden></optgroup>
+                  <optgroup id="astCloudPresetGrid" label="Свой сервер">
+                    <option value="custom" data-cprov="custom">Свой адрес</option>
+                    <option value="ollama" data-cprov="ollama">Ollama</option>
+                    <option value="lmstudio" data-cprov="lmstudio">LM Studio</option>
+                  </optgroup>
+                  <optgroup label="Облачные сервисы">
+                    <option value="deepseek" data-cprov="deepseek" selected>DeepSeek</option>
+                    <option value="openai" data-cprov="openai">OpenAI</option>
+                    <option value="openrouter" data-cprov="openrouter">OpenRouter</option>
+                    <option value="groq" data-cprov="groq">Groq</option>
+                    <option value="gemini_openai" data-cprov="gemini_openai">Google Gemini (OpenAI API)</option>
+                    <option value="glm" data-cprov="glm">GLM (Z.ai)</option>
+                    <option value="kimi" data-cprov="kimi">Kimi (Moonshot AI)</option>
+                    <option value="qwen" data-cprov="qwen">Qwen (Alibaba Cloud)</option>
+                  </optgroup>
                 </select>
+              </div>
+              <div class="cloud-custom-tabs-bar">
+                <button type="button" class="btn btn-sm" id="btnAstCloudAddPreset">Сохранить как…</button>
+                <button type="button" class="btn btn-sm" id="btnAstCloudDeletePreset" hidden>Удалить из списка</button>
               </div>
               <div id="astCloudOAuthTip" class="status-banner warn" hidden style="margin:8px 0 12px">
                 <div style="margin-bottom:8px">Здесь нужен платный <strong>API-ключ OpenAI</strong>. Для голосового режима по подписке <strong>ChatGPT Plus / Pro</strong> без API-ключа выберите режим OAuth:</div>
@@ -909,14 +888,14 @@
                 <p class="hint">Скопируйте часть адреса перед .maas.aliyuncs.com из кабинета Model Studio (или укажите полный адрес API ниже).</p>
               </div>
               <div class="form-row">
-                <label for="astCloudBaseUrl">Адрес API</label>
-                <input type="text" id="astCloudBaseUrl" maxlength="256" placeholder="https://api.openai.com/v1" autocomplete="off" />
-                <div class="hint">Текстовая модель · ответ читает выбранный ниже голос. Можно указать любой OpenAI-совместимый URL (станция добавит /chat/completions автоматически).</div>
+                <label for="astCloudBaseUrl">Базовый адрес API</label>
+                <input type="text" inputmode="url" id="astCloudBaseUrl" maxlength="256" placeholder="https://api.example.com/v1" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="astCloudUrlHint" />
+                <div class="hint" id="astCloudUrlHint">В локальной сети подойдёт http://192.168.1.20:1234/v1. Для внешнего сервера используйте HTTPS.</div>
               </div>
               <div class="form-row">
-                <label for="astCloudKey">Ключ</label>
-                <input id="astCloudKey" type="password" maxlength="512" placeholder="не задан" autocomplete="new-password" />
-                <div class="hint">Хранится на колонке и привязан к провайдеру. Пустое поле — оставить сохранённый.</div>
+                <label for="astCloudKey">Ключ API</label>
+                <input id="astCloudKey" type="password" maxlength="512" placeholder="Если нужен для входа" autocomplete="new-password" aria-describedby="astCloudKeyHint" />
+                <div class="hint" id="astCloudKeyHint">Сохранённый ключ действует только для указанного адреса.</div>
               </div>
               <div class="form-row">
                 <label for="astCloudModel">Модель</label>
@@ -926,7 +905,7 @@
                 </div>
                 <datalist id="astCloudModelDatalist"></datalist>
                 <div id="astCloudModelsBox" class="cloud-models-dropdown" hidden></div>
-                <div class="hint" id="astCloudModelsHint">Список моделей появится после ввода адреса и ключа (кнопка «Список»), либо введите ID вручную.</div>
+                <div class="hint" id="astCloudModelsHint" role="status">Выберите модель из списка или введите её имя.</div>
               </div>
               <div id="astDeepSeekVoiceRow" hidden>
                 <div class="form-row toggle-row">
@@ -937,10 +916,128 @@
                   <input type="checkbox" id="astDeepSeekVoice" />
                 </div>
               </div>
-              <p class="hint">Для OpenAI и Groq распознавание голоса работает автоматически по этому же ключу (или через Gemini / ChatGPT OAuth). Для других провайдеров голосовой ввод распознаёт Gemini или ChatGPT OAuth.</p>
-              <div style="display:flex;gap:8px;flex-wrap:wrap">
-                <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить и выбрать модель</button>
+              <div class="cloud-model-actions">
+                <button type="button" class="btn btn-accent" id="astCloudSave">Сохранить модель</button>
                 <button type="button" class="btn" id="astCloudClear">Удалить ключ</button>
+              </div>
+              <div id="astSpeechSources" hidden>
+                <details id="astSttFold" class="speech-fold">
+                  <summary><span>Распознавание</span><span class="speech-summary" id="astSttSummary">Штатное</span></summary>
+                  <div class="speech-body">
+                    <div class="form-row">
+                      <label for="astSttService">Как распознавать команды</label>
+                      <select id="astSttService">
+                        <option value="stock">Штатное</option>
+                        <option value="openai">Совместимый с OpenAI</option>
+                        <option value="deepgram">Deepgram · WebSocket</option>
+                        <option value="openai-official">OpenAI · GPT Transcribe</option>
+                      </select>
+                    </div>
+                    <div id="astSttBuiltIn"></div>
+                    <div id="astSttCustom" hidden>
+                      <div class="form-row">
+                        <label for="astSttUrl">Адрес сервера</label>
+                        <input type="text" inputmode="url" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="512" id="astSttUrl" aria-describedby="astSttHelp" />
+                        <div class="hint" id="astSttHelp"></div>
+                      </div>
+                      <div class="form-row">
+                        <label for="astSttModel">Модель</label>
+                        <input type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="128" id="astSttModel" />
+                      </div>
+                      <div class="form-row">
+                        <label for="astSttLanguage">Язык</label>
+                        <input type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="16" id="astSttLanguage" aria-describedby="astSttFieldHint" />
+                        <div class="hint" id="astSttFieldHint"></div>
+                      </div>
+                      <div class="form-row">
+                        <label for="astSttKey">Ключ для распознавания</label>
+                        <input type="password" maxlength="512" autocomplete="new-password" id="astSttKey" aria-describedby="astSttKeyHint" />
+                        <div class="hint" id="astSttKeyHint"></div>
+                      </div>
+                      <p class="hint">При проверке отправим 0,4 секунды тишины. Микрофон останется свободен. Сервис может списать плату за запрос.</p>
+                      <div class="speech-actions">
+                        <button type="button" class="btn btn-sm" id="astSttCheck">Проверить связь</button>
+                      </div>
+                    </div>
+                    <div class="form-row toggle-row" id="astSttClearRow" hidden>
+                      <label for="astSttClear">Удалить сохранённый ключ</label>
+                      <input type="checkbox" id="astSttClear" />
+                    </div>
+                    <div class="speech-actions">
+                      <button type="button" class="btn btn-accent" id="astSttSave">Сохранить распознавание</button>
+                      <button type="button" class="btn" id="astSttReset" hidden>Отменить</button>
+                    </div>
+                    <p class="hint" id="astSttNote" role="status" aria-live="polite"></p>
+                  </div>
+                </details>
+                <details id="astTtsFold" class="speech-fold">
+                  <summary><span>Озвучка</span><span class="speech-summary" id="astTtsSummary">Системный голос</span></summary>
+                  <div class="speech-body">
+                    <div class="form-row">
+                      <label for="astTtsService">Чем озвучивать ответы</label>
+                      <select id="astTtsService">
+                        <option value="stock">Системный голос</option>
+                        <option value="openai">Совместимый с OpenAI</option>
+                        <option value="fish">Fish Audio</option>
+                        <option value="elevenlabs">ElevenLabs</option>
+                        <option value="audiocpp">audio.cpp</option>
+                        <option value="openai-official">OpenAI · Realtime</option>
+                      </select>
+                    </div>
+                    <div id="astTtsBuiltIn"></div>
+                    <div id="astTtsCustom" hidden>
+                      <div class="form-row">
+                        <label for="astTtsUrl">Адрес сервера</label>
+                        <input type="text" inputmode="url" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="512" id="astTtsUrl" aria-describedby="astTtsHelp" />
+                        <div class="hint" id="astTtsHelp"></div>
+                      </div>
+                      <div class="form-row">
+                        <label for="astTtsModel">Модель</label>
+                        <input type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="128" id="astTtsModel" />
+                      </div>
+                      <div class="form-row" id="astTtsVoiceRow">
+                        <label for="astTtsVoice">ID голоса</label>
+                        <input type="text" autocomplete="off" spellcheck="false" autocapitalize="off" maxlength="128" id="astTtsVoice" aria-describedby="astTtsFieldHint" />
+                        <div class="hint" id="astTtsFieldHint"></div>
+                      </div>
+                      <div class="form-row" id="astTtsRealtimeRow" hidden>
+                        <label for="astTtsRealtimeVoice">Голос OpenAI</label>
+                        <select id="astTtsRealtimeVoice">
+                          <option value="marin">Marin</option>
+                          <option value="cedar">Cedar</option>
+                          <option value="alloy">Alloy</option>
+                          <option value="ash">Ash</option>
+                          <option value="ballad">Ballad</option>
+                          <option value="coral">Coral</option>
+                          <option value="echo">Echo</option>
+                          <option value="sage">Sage</option>
+                          <option value="shimmer">Shimmer</option>
+                          <option value="verse">Verse</option>
+                        </select>
+                      </div>
+                      <div class="form-row">
+                        <label for="astTtsKey">Ключ для озвучки</label>
+                        <input type="password" maxlength="512" autocomplete="new-password" id="astTtsKey" aria-describedby="astTtsKeyHint" />
+                        <div class="hint" id="astTtsKeyHint"></div>
+                      </div>
+                      <p class="hint">Голос синтезирует ИИ. Для проверки и примера отправим короткую тестовую фразу. Пример прозвучит только в браузере. Сервис может списать плату за каждый запрос.</p>
+                      <div class="speech-actions">
+                        <button type="button" class="btn btn-sm" id="astTtsCheck">Проверить связь</button>
+                        <button type="button" class="btn btn-sm" id="astTtsPreview">Послушать пример</button>
+                      </div>
+                      <audio controls hidden preload="none" id="astTtsAudio" aria-label="Пример выбранного голоса"></audio>
+                    </div>
+                    <div class="form-row toggle-row" id="astTtsClearRow" hidden>
+                      <label for="astTtsClear">Удалить сохранённый ключ</label>
+                      <input type="checkbox" id="astTtsClear" />
+                    </div>
+                    <div class="speech-actions">
+                      <button type="button" class="btn btn-accent" id="astTtsSave">Сохранить озвучку</button>
+                      <button type="button" class="btn" id="astTtsReset" hidden>Отменить</button>
+                    </div>
+                    <p class="hint" id="astTtsNote" role="status" aria-live="polite"></p>
+                  </div>
+                </details>
               </div>
             </div>
             <div id="astChatGptOAuthFields" hidden>
@@ -1063,8 +1160,9 @@
               <div class="hint">Одновременно работает только выбранное слово. Доступно для имени «Алиса».</div>
             </div>
 
-            <div class="form-row">
-              <label>Голос ответа</label>
+            <p class="hint" id="astVoiceSource" hidden></p>
+            <div class="form-row" id="astVoiceRow">
+              <label for="astVoice">Голос ответа</label>
               <select id="astVoice">
                 <option value="Aoede">Aoede (женский, мягкий)</option>
                 <option value="Kore">Kore (женский, яркий)</option>
@@ -1747,6 +1845,7 @@
                   <option value="dragon_mech">Дракон</option>
                   <option value="anime_sparkle">Искры</option>
                   <option value="marshmello_dj">Диджей</option>
+                  <option value="mishanya">Петрович</option>
                   <option value="none">Только часы</option>
                 </select>
                 <div class="face-checks">
@@ -1905,7 +2004,7 @@
               Подключите датчик, чтобы видеть его показания и историю измерений.
               <div class="house-buttons">
                 <button class="btn btn-sm one-hide" type="button" data-goto="home" data-target="zigbeeCard">Настроить Zigbee</button>
-                <button class="btn btn-sm midi-hide" type="button" data-goto="home" data-target="houseAssistant">Home Assistant</button>
+                <button class="btn btn-sm" type="button" data-goto="home" data-target="houseAssistant">Home Assistant</button>
               </div>
             </div>
             <div id="sensorBox" hidden>
@@ -2141,7 +2240,7 @@
             <div class="chips" id="yiotScenarios"></div>
           </div>
         </details>
-        <details class="card house-service midi-hide" id="houseAssistant">
+        <details class="card house-service" id="houseAssistant">
           <summary><strong>Home Assistant</strong><span class="hint">Сервер и подключение</span></summary>
           <div class="house-ha">
             <div class="card" id="haLocalCard" hidden>
@@ -2210,6 +2309,32 @@
                 <button class="btn" id="haResponseFind" type="button">Найти на сервере</button>
               </div>
               <div id="haResponseStatus" class="hint" role="status" aria-live="polite"></div>
+            </details>
+            <details id="haMcp" class="ha-responses" hidden>
+              <summary>Голосовое управление <span id="haMcpSummary" class="hint"></span></summary>
+              <div class="form-row">
+                <label for="haMcpMode">Какие команды доступны ассистенту</label>
+                <select id="haMcpMode" aria-describedby="haMcpHint" disabled>
+                  <option value="rest">Стандартные · REST</option>
+                  <option value="mcp">Только MCP</option>
+                  <option value="both">MCP и REST</option>
+                </select>
+              </div>
+              <p class="hint" id="haMcpHint"></p>
+              <details id="haMcpServer" hidden>
+                <summary>Другой адрес MCP</summary>
+                <div class="form-row">
+                  <label for="haMcpUrl">Полный адрес</label>
+                  <input id="haMcpUrl" type="url" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="512" aria-describedby="haMcpHelp">
+                </div>
+                <p id="haMcpHelp" class="hint">По умолчанию станция использует /api/mcp. Можно изменить путь на том же сервере. Чтобы вернуть обычный путь, очистите поле.</p>
+              </details>
+              <div class="btn-row">
+                <button class="btn btn-accent" id="haMcpSave" type="button" disabled>Сохранить</button>
+                <button class="btn" id="haMcpCheck" type="button" hidden>Проверить связь</button>
+                <button class="btn" id="haMcpUndo" type="button" hidden>Загрузить настройки</button>
+              </div>
+              <div id="haMcpStatus" class="hint" role="status" aria-live="polite"></div>
             </details>
           </div>
         </details>
@@ -3183,8 +3308,8 @@
                 <option value="gemini">Gemini Live</option>
                 <option value="openai">ChatGPT по API-ключу</option>
                 <option value="chatgpt_oauth">ChatGPT по подписке</option>
-                <option value="pc" disabled hidden>Модель на домашнем ПК</option>
-                <option value="cloud" disabled hidden>Другая модель по API</option>
+                <option value="kvant_local" hidden>Kvant · на станции</option>
+                <option value="cloud" disabled hidden>Свой сервер или API</option>
                 <option value="wyoming" disabled hidden>Home Assistant (Wyoming)</option>
                 <option value="off" disabled hidden>Выключен</option>
               </select>

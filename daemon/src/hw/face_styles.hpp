@@ -30,8 +30,14 @@ struct MatrixPose {
     int mood;
     float gaze_x, gaze_y, lid, voice;
     double time;
-    bool background, glitches, effects;
+    bool background, glitches, effects, emotions, live;
+    float centres[2][2], radii[2], scales[2], cut, upper[2], tilt, smile;
 };
+struct MatrixIconWindow { int64_t start_ns, end_ns; };
+extern "C" MatrixIconWindow os_face_icon_window(const char*, bool, const char*, bool,
+                                              MatrixIconWindow, int64_t, int);
+extern "C" void os_face_display(const char*, const char*, bool, bool);
+extern "C" void os_face_bitmap(const char*, size_t, MatrixRgb, float, uint32_t, uint32_t, void*);
 struct MatrixScene { int voice; bool alert; };
 static_assert(sizeof(MatrixRgb) == 3, "packed RGB required");
 extern "C" int os_face_id(const char*, size_t);
@@ -81,6 +87,7 @@ struct FaceOptions {
     bool glitches = true;
     bool emotions = true;
     bool effects = true;
+    bool live = false;
 };
 
 namespace face_detail {
@@ -704,7 +711,10 @@ inline void render_face_styled(FaceFrame f, FaceStyle style, double t_sec, int w
 #ifdef OPENSTATION_RUST_FACE
     if (os_face_render(static_cast<int>(style),
                        {static_cast<int>(f.mood), f.gaze_x, f.gaze_y, f.lid_open, f.voice_level,
-                        t_sec, options.background, options.glitches, options.effects},
+                        t_sec, options.background, options.glitches, options.effects, options.emotions, options.live,
+                        {{f.left_cx, f.left_cy}, {f.right_cx, f.right_cy}}, {f.eye_rx, f.eye_ry},
+                        {f.left_ry_scale, f.right_ry_scale}, f.upper_cut,
+                        {f.left_upper, f.right_upper}, f.brow_tilt, f.lower_smile},
                        width, height, out_pixels)) return;
 #endif
     if (style == FaceStyle::Visor || static_cast<size_t>(width) * height > face_detail::kMaxPixels) {

@@ -207,11 +207,17 @@ impl Scene {
                 self.focus = self.networks.refreshed(b, c, self.focus);
             }
             Stage::Update => {
+                if yes(&c.data["update"], "canResumeBoot") {
+                    b.push(Op("resume_boot"));
+                }
                 if yes(&c.data["update"], "canRetry") {
                     b.push(Op("retry"));
                 }
                 if yes(&c.data["update"], "canChangeNetwork") {
                     b.push(Op("wifi"));
+                }
+                if yes(&c.data["update"], "canDefer") {
+                    b.push(Op("defer_update"));
                 }
             }
             Stage::Panel => b.push(Op("wifi")),
@@ -305,9 +311,14 @@ impl Scene {
             self.client.action("close");
             return;
         }
-        if self.stage == Stage::Network && self.client.dirty {
+        if matches!(self.stage, Stage::Network | Stage::Update) && self.client.dirty {
             let from = self.selected();
             self.controls();
+            if self.stage == Stage::Update && key == Key::Enter && from != self.selected() {
+                // The retry countdown may have replaced the focused action.
+                // Never turn a press on "later" into a reboot or another action.
+                return;
+            }
             if key == Key::Enter && from == Some(Control::Refresh) && from != self.selected() {
                 self.client.scan(true);
                 return;

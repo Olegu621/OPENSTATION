@@ -75,35 +75,99 @@ pub struct Report {
     attempted: u32,
     failed: u32,
     loopback: u32,
+    applied: Applied,
 }
+// Gain-only updates and drift repair share the same register map. In particular
+// the TI crossover is on the tweeter DSP. The woofer uses its digital trim.
+impl Desired {
+    fn gains(&self, mut visit: impl FnMut(usize, &'static CStr, i32)) {
+        if self.ti != 0 {
+            visit(0, c"Woofer Analog Playback Volume", self.analog);
+            visit(1, c"Tweeters Analog Playback Volume", self.analog);
+            visit(2, c"Tweeters Digital Playback Volume", self.digital);
+            visit(4, c"Woofer Digital Playback Volume", self.woofer);
+            visit(5, c"Tweeters DSP Playback Volume", self.tweeter);
+            visit(6, c"Headphone HPA Volume", self.headphone.clamp(0, 63));
+        } else {
+            visit(0, c"Woofer Ch1 Playback Volume", self.channel);
+            visit(1, c"Woofer Ch2 Playback Volume", self.channel);
+            visit(2, c"Tweeters Ch1 Playback Volume", self.channel);
+            visit(3, c"Tweeters Ch2 Playback Volume", self.channel);
+            visit(4, c"Woofer Master Playback Volume", self.woofer);
+            visit(5, c"Tweeters Master Playback Volume", self.tweeter);
+            visit(6, c"Headphone DAC Playback Volume", self.headphone);
+        }
+    }
+
+    fn apply(
+        &self,
+        last: Applied,
+        force: bool,
+        mut write: impl FnMut(&CStr, i32) -> bool,
+    ) -> Applied {
+        // A missing jack or a failed trim must never invalidate its siblings.
+        let mut result = last;
+        self.gains(|index, name, value| {
+            if force || last.levels[index] != value {
+                result.levels[index] = if write(name, value) { value } else { -1 };
+            }
+        });
+        result
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Applied {
+    levels: [i32; 7],
+}
+
+impl Default for Applied {
+    fn default() -> Self {
+        Self { levels: [-1; 7] }
+    }
+}
+
+/// # Safety
+/// The daemon serializes calls under the volume lock. Both pointers and the
+/// hardware callback remain valid until this synchronous function returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_mixer_apply_gains(
+    ctx: *mut c_void,
+    set: Option<Write>,
+    d: *const Desired,
+    last: Applied,
+    force: bool,
+) -> Applied {
+    // SAFETY: the desired state is lent by the daemon while the lock is held.
+    let (Some(d), Some(set)) = (unsafe { d.as_ref() }, set) else {
+        return last;
+    };
+    d.apply(last, force, |key, value| {
+        // SAFETY: register names are static NUL-terminated strings.
+        unsafe { set(ctx, key.as_ptr(), value) != 0 }
+    })
+}
+
 impl Recovery {
     fn check(&mut self, m: &mut impl Mixer, d: &Desired, lb: i32, now: i64) -> Report {
         let mut report = Report::default();
         let mut check = |i: usize, name: &CStr, target: i32, safety: bool| {
             let observed = m.read(name);
+            let mut applied = observed;
             if self.slots[i].due(observed, target, now, safety) {
                 report.attempted |= 1 << i;
-                if !m.write(name, target) {
-                    report.failed |= 1 << i
+                if m.write(name, target) {
+                    applied = target;
+                } else {
+                    report.failed |= 1 << i;
                 }
             }
+            if let Some(slot) = report.applied.levels.get_mut(i) {
+                *slot = if applied == MISSING { -1 } else { applied };
+            }
         };
-        if d.ti != 0 {
-            check(0, c"Woofer Analog Playback Volume", d.analog, false);
-            check(1, c"Tweeters Analog Playback Volume", d.analog, false);
-            check(2, c"Tweeters Digital Playback Volume", d.digital, false);
-            check(4, c"Woofer Digital Playback Volume", d.woofer, false);
-            check(5, c"Tweeters DSP Playback Volume", d.tweeter, false);
-            check(6, c"Headphone HPA Volume", d.headphone, false);
-        } else {
-            check(0, c"Woofer Ch1 Playback Volume", d.channel, false);
-            check(1, c"Woofer Ch2 Playback Volume", d.channel, false);
-            check(2, c"Tweeters Ch1 Playback Volume", d.channel, false);
-            check(3, c"Tweeters Ch2 Playback Volume", d.channel, false);
-            check(4, c"Woofer Master Playback Volume", d.woofer, false);
-            check(5, c"Tweeters Master Playback Volume", d.tweeter, false);
-            check(6, c"Headphone DAC Playback Volume", d.headphone, false);
-        }
+        d.gains(|i, name, target| check(i, name, target, false));
         check(
             7,
             c"Woofer Master Playback Switch",
@@ -219,6 +283,88 @@ mod tests {
             hdmi_mute: 1,
         }
     }
+    #[test]
+    fn wheel_turns_skip_fixed_channels_and_duplicate_indices() {
+        for ti in [0, 1] {
+            let mut d = speakers();
+            d.ti = ti;
+            let mut m = Mock::default();
+            let cold = Applied::default();
+            let mut last = d.apply(cold, false, |n, v| m.write(n, v));
+            let all = if ti != 0 { 6 } else { 7 };
+            assert_eq!(m.writes.len(), all);
+            assert_eq!(last.levels[6], if ti != 0 { 63 } else { 80 });
+            m.writes.clear();
+            for step in 1..=100 {
+                d.woofer = 115 + step;
+                d.tweeter = 113 + step / 2;
+                last = d.apply(last, false, |n, v| m.write(n, v));
+                assert_eq!(d.apply(last, false, |_, _| panic!("duplicate write")), last);
+            }
+            assert_eq!(m.writes.len(), 150);
+            assert!(m.writes.iter().all(|(k, _)| !k.contains("Ch")
+                && !k.contains("Analog")
+                && !k.contains("Switch")
+                && !k.contains("Woofer DSP")));
+            m.writes.clear();
+            d.apply(last, true, |n, v| m.write(n, v));
+            assert_eq!(m.writes.len(), all);
+        }
+    }
+
+    #[test]
+    fn amplifier_trim_changes_and_io_failures_are_retried_selectively() {
+        let mut d = speakers();
+        let empty = Applied::default();
+        let last = d.apply(empty, false, |_, _| true);
+        d.channel += 1;
+        d.woofer += 1;
+        let failed = d.apply(last, false, |n, _| !n.to_bytes().starts_with(b"Woofer"));
+        assert_eq!(
+            failed.levels,
+            [-1, -1, d.channel, d.channel, -1, d.tweeter, d.headphone]
+        );
+        let mut m = Mock::default();
+        let ok = d.apply(failed, false, |n, v| m.write(n, v));
+        assert_eq!(m.writes.len(), 3);
+        assert!(m.writes.iter().all(|(name, _)| name.starts_with("Woofer")));
+        assert_eq!(ok.levels[0], d.channel);
+        assert_eq!(ok.levels[4], d.woofer);
+        d.apply(ok, false, |_, _| panic!("wrote a healthy gain"));
+    }
+
+    #[test]
+    fn missing_jack_and_failed_trim_cannot_mask_a_speaker_repair() {
+        for ti in [0, 1] {
+            let mut d = speakers();
+            d.ti = ti;
+            let mut hw = Mock::default();
+            d.gains(|i, name, target| {
+                if i != 6 {
+                    hw.regs.insert(
+                        name.to_str().unwrap().into(),
+                        target - i32::from(i == 0 || i == 4),
+                    );
+                }
+            });
+            let mut recovery = Recovery::default();
+            hw.refuse = true;
+            let failed = recovery.check(&mut hw, &d, MISSING, 1);
+            assert_eq!(failed.failed, 0x11);
+            assert_eq!(failed.applied.levels[4], d.woofer - 1);
+            assert_eq!(failed.applied.levels[6], -1);
+            hw.refuse = false;
+            let fixed = recovery.check(&mut hw, &d, MISSING, 1200);
+            assert_eq!(fixed.attempted, 0x11);
+            assert_eq!(fixed.failed, 0);
+            assert_eq!(fixed.applied.levels[4], d.woofer);
+            hw.writes.clear();
+            d.apply(fixed.applied, false, |n, v| hw.write(n, v));
+            assert_eq!(hw.writes.len(), 1);
+            assert!(hw.writes[0].0.starts_with("Headphone"));
+        }
+    }
+
     #[test]
     fn one_changed_gain_never_cycles_the_audio_path() {
         let mut m = Mock::default();

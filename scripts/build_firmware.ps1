@@ -11,6 +11,7 @@ param(
     [switch]$CheckVersion,
     [switch]$Clean,
     [switch]$RebuildIme,
+    [switch]$BuildBridge,
     [ValidateSet("stable","beta")][string]$ReleaseTrack = "stable"
 )
 
@@ -76,11 +77,15 @@ if (-not $PSBoundParameters.ContainsKey('Version')) { $Version = $daemonVersion 
 if ($Version -notmatch '^\d+\.\d+\.\d+$' -or $daemonVersion -ne $Version -or $launcherVersion -ne $Version) {
     throw "Версии Max не совпадают или имеют неверный формат. Служба '$daemonVersion', лаунчер '$launcherVersion', прошивка '$Version'."
 }
+if ($BuildBridge -and $ReleaseTrack -eq "beta") {
+    throw "Параметр -BuildBridge поддерживается только для стабильного канала (manifest.json)."
+}
 . "$PSScriptRoot\release_track.ps1"
 $release = Get-OpenStationRelease -Root $RootDir -Model max -Version $Version -ReleaseTrack $ReleaseTrack
 $fwDir = $release.Directory
-if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPath "$fwDir\manifest.json")) {
-    $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath "$fwDir\manifest.json" | ConvertFrom-Json
+$manifestName = if ($release.Track -eq "beta" -or $BuildBridge) { "manifest.json" } else { "manifest-v2.json" }
+if (-not $PSBoundParameters.ContainsKey('Changelog') -and (Test-Path -LiteralPath "$fwDir\$manifestName")) {
+    $previous = Get-Content -Raw -Encoding UTF8 -LiteralPath "$fwDir\$manifestName" | ConvertFrom-Json
     if ($previous.version -eq $Version -and $previous.device -eq "yandexstation_2") {
         $Changelog = $previous.changelog
     }
@@ -179,10 +184,11 @@ if ($imeNeedsRebuild) {
 
 Push-Location "$RootDir\launcher"
 try {
+    $bridgeProp = if ($BuildBridge) { "-PopenstationBridgeLauncher=true" } else { "-PopenstationBridgeLauncher=false" }
     if ($Clean) {
-        & $gradle clean assembleRelease "-PopenstationRustSaver=true" --no-daemon --console=plain
+        & $gradle clean assembleRelease "-PopenstationRustSaver=true" $bridgeProp --no-daemon --console=plain
     } else {
-        & $gradle assembleRelease "-PopenstationRustSaver=true" --no-daemon --console=plain
+        & $gradle assembleRelease "-PopenstationRustSaver=true" $bridgeProp --no-daemon --console=plain
     }
     if ($LASTEXITCODE -ne 0) { throw "OpenStationLauncher Gradle build failed" }
 } finally { Pop-Location }
@@ -224,13 +230,17 @@ if ($haInstaller) {
 
 Write-Host "[4/4] Упаковка firmware/ и генерация manifest.json (SHA-256)..." -ForegroundColor Yellow
 
+$launcherFileName = if ($BuildBridge) { "OpenStationLauncherBridge.apk" } else { "OpenStationLauncher.apk" }
+$maxOtaBytes = if ($BuildBridge) { 32MB } else { 64MB }
 $sources = @(
-    @{ Key = "daemon";        FileName = "openstationd";            Src = "$buildDir\openstationd" },
-    @{ Key = "bootlogod";     FileName = "bootlogod";               Src = "$buildDir\bootlogod" },
-    @{ Key = "launcher";      FileName = "OpenStationLauncher.apk"; Src = "$RootDir\launcher\app\build\outputs\apk\release\app-release.apk" },
-    @{ Key = "ime";           FileName = "OpenStationIME.apk";      Src = $imeSrcPath },
-    @{ Key = "bootanimation"; FileName = "bootanimation.zip";       Src = "$RootDir\firmware\bootanimation.zip" },
-    @{ Key = "bootlogo";      FileName = "logo.img";                Src = "$RootDir\firmware\logo.img" }
+    @{ Key = "daemon";        FileName = "openstationd";      Src = "$buildDir\openstationd" },
+    @{ Key = "bootlogod";     FileName = "bootlogod";         Src = "$buildDir\bootlogod" },
+    @{ Key = "launcher";      FileName = $launcherFileName;   Src = "$RootDir\launcher\app\build\outputs\apk\release\app-release.apk" },
+    @{ Key = "ime";           FileName = "OpenStationIME.apk"; Src = $imeSrcPath },
+    # Older installers abort the firmware swap if /system/media is read-only.
+    # Leave this optional asset invisible to them, including on a forced update.
+    @{ Key = "optionalBootanimation"; FileName = "bootanimation.zip"; Src = "$RootDir\firmware\bootanimation.zip" },
+    @{ Key = "bootlogo";      FileName = "logo.img";          Src = "$RootDir\firmware\logo.img" }
 )
 
 $filesManifest = [ordered]@{}
@@ -240,8 +250,9 @@ foreach ($s in $sources) {
     }
     $item = Get-Item -LiteralPath $s.Src
     if ($item.Length -eq 0) { throw "Пустой файл: $($s.Src)" }
-    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt 64MB) {
-        throw "OTA не примет $($s.FileName): размер превышает 64 МиБ."
+    if ($s.Key -in @("daemon", "launcher", "ime") -and $item.Length -gt $maxOtaBytes) {
+        $limitMiB = [int]($maxOtaBytes / 1MB)
+        throw "OTA не примет $($s.FileName): размер превышает $limitMiB МиБ."
     }
     $hash = (Get-FileHash -LiteralPath $s.Src -Algorithm SHA256).Hash.ToLowerInvariant()
     $filesManifest[$s.Key] = [ordered]@{
@@ -292,8 +303,8 @@ try {
         Copy-OpenStationHaInstaller -Installer $haInstaller -Directory $stage
         $pending += $haInstaller.Name
     }
-    [System.IO.File]::WriteAllText((Join-Path $stage "manifest.json"), $manifestJson, [System.Text.UTF8Encoding]::new($false))
-    foreach ($name in ($pending + "manifest.json")) {
+    [System.IO.File]::WriteAllText((Join-Path $stage $manifestName), $manifestJson, [System.Text.UTF8Encoding]::new($false))
+    foreach ($name in ($pending + $manifestName)) {
         $src = Join-Path $stage $name
         $dst = Join-Path $fwDir $name
         if ([System.IO.File]::Exists($dst)) {

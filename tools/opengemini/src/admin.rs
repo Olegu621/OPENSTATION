@@ -14,6 +14,7 @@ const FORM_LEN: usize = "id=&csrf=".len() + 2 * 64;
 #[derive(Debug, PartialEq)]
 enum Route {
     Home(String),
+    Overview,
     Approve,
     Revoke,
 }
@@ -24,6 +25,7 @@ fn headers(raw: &str) -> Option<Route> {
     let mut lines = raw.split("\r\n");
     let route = match lines.next()? {
         "GET / HTTP/1.1" => Route::Home(String::new()),
+        "GET /overview HTTP/1.1" => Route::Overview,
         "POST /approve HTTP/1.1" => Route::Approve,
         "POST /revoke HTTP/1.1" => Route::Revoke,
         other => {
@@ -65,7 +67,7 @@ fn headers(raw: &str) -> Option<Route> {
         "127.0.0.1:18443" => "http://127.0.0.1:18443",
         _ => return None,
     };
-    if matches!(route, Route::Home(_)) {
+    if matches!(route, Route::Home(_) | Route::Overview) {
         if origin.is_some_and(|s| s != expected) || !matches!(length, None | Some("0")) {
             return None;
         }
@@ -106,7 +108,7 @@ fn request(stream: &mut TcpStream, csrf: &str) -> Option<(Route, String)> {
         }
     };
     let route = headers(std::str::from_utf8(&buf[..end - 4]).ok()?)?;
-    if matches!(route, Route::Home(_)) {
+    if matches!(route, Route::Home(_) | Route::Overview) {
         return (used == end).then_some((route, String::new()));
     }
     let total = end + FORM_LEN;
@@ -126,6 +128,10 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
     } else {
         "text/plain"
     };
+    reply(stream, status, media, body)
+}
+
+fn reply(stream: &mut TcpStream, status: &str, media: &str, body: &str) -> io::Result<()> {
     let redirect = if status == "303 See Other" {
         "Location: /\r\n"
     } else {
@@ -157,6 +163,19 @@ fn respond(stream: &mut TcpStream, status: &str, body: &str) -> io::Result<()> {
 
 fn handle(mut stream: TcpStream, db: &Registry, csrf: &str) -> io::Result<()> {
     match request(&mut stream, csrf) {
+        Some((Route::Overview, _)) => match db.overview() {
+            Some(summary) => reply(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                &serde_json::to_string(&summary)?,
+            ),
+            None => respond(
+                &mut stream,
+                "503 Service Unavailable",
+                "Сводка временно недоступна.",
+            ),
+        },
         Some((Route::Home(query), _)) => {
             let mut snapshot = db.snapshot();
             snapshot["csrf"] = csrf.into();
@@ -239,6 +258,12 @@ mod tests {
     fn accepts_only_local_dashboard_and_exact_decision_paths() {
         let get = "GET / HTTP/1.1\r\nHost: 127.0.0.1:18443";
         assert_eq!(headers(get), Some(Route::Home(String::new())));
+        let overview = get.replacen('/', "/overview", 1);
+        assert_eq!(headers(&overview), Some(Route::Overview));
+        assert!(headers(&format!("{overview}\r\nOrigin: https://example.com")).is_none());
+        assert!(headers(&overview.replace("GET", "POST")).is_none());
+        assert!(headers(&format!("{overview}\r\nContent-Length: 1")).is_none());
+        assert!(headers(&overview.replace("127.0.0.1", "unknown")).is_none());
         let q = "state=pending&page=2";
         assert_eq!(
             headers(&get.replacen('/', &format!("/?{q}"), 1)),

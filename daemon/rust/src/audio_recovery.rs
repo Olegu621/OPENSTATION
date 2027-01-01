@@ -1,5 +1,32 @@
 //! Audio HAL recovery and playback timing. The caller owns all state and buffers.
+mod cadence;
+
 use core::ffi::c_char;
+
+/// Update the input meters exactly once. On Station One, a processed mono
+/// period has ten physical input meters. Its energy belongs in monoRms only.
+/// Other capture modes use their actual per-channel DC-filtered energies.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_capture_levels(
+    meters: &mut [f32; 16],
+    power: &[f64; 16],
+    channels: i32,
+    frames: usize,
+    one_inputs: Option<&[f32; 10]>,
+) {
+    let active = channels.clamp(0, 16) as usize;
+    for (i, meter) in meters.iter_mut().enumerate() {
+        let level = match one_inputs {
+            Some(raw) => raw.get(i).copied(),
+            None if i < active && frames != 0 => Some((power[i] / frames as f64).sqrt() as f32),
+            None => None,
+        };
+        *meter = match level {
+            Some(rms) => *meter * 0.55 + rms * 0.45,
+            None => *meter * 0.8,
+        };
+    }
+}
 
 #[derive(Default)]
 #[repr(C)]
@@ -492,6 +519,36 @@ pub extern "C" fn os_playback_clock_empty(timer: &mut StreamTimer, now_ms: i64) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_meters_do_not_mix_processed_audio_back_into_the_first_mic() {
+        let mut meters = [20.; 16];
+        let mut power = [0.; 16];
+        power[0] = 8192. * 8192. * 1024.;
+        let inputs = [80., 110., 50., 70., 95., 100., 120., 200., 30., 10.];
+        os_capture_levels(&mut meters, &power, 1, 1024, Some(&inputs));
+        for (&raw, &meter) in inputs.iter().zip(&meters) {
+            assert_eq!(meter, 20. * 0.55 + raw * 0.45);
+        }
+        assert_eq!(&meters[10..], &[16.; 6]);
+        let last = meters;
+        os_capture_levels(&mut meters, &power, 1, 1024, None);
+        assert_eq!(meters[0], last[0] * 0.55 + 8192. * 0.45);
+        assert_eq!(meters[7], last[7] * 0.8);
+    }
+
+    #[test]
+    fn normal_alsa_meters_keep_the_same_smoothing_and_decay_on_idle() {
+        let mut meters = [10.; 16];
+        let power = std::array::from_fn(|i| (i * i * 512) as f64);
+        os_capture_levels(&mut meters, &power, 16, 512, None);
+        for (i, &meter) in meters.iter().enumerate() {
+            assert_eq!(meter, 10. * 0.55 + i as f32 * 0.45);
+        }
+        let last = meters;
+        os_capture_levels(&mut meters, &power, 16, 0, None);
+        assert_eq!(meters, last.map(|v| v * 0.8));
+    }
     #[test]
     fn peaks_and_hash_cover_the_full_range() {
         let v = inspect(&[i16::MIN, 0, i16::MAX]);

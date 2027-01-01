@@ -26,10 +26,25 @@ struct Span {
 struct Marker { long pid; Span version; };
 struct Message { Span text; uint32_t clipped; };
 struct Progress { int32_t percent; int64_t megabytes; int64_t total_megabytes; };
+struct Step { uint32_t percent; bool failed; const char* text; };
+struct History { uint32_t len; char bytes[1024]; };
 
 extern "C" {
+uint32_t os_ota_handoff(const void*, bool(*)(const void*));
+Step os_ota_step(bool restarting, bool trial);
+History os_ota_history(bool acknowledge);
+const char* os_ota_diagnose();
+bool os_ota_animation(bool sync, View current, View remote, int64_t size);
+bool os_ota_put_animation(View hash, int64_t size, bool backup_ok);
+bool os_ota_room_for_animation(uint64_t free, uint64_t core, int64_t size);
+bool os_ota_stage(bool fresh);
 #if defined(__ANDROID__)
 int32_t os_ota_control(const char* operation, const char* version, uint8_t one);
+bool os_ota_self_test(View version, uint8_t one);
+bool os_ota_plan(View version, View manifest, uint8_t one, uint8_t launcher, uint8_t ime);
+void os_ota_reconcile();
+bool os_ota_resume_boot();
+const char* os_ota_launcher(View path);
 struct InstallRequest {
     const char* path;
     const char* package;

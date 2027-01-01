@@ -1,7 +1,7 @@
 use super::{
     Panel,
     decoder::Player,
-    net::{self, Listener, doc, win},
+    net::{self, Listener, delay, doc, win},
     value,
     view::{element, select, show, text},
 };
@@ -10,7 +10,7 @@ use js_sys::{Date, Uint8Array};
 use serde_json::{Value, json};
 use std::rc::Rc;
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::spawn_local;
 use web_sys::{BinaryType, HtmlCanvasElement, HtmlVideoElement, MessageEvent, WebSocket};
 
 pub(super) struct Pipe {
@@ -22,18 +22,6 @@ impl Drop for Pipe {
         self.listeners.clear();
         let _ = self.socket.close();
     }
-}
-
-async fn delay(ms: i32) {
-    let _ = JsFuture::from(js_sys::Promise::new(&mut |resolve, _| {
-        if win()
-            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
-            .is_err()
-        {
-            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-        }
-    }))
-    .await;
 }
 
 impl Panel {

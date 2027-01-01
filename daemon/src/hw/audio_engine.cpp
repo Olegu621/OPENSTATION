@@ -144,6 +144,7 @@ struct AAudioApi {
     void (*builder_setFormat)(AAudioStreamBuilder*, aaudio_format_t) = nullptr;
     void (*builder_setSharingMode)(AAudioStreamBuilder*, aaudio_sharing_mode_t) = nullptr;
     void (*builder_setPerformanceMode)(AAudioStreamBuilder*, aaudio_performance_mode_t) = nullptr;
+    void (*builder_setCapacity)(AAudioStreamBuilder*, int32_t) = nullptr;
     void (*builder_setInputPreset)(AAudioStreamBuilder*, aaudio_input_preset_t) = nullptr;
     aaudio_result_t (*builder_openStream)(AAudioStreamBuilder*, AAudioStream**) = nullptr;
     aaudio_result_t (*stream_close)(AAudioStream*) = nullptr;
@@ -155,6 +156,7 @@ struct AAudioApi {
     int32_t (*stream_getChannelCount)(AAudioStream*) = nullptr;
     aaudio_format_t (*stream_getFormat)(AAudioStream*) = nullptr;
     int64_t (*stream_getFramesRead)(AAudioStream*) = nullptr;
+    aaudio_result_t (*stream_getTimestamp)(AAudioStream*, clockid_t, int64_t*, int64_t*) = nullptr;
     const char* (*convertResultToText)(aaudio_result_t) = nullptr;
 
     bool load() {
@@ -191,8 +193,10 @@ struct AAudioApi {
             load_sym(stream_getChannelCount, "AAudioStream_getChannelCount") &&
             load_sym(stream_getFormat, "AAudioStream_getFormat");
         load_sym(builder_setInputPreset, "AAudioStreamBuilder_setInputPreset", false);
+        load_sym(builder_setCapacity, "AAudioStreamBuilder_setBufferCapacityInFrames", false);
         load_sym(convertResultToText, "AAudio_convertResultToText", false);
         load_sym(stream_getFramesRead, "AAudioStream_getFramesRead", false);
+        load_sym(stream_getTimestamp, "AAudioStream_getTimestamp", false);
         return ok;
     }
 
@@ -494,6 +498,9 @@ void AudioEngine::update_config(const AudioConfig& cfg) {
 void AudioEngine::mute_changed(bool muted) {
     reopen_capture_.store(true);
     if (!muted) return;
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    if (platform::current_profile().kind == platform::DeviceKind::One) os_one_vqe_suspend();
+#endif
     cancel_room_measurement();
     std::lock_guard<std::mutex> lk(wav_mu_);
     wav_head_ = wav_filled_ = 0;
@@ -513,6 +520,9 @@ void AudioEngine::set_mic_muted(bool muted) {
 
 void AudioEngine::set_capture_enabled(bool enabled) {
     bool prev = capture_enabled_.exchange(enabled);
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    if (!enabled && platform::current_profile().kind == platform::DeviceKind::One) os_one_vqe_suspend();
+#endif
     if (!enabled) cancel_room_measurement();
     if (prev != enabled) reopen_capture_.store(true);
 }
@@ -594,7 +604,8 @@ void AudioEngine::set_stereo_master(bool connected) {
 }
 
 void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                                CaptureFrameSource frame_source, bool room_input, bool verified_reference) {
+                                CaptureFrameSource frame_source, bool room_input, bool verified_reference,
+                                const float* input_levels) {
     const bool native_stock = frame_source == CaptureFrameSource::StockVqe;
     const bool vqe_input = native_stock || frame_source == CaptureFrameSource::AAudioVqe;
     // A read already in flight can finish after the switch closes. Gate both
@@ -629,14 +640,18 @@ void AudioEngine::process_frame(const int16_t* interleaved, size_t frames, int c
     }
     {
         std::lock_guard<std::mutex> lk(stat_mu_);
+#ifdef OPENSTATION_RUST_AUDIO_RECOVERY
+        audio_abi::os_capture_levels(ch_rms_.data(), ch_sq, tracked_ch, frames, input_levels);
+#else
         for (int c = 0; c < 16; ++c) {
-            if (c < tracked_ch && frames > 0) {
-                float r = static_cast<float>(std::sqrt(ch_sq[c] / frames));
+            if (c < (input_levels ? 10 : tracked_ch) && frames > 0) {
+                float r = input_levels ? input_levels[c] : static_cast<float>(std::sqrt(ch_sq[c] / frames));
                 ch_rms_[c] = ch_rms_[c] * 0.55f + r * 0.45f;
             } else {
                 ch_rms_[c] *= 0.8f;
             }
         }
+#endif
     }
 
     // Station Midi hw:0,2 layout (8 ch @ 96 kHz): ch0-3 microphones, ch4 ultrasound
@@ -1697,7 +1712,7 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
     }
 #endif
     OneStockVqe one_vqe;
-    std::vector<int16_t> one_vqe_out;
+    OneVqeBlock one_vqe_out;
     if (is_tulip && capture_mode == "stock_vqe" && logical_ch == 10 && rate == 16000) {
         std::string vqe_err;
         if (one_vqe.init(vqe_err)) {
@@ -1728,6 +1743,9 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
         if (err == EINTR) continue;
         if (err != 0) {
             if ((err == EPIPE || err == ESTRPIPE) && reads.can_restart()) {
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+                one_vqe.gap();
+#endif
                 if (err == ESTRPIPE && ioctl(fd, SNDRV_PCM_IOCTL_RESUME) == 0) continue;
                 if (ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) == 0 && ioctl(fd, SNDRV_PCM_IOCTL_START) == 0) continue;
                 read_error = errno;
@@ -1784,14 +1802,9 @@ bool AudioEngine::run_alsa_capture_session(int retry_after_seconds, int* out_err
                 std::string vqe_err;
                 if (one_vqe.feed(buf.data(), got_frames, one_vqe_out, fb_rms, ch_rms_tmp, vqe_err)) {
                     stock_feedback_rms_.store(fb_rms);
-                    {
-                        std::lock_guard<std::mutex> lk(stat_mu_);
-                        for (int c = 0; c < 10; ++c) {
-                            ch_rms_[c] = ch_rms_[c] * 0.55f + ch_rms_tmp[c] * 0.45f;
-                        }
-                    }
                     if (!one_vqe_out.empty()) {
-                        process_frame(one_vqe_out.data(), one_vqe_out.size(), 1, 16000, CaptureFrameSource::StockVqe);
+                        process_frame(one_vqe_out.data(), one_vqe_out.size(), 1, 16000,
+                                      CaptureFrameSource::StockVqe, false, false, ch_rms_tmp);
                     }
                     continue;
                 }
@@ -2364,10 +2377,21 @@ bool AudioEngine::clocked_room_locked(size_t input_frames, int sample_rate) cons
     return true;
 }
 
-void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+#ifdef OPENSTATION_RUST_WAKE
+bool AudioEngine::speech_block(uint64_t id, const int16_t* samples, size_t frames, uint32_t rate) {
+    if (samples) return play_pcm_impl(samples, frames, rate, 1, false, 0, false, -1, false, id, true);
+    // Rust cancelled this clip. Do not flush a newer cue or unrelated playback.
+    std::lock_guard<std::mutex> lk(play_mu_);
+    play_q_.erase(std::remove_if(play_q_.begin(), play_q_.end(),
+                  [id](const PlayChunk& c) { return c.ticket == id; }), play_q_.end());
+    return true;
+}
+#endif
+
+bool AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                                 bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                                bool wyoming) {
-    if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return;
+                                bool wyoming, uint64_t ticket, bool speech_stream) {
+    if (!samples || frame_count == 0 || sample_rate <= 0 || channels <= 0) return false;
     const auto cur_epoch = playback_epoch_.load();
 
     FirstSoundCallback first_sound;
@@ -2381,6 +2405,7 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
     chunk.room_session = room_session;
     chunk.hold = hold;
     chunk.hold_id = hold_id; // tagged replies are counted even when hold is off
+    chunk.ticket = ticket;
     chunk.clocked = clocked;
     chunk.wyoming = wyoming;
 
@@ -2388,7 +2413,7 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
     // frames never burn CPU or corrupt stateful Pro-C 2 / Pro-L 2 / resampler history.
     if (clocked) {
         std::lock_guard<std::mutex> lk(play_mu_);
-        if (!clocked_room_locked(frame_count, sample_rate)) return;
+        if (!clocked_room_locked(frame_count, sample_rate)) return false;
     }
 
     StudioDspConfig sdsp;
@@ -2402,16 +2427,17 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
         bool playback_was_idle;
         {
             std::lock_guard<std::mutex> lk(play_mu_);
-            if (playback_epoch_.load() != cur_epoch) return;
-            if (clocked && !clocked_room_locked(frame_count, sample_rate)) return;
+            if (playback_epoch_.load() != cur_epoch) return false;
+            if (clocked && !clocked_room_locked(frame_count, sample_rate)) return false;
             playback_was_idle = !playing_active_.load() && !playback_chunk_in_flight_ && play_q_.empty();
         }
         const PlaybackContext playback{cur_epoch, hold_id, playback_was_idle, clocked,
-                                       room_session >= 0, wyoming, wyoming ? wyoming_voice_gain_ : tts_gain_.load()};
+                                       room_session >= 0, wyoming, wyoming ? wyoming_voice_gain_ : tts_gain_.load(),
+                                       speech_stream};
         StudioDspTelemetry levels;
         if (!playback_dsp_.render(samples, frame_count, sample_rate, channels, sdsp,
                                   playback, chunk.samples_48k_stereo, levels) ||
-            chunk.samples_48k_stereo.empty()) return;
+            chunk.samples_48k_stereo.empty()) return false;
         const size_t out_frames = chunk.samples_48k_stereo.size() / 2;
         if (room_session < 0) {
             // The input worker owns the clarity readings in the same object.
@@ -2439,15 +2465,22 @@ void AudioEngine::play_pcm_impl(const int16_t* samples, size_t frame_count, int 
         // Publish in DSP order. The playback worker only takes play_mu_.
         std::lock_guard<std::mutex> lk(play_mu_);
         // Never resurrect a chunk cancelled by clear_playback_queue() while DSP was executing.
-        if (playback_epoch_.load() != cur_epoch) return;
+        if (playback_epoch_.load() != cur_epoch) return false;
         chunk.epoch = cur_epoch;
-        if (clocked && !clocked_room_locked(frame_count, sample_rate)) return;
+        if (clocked && !clocked_room_locked(frame_count, sample_rate)) return false;
+#ifdef OPENSTATION_RUST_WAKE
+        if (ticket && !os_output_queue(output_.get(), ticket, out_frames)) return false;
+#endif
         while (play_q_.size() >= kMaxPlayQueueChunks) {
+#ifdef OPENSTATION_RUST_WAKE
+            if (play_q_.front().ticket) os_output_cancel(output_.get(), play_q_.front().ticket);
+#endif
             play_q_.pop_front();
         }
         play_q_.push_back(std::move(chunk));
     }
     play_cv_.notify_one();
+    return true;
 }
 
 bool AudioEngine::start_room_measurement(std::function<bool()> output_allowed, bool precision) {
@@ -2535,7 +2568,12 @@ void AudioEngine::start_room_tone() {
             {
                 std::lock_guard<std::mutex> lk(play_mu_);
                 chunk.epoch = playback_epoch_.load();
-                while (play_q_.size() >= kMaxPlayQueueChunks) play_q_.pop_front();
+                while (play_q_.size() >= kMaxPlayQueueChunks) {
+#ifdef OPENSTATION_RUST_WAKE
+                    if (play_q_.front().ticket) os_output_cancel(output_.get(), play_q_.front().ticket);
+#endif
+                    play_q_.pop_front();
+                }
                 play_q_.push_back(std::move(chunk));
             }
             play_cv_.notify_one();
@@ -2622,6 +2660,12 @@ void AudioEngine::clear_playback_queue() {
     {
         std::lock_guard<std::mutex> lk(play_mu_);
         playback_epoch_.fetch_add(1);
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+        if (platform::current_profile().kind == platform::DeviceKind::One) os_one_reference_end();
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+        os_output_cancel(output_.get(), 0);
+#endif
         play_q_.clear();
         playback_rms_.store(0.0f);
     }
@@ -2660,7 +2704,7 @@ bool AudioEngine::is_playback_or_tail_active(int tail_ms) const {
     return (steady_now_ms() - end_ms) < static_cast<int64_t>(tail_ms);
 }
 
-void AudioEngine::play_wake_chime() {
+void AudioEngine::play_wake_chime(uint64_t ticket) {
     // Crisp 2-note ascending tone (~180 ms @ 48 kHz)
     const int sr = 48000;
     const int n1 = sr * 75 / 1000;
@@ -2680,7 +2724,7 @@ void AudioEngine::play_wake_chime() {
         pcm[i * 2] = v;
         pcm[i * 2 + 1] = v;
     }
-    play_pcm(pcm.data(), static_cast<size_t>(total), sr, 2);
+    play_pcm_impl(pcm.data(), static_cast<size_t>(total), sr, 2, false, 0, false, -1, false, ticket);
 }
 
 void AudioEngine::play_quick_command_chime() {
@@ -2933,6 +2977,33 @@ void AudioEngine::emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_
     }
 }
 
+AudioEngine::PlayRead AudioEngine::next_playback_chunk(PlayChunk& chunk, uint64_t epoch, uint32_t step_frames) {
+    std::unique_lock<std::mutex> lk(play_mu_);
+    auto cancelled = [&] { return !running_.load() || playback_epoch_.load() != epoch; };
+    if (play_q_.empty()) {
+#ifdef OPENSTATION_RUST_AUDIO_RECOVERY
+        const auto wait_ms = audio_abi::os_playback_gap_wait_ms(step_frames, chunk.clocked);
+#else
+        (void)step_frames;
+        const auto wait_ms = chunk.clocked ? 90 : 10;
+#endif
+        play_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&] {
+            return cancelled() || !play_q_.empty();
+        });
+    }
+    if (cancelled()) return PlayRead::Cancelled;
+    if (play_q_.empty()) {
+        chunk.clocked = false;
+        return PlayRead::Gap;
+    }
+    if (play_q_.front().epoch != epoch) return PlayRead::Cancelled;
+    PlayChunk next = std::move(play_q_.front());
+    play_q_.pop_front();
+    lk.unlock();
+    chunk = std::move(next);
+    return PlayRead::Audio;
+}
+
 bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& chunk_off, uint64_t active_epoch,
                                      const std::string& aaudio_err) {
     const auto asound_probe = hw::probe_live_asound();
@@ -3095,6 +3166,10 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     std::vector<int16_t> carry_buf(static_cast<size_t>(period) * 2, 0);
     size_t carry_frames = 0;
     uint32_t carry_hold_id = 0;
+    uint64_t carry_ticket = 0;
+#ifdef OPENSTATION_RUST_WAKE
+    playout::Port port;
+#endif
     const bool expand_4ch = (out_ch == 4);
     // Station Midi has no Android AudioService and the stock volume lives in the alsa-lib
     // "speakers" softvol plugin (Master Playback Volume), which a direct hw:0,0 stream
@@ -3119,7 +3194,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
     // A successful ioctl may accept only part of a period. Count only that prefix.
     // Max path: 48 kHz stereo in/out (S16 direct, S32 shifted in tx32_buf).
     // Midi path: softvol gain + 2x linear upsample 48k->96k + 4 TDM slots (L,R,L,R).
-    auto write_alsa_period = [&](const int16_t* ptr, uint64_t ep, size_t& written) -> bool {
+    auto write_alsa_period = [&](const int16_t* ptr, uint64_t ep, size_t& written, uint64_t ticket, size_t real) -> bool {
         written = 0;
         const bool s32 = (pcm_fmt == SNDRV_PCM_FORMAT_S32_LE);
         const size_t out_total = expand_4ch ? (static_cast<size_t>(period) * 2) : static_cast<size_t>(period);
@@ -3201,6 +3276,10 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             const int write_error = rc < 0 ? errno : (xfer.result < 0 ? -xfer.result : EIO);
             if (write_error == EINTR) continue;
             if ((write_error == EPIPE || write_error == ESTRPIPE) && recoveries++ == 0) {
+#ifdef OPENSTATION_RUST_WAKE
+                os_port_close(output_.get(), &port);
+                if (ticket) os_output_cancel(output_.get(), ticket);
+#endif
                 if (write_error == ESTRPIPE) ioctl(fd, SNDRV_PCM_IOCTL_RESUME);
                 ioctl(fd, SNDRV_PCM_IOCTL_PREPARE);
                 if (expand_4ch) out_done = 0; // PREPARE discards queued frames: resend this period
@@ -3209,8 +3288,19 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             LOGW("AudioEngine", "ALSA playback write error: %s", strerror(write_error));
             return false;
         }
-        return written == period && (!expand_4ch || out_done == out_total) &&
-               running_.load() && playback_epoch_.load() == ep;
+        const bool ok = written == period && (!expand_4ch || out_done == out_total) &&
+                        running_.load() && playback_epoch_.load() == ep;
+#ifdef OPENSTATION_RUST_WAKE
+        if (ok && os_port_write(output_.get(), &port, ticket, real, out_total, expand_4ch)) {
+            snd_pcm_sframes_t delay = -1;
+            if (ioctl(fd, SNDRV_PCM_IOCTL_DELAY, &delay) == 0)
+                os_port_sample(output_.get(), &port, delay, true, steady_now_ms());
+        }
+#else
+        (void)ticket;
+        (void)real;
+#endif
+        return ok;
     };
 
     // Carry partial periods across consecutive PlayChunks so streamed chunks never inject mid-stream zero-pad clicks.
@@ -3223,7 +3313,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         }
         std::fill(carry_buf.begin() + carry_frames * 2, carry_buf.end(), 0);
         size_t written = 0;
-        const bool complete = write_alsa_period(carry_buf.data(), ep, written);
+        const bool complete = write_alsa_period(carry_buf.data(), ep, written, carry_ticket, carry_frames);
         const size_t real_written = std::min(carry_frames, written);
         if (real_written > 0) {
             emit_playback_metrics_and_ref(carry_buf.data(), real_written, need_spec,
@@ -3247,7 +3337,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         while (off < total_frames && running_.load() && playback_epoch_.load() == ep) {
             if (chunk.room_session >= 0 && !room_.may_play(chunk.room_session, steady_now_ms())) return false;
             size_t avail = total_frames - off;
-            if (carry_frames > 0 && hold_id != carry_hold_id) {
+            if (carry_frames > 0 && (hold_id != carry_hold_id || chunk.ticket != carry_ticket)) {
                 if (!flush_carry_alsa(ep)) return false;
             }
             if (carry_frames > 0) {
@@ -3262,7 +3352,7 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
                     break;
                 }
                 size_t written = 0;
-                const bool complete = write_alsa_period(carry_buf.data(), ep, written);
+                const bool complete = write_alsa_period(carry_buf.data(), ep, written, carry_ticket, period);
                 if (written > 0) {
                     emit_playback_metrics_and_ref(carry_buf.data(), written, need_spec,
                                                   reference_sum, reference_samples, mono16k, playback_reference);
@@ -3281,12 +3371,13 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
                 std::memcpy(carry_buf.data(), buf.data() + off * 2, avail * 2 * sizeof(int16_t));
                 carry_frames = avail;
                 carry_hold_id = hold_id;
+                carry_ticket = chunk.ticket;
                 off += avail;
                 break;
             }
             const int16_t* ptr = buf.data() + off * 2;
             size_t written = 0;
-            const bool complete = write_alsa_period(ptr, ep, written);
+            const bool complete = write_alsa_period(ptr, ep, written, chunk.ticket, period);
             if (written > 0) {
                 emit_playback_metrics_and_ref(ptr, written, need_spec,
                                               reference_sum, reference_samples, mono16k, playback_reference);
@@ -3311,31 +3402,13 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
         keepalive.on_real_audio(steady_now_ms(), chunk.hold);
     }
     while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
-        PlayChunk next_c;
-        bool got_next = false;
-        {
-            std::unique_lock<std::mutex> lk(play_mu_);
-            if (play_q_.empty()) {
-                play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
-                                  [&] {
-                                      return !running_.load() ||
-                                             !play_q_.empty() ||
-                                             playback_epoch_.load() != active_epoch;
-                                  });
-            }
-            if (!running_.load() || playback_epoch_.load() != active_epoch) break;
-            if (!play_q_.empty()) {
-                next_c = std::move(play_q_.front());
-                play_q_.pop_front();
-                got_next = true;
-            }
-        }
-        if (!got_next) {
+        const PlayRead read = next_playback_chunk(chunk, active_epoch, period);
+        if (read == PlayRead::Cancelled) break;
+        if (read == PlayRead::Gap) {
             if (carry_frames > 0 && !flush_carry_alsa(active_epoch)) {
                 ok_stream = false;
                 break;
             }
-            chunk.clocked = false;
             if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
             if (keepalive.consume_tail_done_edge()) {
                 playback_rms_.store(0.0f);
@@ -3344,14 +3417,12 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
             }
             std::fill(pad_buf.begin(), pad_buf.end(), 0);
             size_t silence_written = 0;
-            if (!write_alsa_period(pad_buf.data(), active_epoch, silence_written)) {
+            if (!write_alsa_period(pad_buf.data(), active_epoch, silence_written, 0, 0)) {
                 ok_stream = false;
                 break;
             }
             continue;
         }
-        if (next_c.epoch != active_epoch) break;
-        chunk = std::move(next_c);
         chunk_off = 0;
         has_chunk = !chunk.samples_48k_stereo.empty();
         if (!has_chunk) continue;
@@ -3370,10 +3441,18 @@ bool AudioEngine::play_alsa_fallback(PlayChunk& chunk, bool& has_chunk, size_t& 
 
     if (running_.load() && playback_epoch_.load() == active_epoch) {
         flush_carry_alsa(active_epoch);
-        ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
+        const int drained = ioctl(fd, SNDRV_PCM_IOCTL_DRAIN);
+#ifdef OPENSTATION_RUST_WAKE
+        if (!drained && port.pending) os_port_sample(output_.get(), &port, 0, true, steady_now_ms());
+#else
+        (void)drained;
+#endif
     } else {
         ioctl(fd, SNDRV_PCM_IOCTL_DROP);
     }
+#ifdef OPENSTATION_RUST_WAKE
+    os_port_close(output_.get(), &port);
+#endif
     ::close(fd);
     playback_rms_.store(0.0f);
     if (!keepalive.tail_reported_done) {
@@ -3406,8 +3485,24 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
     int reference_sum = 0;
     int reference_samples = 0;
 
+#ifdef OPENSTATION_RUST_WAKE
+    playout::Port port;
+    auto enqueued = [&](uint64_t ticket, size_t n) {
+        if (os_port_write(output_.get(), &port, ticket, n, n, false))
+            os_port_sample(output_.get(), &port, sles.consumed_frames(), false, steady_now_ms());
+    };
+#endif
     auto keep_going = [&](uint64_t ep) {
         return running_.load() && playback_epoch_.load() == ep;
+    };
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    const bool one = platform::current_profile().kind == platform::DeviceKind::One;
+#endif
+    auto submitted = [&](const int16_t* stereo, size_t frames) {
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+        if (one && keep_going(active_epoch)) os_one_reference_write(stereo, frames);
+#endif
+        render_reference_.write(stereo, frames, steady_now_ms());
     };
 
     auto write_sles_chunk = [&](const std::vector<int16_t>& buf, size_t& off, uint64_t ep, uint32_t hold_id) -> bool {
@@ -3421,7 +3516,10 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
             if (chunk.room_session >= 0 && !room_.may_play(chunk.room_session, steady_now_ms())) return false;
             const size_t wr = sles.enqueue_step(buf.data() + off * 2, total_frames - off, [&] { return keep_going(ep); });
             if (wr == 0) return false;
-            render_reference_.write(buf.data() + off * 2, wr, steady_now_ms());
+#ifdef OPENSTATION_RUST_WAKE
+            enqueued(chunk.ticket, wr);
+#endif
+            submitted(buf.data() + off * 2, wr);
             emit_playback_metrics_and_ref(buf.data() + off * 2, wr, need_spec,
                                           reference_sum, reference_samples, mono16k, playback_reference);
             off += wr;
@@ -3438,7 +3536,10 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
         while (woff < kWarmupFrames && keep_going(active_epoch)) {
             const size_t wr = sles.enqueue_step(nullptr, kWarmupFrames - woff, [&] { return keep_going(active_epoch); });
             if (wr == 0) { ok_stream = false; break; }
-            render_reference_.write(nullptr, wr, steady_now_ms());
+#ifdef OPENSTATION_RUST_WAKE
+            enqueued(0, wr);
+#endif
+            submitted(nullptr, wr);
             woff += wr;
         }
     }
@@ -3457,24 +3558,9 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
     }
 
     while (ok_stream && keep_going(active_epoch)) {
-        PlayChunk next_c;
-        bool got_next = false;
-        {
-            std::unique_lock<std::mutex> lk(play_mu_);
-            if (play_q_.empty()) {
-                play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10), [&] {
-                    return !running_.load() || !play_q_.empty() || playback_epoch_.load() != active_epoch;
-                });
-            }
-            if (!keep_going(active_epoch)) break;
-            if (!play_q_.empty()) {
-                next_c = std::move(play_q_.front());
-                play_q_.pop_front();
-                got_next = true;
-            }
-        }
-        if (!got_next) {
-            chunk.clocked = false;
+        const PlayRead read = next_playback_chunk(chunk, active_epoch, 480);
+        if (read == PlayRead::Cancelled) break;
+        if (read == PlayRead::Gap) {
             if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
             if (keepalive.consume_tail_done_edge()) {
                 playback_rms_.store(0.0f);
@@ -3483,11 +3569,12 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
             }
             const size_t wr = sles.enqueue_step(nullptr, 480, [&] { return keep_going(active_epoch); });
             if (wr == 0) { ok_stream = false; break; }
-            render_reference_.write(nullptr, wr, steady_now_ms());
+#ifdef OPENSTATION_RUST_WAKE
+            enqueued(0, wr);
+#endif
+            submitted(nullptr, wr);
             continue;
         }
-        if (next_c.epoch != active_epoch) break;
-        chunk = std::move(next_c);
         chunk_off = 0;
         has_chunk = !chunk.samples_48k_stereo.empty();
         if (!has_chunk) continue;
@@ -3505,6 +3592,14 @@ bool AudioEngine::play_opensles_fallback(PlayChunk& chunk, bool& has_chunk, size
     }
 
     if (keep_going(active_epoch)) sles.drain(220);
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    if (one) os_one_reference_end();
+#endif
+#ifdef OPENSTATION_RUST_WAKE
+    if (port.pending && keep_going(active_epoch))
+        os_port_sample(output_.get(), &port, sles.consumed_frames(), false, steady_now_ms());
+    os_port_close(output_.get(), &port);
+#endif
     playback_rms_.store(0.0f);
     if (!keepalive.tail_reported_done) {
         last_playback_end_ms_.store(steady_now_ms());
@@ -3586,6 +3681,12 @@ void AudioEngine::playback_loop() {
         g_aa.builder_setSharingMode(b, AAUDIO_SHARING_MODE_SHARED);
         g_aa.builder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_NONE);
 
+#ifdef OPENSTATION_RUST_AUDIO_RECOVERY
+        const auto capacity = audio_abi::os_playback_capacity(
+            platform::current_profile().kind == platform::DeviceKind::Max,
+            chunk.clocked || chunk.room_session >= 0 || stereo_master_.load(), chunk_reopens != 0);
+        if (capacity && g_aa.builder_setCapacity) g_aa.builder_setCapacity(b, capacity);
+#endif
         last_frames_read_.store(-1);
         AAudioStream* out_s = nullptr;
         aaudio_result_t r = g_aa.builder_openStream(b, &out_s);
@@ -3628,21 +3729,32 @@ void AudioEngine::playback_loop() {
         int reference_sum = 0;
         int reference_samples = 0;
         constexpr size_t kStepFrames = 480; // 10 ms @ 48 kHz for tighter keepalive wakeup
-        std::vector<int16_t> silence_20ms(kStepFrames * 2, 0);
+        static constexpr std::array<int16_t, kStepFrames * 2> silence{};
+#ifdef OPENSTATION_RUST_WAKE
+        playout::Port port;
+        auto submitted = [&](uint64_t ticket, size_t n) {
+            if (!os_port_write(output_.get(), &port, ticket, n, n, false) || !g_aa.stream_getTimestamp) return;
+            int64_t frame = -1, ns = -1;
+            if (g_aa.stream_getTimestamp(out_s, CLOCK_MONOTONIC, &frame, &ns) == 0 && ns > 0) {
+                const int64_t now = steady_now_ms();
+                if (ns / 1000000 <= now) os_port_sample(output_.get(), &port, frame, false, now);
+            }
+        };
+#endif
         auto write_aaudio_silence = [&](size_t frames, uint64_t ep, bool& disconnected) -> bool {
             disconnected = false;
             size_t off = 0;
             while (off < frames && running_.load() && playback_epoch_.load() == ep) {
-                int32_t to_write = static_cast<int32_t>(std::min<size_t>(1024, frames - off));
-                aaudio_result_t wr = g_aa.stream_write(
-                    out_s, silence_20ms.data() + (off % kStepFrames) * 2,
-                    std::min<int32_t>(to_write, static_cast<int32_t>(kStepFrames - (off % kStepFrames))),
-                    1000000000LL);
+                const int32_t to_write = static_cast<int32_t>(std::min(kStepFrames, frames - off));
+                aaudio_result_t wr = g_aa.stream_write(out_s, silence.data(), to_write, 1000000000LL);
                 if (wr <= 0) {
                     disconnected = true;
                     return false;
                 }
                 render_reference_.write(nullptr, static_cast<size_t>(wr), steady_now_ms());
+#ifdef OPENSTATION_RUST_WAKE
+                submitted(0, static_cast<size_t>(wr));
+#endif
                 off += static_cast<size_t>(wr);
             }
             return running_.load() && playback_epoch_.load() == ep;
@@ -3665,6 +3777,9 @@ void AudioEngine::playback_loop() {
                     return false;
                 }
                 render_reference_.write(buf.data() + off * 2, static_cast<size_t>(wr), steady_now_ms());
+#ifdef OPENSTATION_RUST_WAKE
+                submitted(chunk.ticket, static_cast<size_t>(wr));
+#endif
                 emit_playback_metrics_and_ref(buf.data() + off * 2, static_cast<size_t>(wr), need_spec,
                                               reference_sum, reference_samples, mono16k, playback_reference);
                 off += static_cast<size_t>(wr);
@@ -3700,27 +3815,9 @@ void AudioEngine::playback_loop() {
         }
         // Drain hardware/AudioFlinger tail cleanly and hold stream warm across chunk gaps without reopening.
         while (ok_stream && running_.load() && playback_epoch_.load() == active_epoch) {
-            PlayChunk next_c;
-            bool got_next = false;
-            {
-                std::unique_lock<std::mutex> lk(play_mu_);
-                if (play_q_.empty()) {
-                    play_cv_.wait_for(lk, std::chrono::milliseconds(chunk.clocked ? 90 : 10),
-                                      [&] {
-                                          return !running_.load() ||
-                                                 !play_q_.empty() ||
-                                                 playback_epoch_.load() != active_epoch;
-                                      });
-                }
-                if (!running_.load() || playback_epoch_.load() != active_epoch) break;
-                if (!play_q_.empty()) {
-                    next_c = std::move(play_q_.front());
-                    play_q_.pop_front();
-                    got_next = true;
-                }
-            }
-            if (!got_next) {
-                chunk.clocked = false;
+            const PlayRead read = next_playback_chunk(chunk, active_epoch, kStepFrames);
+            if (read == PlayRead::Cancelled) break;
+            if (read == PlayRead::Gap) {
                 if (keepalive.on_empty(steady_now_ms()) == PlaybackGapAction::CloseStream) break;
                 if (keepalive.consume_tail_done_edge()) {
                     playback_rms_.store(0.0f);
@@ -3733,8 +3830,6 @@ void AudioEngine::playback_loop() {
                 }
                 continue;
             }
-            if (next_c.epoch != active_epoch) break;
-            chunk = std::move(next_c);
             chunk_off = 0;
             chunk_reopens = 0;
             has_chunk = !chunk.samples_48k_stereo.empty();
@@ -3762,6 +3857,9 @@ void AudioEngine::playback_loop() {
         }
         playing_active_.store(false);
         last_frames_read_.store(-1);
+#ifdef OPENSTATION_RUST_WAKE
+        os_port_close(output_.get(), &port);
+#endif
         g_aa.stream_requestStop(out_s);
         g_aa.stream_close(out_s);
 
@@ -3824,7 +3922,7 @@ json::Value AudioEngine::get_status_json() {
     obj["noiseFloor"] = Value::make_num(std::round(last_noise_floor_.load()));
     const bool live = active_channels_.load() > 0 && capture_enabled_.load() && !mic_muted();
     const int source = live ? aec_source_.load() : 0;
-    const bool active = source && aec_active_.load();
+    bool active = source && aec_active_.load();
     const int ns = live ? ns_level_.load() : -1;
     obj["erleDb"] = Value::make_num(active ? std::round(last_erle_db_.load() * 10.0) / 10.0 : 0.0);
     obj["aecEngine"] = Value::make_str(source == 3 ? "Yandex VQE (installed library)" : source ? "WebRTC AEC3" : "OFF");
@@ -3836,6 +3934,21 @@ json::Value AudioEngine::get_status_json() {
     const std::string midi_sp_err = (is_midi_prof && midi_wake_) ? midi_wake_->last_error() : "";
     const int midi_sp_wakes = (is_midi_prof && midi_wake_) ? static_cast<int>(midi_wake_->wakes()) : 0;
     obj["stockFeedbackRms"] = Value::make_num(source == 3 ? stock_feedback_rms_.load() : 0.0f);
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    OneVqeStatus one{};
+    if (platform::current_profile().kind == platform::DeviceKind::One &&
+        os_one_vqe_status(source == 3, &one)) {
+        obj["stockDoaDeg"] = Value::make_int(one.doa);
+        obj["stockSpeakerVol"] = Value::make_int(one.speaker);
+        obj["stockHdmiRefActive"] = Value::make_bool(one.active);
+        if (one.active) obj["aecReference"] = Value::make_str("speaker_adc_C0D0c+hdmi");
+        active = active || one.has_signal;
+        obj["stockHdmiRefRms"] = Value::make_num(one.rms);
+        obj["stockHdmiEstDelayMs"] = Value::make_int(one.estimated_ms);
+        obj["stockHdmiEstCorr"] = Value::make_num(one.correlation);
+        obj["stockHdmiDelayMs"] = Value::make_int(one.delay_ms);
+    }
+#endif
     obj["sourceMicChannels"] = Value::make_int(
         source == 3 ? 7 : (is_midi_prof ? std::min(4, active_channels_.load()) : active_channels_.load()));
     obj["stockSpotterReady"] = Value::make_bool(is_midi_prof ? midi_sp_ready : (source == 3 && stock_spotter_ready_.load()));

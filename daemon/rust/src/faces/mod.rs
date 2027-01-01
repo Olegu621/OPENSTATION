@@ -3,6 +3,9 @@
 mod canvas;
 mod designs;
 mod ffi;
+mod icon;
+mod petrovich;
+pub(crate) mod studio;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +16,7 @@ pub const WIDTH: usize = 25;
 pub const HEIGHT: usize = 16;
 pub const AREA: usize = WIDTH * HEIGHT;
 pub const FIRST: usize = 7;
-pub const NAMES: [(&CStr, &str); 26] = [
+pub const NAMES: [(&CStr, &str); 27] = [
     (c"classic", "Классика"),
     (c"humanoid", "Гуманоид"),
     (c"cyber_demon", "Кибердемон"),
@@ -40,8 +43,11 @@ pub const NAMES: [(&CStr, &str); 26] = [
     (c"anime_sparkle", "Искры"),
     (c"marshmello_dj", "Диджей"),
     (c"none", "Только часы"),
+    (c"mishanya", "Петрович"),
 ];
-pub const CLOCK: usize = NAMES.len() - 1;
+// Style indices are persisted by older clients. Keep the clock at 25.
+pub const CLOCK: usize = 25;
+const PETROVICH: usize = 26;
 
 pub fn id(key: &[u8]) -> Option<usize> {
     NAMES.iter().position(|(name, _)| name.to_bytes() == key)
@@ -59,6 +65,9 @@ pub struct Frame {
     pub background: bool,
     pub glitches: bool,
     pub effects: bool,
+    pub emotions: bool,
+    pub live: bool,
+    pub geometry: petrovich::Geometry,
 }
 
 impl Frame {
@@ -105,8 +114,26 @@ impl Frame {
 }
 
 pub fn render(style: usize, input: Frame) -> Option<[[u8; 3]; AREA]> {
-    if !(FIRST..=CLOCK).contains(&style) {
+    if !(FIRST..NAMES.len()).contains(&style) {
         return None;
+    }
+    if style == PETROVICH {
+        let frame = input.clean();
+        let pose = petrovich::Pose {
+            geometry: frame.geometry,
+            mood: frame.mood,
+            gaze: [frame.gaze_x, frame.gaze_y],
+            lid: frame.lid,
+            voice: frame.voice,
+            effects: frame.effects,
+            emotions: frame.emotions,
+        };
+        let cue = if frame.live {
+            studio::on_frame()
+        } else {
+            studio::FrameCue::default()
+        };
+        return Some(cue.render(pose, frame.time).map(|p| [p; 3]));
     }
     let mut image = Canvas::default();
     if style == CLOCK {

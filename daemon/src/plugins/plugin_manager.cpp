@@ -1617,7 +1617,10 @@ bool PluginManager::update_settings(const std::string& plugin_id,
         if (!native_ptr) {
             it->settings = std::move(updated_settings);
             it->updated_at = static_cast<int64_t>(std::time(nullptr));
-            save_state_locked();
+            if (!save_state_locked()) {
+                out_error = "Не удалось записать настройки плагина на станцию";
+                return false;
+            }
         }
         on_changed = cb_.on_plugins_changed;
     }
@@ -1646,7 +1649,10 @@ bool PluginManager::update_settings(const std::string& plugin_id,
                 rec.updated_at = rec.last_run_at = static_cast<int64_t>(std::time(nullptr));
                 rec.last_status = "ok";
                 rec.last_error.clear();
-                save_state_locked();
+                if (!save_state_locked()) {
+                    out_error = "Настройки применены только до перезапуска. Не удалось записать их на станцию";
+                    return false;
+                }
                 break;
             }
         }
@@ -2064,6 +2070,9 @@ json::Value PluginManager::get_assistant_tool_decls() const {
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& rec : installed_) {
         if (!rec.enabled) continue;
+#ifdef OPENSTATION_RUST_WAKE
+        if (!wake_ffi::os_builtin_tools_enabled(wake_ffi::view(rec.id))) continue;
+#endif
         const auto* tools = rec.manifest.get("tools");
         if (!tools || !tools->is_arr()) continue;
         for (const auto& t : tools->arr_val) {
@@ -2092,6 +2101,9 @@ std::string PluginManager::get_assistant_prompt_suffix() const {
     std::string lines;
     for (const auto& rec : installed_) {
         if (!rec.enabled) continue;
+#ifdef OPENSTATION_RUST_WAKE
+        if (!wake_ffi::os_builtin_tools_enabled(wake_ffi::view(rec.id))) continue;
+#endif
         const auto* tools = rec.manifest.get("tools");
         if (!tools || !tools->is_arr() || tools->arr_val.empty()) continue;
         std::string pname = rec.manifest.get("name") ? rec.manifest.get("name")->as_str() : rec.id;

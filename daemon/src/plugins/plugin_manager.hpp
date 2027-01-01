@@ -109,7 +109,7 @@ class RustBuiltin final : public INativePlugin {
 public:
     explicit RustBuiltin(std::string id) : id_(std::move(id)) {}
     std::string id() const override { return id_; }
-    bool default_enabled() const override { return false; }
+    bool default_enabled() const override { return read("defaultEnabled").as_bool(false); }
     Value manifest_json() const override { return read("manifest"); }
     bool on_init(const Settings& s, bool on) override { Value out; return call("init", on, s, out); }
     bool check_revision(const Value& revision, std::string& err) const {
@@ -133,8 +133,17 @@ public:
         else err = out.as_str();
         return ok;
     }
-    Value on_action(const std::string&, const Value&, Settings&) override { return {}; }
-    Value on_tool(const std::string&, const Value&, Settings&) override { return {}; }
+    Value invoke(const std::string& op, const Value& args) const {
+        Value out;
+        call(op, false, args.obj_val, out);
+        return out;
+    }
+    Value on_action(const std::string& name, const Value& args, Settings&) override {
+        return invoke("action:" + name, args);
+    }
+    Value on_tool(const std::string& name, const Value& args, Settings&) override {
+        return invoke("tool:" + name, args);
+    }
     Value get_runtime_json() const override { return read("runtime"); }
     void on_stop() override { read("stop"); }
 };

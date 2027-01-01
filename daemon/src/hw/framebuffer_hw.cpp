@@ -2,6 +2,9 @@
 #include "utils/thread_label.hpp"
 #include "hw/volume_display_brightness.hpp"
 #include "hw/framebuffer_hw.hpp"
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+#include "hw/one_stock_vqe.hpp"
+#endif
 #ifdef OPENSTATION_RUST_WAKE
 #include "wyoming/turn_ffi.hpp"
 #endif
@@ -757,11 +760,22 @@ void FramebufferHw::trigger_task_icon(const std::string& icon_id,
     if (icon_id.empty() && custom_pixels.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
+#ifdef OPENSTATION_RUST_FACE
+        using Clock = std::chrono::steady_clock;
+        using Ns = std::chrono::nanoseconds;
+        const auto times = os_face_icon_window(
+            task_icon_id_.c_str(), !task_icon_custom_.empty(), icon_id.c_str(), !custom_pixels.empty(),
+            {Ns(task_icon_start_.time_since_epoch()).count(), Ns(task_icon_until_.time_since_epoch()).count()},
+            Ns(Clock::now().time_since_epoch()).count(), duration_ms);
+        task_icon_start_ = Clock::time_point(std::chrono::duration_cast<Clock::duration>(Ns(times.start_ns)));
+        task_icon_until_ = Clock::time_point(std::chrono::duration_cast<Clock::duration>(Ns(times.end_ns)));
+#else
+        task_icon_start_ = std::chrono::steady_clock::now();
+        task_icon_until_ = task_icon_start_ + std::chrono::milliseconds(std::clamp(duration_ms, 1200, 20000));
+#endif
         task_icon_id_ = icon_id.empty() ? std::string("custom") : icon_id;
         task_icon_col_ = Rgb{r, g, b};
         task_icon_custom_ = custom_pixels;
-        task_icon_start_ = std::chrono::steady_clock::now();
-        task_icon_until_ = task_icon_start_ + std::chrono::milliseconds(std::clamp(duration_ms, 1200, 20000));
         ++wake_seq_;
     }
     cv_.notify_all();
@@ -1161,6 +1175,10 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
 
     float spd = 0.25f + (std::clamp(cfg.speed, 1, 100) / 100.0f) * 2.5f;
 
+    double one_head = -1.;
+#if defined(__ANDROID__) && defined(OPENSTATION_RUST_AUDIO_RECOVERY)
+    if (tulip_mode_) one_head = os_one_vqe_heading(!muted && vstate == VoiceVisualState::Listening);
+#endif
     const bool has_persona_col = !persona_hex.empty();
     const Rgb persona_col = has_persona_col ? parse_hex_color(persona_hex, primary) : primary;
     // Persona color only tints voice-assistant active states (Listening/Thinking/Speaking),
@@ -1294,7 +1312,7 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
         const Rgb speak_lo = has_persona_col ? scale_rgb(persona_col, 0.78f) : Rgb{0, 200, 160};
         const Rgb speak_hi = has_persona_col ? lerp_rgb(persona_col, Rgb{255, 255, 255}, 0.44f) : Rgb{160, 255, 240};
         if (vstate == VoiceVisualState::Listening) {
-            double head = std::fmod(t_sec * 18.0, 24.0);
+            const double head = one_head >= 0. ? one_head : std::fmod(t_sec * 18.0, 24.0);
             for (int i = 0; i < 24; ++i) {
                 double d = std::fabs(i - head);
                 d = std::min(d, 24.0 - d);
@@ -1551,9 +1569,9 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         stock_volume = stock_volume_osd_;
         vstate = voice_state_;
         playing = music_playing_;
-        // Two missing 30 ms packets plus scheduling jitter: release a stale
-        // peak through the same envelope as an explicit silent FFT frame.
-        const auto live = now - last_spectrum_tp_ <= std::chrono::milliseconds(75)
+        // Hold briefly through A53 scheduler jitter (~180 ms, ~5 packets at 33 ms)
+        // before releasing stale peaks through the envelope.
+        const auto live = now - last_spectrum_tp_ <= std::chrono::milliseconds(180)
             ? matrix_input_ : std::array<float, 24>{};
         spec = live;
         osd_active = now < osd_until_;
@@ -1582,8 +1600,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         if (track_scroll_start_tp_.time_since_epoch().count() > 0) {
             track_scroll_elapsed = std::max(0.0, std::chrono::duration<double>(now - track_scroll_start_tp_).count());
         }
-        // Track title scrolls once on track change (and continuously only when visualizer_style == "track_title").
-        // Removed forced 20s periodic re-scroll that interrupted the clock/visualizer.
         // HDMI audio on Amlogic bypasses Android Visualizer(0) PCM capture; if music is playing
         // on HDMI and spectrum stayed silent >1.5s, synthesize gentle ambient EQ bars so visualizers react.
         if (music_playing_ && hdmi_output_.load(std::memory_order_relaxed)) {
@@ -1602,7 +1618,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                 }
             }
         }
-        // This style takes measured samples only, never the legacy ambient fallback.
+        // stock_bars renders measured FFT samples only, never the ambient fallback.
         if (cfg.visualizer_style == "stock_bars") spec = live;
         if (now < weather_until_) {
             weather_active = true;
@@ -1654,6 +1670,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     }
     const bool asleep = sleep_mode_.load();
 #ifdef OPENSTATION_RUST_FACE
+    os_face_display(face_style_name.c_str(), cfg.mode.c_str(), cfg.face_emotions, asleep);
     const auto scene = os_face_scene(face_style_name.c_str(), static_cast<int>(vstate),
                                     led_alert_active, led_alert_kind.c_str());
     vstate = static_cast<VoiceVisualState>(scene.voice);
@@ -1780,9 +1797,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         scene_started_at_ = now;
     }
 
-    const bool stock_bars = cfg.visualizer_style == "stock_bars";
-    if (stock_bars && !stock_bars_input_) smoothed_spec_.fill(0.0f);
-    stock_bars_input_ = stock_bars;
     smooth_spectrum_step(spec, smoothed_spec_, static_cast<float>(dt_sec));
 
     std::vector<FloatRgb> target(npix, FloatRgb{});
@@ -2489,7 +2503,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
         auto& rendered = scr_face_frame_;
         rendered.resize(npix);
         render_face_styled(f, style, t_sec, static_cast<int>(W), static_cast<int>(H), rendered.data(),
-                           {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects});
+                           {cfg.face_background, cfg.face_glitches, cfg.face_emotions, cfg.face_effects, true});
         for (uint32_t y = 0; y < H; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 const MatrixRgb& p = rendered[static_cast<size_t>(y * W + x)];
@@ -3244,6 +3258,11 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
             padd(x, y, c.r * gain, c.g * gain, c.b * gain);
         };
         if (task_id == "custom" && !task_custom.empty()) {
+#ifdef OPENSTATION_RUST_FACE
+            static_assert(sizeof(FloatRgb) == 3 * sizeof(float), "packed matrix target required");
+            os_face_bitmap(task_custom.data(), task_custom.size(), {task_col.r, task_col.g, task_col.b},
+                           pop, W, H, target.data());
+#else
             std::vector<std::string> rows;
             std::string cur;
             for (char ch : task_custom) {
@@ -3277,6 +3296,7 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
                     pset(static_cast<int>(x), static_cast<int>(y), scale_rgb(px, pop));
                 }
             }
+#endif
         } else if (task_id == "youtube") {
             Rgb yt_red{255, 18, 30};
             Rgb yt_rim{255, 78, 90};

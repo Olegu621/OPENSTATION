@@ -519,10 +519,17 @@ fn with_active<T: Default>(id: i64, op: impl FnOnce(&mut Host, u64) -> T) -> T {
         op(app, app.clock.elapsed().as_millis() as u64)
     })
 }
-pub(crate) fn setup_target(id: i64) -> Option<(crate::model::Stage, Option<crate::tv::Control>, bool, bool)> {
+pub(crate) fn setup_target(
+    id: i64,
+) -> Option<(crate::model::Stage, Option<crate::tv::Control>, bool, bool)> {
     with_active(id, |host, _| {
         let s = &host.scene;
-        Some((s.client.stage, s.selected(), s.is_editing(), s.client.manual()))
+        Some((
+            s.client.stage,
+            s.selected(),
+            s.is_editing(),
+            s.client.manual(),
+        ))
     })
 }
 fn dispatch(env: &mut JNIEnv, owner: &JObject, scene: &mut Scene) -> Result<()> {
@@ -612,7 +619,8 @@ pub extern "system" fn Java_com_openstation_launcher_SetupWizardActivity_drawSet
         let current = (s.client.stage, s.selected(), s.is_editing());
         if host.narration != Some(current) {
             host.narration = Some(current);
-            let _ = crate::narration::android::wizard(&mut env, id, current.0, current.1, current.2);
+            let _ =
+                crate::narration::android::wizard(&mut env, id, current.0, current.1, current.2);
         }
         while let Some(req) = s.client.take() {
             if let Some(req) = w.send(req) {

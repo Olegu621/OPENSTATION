@@ -20,6 +20,7 @@ import android.provider.Settings
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.audiofx.AudioEffect
 import android.media.audiofx.BassBoost
 import android.media.audiofx.DynamicsProcessing
 import android.media.audiofx.Equalizer
@@ -52,6 +53,7 @@ class StationAudioService : Service() {
 
     companion object {
         private const val TAG = "StationAudioSvc"
+        private const val GLOBAL_EFFECT_PRIORITY = 100
         private const val CHANNEL_ID = "openstation_hw_channel"
         private const val NOTIF_ID = 1001
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
@@ -157,6 +159,8 @@ class StationAudioService : Service() {
     private var dynHasFullDsp: Boolean = false
     @Volatile private var dspInitialized = false
     @Volatile private var dynPostEqBandCount: Int = DspEffectMapper.DEFAULT_POST_EQ_FREQS.size
+    private var dspRecoverAttempted = false
+    private var dspRecoveringPreEq = false
     private var lastCustomBands: FloatArray? = null
     private var lastBassBoostPct: Int = 20
     @Volatile
@@ -810,18 +814,55 @@ class StationAudioService : Service() {
         }
 
         try {
-            val eq = Equalizer(0, 0)
-            eq.enabled = true
+            val eq = Equalizer(GLOBAL_EFFECT_PRIORITY, 0)
+            val eqRc = eq.setEnabled(true)
+            if (eqRc != AudioEffect.SUCCESS || !eq.hasControl()) {
+                Log.w(TAG, "Legacy Equalizer priority=$GLOBAL_EFFECT_PRIORITY rc=$eqRc hasControl=${eq.hasControl()}")
+            }
             legacyEq = eq
-            val bb = BassBoost(0, 0)
-            bb.enabled = true
+            val bb = BassBoost(GLOBAL_EFFECT_PRIORITY, 0)
+            val bbRc = bb.setEnabled(true)
+            if (bbRc != AudioEffect.SUCCESS || !bb.hasControl()) {
+                Log.w(TAG, "Legacy BassBoost priority=$GLOBAL_EFFECT_PRIORITY rc=$bbRc hasControl=${bb.hasControl()}")
+            }
             legacyBass = bb
             eqBackend = "Equalizer+BassBoost"
-            Log.i(TAG, "Initialized legacy Equalizer + BassBoost on session 0")
+            Log.i(TAG, "Initialized legacy Equalizer + BassBoost on session 0 (priority=$GLOBAL_EFFECT_PRIORITY)")
         } catch (t: Throwable) {
             eqBackend = "disabled"
             Log.e(TAG, "Failed to init any global audio EQ effect: ${t.message}")
         }
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun initializeFlatPreEq(dp: DynamicsProcessing) {
+        try {
+            val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
+            val eq = DynamicsProcessing.Eq(true, true, cutoffs.size)
+            for (i in cutoffs.indices) {
+                eq.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], 0f))
+            }
+            dp.setPreEqAllChannelsTo(eq)
+            dp.setInputGainAllChannelsTo(0f)
+        } catch (t: Throwable) {
+            Log.w(TAG, "Failed to initialize flat PreEq: ${t.message}")
+        }
+    }
+
+    @TargetApi(Build.VERSION_CODES.P)
+    private fun activateDynamicsProcessing(dp: DynamicsProcessing, label: String): Boolean {
+        val rc = dp.setEnabled(true)
+        val ok = rc == AudioEffect.SUCCESS && dp.enabled && dp.hasControl()
+        if (!ok) {
+            Log.w(
+                TAG,
+                "DynamicsProcessing ($label) did not gain control (priority=$GLOBAL_EFFECT_PRIORITY rc=$rc enabled=${dp.enabled} hasControl=${dp.hasControl()})"
+            )
+            try { dp.release() } catch (_: Throwable) {}
+            return false
+        }
+        initializeFlatPreEq(dp)
+        return true
     }
 
     @TargetApi(Build.VERSION_CODES.P)
@@ -836,8 +877,8 @@ class StationAudioService : Service() {
                     true, bandCount,
                     true
                 ).build()
-                val dp = DynamicsProcessing(0, 0, cfg)
-                dp.enabled = true
+                val dp = DynamicsProcessing(GLOBAL_EFFECT_PRIORITY, 0, cfg)
+                if (!activateDynamicsProcessing(dp, "PostEq=$bandCount")) continue
                 dynProc = dp
                 dynHasFullDsp = true
                 dynPostEqBandCount = bandCount
@@ -846,7 +887,7 @@ class StationAudioService : Service() {
                 } else {
                     "DynamicsProcessing(API28+MBC)"
                 }
-                Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq($bandCount)+Limiter) on session 0")
+                Log.i(TAG, "Initialized global multi-stage DynamicsProcessing (PreEq+MBC+PostEq($bandCount)+Limiter) on session 0 (priority=$GLOBAL_EFFECT_PRIORITY)")
                 return true
             } catch (t: Throwable) {
                 Log.w(TAG, "Multi-stage DynamicsProcessing (PostEq=$bandCount) unavailable (${t.message})")
@@ -862,17 +903,37 @@ class StationAudioService : Service() {
                 false, 0,
                 true
             ).build()
-            val dp = DynamicsProcessing(0, 0, cfg)
-            dp.enabled = true
+            val dp = DynamicsProcessing(GLOBAL_EFFECT_PRIORITY, 0, cfg)
+            if (!activateDynamicsProcessing(dp, "PreEq+Limiter")) return false
             dynProc = dp
             dynHasFullDsp = false
             eqBackend = "DynamicsProcessing(API28)"
-            Log.i(TAG, "Initialized global DynamicsProcessing (PreEq+Limiter) on session 0")
+            Log.i(TAG, "Initialized global DynamicsProcessing (PreEq+Limiter) on session 0 (priority=$GLOBAL_EFFECT_PRIORITY)")
             return true
         } catch (t: Throwable) {
             Log.w(TAG, "DynamicsProcessing session 0 unavailable (${t.message}), trying Equalizer+BassBoost")
         }
         return false
+    }
+
+    private fun tryRecoverDynamicsProcessingLocked(reason: String): DynamicsProcessing? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || StationCapabilities.isStationOne) return null
+        if (dspRecoverAttempted) return null
+        dspRecoverAttempted = true
+        Log.w(TAG, "Recovering global audio effect ($reason)")
+        val prevSent = dspSent
+        DspEffectMapper.invalidate(dynProc)
+        releaseEffects()
+        initEqualizer()
+        val dp = dynProc as? DynamicsProcessing ?: return null
+        if (prevSent != null) {
+            try {
+                DspEffectMapper.applyToDynamicsProcessing(dp, prevSent, dynHasFullDsp, currentPreEqHeadroomDb)
+            } catch (t: Throwable) {
+                Log.w(TAG, "Failed to re-apply DSP profile after recovery: ${t.message}")
+            }
+        }
+        return dp
     }
 
     private fun releaseEffects() {
@@ -892,11 +953,22 @@ class StationAudioService : Service() {
 
     @TargetApi(Build.VERSION_CODES.P)
     private fun applyPreEqToDynamicsProcessing(effectiveBands: FloatArray): Boolean {
-        val dp = dynProc as? DynamicsProcessing ?: return false
+        var dp = dynProc as? DynamicsProcessing ?: return false
+        if (!dp.enabled || !dp.hasControl()) {
+            if (dspRecoveringPreEq) return false
+            dspRecoveringPreEq = true
+            try {
+                dp = tryRecoverDynamicsProcessingLocked("pre_eq enabled=${dp.enabled} hasControl=${dp.hasControl()}") ?: return false
+            } finally {
+                dspRecoveringPreEq = false
+            }
+            if (!dp.enabled || !dp.hasControl()) return false
+        }
         val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
         val eq = DynamicsProcessing.Eq(true, true, cutoffs.size)
         for (i in cutoffs.indices) {
-            val gain = if (i < effectiveBands.size) effectiveBands[i] else 0f
+            val raw = if (i < effectiveBands.size) effectiveBands[i] else 0f
+            val gain = if (raw.isFinite()) raw.coerceIn(-12f, 12f) else 0f
             eq.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], gain))
         }
         dp.setPreEqAllChannelsTo(eq)
@@ -911,21 +983,26 @@ class StationAudioService : Service() {
         musicPlayer.isPlayingFast() || radioPlayer.isPlayingFast() ||
             soundCloudPlayer.isPlayingFast() || directStreamPlayer.isPlayingFast()
 
+    private fun resolveEqGainsDb(preset: String, customBands: FloatArray?): FloatArray =
+        EqBandSelection.resolve(customBands) {
+            when (preset) {
+                "flat" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+                "bass_boost" -> floatArrayOf(4.5f, 4.0f, 3.0f, 1.5f, 0.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.0f)
+                "vocal" -> floatArrayOf(-2.0f, -1.0f, 0.0f, 1.5f, 3.0f, 3.5f, 2.0f, 1.0f, 0.5f, -0.5f)
+                "night" -> floatArrayOf(-3.0f, -2.5f, -1.5f, 0.0f, 1.0f, 1.0f, 0.5f, -0.5f, -2.0f, -3.0f)
+                "rock" -> floatArrayOf(3.5f, 2.5f, 1.0f, -0.5f, -1.0f, 0.0f, 1.5f, 2.5f, 3.5f, 3.5f)
+                "electronic" -> floatArrayOf(4.0f, 3.5f, 2.0f, 0.5f, -0.5f, 0.0f, 1.0f, 2.0f, 3.5f, 4.0f)
+                "custom" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
+                else -> floatArrayOf(1.0f, 1.5f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f) // "balanced"
+            }
+        }
+
     fun applyEq(preset: String, customBands: FloatArray? = null, bassBoostPct: Int = 20) {
         synchronized(dspGuard) {
         currentPreset = preset
         lastCustomBands = customBands?.copyOf()
         lastBassBoostPct = bassBoostPct
-        val gainsDb = EqBandSelection.resolve(customBands) { when (preset) {
-            "flat" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
-            "bass_boost" -> floatArrayOf(4.5f, 4.0f, 3.0f, 1.5f, 0.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.0f)
-            "vocal" -> floatArrayOf(-2.0f, -1.0f, 0.0f, 1.5f, 3.0f, 3.5f, 2.0f, 1.0f, 0.5f, -0.5f)
-            "night" -> floatArrayOf(-3.0f, -2.5f, -1.5f, 0.0f, 1.0f, 1.0f, 0.5f, -0.5f, -2.0f, -3.0f)
-            "rock" -> floatArrayOf(3.5f, 2.5f, 1.0f, -0.5f, -1.0f, 0.0f, 1.5f, 2.5f, 3.5f, 3.5f)
-            "electronic" -> floatArrayOf(4.0f, 3.5f, 2.0f, 0.5f, -0.5f, 0.0f, 1.0f, 2.0f, 3.5f, 4.0f)
-            "custom" -> floatArrayOf(0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f)
-            else -> floatArrayOf(1.0f, 1.5f, 1.0f, 0.5f, 0.0f, 0.0f, 0.5f, 1.0f, 1.5f, 1.5f) // "balanced"
-        } }
+        val gainsDb = resolveEqGainsDb(preset, customBands)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynProc != null) {
             try {
@@ -1018,7 +1095,8 @@ class StationAudioService : Service() {
                 }
                 "local_library" -> musicPlayer.playLocalLibrary(obj.optString("query", ""))
                 "local_say" -> handler.post {
-                    if (running) localSpeech.say(obj.optLong("id"),obj.optString("text"),obj.optBoolean("pc"))
+                    if (running) localSpeech.say(obj.optLong("id"), obj.optString("text"),
+                        obj.optBoolean("pc"), obj.optBoolean("cut"))
                 }
                 "local_silence" -> handler.post { if (running) localSpeech.stop() }
                 "remote_voice_start" -> remoteVoiceCapture?.start()
@@ -2456,9 +2534,13 @@ class StationAudioService : Service() {
     private fun confirmProfile(dp: DynamicsProcessing, cmd: DspCommand) {
         if (!dspReceipt.needsCheck) return
         // Read back only at the end of a new user profile, never per ramp frame.
-        if (DspEffectMapper.verifyEffect(dp, cmd, dynHasFullDsp, currentPreEqHeadroomDb))
+        val err = DspEffectMapper.diagnoseEffect(dp, cmd, dynHasFullDsp, currentPreEqHeadroomDb)
+        if (err == null) {
+            dspRecoverAttempted = false
             dspReceipt.applied()
-        else profileFailed("effect readback")
+        } else {
+            profileFailed("effect readback: $err")
+        }
     }
 
     private val rampFrame: Runnable = object : Runnable {
@@ -2471,12 +2553,19 @@ class StationAudioService : Service() {
             try {
                 synchronized(dspGuard) {
                     if (!running) return
-                    val dp = dynProc as? DynamicsProcessing
-                    if (dp == null) {
-                        dspReceipt.failed()
-                        rampTarget = null
-                        dspHandler.removeCallbacks(refreshDsp)
-                        return
+                    var dp = dynProc as? DynamicsProcessing
+                    if (dp == null || !dp.enabled || !dp.hasControl()) {
+                        val why = if (dp == null) "null" else "enabled=${dp.enabled} hasControl=${dp.hasControl()}"
+                        dp = tryRecoverDynamicsProcessingLocked("ramp $why")
+                        if (dp == null) {
+                            dspReceipt.failed()
+                            rampTarget = null
+                            dspHandler.removeCallbacks(refreshDsp)
+                            return
+                        }
+                        val gainsDb = resolveEqGainsDb(currentPreset, lastCustomBands)
+                        val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, lastBassBoostPct)
+                        applyPreEqToDynamicsProcessing(effectiveBands)
                     }
                     DspEffectMapper.applyToDynamicsProcessing(dp, next, dynHasFullDsp, currentPreEqHeadroomDb)
                     dspSent = next
@@ -2518,6 +2607,7 @@ class StationAudioService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P || !running) return
         dspHandler.post {
             if (!running || !dspReceipt.begin(obj.optLong("dspRevision", 0L))) return@post
+            dspRecoverAttempted = false
             try {
                 val cmd = DspEffectMapper.parseDspCommand(obj, dynPostEqBandCount)
                 val bass = obj.optBoolean("autoBass", false)
@@ -2726,6 +2816,7 @@ class StationAudioService : Service() {
                         lastMixReport = nowMs
                         try {
                             val msg = JSONObject().put("cmd", "mix_active").put("say", true)
+                                .put("launcherVersion", BuildConfig.VERSION_NAME)
                                 .put("playing", mixPlaying)
                                 .put("dp", if (!dspInitialized) -1 else if (dynProc == null) 0 else if (dynHasFullDsp) 2 else 1)
                                 .put("dspBands", if (dynHasFullDsp) dynPostEqBandCount else 0)

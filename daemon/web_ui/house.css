@@ -152,12 +152,12 @@
 #tab-home .house-service > summary {
   display:flex;align-items:center;gap:14px;cursor:pointer;list-style:none;padding:10px 0;min-height:56px;
 }
-#tab-home .house-service > summary::-webkit-details-marker {display:none}
-#tab-home .house-service > summary::after {
+#tab-home :is(.house-service,.ha-responses) > summary::-webkit-details-marker {display:none}
+#tab-home :is(.house-service,.ha-responses) > summary::after {
   content:"";flex:none;width:7px;height:7px;border:solid var(--muted);border-width:0 1.6px 1.6px 0;
   transform:rotate(45deg);margin:0 4px 3px 0
 }
-#tab-home .house-service[open] > summary::after {transform:rotate(225deg);margin-bottom:-3px}
+#tab-home :is(.house-service,.ha-responses)[open] > summary::after {transform:rotate(225deg);margin-bottom:-3px}
 #tab-home .house-service[open] > summary {border-bottom:1px solid var(--border);margin-bottom:14px}
 #tab-home .house-service > summary:is(:hover,:focus-visible),#tab-home .house-service[open] > summary {color:var(--accent)}
 #tab-home .house-service > summary strong {flex:1;min-width:0;font-size:.95rem;font-weight:550}
@@ -173,13 +173,29 @@
 #tab-home .house-ha .hint {margin:6px 0}
 #tab-home .house-ha .grid-2-tight {grid-template-columns:minmax(0,1fr);gap:0}
 #tab-home #haMain, #tab-home .ha-responses {grid-column:1/-1}
-#tab-home .ha-responses {min-width:0;margin-top:12px;border-top:1px solid var(--border)}
+#tab-home .ha-responses {min-width:0;margin:0;border-top:1px solid var(--border)}
+#tab-home .ha-responses + .ha-responses {margin-top:-10px}
 #tab-home .ha-responses [hidden],#tab-home .ha-responses[hidden] {display:none}
-#tab-home .ha-responses > summary {cursor:pointer;padding:14px 0;font-weight:600}
-#tab-home .ha-responses > summary .hint {margin-inline-start:6px;font-weight:400}
+#tab-home .ha-responses > summary {display:flex;align-items:center;gap:8px;cursor:pointer;padding:14px 0;min-height:48px;font-weight:600;list-style:none}
+#tab-home .ha-responses > summary .hint {display:block;margin:0 0 0 auto;font-weight:400;text-align:right}
+#tab-home .ha-responses > summary .hint:empty {display:block!important}
+#tab-home #haMcpSummary {white-space:nowrap}
+#tab-home #haMcpServer > summary {display:flex;align-items:center;gap:8px;list-style:none}
+#tab-home #haMcpServer > summary::-webkit-details-marker {display:none}
+#tab-home #haMcpServer > summary::after {content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);margin:0 3px 4px 0}
+#tab-home #haMcpServer[open] > summary::after {transform:rotate(225deg);margin-bottom:-2px}
 #tab-home .ha-responses > p {margin:0 0 12px}
 #tab-home .ha-responses .form-row {min-width:0;margin:10px 0}
 #tab-home .ha-responses :is(select,input) {width:100%;min-width:0;max-width:100%;text-overflow:ellipsis}
+#tab-home #haResponses[hidden] + #haMcp {display:none}
+#tab-home #haMcp .btn-row {display:flex;flex-wrap:wrap;gap:8px;margin-block:12px}
+#tab-home #haMcp .btn {min-height:44px}
+#tab-home #haMcpServer > summary {cursor:pointer;padding:12px 0;min-height:44px;line-height:20px;font-size:.9rem;color:var(--accent)}
+#tab-home #haMcp .btn-row:not(:has(.btn:not([hidden]))) {display:none}
+#tab-home #haMcpStatus:empty {display:none}
+#tab-home #haMcp .hint {overflow-wrap:anywhere;line-height:1.45}
+#tab-home #haMcpStatus[data-error] {color:var(--danger,#ed858a)}
+#tab-home #haMcp summary:focus-visible {outline:2px solid currentColor;outline-offset:3px}
 #tab-home #haResponseList > div {display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--border);padding:8px 0}
 #tab-home #haResponseList span {min-width:0;flex:1;overflow-wrap:anywhere}
 #tab-home .ha-responses .btn {min-height:44px}
@@ -188,7 +204,6 @@
 #tab-home #haResponseStatus.error {color:var(--danger)}
 @media(max-width:480px) {
   #tab-home .ha-responses .btn-row .btn {flex:1 1 165px}
-  #tab-home .ha-responses > summary .hint {display:block;margin:4px 0 0}
 }
 #tab-home .house-service .btn-row {align-items:center}
 #tab-home .house-service .btn {max-width:100%;white-space:normal}

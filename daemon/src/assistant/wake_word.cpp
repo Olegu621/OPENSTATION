@@ -171,6 +171,7 @@ void WakeWordEngine::start_locked(const WakeWordSettings& settings, WakeCallback
         playback_q_.clear();
         queued_end_sample_ = 0;
         music_active_ = false;
+        alert_ = 0;
         reset_req_ = true;
         ++queue_generation_;
         if (reset_stats) {
@@ -262,7 +263,7 @@ void WakeWordEngine::set_paused(bool paused) {
 }
 
 void WakeWordEngine::feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply,
-                                    uint64_t end_sample, bool music, bool keep_name_tail) {
+                                    uint64_t end_sample, bool music, bool keep_name_tail, uint8_t alert) {
     noise_rms_.store(noise_rms, std::memory_order_relaxed);
     during_reply_.store(during_reply, std::memory_order_relaxed);
     if (!samples || count == 0 || !running_.load() || paused_.load() || !ready_.load()) {
@@ -276,12 +277,14 @@ void WakeWordEngine::feed_audio_16k(const int16_t* samples, size_t count, float 
     if (!running_ || !ready_ || paused_) return;
     // Change the graph at a PCM boundary. A result from before a player
     // transition must never control a later playback session.
-    if (music_active_ != music) {
+    if (music_active_ != music || alert_ != alert) {
+        const bool alert_changed = alert_ != alert;
+        alert_ = alert;
         music_active_ = music;
         // A named turn disables music controls, but it is not a gap in
         // the microphone stream. Its continuation can already be in pcm_q_.
         // Every new playback session still starts at a clean boundary.
-        if (music || !keep_name_tail) {
+        if (alert_changed || music || !keep_name_tail) {
             pcm_q_.clear();
             ++queue_generation_;
             reset_req_ = true;
@@ -306,6 +309,9 @@ void WakeWordEngine::feed_playback_16k(const int16_t* samples, size_t count) {
     if (!samples || count == 0 || !running_ || !ready_) return;
     std::lock_guard<std::mutex> lock(q_mu_);
     if (!running_ || !ready_) return;
+#ifdef OPENSTATION_RUST_WAKE
+    if (alert_ && wake_ffi::os_alert_bell_only(samples, count)) return;
+#endif
     // Detect actual gaps at the producer. A slow encoder pass is not
     // silence. Keep as much reference as the microphone queue can hold.
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -371,9 +377,9 @@ json::Value WakeWordEngine::get_status_json() {
 void WakeWordEngine::worker_loop() {
     name_worker("os.wake");
     // A continuous music graph runs inference even between utterances.
-    // Keep it at normal priority on One so it cannot preempt mediaserver DSP.
-    const bool station_one = platform::current_profile().kind == platform::DeviceKind::One;
-    setpriority(PRIO_PROCESS, 0, station_one ? 0 : -10);
+    // Keep it at normal priority on all stations so it cannot preempt
+    // mediaserver/audioserver playback and cause audio crackling under load.
+    setpriority(PRIO_PROCESS, 0, 0);
     auto set_status = [&](const std::string& st) {
         std::lock_guard<std::mutex> lk(stat_mu_);
         status_str_ = st;
@@ -420,12 +426,18 @@ void WakeWordEngine::worker_loop() {
     std::string normal_keywords, continuation_keywords;
     std::string idle_keywords, music_keywords;
     bool music_active = false;
+    uint8_t alert = 0;
+    std::array<std::string, 2> alert_keywords, alert_continuations;
     MusicTracker music_tracker;
     bool mic_reply_graph = false;
     bool mic_music_graph = false;
     WakeGraphDiagnostics graph;
     size_t submitted = 0;
     auto make_normal_stream = [&]() {
+        if (alert && alert <= alert_keywords.size() && !alert_keywords[alert - 1].empty()) {
+            const auto* stream = g_sherpa.createKwsStreamWithKeywords(kws, alert_keywords[alert - 1].c_str());
+            if (stream) return stream;
+        }
         return names_on_stream && !normal_keywords.empty()
             ? g_sherpa.createKwsStreamWithKeywords(kws, normal_keywords.c_str())
             : g_sherpa.createKwsStream(kws);
@@ -451,6 +463,7 @@ void WakeWordEngine::worker_loop() {
         mic_music_graph = use_music;
         submitted = 0;
         graph.select(reply, actual_music, fallback);
+        if (alert && reply && !fallback) graph.name = alert == 1 ? "timer" : "alarm";
         if (ready_.load()) {
             std::lock_guard<std::mutex> lk(stat_mu_);
             graph_status_ = graph;
@@ -543,12 +556,20 @@ void WakeWordEngine::worker_loop() {
             has_stop_graph = !cur.stop_keywords.empty();
             names_on_stream = has_stop_graph || !neutral_base.empty();
             normal_keywords = has_stop_graph && cur.keywords.empty() ? "" : normalize_keywords_buf(cur.keywords, &tokenizer);
+#ifdef OPENSTATION_RUST_WAKE
+            for (size_t i = 0; i < alert_keywords.size(); ++i)
+                alert_keywords[i] = has_stop_graph ? tokenizer.alert_graph(normal_keywords, i + 1) : "";
+#endif
             const float name_score = idle_name_score(normal_keywords, cur.mic_sensitivity);
             // Sherpa merges the base into every stream. Rust supplies a
             // blank-only base for verified name-only (Wyoming) dictionaries.
             const auto kw_buf = has_stop_graph ? normalize_keywords_buf(cur.stop_keywords, &tokenizer)
                 : names_on_stream ? neutral_base : normal_keywords;
             continuation_keywords = has_stop_graph ? named_stop_continuations(normal_keywords, kw_buf) : "";
+#ifdef OPENSTATION_RUST_WAKE
+            for (size_t i = 0; i < alert_continuations.size(); ++i)
+                alert_continuations[i] = has_stop_graph ? tokenizer.alert_graph(continuation_keywords, i + 1) : "";
+#endif
 
             // The stop-only base already has explicit per-keyword scores.
             // Keep the original reply and digital-reference graphs. Only the
@@ -668,9 +689,14 @@ void WakeWordEngine::worker_loop() {
     // fresh stream and the 1.28 s history used after a name. No PCM escapes.
     auto frames = std::make_unique<wf::Store>();
     auto feed_lead_to_kws = [&](wf::Context which) {
+        uint8_t profile = 0;
+#ifdef OPENSTATION_RUST_WAKE
+        profile = wake_ffi::os_wake_replay_profile(wake_ffi::view(normal_keywords),
+            !idle_keywords.empty(), music_active, mic_reply_graph, alert);
+#endif
         submitted += wf::replay(*frames, which, [&](const float* pcm, int32_t count) {
             g_sherpa.streamAccept(kws_stream, 16000, pcm, count);
-        }, mic_music_graph);
+        }, mic_music_graph, profile);
     };
 
     // The local recognizer and Pulsar fallback can run on separate workers.
@@ -733,8 +759,10 @@ void WakeWordEngine::worker_loop() {
     };
     auto start_stop_continuation = [&] {
         clear_stop_stream();
-        stop_stream = continuation_keywords.empty() ? g_sherpa.createKwsStream(kws)
-            : g_sherpa.createKwsStreamWithKeywords(kws, continuation_keywords.c_str());
+        const auto& words = alert && alert <= alert_continuations.size() && !alert_continuations[alert - 1].empty()
+            ? alert_continuations[alert - 1] : continuation_keywords;
+        stop_stream = words.empty() ? g_sherpa.createKwsStream(kws)
+            : g_sherpa.createKwsStreamWithKeywords(kws, words.c_str());
         if (!stop_stream) return;
         wf::replay(*frames, wf::Context::Continuation, [&](const float* pcm, int32_t count) {
             g_sherpa.streamAccept(stop_stream, 16000, pcm, count);
@@ -849,6 +877,7 @@ void WakeWordEngine::worker_loop() {
             do_reset = worker_generation != queue_generation_.load();
             worker_generation = queue_generation_.load();
             music_active = music_active_;
+            alert = alert_;
             reference_batch.swap(playback_q_);
             reference_received_ms = playback_received_ms_;
             reference_gap = std::exchange(playback_gap_, false);
@@ -989,7 +1018,7 @@ void WakeWordEngine::worker_loop() {
             if (worker_generation != queue_generation_.load() || paused_ || !running_) break;
             // The player can be audible over HDMI before ALSA reports speaker
             // activity. A real media state is authoritative at PCM boundaries.
-            if (music_active) {
+            if (music_active || alert) {
                 speaker_playing = true;
                 pb_poll_cnt = 0;
             } else if ((pb_poll_cnt++ & 15U) == 0U) {
@@ -1021,7 +1050,7 @@ void WakeWordEngine::worker_loop() {
             // while retaining pre-roll for the next utterance.
             // During reply playback on AEC3-cleaned capture (residual TTS ~4..15 RMS), skip
             // mic Silero/KWS decode on dead-quiet frames so playback_stream never stalls the queue.
-            const bool reply_silence = during_reply_ && !music_active && !kws_active &&
+            const bool reply_silence = !alert && during_reply_ && !music_active && !kws_active &&
                 hangover_wins == 0 && !stop_stream &&
                 rms_i16 < std::max(45.0f, cur_noise_rms * 0.55f) &&
                 peak_i16 < std::max(180.0f, cur_noise_rms * 2.2f);
@@ -1067,7 +1096,7 @@ void WakeWordEngine::worker_loop() {
                 vad_speech_active_.store(voiced);
                 if (need_voicing) g_sherpa.vadClear(vad);
 #ifdef OPENSTATION_RUST_WAKE
-                speech = wake_ffi::os_wake_playback_signal(rms_i16, peak_i16, cur_noise_rms, voiced);
+                speech = alert || wake_ffi::os_wake_playback_signal(rms_i16, peak_i16, cur_noise_rms, voiced);
 #else
                 speech = true;
 #endif
@@ -1196,7 +1225,7 @@ void WakeWordEngine::worker_loop() {
                                 // This result must never open the assistant, even if filtered.
                                 hit.clear();
                                 g_sherpa.resetKwsStream(kws, kws_stream);
-                            } else if (cur_cfg.idle_guard && !during_reply_ && !mic_reply_graph &&
+                            } else if (cur_cfg.idle_guard && (alert || (!during_reply_ && !mic_reply_graph)) &&
                                 !is_voice_stop_keyword(hit)) {
                                 const auto decision = address.check(ago, speaker_playing, cur_cfg.mic_sensitivity, music_active);
                                 if (decision != WakeAddressHistory::Decision::Accept) {

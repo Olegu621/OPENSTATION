@@ -2,6 +2,59 @@ use super::{AREA, CLOCK, Frame, HEIGHT, NAMES, WIDTH, id, render};
 use std::ffi::{CStr, c_char};
 
 /// # Safety
+/// Strings are valid, NUL-terminated and borrowed only for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_face_display(
+    selected: *const c_char,
+    mode: *const c_char,
+    emotions: bool,
+    asleep: bool,
+) {
+    let active = !selected.is_null()
+        && !mode.is_null()
+        && unsafe { CStr::from_ptr(selected) } == NAMES[super::PETROVICH].0
+        && unsafe { CStr::from_ptr(mode) } == c"face";
+    super::studio::observe(active, emotions, asleep);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+pub struct IconWindow {
+    pub start_ns: i64,
+    pub end_ns: i64,
+}
+
+/// Consecutive custom pixel frames share one brightness ramp. A new task
+/// always gets a fresh deadline, even when the start is retained.
+/// # Safety
+/// IDs point to borrowed, NUL-terminated icon names.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_face_icon_window(
+    previous: *const c_char,
+    had_pixels: bool,
+    next: *const c_char,
+    has_pixels: bool,
+    last: IconWindow,
+    now_ns: i64,
+    duration_ms: i32,
+) -> IconWindow {
+    let continuous = had_pixels
+        && has_pixels
+        && !previous.is_null()
+        && !next.is_null()
+        && last.start_ns <= now_ns
+        && now_ns < last.end_ns
+        && unsafe {
+            CStr::from_ptr(previous) == c"custom"
+                && matches!(CStr::from_ptr(next).to_bytes(), b"" | b"custom")
+        };
+    IconWindow {
+        start_ns: if continuous { last.start_ns } else { now_ns },
+        end_ns: now_ns.saturating_add(i64::from(duration_ms.clamp(1200, 20_000)) * 1_000_000),
+    }
+}
+
+/// # Safety
 /// When len > 0, name must be readable for len bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_face_id(name: *const u8, len: usize) -> i32 {

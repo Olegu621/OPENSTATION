@@ -34,6 +34,17 @@
 
 namespace openstation {
 
+namespace playout {
+struct Output;
+// Layout of playout::launcher::Receipt. Only Rust reads the fields.
+struct LocalReceipt {
+    uint64_t id;
+    int64_t limit, until;
+    int32_t part, result;
+};
+static_assert(sizeof(LocalReceipt) == 32);
+}
+
 enum class AssistantState {
     Idle,
     Connecting,
@@ -64,9 +75,13 @@ struct AssistantCallbacks {
     // Frames of a response (play_pcm hold_id) already handed to the audio driver.
     std::function<uint64_t(uint32_t hold_id)> played_hold_frames_48k;
     std::function<uint64_t()> total_hold_written_48k;
-    std::function<bool()> is_alarm_ringing;
+    std::function<uint8_t()> is_alarm_ringing; // 0 silent, 1 timer, 2 alarm
     std::function<size_t()> active_timer_count;
     std::function<void()> play_wake_chime;
+    std::function<uint64_t()> play_cloud_cue;
+    std::function<int64_t(uint64_t)> presentation_time;
+    playout::Output* speech_output = nullptr;
+    std::function<bool(uint64_t, const int16_t*, size_t, uint32_t)> speech_block;
     std::function<bool(unsigned,bool)> switch_room_lights;
     std::function<void()> play_quick_chime;
     std::function<void()> play_error_chime;
@@ -150,6 +165,7 @@ public:
     bool trigger_session(const std::string& reason = "manual");
     bool trigger_wake_session(const std::string& keyword = "stock");
     bool trigger_native_wake_session();
+    uint64_t session_number() const { return session_seq_.load(); }
     void set_native_spotter_ready(bool ready);
     bool toggle_session();
     bool begin_remote_turn();
@@ -159,7 +175,7 @@ public:
     bool cancel_empty_remote_turn();
     void stop_session(const std::string& reason = "stop");
     bool send_text_prompt(const std::string& text, const std::string& display_text = "");
-    void local_speech_done(uint64_t id) { { std::lock_guard<std::mutex> lk(tx_mu_); speech_done_.store(id); } tx_cv_.notify_all(); }
+    void local_speech_done(uint64_t id, bool played = false, int64_t part = 0);
     void clear_dialog();
     bool announce_update(const std::string& text);
     void invalidate_warm_gemini(bool reset_backoff = false);
@@ -240,7 +256,8 @@ private:
     std::vector<int16_t> capture_voice_for_chat(TriggerSource src,
                                                 bool is_followup = false,
                                                 int followup_wait_ms = 0,
-                                                int vad_silence_ms = 900);
+                                                int vad_silence_ms = 900,
+                                                WakeWindow* initial = nullptr);
     std::string chat_completion(const AssistantConfig&, const std::string&);
     void abort_active_session_locked();
     void start_voice_stop_worker();
@@ -333,6 +350,9 @@ private:
     std::atomic<int> speech_run_frames_{0};
     std::atomic<int64_t> named_reply_stop_until_ms_{0};
     std::atomic<bool> initial_wake_command_{false};
+    // Published before spawning the session worker, after joining its predecessor.
+    WakeWindow cloud_window_{};
+    std::string cloud_wake_names_;
     std::mutex voice_stop_mu_;
     SessionStopClaim stop_claim_;
     std::atomic<float> last_mic_rms_{0.0f};
@@ -352,7 +372,12 @@ private:
     std::thread session_thread_;
     std::atomic<uint64_t> session_seq_{0};
     std::atomic<bool> session_abort_{false};
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+    playout::LocalReceipt local_receipt_{}; // protected by tx_mu_
+#else
     std::atomic<uint64_t> speech_done_{0};
+    std::atomic<bool> local_played_{false};
+#endif
     std::string last_route_;
 
     // Transcript & telemetry state
@@ -420,6 +445,7 @@ private:
     std::atomic<int64_t> wake_suppress_until_ms_{0};
     std::atomic<bool> last_vqe_input_{false};
     std::atomic<int64_t> last_wake_reference_ms_{0};
+    std::atomic<int64_t> wake_cue_started_ms_{0};
 
     // Host API v3: runtime profile override + announcement queue.
     mutable std::mutex profile_mu_;

@@ -898,7 +898,10 @@ internal class TvMusicBrowser(
             },
             openLikes = { open(9) },
             openRadio = { if (isYandex) radioCatalog("all") else open(16) },
-            openActions = { if (isYandex) actions(it) else open(ACTIONS) }
+            openActions = { if (isYandex) actions(it) else open(ACTIONS) },
+            openPlaylistOfDay = {
+                p.playExact("playlist_of_the_day", label = "Плейлист дня", openUiOnAuthNeeded = true)
+            }
         )
         homeHero = hero
         stack.addView(hero, fill, px(684))

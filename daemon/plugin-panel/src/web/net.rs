@@ -54,9 +54,29 @@ impl Drop for Timer {
 
 pub type Reply = Result<Value, String>;
 
+pub(super) async fn delay(ms: i32) {
+    let _ = JsFuture::from(js_sys::Promise::new(&mut |resolve, _| {
+        if win()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms)
+            .is_err()
+        {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
+        }
+    }))
+    .await;
+}
+
 /// Never attach the station token to a URL, a log, persistent storage, or
 /// a request to an extension's origin. The station owns every endpoint.
 pub async fn api(path: &'static str, post: Option<Value>) -> Reply {
+    api_with_timeout(path, post, 8000).await
+}
+
+pub(super) async fn api_with_timeout(
+    path: &'static str,
+    post: Option<Value>,
+    timeout_ms: i32,
+) -> Reply {
     let opts = RequestInit::new();
     if let Some(payload) = post {
         opts.set_method("POST");
@@ -72,7 +92,7 @@ pub async fn api(path: &'static str, post: Option<Value>) -> Reply {
     }
     let ctl = AbortController::new().map_err(|_| "network")?;
     opts.set_signal(Some(&ctl.signal()));
-    let _timer = Timer::every(8_000, move || ctl.abort());
+    let _timer = Timer::every(timeout_ms, move || ctl.abort());
     let response: Response = JsFuture::from(win().fetch_with_str_and_init(path, &opts))
         .await
         .map_err(|_| "network")?

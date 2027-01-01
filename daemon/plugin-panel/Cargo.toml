@@ -23,7 +23,7 @@ web-sys = { version = "=0.3.108", features = [
  "Window", "Document", "DocumentFragment","MouseEvent", "HtmlAnchorElement", "AddEventListenerOptions", "Node", "HtmlElement", "Element", "Event", "EventTarget", "KeyboardEvent", "PointerEvent",
  "HtmlInputElement", "HtmlSelectElement", "HtmlFormElement", "HtmlButtonElement", "HtmlOptionElement",
  "Location", "Response", "RequestInit", "Request", "Headers", "Performance", "CssStyleDeclaration",
- "HtmlCanvasElement", "CanvasRenderingContext2d", "HtmlVideoElement", "HtmlMediaElement", "TimeRanges",
+ "HtmlCanvasElement", "CanvasRenderingContext2d", "ImageData", "HtmlVideoElement", "HtmlMediaElement", "TimeRanges",
  "DomTokenList", "NodeList", "Navigator", "VisibilityState", "Blob", "Url", "WebSocket", "MessageEvent", "BinaryType",
  "AbortController", "AbortSignal", "MediaQueryList", "ShadowRoot", "ShadowRootInit", "ShadowRootMode",
  "HtmlDialogElement", "DomRect", "DomRectReadOnly", "MediaSource", "SourceBuffer", "MediaSourceReadyState", "MediaError",

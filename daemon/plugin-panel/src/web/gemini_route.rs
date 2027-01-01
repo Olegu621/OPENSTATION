@@ -89,13 +89,20 @@ fn update(requested: Option<&'static str>) {
             name
         } else {
             let message = if requested.is_some() {
-                match reply.as_ref().err().map(String::as_str) {
-                    Some(
-                        reason @ ("Сначала завершите разговор или проверку Gemini."
-                        | "Сначала отключите ручной прокси или туннель Gemini."),
-                    ) => reason,
-                    _ => "Станция не подтвердила изменение. Обновите статус и повторите выбор.",
-                }
+                reply
+                    .as_ref()
+                    .err()
+                    .map(String::as_str)
+                    .filter(|reason| {
+                        matches!(
+                            *reason,
+                            "Сначала завершите разговор или проверку Gemini."
+                                | "Сначала отключите ручной прокси или туннель Gemini."
+                        )
+                    })
+                    .unwrap_or(
+                        "Станция не подтвердила изменение. Обновите статус и повторите выбор.",
+                    )
             } else {
                 EDITABLE.set(None);
                 "Не удалось получить способ подключения. Обновите статус."

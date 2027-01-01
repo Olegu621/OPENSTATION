@@ -54,9 +54,15 @@ fn phrase(s: &str) -> Option<(Media, AlarmTarget)> {
         | "поставь трек на паузу"
         | "поставь на паузу музыку"
         | "музыку на паузу" => (Media::Pause, AlarmTarget::Any),
-        "останови музыку" | "выключи музыку" | "останови воспроизведение" | "стоп" | "хватит" => {
-            (Media::Stop, AlarmTarget::Any)
-        }
+        "останови музыку"
+        | "выключи музыку"
+        | "останови воспроизведение"
+        | "стоп"
+        | "хватит"
+        | "стоп музыка"
+        | "стоп, музыка"
+        | "музыка стоп"
+        | "музыка, стоп" => (Media::Stop, AlarmTarget::Any),
         "выключи" | "отбой" => (Media::AlarmStop, AlarmTarget::Any),
         "выключи таймер"
         | "отключи таймер"
@@ -168,6 +174,18 @@ mod tests {
     use super::*;
     #[test]
     fn exact_target_and_direction() {
+        for request in ["стоп музыка", "музыка, стоп!", "стоп, музыка"]
+        {
+            assert_eq!(parse(request).media, Media::Stop, "{request}");
+        }
+        for request in [
+            "не стоп музыка",
+            "стоп музыка играет",
+            "музыка стоп?",
+            "стоп музыка и включи радио",
+        ] {
+            assert_eq!(parse(request).media, Media::None, "{request}");
+        }
         assert_eq!(parse("стоп таймер").target, AlarmTarget::Timer);
         assert_eq!(parse("отключи будильник").target, AlarmTarget::Alarm);
         assert_eq!(parse("перемотай назад на пять минут").value, -300);

@@ -9,6 +9,16 @@ use web_sys::{
 const STYLE: &str = r#"
 :host{display:block;min-width:0;grid-column:1/-1;color:var(--text);font:inherit;margin:0 0 16px}
 :host([hidden]),[hidden]{display:none!important}
+:host([data-module-of]){margin:0}
+:host([data-module-of]) .frame{border-radius:0;background:transparent}
+:host([data-module-of]) .bar{min-height:64px;padding-block:10px}
+:host([data-module-of]) h3{font-size:.98rem}
+:host([data-status]) #open{background:var(--raised);color:var(--text);border-radius:11px;min-height:42px}
+:host([data-status]) .sub{display:block;font-variant-numeric:tabular-nums;font-size:.81rem}
+#modules{padding-bottom:6px}
+#modules{border-top:1px solid var(--stroke)}
+#modules>h4{padding:14px 18px 2px;color:var(--muted);font-size:.88rem}
+::slotted([data-plugin-tab]){margin:10px 0 12px 18px}
 *{box-sizing:border-box}button,input,select{font:inherit;color:inherit;min-width:0;min-height:42px}
 button,input,select,.frame{border:0;border-radius:10px;background:var(--raised);font-size:.93rem}
 button,select{cursor:pointer}button{padding:9px 14px;display:inline-flex;align-items:center;justify-content:center;gap:8px;font-weight:600;line-height:1.28}
@@ -116,11 +126,24 @@ fn btn(id: &str, title: &str, path: &str) -> String {
         glyph(path)
     )
 }
-pub fn mount(node: &Element) -> Option<ShadowRoot> {
+pub fn mount(node: &Element, icon: &str) -> Option<ShadowRoot> {
     let root = node
         .attach_shadow(&ShadowRootInit::new(ShadowRootMode::Open))
         .ok()?;
-    let header = glyph("M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2 M9 21h6m-3 0v-3");
+    // Closed icon catalogue. Never insert markup supplied by an extension.
+    let header = glyph(match icon {
+        "monitor" => "M4 4h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V6q0-2 2-2 M9 21h6m-3 0v-3",
+        "calendar" => {
+            "M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2 M7 3v4m10-4v4M3 10h18M8 14h1m3 0h1m3 0h1M8 17h1m3 0h1"
+        }
+        "notes" => "M6 3h12q2 0 2 2v10l-6 6H6q-2 0-2-2V5q0-2 2-2 M14 21v-4q0-2 2-2h4M8 8h8M8 12h5",
+        "tasks" => {
+            "M3 6l1.5 1.5L7 4.5M11 6h10M3 12l1.5 1.5L7 10.5M11 12h10M3 18l1.5 1.5L7 16.5M11 18h10"
+        }
+        "mail" => "M5 5h14q3 0 3 3v8q0 3-3 3H5q-3 0-3-3V8q0-3 3-3M3 7l9 6 9-6",
+        "voice" => "M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4",
+        _ => "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 17h6m-3-3v6",
+    });
     let full = btn(
         "full",
         "На весь экран",
@@ -211,6 +234,7 @@ pub fn mount(node: &Element) -> Option<ShadowRoot> {
       <div id="events" hidden></div>
     </div>
   </div>
+  <div id="modules" hidden role="group" aria-labelledby="moduleTitle"><h4 id="moduleTitle">Модули</h4><slot></slot></div>
 </section>"#));
     Some(root)
 }

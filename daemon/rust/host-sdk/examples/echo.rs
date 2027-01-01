@@ -1,6 +1,7 @@
 //! Test fixture for the host. Uses only the inherited socket, no TCP listener.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod fixture {
+    use openstation_plugin_ipc::interop;
     use openstation_plugin_ipc::server::{Message, Service, Stream};
     use serde_json::{Value, json};
     use std::{fs, io, sync::Mutex};
@@ -8,12 +9,47 @@ mod fixture {
     pub struct Echo(Mutex<Value>);
 
     impl Service for Echo {
+        fn action(&self, caller: &str, action: &str, args: Value) -> io::Result<Value> {
+            if caller != "test-screen" || action != "next" {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let event = interop::publish("changed", json!({"revision": 17}))?;
+            Ok(
+                json!({"caller":caller,"args":args,"sent":event["delivered"],
+                "provider":std::process::id()}),
+            )
+        }
         fn post(&self, route: &str, params: Value) -> Value {
             let mut last = self.0.lock().unwrap();
             match route {
                 "lifecycle" => {
                     *last = params;
                     json!({"accepted":true})
+                }
+                "agenda-fixture" => {
+                    // Fixed fixture actions. A web client may never relay a
+                    // plugin id, method, event name or caller from its input.
+                    let run = || -> io::Result<Value> {
+                        let calendar = interop::discover("test-calendar")?;
+                        let denied =
+                            interop::call_plugin("test-calendar", "erase", json!({})).unwrap_err();
+                        let result =
+                            interop::call_plugin("test-calendar", "next", json!({"days":2}))?;
+                        let events = interop::events(0)?;
+                        Ok(
+                            json!({"calendar":calendar,"denied":denied.to_string(),"result":result,
+                            "events":events,"caller":std::process::id()}),
+                        )
+                    };
+                    run().unwrap_or_else(|e| json!({"error":e.to_string()}))
+                }
+                "burst-fixture" => {
+                    for _ in 0..65 {
+                        if let Err(e) = interop::dependencies() {
+                            return json!({"error":e.to_string(), "pid":std::process::id()});
+                        }
+                    }
+                    json!({"error":"missing_limit"})
                 }
                 "status" => {
                     let info = fs::read_to_string("/proc/self/status").unwrap_or_default();

@@ -103,6 +103,8 @@ PlaybackGapAction os_playback_step(int*, int);
 bool os_playback_tail_done(int64_t, bool*);
 void os_playback_clock_reset(StreamTimer*, bool*, int64_t, bool);
 PlaybackGapAction os_playback_clock_empty(StreamTimer*, int64_t);
+uint32_t os_playback_gap_wait_ms(uint32_t, bool);
+int32_t os_playback_capacity(bool, bool, bool);
 }
 } // namespace audio_abi
 

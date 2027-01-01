@@ -12,6 +12,11 @@ mod gemini_status;
 mod models;
 pub mod mp4;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod ota_diagnosis;
+#[cfg(any(test, target_arch = "wasm32"))]
+#[path = "../../rust/src/faces/petrovich.rs"]
+mod petrovich;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod phrases;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod picker;
@@ -20,6 +25,12 @@ mod proxy;
 #[cfg(any(test, target_arch = "wasm32"))]
 #[path = "../../rust/src/wake/instant/rules.rs"]
 mod rules;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod speech;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod stereo;
+#[cfg(any(test, target_arch = "wasm32"))]
+mod studio;
 
 // Compile just the shared wire module here. A Cargo path dependency outside
 // this workspace also pulls in the native service graph on Linux, and gives

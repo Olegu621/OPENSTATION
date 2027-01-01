@@ -12,6 +12,22 @@ fn arrive(platform: Platform, stage: &str) -> Client {
     c
 }
 #[test]
+fn interrupted_update_is_only_resumed_by_a_deliberate_action() {
+    for platform in [Platform::Tv, Platform::Mobile, Platform::Web] {
+        let mut c = arrive(platform, "update");
+        c.data["update"] = json!({"phase":"interrupted","canResumeBoot":true});
+        assert_eq!(c.update_hint(30), "Установка прервалась");
+        c.step(40, true);
+        assert!(c.take().is_none());
+        c.action("resume_boot");
+        c.action("resume_boot");
+        let post = c.take().unwrap();
+        assert_eq!(post.kind, Kind::Action("resume_boot"));
+        assert!(c.take().is_none());
+    }
+}
+
+#[test]
 fn presentation_waits_for_visible_frame() {
     let mut c = arrive(Platform::Tv, "changes");
     c.step(300, false);

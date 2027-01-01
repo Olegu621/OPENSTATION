@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 /// Unlike arbitrary wake names, partial spelling is unsafe here. Dropping
 /// even one unknown syllable can turn a different word into a command.
-fn tokens(lex: &Lexicon, phrase: &str) -> Option<String> {
+pub(super) fn tokens(lex: &Lexicon, phrase: &str) -> Option<String> {
     let mut result = String::new();
     for word in phrase.split_ascii_whitespace() {
         let token = format!("{MARKER}{word}");
@@ -33,7 +33,7 @@ fn tokens(lex: &Lexicon, phrase: &str) -> Option<String> {
 /// "дел а й"/"де ла й" or "нов и"/"но ви". Rebalance a short vowel
 /// suffix only if every replacement exists AND the spelling stays exact.
 /// At most one variant per rule, no phonetic guesses or shorter phrases.
-fn alternate(lex: &Lexicon, spelling: &str) -> Option<String> {
+pub(super) fn alternate(lex: &Lexicon, spelling: &str) -> Option<String> {
     let mut parts: Vec<String> = spelling
         .split_ascii_whitespace()
         .map(str::to_owned)

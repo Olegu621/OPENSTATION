@@ -10,7 +10,7 @@ namespace openstation::wake_route {
 enum Input : uint32_t {
     Voice = 1, Wyoming = 2, Name = 4, Stock = 8, Barge = 16, Media = 32, Second = 64,
     Idle = 128, Ringing = 256, Track = 512, Command = 1024, Reply = 2048, Reference = 4096,
-    NamedTurn = 8192
+    NamedTurn = 8192, LocalAlert = 16384
 };
 enum Streams : uint32_t { Kws = 1, Music = 2, Stop = 4, Extra = 8 };
 enum Feed : uint32_t { Decode = 1, Playing = 2, CheckEcho = 4, KeepTail = 8 };

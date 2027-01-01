@@ -241,7 +241,6 @@ private:
     float prev_bass_energy_ = 0.0f;
     double last_screen_render_t_ = 0.0;
     std::array<float, 24> smoothed_spec_{};
-    bool stock_bars_input_ = false;
     std::array<float, 24> binary_bit_glow_{};
     std::array<float, 32> vis_peak_y_{};
     double vis_last_beat_t_ = -10.0;

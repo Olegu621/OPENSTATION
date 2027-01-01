@@ -186,8 +186,13 @@ Write-Host "[1/6] Проверка firmware/ v$Version (SHA-256) и ассето
 $DaemonBin = Join-Path $fwDir $fwManifest.files.daemon.fileName
 $LauncherApk = Join-Path $fwDir $fwManifest.files.launcher.fileName
 $ImeApk = Join-Path $fwDir $fwManifest.files.ime.fileName
-$BootAnimZip = if ($fwManifest.files.PSObject.Properties.Name -contains "bootanimation" -and $fwManifest.files.bootanimation) {
-    Join-Path $fwDir $fwManifest.files.bootanimation.fileName
+$animationEntry = if ($fwManifest.files.PSObject.Properties['optionalBootanimation']) {
+    $fwManifest.files.optionalBootanimation
+} elseif ($fwManifest.files.PSObject.Properties['bootanimation']) {
+    $fwManifest.files.bootanimation
+}
+$BootAnimZip = if ($animationEntry) {
+    Join-Path $fwDir $animationEntry.fileName
 } else {
     Join-Path $fwDir "bootanimation.zip"
 }
@@ -207,8 +212,8 @@ $fwChecks = @(
     @{ Entry = $fwManifest.files.launcher; Path = $LauncherApk },
     @{ Entry = $fwManifest.files.ime; Path = $ImeApk }
 )
-if ($fwManifest.files.PSObject.Properties.Name -contains "bootanimation" -and $fwManifest.files.bootanimation) {
-    $fwChecks += @{ Entry = $fwManifest.files.bootanimation; Path = $BootAnimZip }
+if ($animationEntry) {
+    $fwChecks += @{ Entry = $animationEntry; Path = $BootAnimZip }
 }
 if ($fwManifest.files.PSObject.Properties.Name -contains "bootlogod" -and $fwManifest.files.bootlogod) {
     $fwChecks += @{ Entry = $fwManifest.files.bootlogod; Path = $BootLogodBin }

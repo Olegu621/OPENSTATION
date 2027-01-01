@@ -24,6 +24,7 @@ local.properties
 /tools/*
 !/tools/market/
 !/tools/opengemini/
+!/tools/kvant-pool/
 platform-tools/
 *.zip
 !firmware/bootanimation.zip

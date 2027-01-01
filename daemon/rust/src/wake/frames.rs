@@ -12,6 +12,39 @@ const LEAD: u32 = 16;
 // is no wait and no second recognition pass.
 const PHRASE_LEAD: u32 = 20;
 const MUSIC_GRAPH: u8 = 0x80;
+const AFFRICATE: u8 = 0x40;
+const ATTACK: u32 = 4;
+
+// The initial "дж" can precede the high energy vowel by more than 128 ms.
+// On this spelling use the extra four frames at a foreground attack and
+// spend four fewer frames on silence at a clean start. Keep the 640 ms
+// alignment for instant commands. Other names need a different alignment.
+fn profile(names: &[u8], calibrated: bool, playback: bool, reply: bool, alert: u8) -> u8 {
+    if calibrated
+        && playback
+        && !reply
+        && alert == 0
+        && names.trim_ascii() == "▁д жа р ви с @джарвис".as_bytes()
+    {
+        AFFRICATE
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// The caller lends a readable, immutable token graph for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_wake_replay_profile(
+    names: super::Bytes,
+    calibrated: bool,
+    playback: bool,
+    reply: bool,
+    alert: u8,
+) -> u8 {
+    // SAFETY: the decoder owns the graph until this function returns.
+    profile(unsafe { names.read() }, calibrated, playback, reply, alert)
+}
 
 #[repr(C)]
 pub struct Frames {
@@ -47,7 +80,6 @@ pub extern "C" fn os_wake_refresh(
     playback: bool,
     replying: bool,
 ) -> bool {
-    const ATTACK: u32 = 4;
     if playback
         && !replying
         && !pending
@@ -76,26 +108,34 @@ pub extern "C" fn os_wake_context(store: &mut Frames, mode: u8) -> Range {
     context(
         store,
         mode,
-        mode == (MUSIC_GRAPH | PRECEDING) && super::instant::active(),
+        mode & MUSIC_GRAPH != 0 && super::instant::active(),
     )
 }
 
 fn context(store: &mut Frames, mode: u8, phrases: bool) -> Range {
     let cap = CAPACITY as u32;
     let filled = store.filled.min(cap);
-    let (skip, count) = match mode & !MUSIC_GRAPH {
+    let affricate = mode & AFFRICATE != 0 && !phrases;
+    let (skip, count) = match mode & !(MUSIC_GRAPH | AFFRICATE) {
         PRECEDING => {
             let limit = if phrases && mode & MUSIC_GRAPH != 0 {
                 PHRASE_LEAD
             } else {
                 LEAD
             };
-            let count = store.lead.min(filled).saturating_sub(1).min(limit);
+            let mut count = store.lead.min(filled).saturating_sub(1).min(limit);
+            if affricate && count == LEAD {
+                count -= ATTACK;
+            }
             store.lead = filled.min(1);
             (store.lead, count)
         }
         REFRESH => {
-            let count = store.lead.min(filled).min(LEAD);
+            let count = if affricate && store.lead == ATTACK && filled >= 2 * ATTACK {
+                2 * ATTACK
+            } else {
+                store.lead.min(filled).min(LEAD)
+            };
             store.lead = 0;
             (0, count)
         }
@@ -159,6 +199,60 @@ pub extern "C" fn os_wake_speech(
 mod tests {
     use super::*;
     use crate::gate::os_history_push;
+
+    #[test]
+    fn playback_alignment_never_changes_other_graphs_or_drops_the_current_frame() {
+        let name = "▁д жа р ви с @джарвис\n".as_bytes();
+        let profile_flag = profile(name, true, true, false, 0);
+        assert_eq!(profile_flag, AFFRICATE);
+        assert_eq!(profile(name, false, true, false, 0), 0);
+        assert_eq!(profile(name, true, false, false, 0), 0);
+        assert_eq!(profile(name, true, true, true, 0), 0);
+        assert_eq!(profile(name, true, true, false, 1), 0);
+        for raw in [
+            "▁а ли са @алиса",
+            "▁а ли са @джарвис",
+            "▁д жа р ви с @джарвис\n▁а ли са @алиса",
+            "▁д жа р ви с #0.1 @джарвис",
+        ] {
+            assert_eq!(profile(raw.as_bytes(), true, true, false, 0), 0);
+        }
+        let mut s = Frames {
+            samples: [[0.; WINDOW]; CAPACITY],
+            head: 0,
+            filled: 0,
+            lead: 0,
+        };
+        for i in 1..=42 {
+            os_wake_push_frame(&mut s, &[i as f32; WINDOW]);
+        }
+        for (active, lead, attack) in [(true, 20, 4), (false, 12, 8)] {
+            let mode = MUSIC_GRAPH | profile_flag;
+            s.lead = 21;
+            let range = context(&mut s, mode | PRECEDING, active);
+            assert_eq!(
+                range,
+                Range {
+                    start: 41 - lead,
+                    count: lead
+                }
+            );
+            s.lead = ATTACK;
+            let range = context(&mut s, mode | REFRESH, active);
+            assert_eq!(
+                range,
+                Range {
+                    start: 42 - attack,
+                    count: attack
+                }
+            );
+            assert_eq!(context(&mut s, mode | REFRESH, active).count, 0);
+            assert_eq!(context(&mut s, CONTINUATION, active).count, 40);
+        }
+        s.filled = 5;
+        s.lead = 4;
+        assert_eq!(context(&mut s, REFRESH | profile_flag, false).count, 4);
+    }
 
     #[test]
     fn a_new_voice_during_playback_replays_just_the_attack() {

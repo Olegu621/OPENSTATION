@@ -330,6 +330,29 @@ impl Registry {
         copy.encode(Some(now()))
     }
 
+    pub fn overview(&self) -> Option<crate::summary::Overview> {
+        let data = self.data.lock().unwrap().clone();
+        let ts = now();
+        let mut summary = crate::summary::Overview {
+            utc_seconds: (ts % 86_400) as u32,
+            accepted: data.accepted,
+            rejected: data.rejected,
+            ..Default::default()
+        };
+        for s in data.stations.values() {
+            summary.verified += u32::from(s.confirmed);
+            summary.record(
+                &s.model,
+                &s.version,
+                matches!(s.state, "automatic" | "approved"),
+                ts.abs_diff(s.last) <= ONLINE_TTL,
+                s.active.into(),
+                ts.checked_sub(s.first).is_some_and(|age| age < 86_400),
+            )?;
+        }
+        (summary.total()?.registrations as usize == data.stations.len()).then_some(summary)
+    }
+
     pub fn set(&self, id: &str, approve: bool) -> bool {
         self.commit(Some((id, approve))).is_ok()
     }
@@ -448,6 +471,29 @@ mod tests {
             let _ = fs::remove_file(&self.0);
             let _ = fs::remove_dir(self.0.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn overview_keeps_only_last_version_and_no_identifiers() {
+        let temp = Temp::new();
+        let reg = Registry::new(temp.0.clone(), true).unwrap();
+        assert_eq!(reg.visit(ID, "one", "2.0.49", true), "automatic");
+        assert_eq!(reg.visit(ID, "one", "2.0.50", true), "automatic");
+        let stats = reg.overview().unwrap();
+        let total = stats.total().unwrap();
+        assert_eq!(
+            (total.registrations, total.active, total.sessions, total.day),
+            (1, 1, 2, 1)
+        );
+        assert!(!stats.versions.contains_key("2.0.49"));
+        let out = serde_json::to_string(&stats).unwrap();
+        assert!(!out.contains(ID) && !out.contains("csrf"));
+        assert!(reg.set(ID, false));
+        let revoked = reg.overview().unwrap().total().unwrap();
+        assert_eq!(
+            (revoked.registrations, revoked.online, revoked.sessions),
+            (1, 0, 0)
+        );
     }
 
     #[test]

@@ -31,6 +31,26 @@
 
 namespace openstation {
 
+#ifdef OPENSTATION_RUST_WAKE
+namespace playout {
+struct Output;
+struct Port { uint64_t written = 0, pending = 0; };
+extern "C" {
+    Output* os_output_new();
+    void os_output_free(Output*);
+    uint64_t os_output_begin(const Output*);
+    bool os_output_queue(const Output*, uint64_t, size_t);
+    void os_output_seal(const Output*, uint64_t);
+    void os_output_cancel(const Output*, uint64_t);
+    int64_t os_output_time(const Output*, uint64_t);
+    int64_t os_output_backlog(const Output*, uint64_t);
+    bool os_port_write(const Output*, Port*, uint64_t, size_t, size_t, bool);
+    void os_port_sample(const Output*, Port*, int64_t, bool, int64_t);
+    void os_port_close(const Output*, Port*);
+}
+} // namespace playout
+#endif
+
 class MidiAliceWake; // hw/midi_alice_wake.hpp: armhf helper bridge for the stock «Алиса» spotter
 
 // Pure playback bookkeeping policies; AudioEngine serializes ledger access.
@@ -134,7 +154,15 @@ public:
     void play_wyoming_pcm(const int16_t* samples, size_t frame_count, int sample_rate, int channels);
     void clear_playback_queue();
     void play_test_tone(int freq_hz = 440, int duration_ms = 700, bool sweep = false);
-    void play_wake_chime();
+    void play_wake_chime(uint64_t ticket = 0);
+#ifdef OPENSTATION_RUST_WAKE
+    uint64_t begin_output() { return os_output_begin(output_.get()); }
+    void seal_output(uint64_t id) { os_output_seal(output_.get(), id); }
+    int64_t output_time(uint64_t id) const { return os_output_time(output_.get(), id); }
+    int64_t output_backlog(uint64_t id) const { return os_output_backlog(output_.get(), id); }
+    playout::Output* speech_output() const { return output_.get(); }
+    bool speech_block(uint64_t id, const int16_t* samples, size_t frames, uint32_t rate);
+#endif
     void play_error_chime();
     void play_quick_command_chime();
     void play_timer_alarm();
@@ -177,6 +205,7 @@ private:
         std::vector<int16_t> samples_48k_stereo;
         bool hold = false;
         uint32_t hold_id = 0;
+        uint64_t ticket = 0;
         int64_t room_session = -1;
     };
     bool clocked_room_locked(size_t input_frames, int sample_rate) const;
@@ -184,9 +213,9 @@ private:
     // Records frames of a held chunk as written; remembers where each hold id started
     // in the global written-frames counter so per-id playback can be derived.
     void note_hold_written(uint32_t hold_id, size_t frames_48k);
-    void play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
+    bool play_pcm_impl(const int16_t* samples, size_t frame_count, int sample_rate, int channels,
                        bool hold, uint32_t hold_id, bool clocked, int64_t room_session,
-                       bool wyoming);
+                       bool wyoming, uint64_t ticket = 0, bool speech_stream = false);
 
     void capture_loop();
     void start_room_tone();
@@ -198,6 +227,8 @@ private:
                                   AlsaFailureStage* failure_stage = nullptr, bool stereo_only = false);
     bool input_retry_allowed() const;
     void playback_loop();
+    enum class PlayRead { Cancelled, Gap, Audio };
+    PlayRead next_playback_chunk(PlayChunk& chunk, uint64_t epoch, uint32_t step_frames);
     void emit_playback_metrics_and_ref(const int16_t* stereo_48k, size_t frames, bool need_spec,
                                        int& reference_sum, int& reference_samples,
                                        std::vector<int16_t>& mono16k,
@@ -209,7 +240,8 @@ private:
     // stock_vqe can temporarily fall back to AAudio without changing that setting.
     enum class CaptureFrameSource { Alsa, AAudioRaw, AAudioVqe, StockVqe };
     void process_frame(const int16_t* interleaved, size_t frames, int ch_count, int sample_rate,
-                       CaptureFrameSource frame_source, bool room_input = false, bool verified_reference = false);
+                       CaptureFrameSource frame_source, bool room_input = false, bool verified_reference = false,
+                       const float* input_levels = nullptr);
 
     AudioConfig cfg_;
     mutable std::mutex cfg_mu_;
@@ -364,6 +396,10 @@ private:
     mutable std::mutex play_mu_;
     std::condition_variable play_cv_;
     std::deque<PlayChunk> play_q_;
+#ifdef OPENSTATION_RUST_WAKE
+    std::unique_ptr<playout::Output, decltype(&playout::os_output_free)> output_{
+        playout::os_output_new(), playout::os_output_free};
+#endif
     bool playback_chunk_in_flight_ = false;
 
     mutable std::mutex hold_mu_;

@@ -114,7 +114,7 @@ class ReleaseTrackTests(unittest.TestCase):
         base = self.root / "firmware" / folder
         if beta:
             base /= "beta"
-        manifest_name = "manifest-v2.json" if model == "one" and not beta else "manifest.json"
+        manifest_name = "manifest-v2.json" if model in ("one", "max") and not beta else "manifest.json"
         manifest = json.loads((base / manifest_name).read_text(encoding="utf-8"))
         self.assertEqual(manifest["version"], VERSION)
         self.assertEqual(manifest["device"], device)
@@ -141,7 +141,7 @@ class ReleaseTrackTests(unittest.TestCase):
                 for filename in ONE_HELPERS:
                     self.assertTrue((base / filename).is_file(), filename)
             else:
-                expected.update(("bootanimation", "bootlogo"))
+                expected.update(("optionalBootanimation", "bootlogo"))
         self.assertEqual(set(manifest["files"]), expected)
         for key, entry in manifest["files"].items():
             filename = entry["fileName"]
@@ -161,6 +161,8 @@ class ReleaseTrackTests(unittest.TestCase):
                 beta = firmware / folder / "beta"
                 if model == "one":
                     self.write("firmware/one/manifest.json", "legacy Android 6 bridge")
+                if model == "max":
+                    self.write("firmware/manifest.json", "legacy 32 MiB bridge")
                 self.package(model)  # Legacy invocation must still build stable.
                 self.check_manifest(model, False)
                 previous = snapshot(firmware, skip=beta)
@@ -172,6 +174,8 @@ class ReleaseTrackTests(unittest.TestCase):
                 self.assertEqual(snapshot(beta), beta_files)
                 if model == "one":
                     self.assertEqual((firmware / folder / "manifest.json").read_text(), "legacy Android 6 bridge")
+                if model == "max":
+                    self.assertEqual((firmware / "manifest.json").read_text(), "legacy 32 MiB bridge")
                 self.check_manifest(model, False)
 
     def test_bad_ha_pin_leaves_existing_beta_untouched(self):

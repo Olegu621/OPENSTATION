@@ -13,7 +13,6 @@ REQUIRED = {
     "bootlogod": "bootlogod",
     "launcher": "OpenStationLauncher.apk",
     "ime": "OpenStationIME.apk",
-    "bootanimation": "bootanimation.zip",
     "bootlogo": "logo.img",
 }
 
@@ -29,10 +28,14 @@ def sha256(file):
 class FirmwarePackageTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.manifest = json.loads((FIRMWARE / "manifest.json").read_text(encoding="utf-8-sig"))
+        cls.bridge = json.loads((FIRMWARE / "manifest.json").read_text(encoding="utf-8-sig"))
+        cls.manifest = json.loads((FIRMWARE / "manifest-v2.json").read_text(encoding="utf-8-sig"))
 
     def test_device_and_source_versions(self):
-        self.assertEqual(self.manifest["device"], "yandexstation_2")
+        for m in (self.bridge, self.manifest):
+            self.assertEqual(m["device"], "yandexstation_2")
+            self.assertEqual(m["channel"], "max")
+            self.assertEqual(m.get("releaseTrack", "stable"), "stable")
         version = self.manifest["version"]
         self.assertRegex(version, r"^\d+\.\d+\.\d+$")
         for path, key in [
@@ -43,9 +46,12 @@ class FirmwarePackageTest(unittest.TestCase):
                 source = (ROOT / path).read_text(encoding="utf-8-sig")
                 self.assertEqual(re.findall(r'\b' + key + r'\s*=\s*"([^"]+)"', source), [version])
 
-    def test_release_files(self):
-        files = self.manifest["files"]
-        self.assertEqual({key: files[key]["fileName"] for key in REQUIRED}, REQUIRED)
+    def _check_max_manifest(self, manifest, required_files, max_bytes, check_local=True):
+        files = manifest["files"]
+        keys = set(files).intersection(("bootanimation", "optionalBootanimation"))
+        self.assertEqual(len(keys), 1)
+        self.assertEqual(files[keys.pop()]["fileName"], "bootanimation.zip")
+        self.assertEqual({key: files[key]["fileName"] for key in required_files}, required_files)
         names = set()
         for key, entry in files.items():
             name = entry["fileName"]
@@ -53,15 +59,42 @@ class FirmwarePackageTest(unittest.TestCase):
                 self.assertRegex(name, r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
                 self.assertNotIn(name.casefold(), names)
                 names.add(name.casefold())
-                path = FIRMWARE / name
-                self.assertTrue(path.is_file())
                 self.assertGreater(entry["size"], 0)
-                self.assertEqual(path.stat().st_size, entry["size"])
-                self.assertEqual(sha256(path), entry["sha256"])
+                if check_local:
+                    path = FIRMWARE / name
+                    self.assertTrue(path.is_file())
+                    self.assertEqual(path.stat().st_size, entry["size"])
+                    self.assertEqual(sha256(path), entry["sha256"])
                 expected = "https://github.com/Olegu621/OPENSTATION/releases/download"
-                self.assertEqual(entry["url"], f"{expected}/v{self.manifest['version']}/{name}")
+                self.assertEqual(entry["url"], f"{expected}/v{manifest['version']}/{name}")
                 if key in ("daemon", "launcher", "ime"):
-                    self.assertLessEqual(entry["size"], 64 * 1024**2)
+                    self.assertLessEqual(entry["size"], max_bytes)
+
+    def test_release_files(self):
+        self._check_max_manifest(self.manifest, REQUIRED, 64 * 1024**2)
+
+    def test_max_legacy_32mib_bridge(self):
+        bridge_required = dict(REQUIRED, launcher="OpenStationLauncherBridge.apk")
+        same_ver = self.manifest["version"] == self.bridge["version"]
+        self._check_max_manifest(self.bridge, bridge_required, 32 * 1024**2, check_local=same_ver)
+        self.assertEqual(self.bridge["version"], "2.0.52")
+        self.assertEqual(self.bridge["files"]["daemon"]["sha256"],
+                         "8f0ddf5aef375f42ff2a15cca2e795be148529031ef321c09c4d73d858ec90a7")
+        self.assertEqual(self.bridge["files"]["launcher"]["sha256"],
+                         "5fc58c4a8521d8dcf7b0bcd4979645fceb77e6e8ee2e083fc0b171cf005e89c7")
+        self.assertNotEqual(self.bridge["files"]["launcher"]["sha256"],
+                            self.manifest["files"]["launcher"]["sha256"])
+        if not same_ver:
+            # Verify the bridge APK that stays in firmware/ matches the pinned release entry.
+            bridge_apk = FIRMWARE / "OpenStationLauncherBridge.apk"
+            self.assertTrue(bridge_apk.is_file())
+            self.assertEqual(bridge_apk.stat().st_size, self.bridge["files"]["launcher"]["size"])
+            self.assertEqual(sha256(bridge_apk), self.bridge["files"]["launcher"]["sha256"])
+        if same_ver:
+            self.assertGreaterEqual(self.manifest["buildTimeUtc"], self.bridge["buildTimeUtc"])
+            different = {key for key, entry in self.manifest["files"].items()
+                         if entry["sha256"] != self.bridge["files"][key]["sha256"]}
+            self.assertEqual(different, {"launcher"})
 
     def test_one_android6_upgrade_path(self):
         one = FIRMWARE / "one"
@@ -80,27 +113,36 @@ class FirmwarePackageTest(unittest.TestCase):
                          "c8657c8b739d1c5dac8a65a70906c38b5ce7a58481e9939e2a785fbdde9451eb")
         self.assertEqual(legacy["files"]["launcher"]["url"],
                          "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.46/OpenStationLauncher.apk")
-        # A Max-only radio hotfix must leave the Android 6 channel pinned
+        # A Max-only update must leave the Android 6 channel pinned
         # to its tested bridge and second-stage launcher.
-        self.assertIn(active["version"], {"2.0.49", self.manifest["version"]})
+        self.assertIn(active["version"], {"2.0.49", "2.0.51", self.manifest["version"]})
         if active["version"] == legacy["version"]:
             self.assertGreaterEqual(active["buildTimeUtc"], legacy["buildTimeUtc"])
             different = {key for key, entry in active["files"].items()
                          if entry["sha256"] != legacy["files"][key]["sha256"]}
             self.assertEqual(different, {"launcher"})
-        separate = active["version"] != self.manifest["version"]
-        if separate:
-            self.assertEqual(active["files"]["launcher"], {
+        pinned_launchers = {
+            "2.0.49": {
                 "fileName": "OpenStationLauncher.apk",
                 "size": 43547010,
                 "sha256": "e322550960c69673fee80a4ce535243aa25e6b3a3f0137ec62272dd4ff771fbc",
                 "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.49/OpenStationLauncher.apk",
-            })
+            },
+            "2.0.51": {
+                "fileName": "OpenStationLauncher.apk",
+                "size": 44096834,
+                "sha256": "495fb9aa48af9421809f1086365fe7cbeb7ed3c3be242427c0f8e96720ab5db1",
+                "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.51/OpenStationLauncher.apk",
+            },
+        }
+        separate = active["version"] != self.manifest["version"]
+        if separate:
+            self.assertEqual(active["files"]["launcher"], pinned_launchers[active["version"]])
         else:
             self.assertEqual(active["files"]["launcher"], self.manifest["files"]["launcher"])
         for key, entry in active["files"].items():
             if separate and key == "launcher":
-                continue  # verified against the signed v2.0.49 artifact above
+                continue  # verified against the signed artifact above
             folder = FIRMWARE if key in ("launcher", "ime") else one
             path = folder / entry["fileName"]
             self.assertEqual(path.stat().st_size, entry["size"])

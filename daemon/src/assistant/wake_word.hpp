@@ -38,7 +38,8 @@ public:
     bool is_giga_ready() const { return is_ready() && giga_ezh_.is_loaded(); }
 
     void feed_audio_16k(const int16_t* samples, size_t count, float noise_rms, bool during_reply,
-                        uint64_t end_sample = 0, bool music = false, bool keep_name_tail = false);
+                        uint64_t end_sample = 0, bool music = false, bool keep_name_tail = false,
+                        uint8_t alert = 0);
 
     void feed_playback_16k(const int16_t* samples, size_t count);
     json::Value get_status_json();
@@ -91,6 +92,7 @@ private:
     bool playback_gap_ = false;
     bool reset_req_ = false;
     bool music_active_ = false; // guarded by q_mu_
+    uint8_t alert_ = 0; // same queue boundary as music_active_
     uint64_t queued_end_sample_ = 0;
     int64_t queued_received_ms_ = 0;
     std::atomic<uint64_t> queue_generation_{0};

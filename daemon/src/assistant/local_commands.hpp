@@ -10,7 +10,7 @@
 
 namespace openstation::local_voice {
 enum class Kind { Unknown, Media, Volume, Timer, Remaining, CancelTimer, ZigbeeOn, ZigbeeOff, ZigbeeColor,
-                  Library, Remember, Time, Invalid, Scene };
+                  Library, Remember, Time, Invalid, Scene, Software, StopMusicTimer, Alarm };
 struct Intent {
     Kind kind = Kind::Unknown;
     int number = 0;
@@ -254,10 +254,13 @@ inline std::string scene_candidate_phrase(std::string_view text, std::string_vie
 #endif
 #endif
 #ifdef OPENSTATION_RUST_WAKE
-static_assert(int(Kind::Media)==1 && int(Kind::Scene)==13);
+static_assert(int(Kind::Media)==1 && int(Kind::Scene)==13 && int(Kind::Software)==14 &&
+              int(Kind::StopMusicTimer)==15 && int(Kind::Alarm)==16);
+extern "C" void os_note_launcher(wake_ffi::Bytes version);
+extern "C" size_t os_software_version(wake_ffi::Bytes firmware, int32_t field, uint8_t* out, size_t capacity);
 inline Intent parse(std::string_view text,std::string_view name = {}) {
     const auto r=spoken_ffi::os_parse_spoken(spoken_ffi::bytes(text),spoken_ffi::bytes(name),1);
-    if (r.kind <= 0 || r.kind > int(Kind::Scene) || r.size>sizeof(r.text)) return {};
+    if (r.kind <= 0 || r.kind > int(Kind::Alarm) || r.size>sizeof(r.text)) return {};
     if (r.kind == int(Kind::Media)) {
         auto action=spoken_ffi::media(r);
         if(action.command==QuickCommand::None) return {};
@@ -276,6 +279,16 @@ inline std::string scene_candidate_phrase(std::string_view text,std::string_view
     return normalized_target(text,name,2);
 }
 #endif
+
+inline std::string software(std::string_view firmware, int field=4) {
+#ifdef OPENSTATION_RUST_WAKE
+    // One snapshot, including the last live launcher heartbeat.
+    uint8_t buf[512];
+    const auto n = os_software_version(spoken_ffi::bytes(firmware), field, buf, sizeof(buf));
+    if (n <= sizeof(buf)) return {reinterpret_cast<const char*>(buf), n};
+#endif
+    return "Прошивка OpenStation " + std::string(firmware);
+}
 
 // An exact user-given name wins. A tie must never choose the first device.
 template<class Devices, class Normalize>
