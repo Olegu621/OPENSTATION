@@ -82,6 +82,7 @@ int main() {
         assert(first.get("title")->as_str() == "Dup"); // first occurrence of URL wins dedup
         assert(first.get("snippet")->as_str() == "d");
         assert(first.get("url")->as_str() == "https://ex.org/0");
+        assert(r.get("instruction") && r.get("instruction")->as_str().find("fetch_url") != std::string::npos);
 
         auto r1 = searxng_web_search("http://sx.lan:8888", "x", 0, &abort,
             [&](const HttpClientRequest&) { return json_resp(200, R"({"results":[{"title":"a","url":"https://a.example","content":"b"}]})"); });
