@@ -294,6 +294,7 @@ if(OPENSTATION_BUILD_TESTS)
         log_export_test
         volume_command_test
         conversation_context_test
+        cloud_dialogue_test
         bounded_resolver_test
         ws_audio_frame_test
         wake_interrupt_policy_test

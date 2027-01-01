@@ -175,6 +175,13 @@ void close_all_stock_taps_locked() {
     }
 }
 
+bool same_cloud_dialogue_scope(const AssistantConfig& a, const AssistantConfig& b) {
+    return a.enabled == b.enabled && a.mode == b.mode && a.routing == b.routing &&
+        a.cloud_provider == b.cloud_provider && a.cloud_workspace == b.cloud_workspace &&
+        a.cloud_base_url == b.cloud_base_url && a.cloud_model == b.cloud_model &&
+        a.cloud_api_key == b.cloud_api_key && a.listener == b.listener;
+}
+
 int64_t steady_now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -529,6 +536,7 @@ void AssistantManager::stop() {
     }
     quick_pcm_cv_.notify_one();
     stop_session("daemon_stop");
+    cloud_dialogue_.clear();
     {
         std::lock_guard<std::mutex> lk(session_ctrl_mu_);
         if (session_thread_.joinable()) {
@@ -790,6 +798,7 @@ void AssistantManager::commit_config(const AssistantConfig* next) {
             cfg.echo_guard != cfg_.echo_guard || cfg.wake_word_enabled != cfg_.wake_word_enabled)
             last_wake_reference_ms_.store(0);
         const bool unload_giga_asr = !cfg.giga_am_asr_enabled && cfg_.giga_am_asr_enabled;
+        if (!same_cloud_dialogue_scope(cfg, cfg_)) cloud_dialogue_.clear();
         cfg_ = cfg;
         os_gemini_config(cfg.enabled, !cfg.gemini_api_key.empty(), cfg.mode.c_str(), cfg.routing.c_str(), cfg.gemini_proxy_host.c_str());
         capture_cfg_ = std::make_shared<const AssistantConfig>(cfg_);
@@ -1535,6 +1544,7 @@ void AssistantManager::set_profile_override(const AssistantProfile& profile) {
         profile_override_ = profile;
         profile_override_active_ = true;
         resumption_.invalidate();
+        cloud_dialogue_.clear();
         warm_route_generation_.fetch_add(1);
     }
 #ifdef OPENSTATION_RUST_PERSONA
@@ -1560,6 +1570,7 @@ void AssistantManager::clear_profile_override() {
         profile_override_ = AssistantProfile{};
         if (was_active) {
             resumption_.invalidate();
+            cloud_dialogue_.clear();
             warm_route_generation_.fetch_add(1);
         }
     }
@@ -2299,6 +2310,7 @@ json::Value AssistantManager::build_setup_json(const AssistantConfig& c, bool an
 }
 
 void AssistantManager::clear_dialog() {
+    cloud_dialogue_.clear();
     std::lock_guard<std::mutex> lk(hist_mu_);
     history_.clear();
     conversation_.clear();
@@ -2351,12 +2363,26 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
     return collected;
 }
 
-std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
+std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text,
+                                              const CloudDialogue::Snapshot* history,
+                                              std::optional<std::string>& completed_receipts) {
     using json::Value;
     const bool hosted = cfg.routing == "cloud";
     HttpClientRequest base_req;
     if (!local_voice::make_chat_request(cfg, text, base_req))
         return hosted ? "Проверьте провайдера, модель и ключ API." : "Укажите адрес ПК с портом и название модели.";
+
+    Value body;
+    if (!json::Parser::parse(base_req.body, body) || !body.is_obj()) {
+        return "Не удалось подготовить запрос к модели.";
+    }
+    const bool replay = history && !history->turns.empty() && cloud_dialogue_.current(history->generation);
+    if (replay) {
+        auto& messages = body["messages"].arr_val;
+        history->insert_before_user(messages);
+        messages.front()["content"].str_val += kConversationReplayInstructions;
+        if (!cb_.execute_tool) base_req.body = body.dump(-1);
+    }
 
     if (!cb_.execute_tool) {
         base_req.abort_req = &session_abort_;
@@ -2374,7 +2400,10 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         Value value;
         if (json::Parser::parse(response.body, value)) {
             auto answer = trim_str(local_voice::chat_answer(value));
-            if (!answer.empty()) return answer;
+            if (!answer.empty()) {
+                if (history) completed_receipts.emplace();
+                return answer;
+            }
         }
         return "Модель не вернула текст ответа.";
     }
@@ -2393,10 +2422,6 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
     }
     Value tools = filter_agent_tool_decls_openai(all_decls, all_names);
 
-    Value body;
-    if (!json::Parser::parse(base_req.body, body) || !body.is_obj()) {
-        return "Не удалось подготовить запрос к модели.";
-    }
     Value messages = body.get("messages") && body.get("messages")->is_arr()
         ? *body.get("messages")
         : Value::make_arr();
@@ -2417,9 +2442,11 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
             const std::string ctx = cb_.get_runtime_context();
             if (!ctx.empty()) sp += "\n" + ctx;
         }
+        if (replay) sp += kConversationReplayInstructions;
         messages.arr_val[0]["content"] = Value::make_str(std::move(sp));
     }
 
+    std::string receipts;
     std::map<std::string, int> seen_calls;
     constexpr int kMaxToolRounds = 6;
     for (int round = 0; round < kMaxToolRounds; ++round) {
@@ -2475,8 +2502,9 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
         const auto* tcs = msg->get("tool_calls");
         if (!with_tools || !tcs || !tcs->is_arr() || tcs->arr_val.empty()) {
             auto answer = trim_str(local_voice::chat_answer(value));
-            if (!answer.empty()) return answer;
-            return round == 0 ? "Модель не вернула текст ответа." : "Готово.";
+            if (answer.empty() && round == 0) return "Модель не вернула текст ответа.";
+            if (history) completed_receipts = std::move(receipts);
+            return answer.empty() ? "Готово." : answer;
         }
 
         messages.push(*msg);
@@ -2503,6 +2531,10 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
                 std::string routed_tool = tool_name;
                 voice_intent::route(text, routed_tool, args_obj);
                 tool_res = cb_.execute_tool(routed_tool, args_obj, &session_abort_);
+                if (history && receipts.size() < CloudDialogue::kMaxReceiptBytes) {
+                    auto receipt = ConversationContext::tool_receipt(routed_tool, args_obj, tool_res);
+                    if (receipts.size() + receipt.size() <= CloudDialogue::kMaxReceiptBytes) receipts += receipt;
+                }
                 if (tool_res.is_obj()) {
                     if (routed_tool == "stop_assistant") return "";
                     if (routed_tool == "set_music_announcements" ||
@@ -2524,6 +2556,7 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
             messages.push(std::move(tr));
         }
     }
+    if (history) completed_receipts = std::move(receipts);
     return "Готово.";
 }
 
@@ -2576,11 +2609,21 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
 #endif
     bool auto_followup = false;
     ArtistRequestContext cloud_artist;
-    for (unsigned turn=0; turn<8 && running_ && !session_abort_; ++turn) {
+    constexpr unsigned kRoutedTurnLimit = 8;
+    for (unsigned turn=0; turn<kRoutedTurnLimit && running_ && !session_abort_; ++turn) {
         route(oauth_route ? "chatgpt_oauth_codex"
                           : (cfg.routing == "pc" || cfg.routing == "cloud" || local ? cfg.routing : "local"));
         std::string answer;
         bool sleep_after_turn = false;
+        int64_t input_ms = steady_now_ms();
+        std::optional<CloudDialogue::Snapshot> cloud_history;
+        std::optional<std::string> completed_receipts;
+        auto remember_reply = [&] {
+            if (!cancelled() && cloud_history && completed_receipts) {
+                cloud_dialogue_.remember(cloud_history->generation,
+                    {text, answer, std::move(*completed_receipts)}, steady_now_ms());
+            }
+        };
         if (service) {
             answer=text;
             if (style==SessionStyle::Greet) {
@@ -2621,6 +2664,8 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                             if (auto_followup || (initial && initial->retry)) return true;
                             answer="Не расслышала команду.";
                         } else {
+                            // Measure idle time before STT so a slow recognizer cannot expire this turn.
+                            input_ms = steady_now_ms();
                             // Keep recording while the recognizer may still return just the name.
                             if (!initial) set_state(AssistantState::Thinking);
                             std::string stt_err;
@@ -2774,7 +2819,11 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                     }
                 } else if (answer.empty() && (cfg.routing=="pc" || cfg.routing=="cloud")) {
                     route(cfg.routing);
-                    answer=chat_completion(cfg,text);
+                    if (cfg.routing == "cloud") {
+                        std::lock_guard<std::mutex> lk(cfg_mu_);
+                        if (same_cloud_dialogue_scope(cfg, cfg_)) cloud_history = cloud_dialogue_.snapshot(input_ms);
+                    }
+                    answer=chat_completion(cfg, text, cloud_history ? &*cloud_history : nullptr, completed_receipts);
 #if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
                 } else if (answer.empty() && local) {
                     speech_ffi::Turn request{speech, cb_, cancelled, {}};
@@ -2802,6 +2851,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
         };
         if (answer=="Готово" || (!custom_tts && !cb_.speak_local)) {
             publish();
+            remember_reply();
             return true;
         }
         initial_wake_command_.store(false);
@@ -2875,19 +2925,44 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
             text.clear();
             continue;
         }
+        // Start the idle window after the reply, not after model inference.
+        remember_reply();
         const bool allow_followup = cfg.follow_up_sec > 0 && !mic_muted_.load();
+        const bool cloud = cfg.routing == "cloud";
+        bool reply_played = local_heard;
 #if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
-        if (speech_ffi::os_speech_followup(started_with_voice, sleep_after_turn, allow_followup,
-                                           custom_tts, confirmed, oauth_route, local_heard)) {
+        if (custom_tts) reply_played = confirmed;
+        const bool other_followup = speech_ffi::os_speech_followup(started_with_voice, sleep_after_turn,
+            allow_followup, custom_tts, confirmed, oauth_route, local_heard);
 #else
-        if (!sleep_after_turn && oauth_route && local_heard && started_with_voice && allow_followup) {
+        const bool other_followup = !sleep_after_turn && oauth_route && local_heard &&
+            started_with_voice && allow_followup;
 #endif
+        const bool followup = cloud ? cloud_followup_ready(started_with_voice, sleep_after_turn,
+            allow_followup, reply_played, turn + 1 < kRoutedTurnLimit) : other_followup;
+        if (followup) {
             // A manual turn during the acoustic tail already owns the new samples.
+            const auto followup_interrupted = [&] { return cancelled() || state_ == AssistantState::Listening; };
             {
                 std::unique_lock<std::mutex> lk(tx_mu_);
-                tx_cv_.wait_for(lk, std::chrono::milliseconds(180), [&] {
-                    return cancelled() || state_ == AssistantState::Listening;
-                });
+                tx_cv_.wait_for(lk, std::chrono::milliseconds(180), followup_interrupted);
+                if (cancelled()) return true;
+            }
+            if (cloud && !followup_interrupted() && cfg.chime_enabled && cb_.play_cloud_cue &&
+                cb_.presentation_time && (!cb_.is_alarm_ringing || !cb_.is_alarm_ringing())) {
+                const auto started = steady_now_ms();
+                const auto cue = cb_.play_cloud_cue();
+                // Do not start capture or its timeout while the cue is still on the speaker.
+                while (cue && !followup_interrupted()) {
+                    const auto status = followup_cue(cb_.presentation_time(cue), steady_now_ms() - started);
+                    if (status == FollowupCue::End) return true;
+                    if (status == FollowupCue::Listen) break;
+                    std::unique_lock<std::mutex> lk(tx_mu_);
+                    tx_cv_.wait_for(lk, std::chrono::milliseconds(10), followup_interrupted);
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(tx_mu_);
                 if (cancelled()) return true;
                 auto_followup = state_ != AssistantState::Listening;
                 if (auto_followup) tx_pcm_.clear();

@@ -17,6 +17,17 @@ inline int64_t listen_millis(std::chrono::steady_clock::duration value) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(value).count();
 }
 
+inline bool cloud_followup_ready(bool voice, bool closing, bool enabled, bool played, bool has_next_turn) {
+    return voice && !closing && enabled && played && has_next_turn;
+}
+
+enum class FollowupCue { Wait, Listen, End };
+
+inline FollowupCue followup_cue(int64_t presentation_ms, int64_t elapsed_ms) {
+    if (presentation_ms != 0) return FollowupCue::Listen; // presented, or no longer a valid ticket
+    return elapsed_ms < 2000 ? FollowupCue::Wait : FollowupCue::End;
+}
+
 #if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
 #ifdef OPENSTATION_TIMING_PARITY
 namespace legacy_timing {

@@ -9,6 +9,7 @@
 #include "assistant/quick_commands.hpp"
 #include "assistant/voice_stop_policy.hpp"
 #include "assistant/conversation_context.hpp"
+#include "assistant/cloud_dialogue.hpp"
 #include "assistant/live_turn_policy.hpp"
 #include "assistant/live_resumption.hpp"
 #include "assistant/gemini_diagnostics.hpp"
@@ -258,7 +259,8 @@ private:
                                                 int followup_wait_ms = 0,
                                                 int vad_silence_ms = 900,
                                                 WakeWindow* initial = nullptr);
-    std::string chat_completion(const AssistantConfig&, const std::string&);
+    std::string chat_completion(const AssistantConfig&, const std::string&,
+                                const CloudDialogue::Snapshot*, std::optional<std::string>& completed_receipts);
     void abort_active_session_locked();
     void start_voice_stop_worker();
     void handle_voice_stop(bool bare_stop, uint64_t expected_epoch = UINT64_MAX);
@@ -384,6 +386,7 @@ private:
     std::mutex hist_mu_;
     std::deque<DialogEntry> history_;
     ConversationContext conversation_;
+    CloudDialogue cloud_dialogue_;
     std::atomic<bool> compacting_{false};
     std::atomic<bool> compact_abort_{false};
     std::mutex compact_mu_;
