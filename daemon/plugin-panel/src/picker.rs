@@ -108,6 +108,7 @@ pub fn realtime(ids: &[String], now_ms: u64) -> Options {
             None
         };
         let label = match deadline {
+            None if s == models::LIVE => "GPT-Live-1.2 · ChatGPT (экспериментально)".into(),
             Some((end, _)) if now_ms >= end => continue,
             Some((_, date)) => format!("{s} · до {date}"),
             None => id.clone(),
@@ -115,6 +116,24 @@ pub fn realtime(ids: &[String], now_ms: u64) -> Options {
         list.push((id.clone(), label));
     }
     list
+}
+
+pub fn voices(live: bool, api: &Options, desired: &str) -> (Options, String) {
+    if live {
+        let rows = models::LIVE_VOICES
+            .iter()
+            .map(|(id, label, _)| (id.to_string(), label.to_string()))
+            .collect();
+        return (rows, models::live_voice(desired).to_owned());
+    }
+    let selected = if api.iter().any(|(id, _)| id == desired) {
+        desired
+    } else if api.iter().any(|(id, _)| id == "marin") {
+        "marin"
+    } else {
+        api.first().map_or("", |row| row.0.as_str())
+    };
+    (api.clone(), selected.to_owned())
 }
 
 pub fn save_ok(routing: &str, fields: &[(String, String)]) -> bool {
@@ -128,6 +147,22 @@ pub fn save_ok(routing: &str, fields: &[(String, String)]) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn subscription_live_has_its_own_voice_list_and_roundtrips_every_id() {
+        let api = vec![
+            ("marin".into(), "Marin".into()),
+            ("ash".into(), "Ash".into()),
+        ];
+        let (live, default) = voices(true, &api, "ash");
+        assert_eq!(default, "cove");
+        assert_eq!(live.len(), 9);
+        for (id, _) in &live {
+            assert_eq!(voices(true, &api, id).1, *id);
+            assert_eq!(voices(false, &api, id), (api.clone(), "marin".to_owned()));
+        }
+        assert_eq!(voices(false, &api, "ash").1, "ash");
+    }
 
     #[test]
     fn in_flight_result_cannot_replace_the_new_account() {
@@ -176,6 +211,17 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].0, "codex-saved");
         assert_eq!(with_saved(list, "codex-b").len(), 2);
+    }
+
+    #[test]
+    fn subscription_live_is_unique_and_not_a_text_or_direct_model() {
+        let ids = [models::LIVE.to_owned(), models::LIVE.to_owned()];
+        let list = realtime(&ids, 1_811_808_000_000);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].0, models::LIVE);
+        assert!(list[0].1.contains("ChatGPT"));
+        assert!(!models::DIRECT.contains(&models::LIVE));
+        assert!(!models::text_model(models::LIVE));
     }
 
     #[test]

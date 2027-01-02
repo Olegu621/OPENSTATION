@@ -30,6 +30,10 @@ internal object NativeNavigation {
     external fun musicConnection(ticket: Long, committed: Long, now: Long, since: Long, failed: Boolean): Int
     external fun overlayDeadline(mode: Int, active: Long, reply: Long, text: Boolean): Long
     external fun caption(state: java.nio.ByteBuffer, now: Long, length: Int, flags: Int): Boolean
+    external fun equalizerStep(state: java.nio.ByteBuffer, input: Float, post: Int, mbc: Int, advance: Boolean): Float
+    external fun equalizerProfile(profile: java.nio.ByteBuffer, count: Int): Boolean
+    external fun loudnessStep(previous: Float, elapsedMs: Long, ageMs: Long, rmsMb: Int,
+                              bidirectional: Boolean, newTrack: Boolean): Float
     external fun sprite(out: java.nio.ByteBuffer, role: Int, pose: Int, step: Int, blink: Boolean, voice: Int): Boolean
     external fun agentFrame(state: java.nio.ByteBuffer, id: Long, began: Long, start: Long, end: Long,
                             now: Long, expires: Long, x: Float, y: Float, dockX: Float, aliceX: Float, flags: Int): Boolean

@@ -128,6 +128,33 @@ static void check_service_responses() {
     assert(ha_fetch_services_with(cfg,discover,false).body["services"].arr_val.size()==3);
     cfg.response_services.clear();
     assert(ha_fetch_services_with(cfg,discover,true).body["services"].arr_val.empty() && calls==3);
+#ifdef OPENSTATION_RUST_HA
+    auto meter = [&](const HttpClientRequest& req) {
+        assert(req.method == "GET");
+        return ha_response(R"([{"domain":"esphome","services":{"reader":{"fields":{"operation":{"example":"erase"},"params":{}}}}}])");
+    };
+    cfg.response_services = {"esphome.reader"};
+    auto no_help = ha_fetch_services_with(cfg, meter, true);
+    assert(!no_help.body["services"].arr_val.at(0).get("help_data_json"));
+    cfg.help_services = {"esphome.reader"};
+    auto help = ha_fetch_services_with(cfg, meter, true);
+    const auto data = help.body["services"].arr_val.at(0)["help_data_json"].as_str();
+    assert(data == R"({"operation":"help","params":""})");
+    Value query = parse(R"({"domain":"esphome","service":"reader","return_response":true})");
+    query["data_json"] = Value::make_str(data);
+    int posts = 0;
+    auto run = [&](const HttpClientRequest& req) {
+        ++posts;
+        assert(req.method == "POST" && req.url == "http://home.lan:8123/api/services/esphome/reader?return_response");
+        assert(parse(req.body).dump(-1) == parse(data).dump(-1));
+        return ha_response(R"({"service_response":{"operations":{"grid_incidents":{}}}})");
+    };
+    auto answer = ha_execute_service_with(cfg, run, query, &cancel);
+    assert(answer.body["service_response"]["operations"].get("grid_incidents") && posts == 1);
+    cfg.response_services.clear();
+    assert(ha_fetch_services_with(cfg, meter, true).body["services"].arr_val.empty());
+    assert(!ha_execute_service_with(cfg, run, query, &cancel).body["ok"].as_bool() && posts == 1);
+#endif
     std::puts("PASS HA response service, discovery, legacy control, denied paths and no duplicate POST");
 }
 

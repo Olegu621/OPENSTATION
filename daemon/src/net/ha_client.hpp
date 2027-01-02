@@ -416,6 +416,16 @@ inline HaResult ha_fetch_services_with(const HomeAssistantConfig& ha, HttpFn&& h
             item["advertised"] = json::Value::make_bool(advertised);
             item["name"] = json::Value::make_str(text(meta.get("name"), 96));
             item["description"] = json::Value::make_str(text(meta.get("description"), 160));
+#ifdef OPENSTATION_RUST_HA
+            if (for_assistant && listed && ha.help_services.count(id)) {
+                const auto* props = meta.get("fields");
+                const auto spec = props ? props->dump(-1) : std::string("{}");
+                if (const auto* hint = ha_policy::os_ha_help_example(
+                        ha_policy::bytes(domain), ha_policy::bytes(service), ha_policy::bytes(spec))) {
+                    item["help_data_json"] = json::Value::make_str(hint);
+                }
+            }
+#endif
             auto fields = json::Value::make_obj();
             if (const auto* props = meta.get("fields"); props && props->is_obj()) {
                 for (const auto& [key, spec] : props->obj_val) {

@@ -96,6 +96,24 @@ struct Form {
 }
 
 impl Form {
+    fn voice_menu(&self, desired: &str, force: bool) {
+        let is_live = control(LIVE).is_some_and(|s| s.value() == crate::models::LIVE);
+        let (names, selected) = picker::voices(is_live, &self.voices, desired);
+        hint(
+            "cgRealtimeHint",
+            &format!("Голосов — {}. Доступ зависит от аккаунта.", names.len()),
+        );
+        fill(VOICE, names.clone(), &selected, force);
+        if force && control("astMode").is_some_and(|s| s.value() == "chatgpt_oauth") {
+            for id in ["astVoice", "wizVoice"] {
+                if let Some(el) = control(id) {
+                    let _ = el.remove_attribute("data-catalog");
+                }
+                fill(id, names.clone(), &selected, true);
+            }
+        }
+    }
+
     fn new() -> Self {
         Self {
             picker: Picker::default(),
@@ -163,14 +181,13 @@ impl Form {
         if rt.is_empty() {
             rt = picker::realtime(&self.legacy, now)
         }
-        let rt_count = rt.len();
         fill(
             LIVE,
             rt,
             &value("openaiOauthRealtimeModel", "gpt-realtime-1.5"),
             false,
         );
-        let mut names = list(voices)
+        let names = list(voices)
             .iter()
             .take(32)
             .filter_map(|row| {
@@ -182,17 +199,10 @@ impl Form {
                 Some((id.clone(), if label.is_empty() { id } else { label }))
             })
             .collect::<Options>();
-        if names.is_empty() {
-            names = self.voices.clone()
+        if !names.is_empty() {
+            self.voices = names;
         }
-        hint(
-            "cgRealtimeHint",
-            &format!(
-                "Моделей — {rt_count}, голосов — {}. Доступ зависит от аккаунта.",
-                names.len()
-            ),
-        );
-        fill(VOICE, names, &value("openaiOauthVoice", "marin"), false);
+        self.voice_menu(&value("openaiOauthVoice", "marin"), false);
 
         let visible = active
             && !get(info, "pending").is_truthy()
@@ -235,6 +245,27 @@ pub fn install() {
     let _ = Reflect::set(&win(), &"osRealtimeOptions".into(), &direct.into_js_value());
 
     let form = Rc::new(RefCell::new(Form::new()));
+    let rows = Array::new();
+    for (id, label, gender) in crate::models::LIVE_VOICES {
+        let row = js_sys::Object::new();
+        for (k, v) in [("id", id), ("label", label), ("gender", gender)] {
+            let _ = Reflect::set(&row, &k.into(), &v.into());
+        }
+        rows.push(&row);
+    }
+    let _ = Reflect::set(&win(), &"osChatGptLiveVoices".into(), &rows);
+    if let Some(select) = control(LIVE) {
+        let shared = form.clone();
+        let change = Closure::<dyn Fn()>::new(move || {
+            let desired = control(VOICE).map(|s| s.value()).unwrap_or_default();
+            shared.borrow().voice_menu(&desired, true);
+        });
+        let _ = select.add_event_listener_with_callback_and_bool(
+            "change",
+            change.into_js_value().unchecked_ref(),
+            true,
+        );
+    }
     let sync = Closure::<dyn FnMut(JsValue, JsValue, JsValue, bool)>::new(
         move |info, config, voices, active| {
             let Some(ticket) = form.borrow_mut().sync(&info, &config, &voices, active) else {

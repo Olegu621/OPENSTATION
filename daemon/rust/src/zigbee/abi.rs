@@ -1,6 +1,16 @@
 use super::{Bank, Error, Event, Relay, Wire, count, local_id, report_channel, resolve};
 use std::ffi::c_void;
 
+/// Keep the fast hotplug window independent of how often settings change.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_zigbee_probe_delay_ms(missing_ms: u64, expected: bool) -> u32 {
+    match (missing_ms, expected) {
+        (0..90_000, _) => 2_500,
+        (_, true) => 12_000,
+        (_, false) => 30_000,
+    }
+}
+
 pub(super) unsafe fn bytes<'a>(data: *const u8, size: usize) -> &'a [u8] {
     if data.is_null() || size == 0 || size > 64 {
         return &[];

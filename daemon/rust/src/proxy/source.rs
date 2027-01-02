@@ -191,10 +191,10 @@ fn list(bytes: &[u8], max: u8) -> Result<Vec<Value>, &'static str> {
         if line.len() > MAX_LINE || !line.starts_with("vless://") {
             continue;
         }
-        if let Some(node) = node::parse(line) {
-            if !nodes.contains(&node) {
-                nodes.push(node);
-            }
+        if let Some(node) = node::parse(line)
+            && !nodes.contains(&node)
+        {
+            nodes.push(node);
         }
         if nodes.len() >= usize::from(max.clamp(1, 16)) {
             break;

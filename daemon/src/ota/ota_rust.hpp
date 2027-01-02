@@ -60,6 +60,7 @@ using PackageManager = void(*)(const char* const*, uint32_t, int32_t, uint32_t, 
 int32_t os_one_install(const InstallRequest*, PackageManager, InstallReply*);
 #endif
 int32_t os_ota_compare(View a, View b);
+const char* os_ota_dns_hint(View error);
 Span os_ota_version(View input);
 Marker os_ota_marker(View input);
 Message os_ota_error(View input, size_t limit);

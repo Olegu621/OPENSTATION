@@ -1,6 +1,7 @@
 //! Synchronous station ABI. Only the assistant thread is allowed to call the
 //! device. Network workers never see a microphone, an output port or C++ data.
 use super::{Result, Settings, Side, http, pcm, update};
+mod codex_live;
 mod reserve;
 use crate::{
     playout::{

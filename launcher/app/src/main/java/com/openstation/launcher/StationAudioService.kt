@@ -160,13 +160,13 @@ class StationAudioService : Service() {
     @Volatile private var dspInitialized = false
     @Volatile private var dynPostEqBandCount: Int = DspEffectMapper.DEFAULT_POST_EQ_FREQS.size
     private var dspRecoverAttempted = false
-    private var dspRecoveringPreEq = false
+    private val eqOutput = EqOutput()
+    private var preTarget = FloatArray(10)
+    private var preScheduled = false
     private var lastCustomBands: FloatArray? = null
     private var lastBassBoostPct: Int = 20
     @Volatile
     private var eqAppliedFromDaemon: Boolean = false
-    @Volatile
-    private var currentPreEqHeadroomDb: Float = 0f
     @Volatile
     private var pendingA2dpApplyEnable: Boolean? = null
     private var legacyEq: Equalizer? = null
@@ -844,6 +844,7 @@ class StationAudioService : Service() {
             }
             dp.setPreEqAllChannelsTo(eq)
             dp.setInputGainAllChannelsTo(0f)
+            eqOutput.reset()
         } catch (t: Throwable) {
             Log.w(TAG, "Failed to initialize flat PreEq: ${t.message}")
         }
@@ -876,7 +877,9 @@ class StationAudioService : Service() {
                     true, DspEffectMapper.DEFAULT_MBC_CUTOFFS.size,
                     true, bandCount,
                     true
-                ).build()
+                // 48 kHz, 2048-point FFT, 1024-sample hop on Max. The
+                // default 512-point FFT maps several bass sliders to one bin.
+                ).setPreferredFrameDuration(40f).build()
                 val dp = DynamicsProcessing(GLOBAL_EFFECT_PRIORITY, 0, cfg)
                 if (!activateDynamicsProcessing(dp, "PostEq=$bandCount")) continue
                 dynProc = dp
@@ -928,7 +931,7 @@ class StationAudioService : Service() {
         val dp = dynProc as? DynamicsProcessing ?: return null
         if (prevSent != null) {
             try {
-                DspEffectMapper.applyToDynamicsProcessing(dp, prevSent, dynHasFullDsp, currentPreEqHeadroomDb)
+                eqOutput.apply(dp, prevSent, dynHasFullDsp)
             } catch (t: Throwable) {
                 Log.w(TAG, "Failed to re-apply DSP profile after recovery: ${t.message}")
             }
@@ -951,32 +954,36 @@ class StationAudioService : Service() {
         applyEq(preset, null, 20)
     }
 
-    @TargetApi(Build.VERSION_CODES.P)
-    private fun applyPreEqToDynamicsProcessing(effectiveBands: FloatArray): Boolean {
-        var dp = dynProc as? DynamicsProcessing ?: return false
-        if (!dp.enabled || !dp.hasControl()) {
-            if (dspRecoveringPreEq) return false
-            dspRecoveringPreEq = true
-            try {
-                dp = tryRecoverDynamicsProcessingLocked("pre_eq enabled=${dp.enabled} hasControl=${dp.hasControl()}") ?: return false
-            } finally {
-                dspRecoveringPreEq = false
+    // Latest target wins. Keep Binder calls off the TV UI and UDP threads.
+    // Use the same worker as the plugin so neither ramp can undo the other.
+    private fun queuePreEqLocked(target: FloatArray) {
+        preTarget = target
+        if (!preScheduled && !eqOutput.matches(target)) {
+            preScheduled = dspHandler.post(preFrame)
+        }
+    }
+
+    private val preFrame = object : Runnable {
+        @TargetApi(Build.VERSION_CODES.P)
+        override fun run() {
+            synchronized(dspGuard) {
+                preScheduled = false
+                if (!running || Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+                try {
+                    var dp = dynProc as? DynamicsProcessing ?: return
+                    if (!dp.enabled || !dp.hasControl()) {
+                        dp = tryRecoverDynamicsProcessingLocked("pre_eq") ?: return
+                    }
+                    if (eqOutput.matches(preTarget)) return
+                    eqOutput.apply(dp, dspSent, dynHasFullDsp, preTarget)
+                    if (!eqOutput.matches(preTarget)) {
+                        preScheduled = dspHandler.postDelayed(this, 24L)
+                    }
+                } catch (e: Throwable) {
+                    profileFailed("pre_eq: ${e.message}")
+                }
             }
-            if (!dp.enabled || !dp.hasControl()) return false
         }
-        val cutoffs = DspEffectMapper.PRE_EQ_CUTOFF_FREQS
-        val eq = DynamicsProcessing.Eq(true, true, cutoffs.size)
-        for (i in cutoffs.indices) {
-            val raw = if (i < effectiveBands.size) effectiveBands[i] else 0f
-            val gain = if (raw.isFinite()) raw.coerceIn(-12f, 12f) else 0f
-            eq.setBand(i, DynamicsProcessing.EqBand(true, cutoffs[i], gain))
-        }
-        dp.setPreEqAllChannelsTo(eq)
-        val headroom = DspEffectMapper.computePreEqHeadroomDb(effectiveBands)
-        currentPreEqHeadroomDb = headroom
-        val basePre = dspSent?.preGainDb ?: 0f
-        dp.setInputGainAllChannelsTo((basePre + headroom).coerceIn(-18f, 12f))
-        return true
     }
 
     private fun isAnyMusicPlayingFast(): Boolean =
@@ -1005,12 +1012,8 @@ class StationAudioService : Service() {
         val gainsDb = resolveEqGainsDb(preset, customBands)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynProc != null) {
-            try {
-                val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct)
-                if (applyPreEqToDynamicsProcessing(effectiveBands)) return@synchronized
-            } catch (t: Throwable) {
-                Log.w(TAG, "DynamicsProcessing apply error: ${t.message}")
-            }
+            queuePreEqLocked(DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, bassBoostPct))
+            return@synchronized
         }
 
         try {
@@ -2435,6 +2438,18 @@ class StationAudioService : Service() {
                         error = ast.optString("lastError", "")
                     )
                 }
+                val audio = root.optJSONObject("config")?.optJSONObject("audio")
+                if (audio != null && !eqAppliedFromDaemon) {
+                    val rawBands = audio.optJSONArray("eqBands")
+                    val bands = if (rawBands != null && rawBands.length() >= 10)
+                        FloatArray(10) { rawBands.optDouble(it, 0.0).toFloat() } else null
+                    synchronized(dspGuard) {
+                        if (!eqAppliedFromDaemon) {
+                            eqAppliedFromDaemon = true
+                            applyEq(audio.optString("eqPreset", "balanced"), bands, audio.optInt("bassBoost", 20))
+                        }
+                    }
+                }
                 val mus = root.optJSONObject("music")
                 if (mus != null) {
                     val pref = mus.optString("preferredProvider", "")
@@ -2447,30 +2462,6 @@ class StationAudioService : Service() {
             }
             conn.disconnect()
         } catch (_: Throwable) {}
-
-        if (!eqAppliedFromDaemon) {
-            try {
-                val cConn = (URL("http://127.0.0.1:8080/api/config").openConnection() as HttpURLConnection).apply {
-                    connectTimeout = 600
-                    readTimeout = 600
-                }
-                if (cConn.responseCode == 200) {
-                    val cTxt = cConn.inputStream.bufferedReader().use { it.readText() }
-                    val aud = JSONObject(cTxt).optJSONObject("audio")
-                    if (aud != null && !eqAppliedFromDaemon) {
-                        val preset = aud.optString("eqPreset", "balanced")
-                        val bb = aud.optInt("bassBoost", 20)
-                        val arr = aud.optJSONArray("eqBands")
-                        val bands = if (arr != null && arr.length() >= 10) {
-                            FloatArray(10) { i -> arr.optDouble(i, 0.0).toFloat() }
-                        } else null
-                        eqAppliedFromDaemon = true
-                        applyEq(preset, bands, bb)
-                    }
-                }
-                cConn.disconnect()
-            } catch (_: Throwable) {}
-        }
 
         try {
             val pConn = (URL("http://127.0.0.1:8080/api/plugins").openConnection() as HttpURLConnection).apply {
@@ -2534,7 +2525,7 @@ class StationAudioService : Service() {
     private fun confirmProfile(dp: DynamicsProcessing, cmd: DspCommand) {
         if (!dspReceipt.needsCheck) return
         // Read back only at the end of a new user profile, never per ramp frame.
-        val err = DspEffectMapper.diagnoseEffect(dp, cmd, dynHasFullDsp, currentPreEqHeadroomDb)
+        val err = DspEffectMapper.diagnoseEffect(dp, cmd, dynHasFullDsp, eqOutput.correction)
         if (err == null) {
             dspRecoverAttempted = false
             dspReceipt.applied()
@@ -2565,9 +2556,9 @@ class StationAudioService : Service() {
                         }
                         val gainsDb = resolveEqGainsDb(currentPreset, lastCustomBands)
                         val effectiveBands = DspEffectMapper.resolvePreEqWithBassBoost(gainsDb, lastBassBoostPct)
-                        applyPreEqToDynamicsProcessing(effectiveBands)
+                        queuePreEqLocked(effectiveBands)
                     }
-                    DspEffectMapper.applyToDynamicsProcessing(dp, next, dynHasFullDsp, currentPreEqHeadroomDb)
+                    eqOutput.apply(dp, next, dynHasFullDsp)
                     dspSent = next
                     if (rampStep == 10) confirmProfile(dp, next)
                 }

@@ -20,6 +20,7 @@ function controller(tab = "overview") {
     openSpotifyFromLink:false, openSoundCloudFromLink:false, openRadioFromLink:false,
     isMidi:false, connFails:0, $: () => ({style:{}}), parseWizardHashStep:()=>0,
     initYandexIot:noop, initIntercom:noop, initTuya:noop, initCustomBg:noop, showToast:noop,
+    pushPartialConfig:noop,
     renderAgentBanner:noop, renderAgentProfiles:noop, renderSearchSources:noop,
     setConn(ok) { ctx.connFails = ok ? 0 : ctx.connFails+1; },
     api(url) {

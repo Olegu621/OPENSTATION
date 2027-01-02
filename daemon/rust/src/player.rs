@@ -1,6 +1,7 @@
 //! Decide what actually started and whether the launcher still needs to open it.
 //! Do not treat a successful dispatch to a plugin as confirmation of playback.
 
+mod resume;
 mod start;
 mod voice;
 

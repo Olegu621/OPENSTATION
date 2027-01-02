@@ -1062,9 +1062,10 @@
                 </select>
               </div>
               <div class="form-row">
-                <label for="astOauthRealtimeModel">Голосовая модель Realtime</label>
+                <label for="astOauthRealtimeModel">Голосовая модель ChatGPT</label>
                 <select id="astOauthRealtimeModel" aria-describedby="cgRealtimeHint">
                   <option value="gpt-realtime-1.5">gpt-realtime-1.5 (Codex Realtime 1.5 · рекомендуется)</option>
+                  <option value="gpt-live-1.2">GPT-Live-1.2 · ChatGPT (экспериментально)</option>
                   <option value="gpt-live-1.1-codex" hidden>gpt-live-1.1-codex (сохранено)</option>
                   <option value="gpt-realtime-2.1-mini">gpt-realtime-2.1-mini (быстрая)</option>
                   <option value="gpt-realtime-2.1">gpt-realtime-2.1 (полная)</option>
@@ -1075,6 +1076,7 @@
                   <option value="gpt-realtime-2025-08-28">gpt-realtime-2025-08-28 · до 20.01.2027</option>
                 </select>
                 <div id="cgRealtimeHint" class="hint">Доступность зависит от аккаунта ChatGPT.</div>
+                <div class="hint">GPT-Live ведёт беседу и озвучивает ход работы Codex. Для сложных задач станция выбирает доступную модель Astra. Если Live недоступен, отвечает резервная модель с озвучкой.</div>
               </div>
               <div class="form-row">
                 <label for="astOauthModel">Резервная модель Codex</label>
@@ -1880,7 +1882,9 @@
               </div>
 
               <div class="form-row toggle-row">
-                <label>Авто-визуализатор при музыке</label>
+                <label for="autoMusicVisualizer">Визуализатор и название трека при музыке
+                  <small>Чтобы во время музыки оставались часы, выберите «Часы» и выключите этот переключатель.</small>
+                </label>
                 <input type="checkbox" id="autoMusicVisualizer" checked />
               </div>
 
@@ -2281,6 +2285,7 @@
               <summary>Ответы сервисов <span id="haResponseCount" class="hint"></span></summary>
               <p class="hint">Разрешите ассистенту получать данные из Home Assistant и ESPHome. Добавляйте только проверенные сервисы. Вызов может выполнить действие.</p>
               <div id="haResponseList"></div>
+              <p class="hint">Включайте справку только у сервисов, которые безопасно читают данные по запросу <code>operation=help</code>. Ассистент сможет уточнить возможности прибора перед ответом.</p>
               <div class="form-row">
                 <label for="haResponseId">Сервис для запроса данных</label>
                 <input type="text" id="haResponseId" placeholder="esphome.voltage_statistics" autocapitalize="off" autocomplete="off" spellcheck="false" maxlength="257">
@@ -2290,6 +2295,7 @@
                 <select id="haResponsePick"></select>
                 <div id="haResponseDetail" class="hint"></div>
               </div>
+              <label class="ha-help-option"><input id="haResponseHelp" type="checkbox"> Прибор поддерживает справку</label>
               <div class="btn-row">
                 <button class="btn btn-accent" id="haResponseAdd" type="button">Разрешить</button>
                 <button class="btn" id="haResponseFind" type="button">Найти на сервере</button>
@@ -2818,7 +2824,7 @@
                   </optgroup>
                 </select>
                 <input type="text" id="sysDnsHost" aria-label="Адрес другого DNS-сервера" placeholder="Например, dns.google" autocapitalize="off" spellcheck="false" hidden />
-                <p class="hint one-hide">Ручной выбор защищённого DNS меняет настройки всей станции и отключает автоподбор.</p>
+                <p class="hint one-hide">DNS over TLS (DoT) шифрует запросы имён. Для своего сервера укажите имя без https:// и порта. Ручной выбор действует на всю станцию и отключает автоподбор.</p>
                 <div class="btn-row">
                   <button class="btn btn-sm" id="btnApplyDns" type="button">Применить вручную</button>
                 </div>

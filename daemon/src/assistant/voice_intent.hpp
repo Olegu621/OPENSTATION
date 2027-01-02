@@ -99,6 +99,9 @@ struct Reply {
 };
 static_assert(offsetof(Reply, has_action) == 4 * sizeof(Bytes) + 12);
 extern "C" uint8_t os_player_yandex_source(Bytes source);
+extern "C" void os_media_playing(Bytes source, Bytes item);
+extern "C" uint8_t os_resume_radio(Bytes action, Bytes id, uint8_t dialogue, uint8_t occupied);
+extern "C" uint8_t os_track_banner(uint8_t automatic, uint8_t off, uint8_t title_style, uint8_t video);
 extern "C" uint8_t os_player_choice(const Reply* reply, uint8_t for_ui);
 
     // Rust borrows the last captured MusicPlaybackState through Frame until

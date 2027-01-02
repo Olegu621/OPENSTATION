@@ -1,5 +1,6 @@
 //! Parse volume locally only when the whole request is unambiguous. Keep digits
 //! and signs, including unsupported fractions, until the quantity is validated.
+mod authorization;
 use super::{
     Bytes, Spoken,
     commands::{quoted, without_name},
@@ -14,6 +15,7 @@ pub struct Volume {
 
 const PASS: Volume = Volume { kind: 0, amount: 0 };
 const ASK: Volume = Volume { kind: 3, amount: 0 };
+const MAX_STEPS: i32 = 10;
 fn absolute(amount: i32) -> Volume {
     Volume { kind: 1, amount }
 }
@@ -90,8 +92,8 @@ fn spoken_number(word: &str) -> Option<i32> {
         "ноль" | "нуль" | "нуля" => 0,
         "один" | "одна" | "одну" | "одного" | "одной" => 1,
         "два" | "две" | "двух" => 2,
-        "три" | "трех" => 3,
-        "четыре" | "четырех" => 4,
+        "три" | "трех" | "трёх" => 3,
+        "четыре" | "четырех" | "четырёх" => 4,
         "пять" | "пяти" => 5,
         "шесть" | "шести" => 6,
         "семь" | "семи" => 7,
@@ -128,7 +130,7 @@ fn spoken_number(word: &str) -> Option<i32> {
     })
 }
 
-fn quantity(words: &[&str]) -> Option<i32> {
+pub(super) fn quantity(words: &[&str]) -> Option<i32> {
     match words {
         [first] if first.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
             let n = first.parse::<u8>().ok()?;
@@ -189,6 +191,13 @@ fn vol_noun(s: &str) -> bool {
     matches!(s, "громкость" | "звук" | "громкости" | "звука")
 }
 
+fn step_unit(word: &str) -> bool {
+    matches!(
+        word,
+        "шаг" | "шага" | "шагов" | "деление" | "деления" | "делений"
+    )
+}
+
 fn direction(s: &str, context: bool) -> i32 {
     match s {
         "громче" | "погромче" | "повыше" => 1,
@@ -245,15 +254,22 @@ fn parse(raw: &str, names: &str, step: i32) -> Volume {
     if words.len() >= 3 && words[1] == "пожалуйста" {
         words.remove(1);
     }
-    words.retain(|&s| {
-        !matches!(
+    let slight = |s: &str| {
+        matches!(
             s,
             "чуть" | "чуточку" | "немного" | "немножко" | "слегка" | "маленько"
         )
-    });
+    };
+    // Bare "музыку тише" belongs to the media parser. Do not let the
+    // volume interceptor fire as well. A modifier explicitly requests
+    // the configured increment, and must precede the direction.
+    let small_step = matches!(words.as_slice(),
+        ["музыку" | "колонку", modifier, "тише" | "потише" | "громче" | "погромче"]
+        if slight(modifier));
+    words.retain(|s| !slight(s));
     let mut w = words.as_slice();
     let (mut verb, mut set, mut dir) = match w.first().copied().unwrap_or("") {
-        "сделай" | "сделать" | "поставь" | "установи" | "выстави" => {
+        "сделай" | "сделать" | "поставь" | "установи" | "выстави" | "выставь" => {
             (true, true, 0)
         }
         "увеличь" | "прибавь" | "добавь" | "подними" => (true, false, 1),
@@ -264,12 +280,15 @@ fn parse(raw: &str, names: &str, step: i32) -> Volume {
     };
     if verb {
         w = &w[1..];
+        if matches!(w, ["мне", ..]) {
+            w = &w[1..];
+        }
     }
     let mut noun = w.first().is_some_and(|s| vol_noun(s));
     if noun {
         w = &w[1..];
     }
-    let mut music = verb && matches!(w, ["музыку" | "колонку", ..]);
+    let mut music = (verb || small_step) && matches!(w, ["музыку" | "колонку", ..]);
     if music {
         w = &w[1..];
     }
@@ -320,6 +339,15 @@ fn parse(raw: &str, names: &str, step: i32) -> Volume {
         noun = true;
         w = &w[2..];
     }
+    // The target may follow the step count ("прибавь на два шага звук").
+    if dir != 0
+        && !noun
+        && !music
+        && matches!(w, ["на", .., unit, "громкость" | "звук"] if step_unit(unit))
+    {
+        noun = true;
+        w = &w[..w.len() - 1];
+    }
     if !noun && dir == 0 {
         return PASS;
     }
@@ -346,7 +374,17 @@ fn parse(raw: &str, names: &str, step: i32) -> Volume {
     if to || by {
         w = &w[1..];
     }
+    // Count physical increments using the user's volume step. A percentage
+    // already expresses the desired delta and must never be multiplied.
     w = match w {
+        [count @ .., unit] if dir != 0 && by && step_unit(unit) => {
+            let increment = step.clamp(1, 30);
+            return match quantity(count) {
+                Some(n @ 1..=MAX_STEPS) if n * increment <= 100 => relative(dir * n * increment),
+                None if count.iter().any(|s| !quantity_fragment(s)) => PASS,
+                _ => ASK,
+            };
+        }
         [head @ .., "процент" | "процента" | "процентов"] => head,
         [head @ .., "пунктов" | "пункта" | "пункт"] => match head {
             [rest @ .., "процентный" | "процентных"] => rest,
@@ -427,7 +465,7 @@ pub unsafe extern "C" fn os_voice_volume_valid(
     } else {
         match direction {
             b"mute" => !count,
-            b"up" | b"down" => !count || integer(steps, 1, 10),
+            b"up" | b"down" => !count || integer(steps, 1, MAX_STEPS),
             _ => false,
         }
     };
@@ -453,6 +491,74 @@ mod tests {
         }
         for n in 0..=100 {
             assert!(integer(f64::from(n), 0, 100));
+        }
+    }
+
+    #[test]
+    fn bare_media_phrases_are_not_intercepted_as_volume_adjustments() {
+        for s in ["музыку тише", "колонку громче", "музыку повыше"]
+        {
+            assert_eq!(parse(s, "", 7), PASS, "{s}");
+        }
+        assert_eq!(parse("музыку чуть потише", "", 7), relative(-7));
+        assert_eq!(parse("сделай музыку тише", "", 7), relative(-7));
+        assert_eq!(parse("не делай музыку тише", "", 7), PASS);
+        assert_eq!(parse("громче около минус звук", "", 7), PASS);
+        assert_eq!(parse("тише на двадцать звук", "", 7), PASS);
+        assert_eq!(parse("тише на два шага звук", "", 7), relative(-14));
+    }
+
+    #[test]
+    fn steps_respect_the_configured_increment_and_the_target() {
+        for step in [2, 4, 12, 30] {
+            assert_eq!(
+                parse("убавь, пожалуйста, громкость на 2 шага", "алиса", step),
+                relative(-2 * step)
+            );
+            assert_eq!(
+                parse("прибавь на три деления громкость", "алиса", step),
+                relative(3 * step)
+            );
+            assert_eq!(
+                parse("колонку чуть погромче", "алиса", step),
+                relative(step)
+            );
+            assert_eq!(
+                parse("выставь мне громкость до сорока трёх", "алиса", step),
+                absolute(43)
+            );
+            assert_eq!(
+                parse("прибавь громкость на три процента", "алиса", step),
+                relative(3)
+            );
+        }
+        for request in [
+            "не прибавляй громкость на три шага",
+            "прибавь громкость на телевизоре на три деления",
+            "прибавь громкость на два шага или три",
+            "убавь на три деления громкость сабвуфера",
+            "колонку передвинь на три шага",
+        ] {
+            assert_eq!(parse(request, "алиса", 4), PASS, "{request}");
+        }
+        assert_eq!(parse("прибавь громкость на 12 шагов", "алиса", 10), ASK);
+        assert_eq!(parse("убавь громкость на 0 шагов", "алиса", 10), ASK);
+    }
+
+    #[test]
+    fn physical_steps_obey_the_tool_bound_even_at_low_volume() {
+        for n in 1..=10 {
+            let request = format!("прибавь громкость на {n} делений");
+            assert_eq!(parse(&request, "алиса", 2), relative(2 * n), "{request}");
+        }
+        for request in [
+            "прибавь громкость на одиннадцать шагов",
+            "прибавь на 11 шагов громкость",
+            "тише на 50 шагов",
+            "прибавь громкость на 2 или 3 деления",
+            "тише на 1,5 деления",
+        ] {
+            assert_eq!(parse(request, "алиса", 2), ASK, "{request}");
         }
     }
 

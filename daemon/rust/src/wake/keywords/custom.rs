@@ -128,13 +128,13 @@ fn protect_playback(lex: &Lexicon, stock: &str, graph: &mut String) {
                 }
             }
         }
-        if let Some(prefix) = &dont {
-            if matches!(
+        if let Some(prefix) = &dont
+            && matches!(
                 word.trim_start_matches(MARKER),
                 "тише" | "потише" | "громче" | "погромче"
-            ) {
-                let _ = writeln!(graph, "{prefix} {body} @os_ic_deny");
-            }
+            )
+        {
+            let _ = writeln!(graph, "{prefix} {body} @os_ic_deny");
         }
     }
 }

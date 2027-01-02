@@ -38,7 +38,7 @@ impl Rig {
             .fill_at(&self.mic, &mut self.output, &self.play, enabled, || {
                 self.now
             });
-        for row in self.output.chunks_exact(5) {
+        for row in self.output.as_chunks::<5>().0 {
             assert_eq!(row[..3], [1.; 3]);
             if !s.active {
                 assert_eq!(row[3..], [0.; 2]);
@@ -51,7 +51,7 @@ impl Rig {
     }
 
     fn check(&self, frames: &[[i16; 2]]) {
-        for (i, row) in self.output.chunks_exact(5).enumerate() {
+        for (i, row) in self.output.as_chunks::<5>().0.iter().enumerate() {
             let frame = frames.get(i).copied().unwrap_or([0; 2]);
             assert_eq!(row[3..], frame.map(|v| f32::from(v) / 32768.), "row {i}");
         }
@@ -188,7 +188,13 @@ fn normalized_diagnostic_reads_mic_zero_only_and_never_tunes_applied_delay() {
     let pcm: Vec<_> = (0..8192).map(|_| [noise(), noise()]).collect();
     rig.send(&pcm);
     rig.mic.fill(0.75);
-    for (row, [l, r]) in rig.mic.chunks_exact_mut(7).zip(&pcm[5376..6400]) {
+    for (row, [l, r]) in rig
+        .mic
+        .as_chunks_mut::<7>()
+        .0
+        .iter_mut()
+        .zip(&pcm[5376..6400])
+    {
         row[0] = -(f32::from(*l) + f32::from(*r)) / (4. * PCM);
     }
     let status = rig.fill();
@@ -276,7 +282,7 @@ impl Fixture {
         }
         ring[16..24].copy_from_slice(&written.to_le_bytes());
         ring[24..32].copy_from_slice(&ns.to_le_bytes());
-        for (i, pair) in ring[64..].chunks_exact_mut(4).enumerate() {
+        for (i, pair) in ring[64..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let left = i as i16 + 1;
             pair[..2].copy_from_slice(&left.to_le_bytes());
             pair[2..].copy_from_slice(&(-left).to_le_bytes());

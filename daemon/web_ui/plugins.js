@@ -3048,8 +3048,29 @@
 
     const settingsBox = $("plModalSettingsBox");
     settingsBox.replaceChildren();
-    const schema = Array.isArray(pl.settingsSchema) ? pl.settingsSchema : [];
-    const curSettings = pl.settings || {};
+    let schema = Array.isArray(pl.settingsSchema) ? pl.settingsSchema : [];
+    // Keep an editable snapshot if the Rust panel is delayed or blocked.
+    // Never rebase a draft on rules from a later background refresh.
+    delete settingsBox.phraseDraft;
+    if (pl.id === "instant-commands") {
+      const { rules, revision, ruleLabels } = pl.runtime || {};
+      if (Array.isArray(rules) && rules.length && /^[a-f0-9]{16}$/i.test(revision)) {
+        settingsBox.phraseDraft = { rules, baseRevision: revision };
+        schema = rules.flatMap((rule, i) => {
+          const label = ruleLabels?.[i] || rule.phrase;
+          return [
+            { key: "on" + i, label, type: "checkbox", default: rule.enabled },
+            { key: "text" + i, label: "Фраза для «" + label + "»", default: rule.phrase }
+          ];
+        });
+      } else {
+        settingsBox.textContent = pl.runtime?.error || (rules?.length === 0
+          ? "Фраз пока нет. Откройте полный редактор в браузере с поддержкой WebAssembly."
+          : "Не удалось получить фразы. Обновите страницу и проверьте связь со станцией.");
+      }
+    }
+    const curSettings = settingsBox.phraseDraft ? {} : pl.settings || {};
+    $("btnPlSaveSettings").disabled = false;
     $("btnPlSaveSettings").style.display = schema.length ? "inline-flex" : "none";
     if (schema.length) {
       schema.forEach((f, index) => {
@@ -3319,13 +3340,28 @@
         else if (el.value !== "") settings[k] = el.value;
       } else settings[k] = el.value;
     });
+    const id = currentModalPluginId;
+    const draft = box.phraseDraft;
+    if (id === "instant-commands" && !draft) return;
+    const save = $("btnPlSaveSettings");
+    const controls = draft ? [save, ...box.querySelectorAll("input")] : [];
+    if (save.disabled) return;
+    controls.forEach(el => { el.disabled = true; });
     try {
-      await reqJson("/api/plugins/settings", "POST", { id: currentModalPluginId, settings });
-      modalDirty = false;
+      const payload = draft ? {
+        baseRevision: draft.baseRevision,
+        rules: draft.rules.map((rule, i) => ({
+          ...rule, phrase: settings["text" + i], enabled: settings["on" + i]
+        }))
+      } : settings;
+      await reqJson("/api/plugins/settings", "POST", { id, settings: payload });
+      if (id === currentModalPluginId && box.phraseDraft === draft) modalDirty = false;
       toast("Настройки сохранены");
       await refresh();
     } catch (err) {
       toast(err.message, true);
+    } finally {
+      controls.forEach(el => { el.disabled = false; });
     }
   });
 

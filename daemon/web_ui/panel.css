@@ -1,5 +1,7 @@
 /* Simple and full views share the same controls. */
 .simple-panel .panel details.adv-details:not(#geminiRoute),.simple-panel .panel .advanced-only {display:none!important}
+.simple-panel #tab-sound .sound-tools.advanced-only:not([hidden]),
+.simple-panel #tab-sound .sound-tools > details.adv-details:not([hidden]) {display:block!important}
 #geminiRoute p {margin:0 0 8px;line-height:1.45}
 #geminiRouteState {font-weight:600}
 #geminiRouteInfo:empty {display:none}
@@ -242,6 +244,19 @@
 #plModalSettingsBox .toggle-row label {cursor:pointer}
 #plModalSettingsBox .toggle-row .pl-switch {flex:0 0 46px;display:inline-block}
 #plModalSettingsBox .pl-switch input:focus-visible + .pl-slider {outline:2px solid var(--accent);outline-offset:3px}
+#pluginDetailModal[data-module="instant-commands"] :is(#plModalSub,#plModalBadge) {display:none}
+#pluginDetailModal[data-module="instant-commands"] #plModalSettingsBox .toggle-row {
+  justify-content:space-between;margin:0;gap:8px;overflow-wrap:anywhere
+}
+#pluginDetailModal[data-module="instant-commands"] #plModalSettingsBox .form-row:not(.toggle-row) {
+  margin:0 0 10px;padding-bottom:14px;border-bottom:1px solid var(--border)
+}
+#pluginDetailModal[data-module="instant-commands"] #plModalSettingsBox .form-row:not(.toggle-row) label {
+  position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)
+}
+#pluginDetailModal[data-module="instant-commands"] #plModalSettingsBox input[type="text"] {
+  box-sizing:border-box;width:100%;font-size:16px
+}
 #pluginDetailModal[data-module="new_year"] :is(#plModalDesc,#plModalBadge,#plModalActionsBox:empty) {display:none}
 #pluginDetailModal[data-module="new_year"] #plModalSub {font-size:.78rem;color:var(--muted)}
 #pluginDetailModal[data-module="new_year"] #plModalSettingsBox {margin-top:0 !important}

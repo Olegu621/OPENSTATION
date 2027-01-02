@@ -66,16 +66,25 @@ void pipeline() {
         settings(profile, i / 5);
         assert(before->render(pcm.data(), count, rate, channels, profile, ctx, x, a));
         assert(after->render(pcm.data(), count, rate, channels, profile, ctx, y, b));
-        if (x != y) {
+        assert(x.size() == y.size());
+        const bool reply = !ctx.measurement && !ctx.clocked && (ctx.voice_stream() || ctx.wyoming);
+        const bool processed = rate != 48000 || ctx.voice != 1. || profile.pre_gain_db != 0. ||
+                               a.eq16_active || profile.pro_c2_enabled || a.pro_l2_active;
+        if (reply && processed) {
+            // The final speech gain now links channels and respects Pro-L2.
+            // Compare all upstream meters and lengths, then the new peak bound.
+            const double ceiling = a.pro_l2_active ? std::min(0.96, std::pow(10., profile.pro_l2_ceiling_dbtp/20.)) : 0.96;
+            for (int16_t sample : y) assert(std::abs(int(sample)) <= ceiling * 32768. + 2.);
+        } else if (x != y) {
             const size_t where = std::mismatch(x.begin(), x.end(), y.begin(), y.end()).first - x.begin();
             std::fprintf(stderr, "PCM mismatch packet %u, rate %d, channels %d, at %zu/%zu/%zu\n",
                          i, rate, channels, where, x.size(), y.size());
+            assert(x == y);
         }
-        assert(x == y);
         check_meters(a, b);
         frames += x.size() / 2;
     }
-    std::printf("PASS studio 1600 packets, %zu exact stereo frames and meters\n", frames);
+    std::printf("PASS studio 1600 packets, %zu frames, meters, speech ceilings and non-speech parity\n", frames);
 }
 
 void boundaries() {

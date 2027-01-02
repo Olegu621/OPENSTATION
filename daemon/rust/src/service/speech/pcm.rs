@@ -202,7 +202,7 @@ impl Blocks {
     }
 
     pub(super) fn finish(mut self, sink: &mut impl FnMut(Block) -> Result<()>) -> Result<()> {
-        if !self.started || self.bytes.len() % self.width != 0 {
+        if !self.started || !self.bytes.len().is_multiple_of(self.width) {
             return Err(SHORT);
         }
         if !self.bytes.is_empty() {

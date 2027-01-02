@@ -207,7 +207,7 @@ struct AssistantConfig {
     std::string kws_keywords = "\xE2\x96\x81\xD0\xB0 \xD0\xBB\xD0\xB8 \xD1\x81\xD0\xB0 @\xD0\xB0\xD0\xBB\xD0\xB8\xD1\x81\xD0\xB0";
     float kws_threshold = 0.20f;
     float kws_score = 1.5f;
-    int kws_threads = 2;
+    int kws_threads = 1;
     bool chime_enabled = true;
     bool google_search = false;
     // Gemini 4 Live capabilities (auto-stripped on pre-setup 1007/1011 if unsupported).
@@ -323,6 +323,7 @@ struct HomeAssistantConfig {
     std::set<std::string> response_services{};
     std::string mcp_mode = "rest";
     std::string mcp_url;
+    std::set<std::string> help_services{};
 
     static bool valid_services(const json::Value& v) {
         if (!v.is_arr() || v.arr_val.size() > ha_policy::MaxServices) return false;

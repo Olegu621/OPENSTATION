@@ -213,6 +213,57 @@ extern "C" {
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_equalizerProfile(
+    env: Opaque,
+    _: Opaque,
+    buf: Opaque,
+    count: i32,
+) -> u8 {
+    use crate::dsp::Profile;
+    // SAFETY: private thread-local direct storage of 22 native-endian floats.
+    // The NDK shim rejects non-direct buffers and mismatched byte lengths.
+    let profile = unsafe { os_saver_buffer(env, buf, size_of::<Profile>() as i64) }.cast::<Profile>();
+    if profile.is_null() || !profile.is_aligned() {
+        return 0;
+    }
+    unsafe { &mut *profile }.resolve(count) as u8
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_openstation_launcher_NativeNavigation_loudnessStep(
+    _: Opaque,
+    _: Opaque,
+    previous: f32,
+    elapsed_ms: i64,
+    age_ms: i64,
+    rms_mb: i32,
+    bidirectional: u8,
+    new_track: u8,
+) -> f32 {
+    crate::dsp::loudness(previous, elapsed_ms, age_ms, rms_mb, bidirectional != 0, new_track != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_equalizerStep(
+    env: Opaque,
+    _: Opaque,
+    buf: Opaque,
+    input: f32,
+    post: i32,
+    mbc: i32,
+    advance: u8,
+) -> f32 {
+    use crate::equalizer::Frame;
+    // SAFETY: private direct buffer, locked by StationDSP for this call.
+    let frame = unsafe { os_saver_buffer(env, buf, core::mem::size_of::<Frame>() as i64) }
+        .cast::<Frame>();
+    if frame.is_null() || !frame.is_aligned() || !(0..=16).contains(&post) || !(0..=3).contains(&mbc) {
+        return f32::NAN;
+    }
+    unsafe { &mut *frame }.plan(input, post as usize, mbc as usize, advance != 0)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_openstation_launcher_NativeNavigation_overlayDeadline(
     _: Opaque,
     _: Opaque,

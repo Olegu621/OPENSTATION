@@ -1320,7 +1320,8 @@ test("DeepSeek voice is opt-in and cloud save selects the route with its own API
 });
 
 test("voicesForProvider uses voiceProvider so ChatGPT OAuth OpenAI voices never pollute Gemini", () => {
-  const code = fragment("app.js", "const FALLBACK_PROVIDERS =", "function setBlockVisible(");
+  const code = fragment("app.js", "function assistantChoice(", "function showRouting(")
+    + fragment("app.js", "const FALLBACK_PROVIDERS =", "function setBlockVisible(");
   const ctx = {
     $: () => null,
     state: {
@@ -1341,6 +1342,14 @@ test("voicesForProvider uses voiceProvider so ChatGPT OAuth OpenAI voices never 
   assert.deepEqual(ctx.voicesForProvider("openai").map(v => v.id), ["marin"]);
   assert.equal(ctx.isChatGptOAuthActive("gemini", "chatgpt_oauth"), true);
   assert.equal(ctx.isChatGptOAuthActive("openai", "chatgpt_oauth"), false);
+  const fields = {astMode: {value:"chatgpt_oauth"}, astOauthRealtimeModel:{value:"gpt-live-1.2"}};
+  ctx.$ = id => fields[id];
+  ctx.window = {osChatGptLiveVoices:[{id:"juniper"}]};
+  assert.deepEqual(ctx.voicesForProvider("openai").map(v => v.id), ["juniper"]);
+  assert.deepEqual(ctx.voicesForProvider("openai", true).map(v => v.id), ["marin"]);
+  assert.deepEqual(ctx.voicesForProvider("gemini").map(v => v.id), ["Aoede"]);
+  fields.astMode.value = "openai";
+  assert.deepEqual(ctx.voicesForProvider("openai").map(v => v.id), ["marin"]);
 });
 
 test("plugins setPersonaVoiceContext switches to OpenAI voices for ChatGPT OAuth routing", () => {

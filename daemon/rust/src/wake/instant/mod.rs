@@ -51,6 +51,12 @@ impl Config {
         let ready = self.ready[0] | self.ready[1];
         json!({
             "rules":rules::encode(&self.rules),
+            // The basic HTML editor also works when WebAssembly is unavailable.
+            // Keep presentation separate from the persisted rule format.
+            "ruleLabels":self.rules.iter().map(|r| match r.argument {
+                Some(n) => format!("{} · {n}", r.action.title),
+                None => r.action.title.to_owned(),
+            }).collect::<Vec<_>>(),
             "enabled": self.enabled,
             "revision":self.revision,
             "active":self.active()!=0,
@@ -80,10 +86,10 @@ impl Config {
             Some(x) => x,
             None => return Err(INVALID.into()),
         };
-        if let Some(rev) = v.get("baseRevision") {
-            if initial.is_none() {
-                self.check(rev)?;
-            }
+        if let Some(rev) = v.get("baseRevision")
+            && initial.is_none()
+        {
+            self.check(rev)?;
         }
         let next = rules::parse(items)?;
         if let Some(on) = initial {

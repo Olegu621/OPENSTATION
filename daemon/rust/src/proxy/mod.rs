@@ -169,9 +169,8 @@ impl Registry {
                             .iter().any(|k|v.get(*k).is_some()) {
                             return Err("Настройки изменились. Выберите способ подключения и сохраните его заново.");
                         }
-                        if op==b"settings" {
-                            if let Some(rev)=v.get("baseRevision"){state.check(rev)?;}
-                        }
+                        if op==b"settings"
+                            && let Some(rev)=v.get("baseRevision"){state.check(rev)?;}
                         Settings::parse(v)
                     });
                 match parsed {
@@ -193,10 +192,8 @@ impl Registry {
             }
             b"toggle" | b"stop" => {
                 let on = op == b"toggle" && enabled;
-                if on {
-                    if let Some(reason) = state.problem {
-                        return Err(reason);
-                    }
+                if on && let Some(reason) = state.problem {
+                    return Err(reason);
                 }
                 if on == state.enabled {
                     return Ok(Value::Null);

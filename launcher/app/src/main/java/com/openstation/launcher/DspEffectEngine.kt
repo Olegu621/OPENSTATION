@@ -4,6 +4,8 @@ import android.annotation.TargetApi
 import android.media.audiofx.DynamicsProcessing
 import android.os.Build
 import org.json.JSONObject
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.WeakHashMap
 import kotlin.math.abs
 
@@ -79,6 +81,29 @@ internal object DspEffectMapper {
     )
     val DEFAULT_MBC_CUTOFFS = floatArrayOf(240f, 3200f, 22000f)
 
+    private val profiles = object : ThreadLocal<ByteBuffer>() {
+        override fun initialValue(): ByteBuffer =
+            ByteBuffer.allocateDirect((6 + 16) * Float.SIZE_BYTES).order(ByteOrder.nativeOrder())
+    }
+    @Volatile private var nativeProfiles = NativeNavigation.enabled
+
+    // The Rust profile overwrites the 16 detail slots. Keep the existing mapper
+    // available to bridge APKs and hosts without this JNI entry point.
+    private fun resolveProfile(base: FloatArray, detail: FloatArray, count: Int): Boolean {
+        if (!nativeProfiles) return false
+        val buf = profiles.get() ?: return false
+        for (i in base.indices) buf.putFloat(i * 4, base[i])
+        for (i in detail.indices) buf.putFloat((6 + i) * 4, detail[i])
+        try {
+            if (!NativeNavigation.equalizerProfile(buf, count)) return false
+        } catch (_: UnsatisfiedLinkError) {
+            nativeProfiles = false
+            return false
+        }
+        for (i in 0 until count) detail[i] = buf.getFloat((6 + i) * 4)
+        return true
+    }
+
     private fun interpBasePostEqAt(baseGains: FloatArray, freqHz: Float): Float {
         val f = freqHz.coerceIn(DEFAULT_POST_EQ_FREQS.first(), DEFAULT_POST_EQ_FREQS.last())
         val lf = kotlin.math.ln(f.toDouble())
@@ -126,17 +151,6 @@ internal object DspEffectMapper {
         return out
     }
 
-    // Partial input headroom compensation when positive PreEq boosts exceed +3.5 dB so loud
-    // mastered tracks (-6 LUFS) don't slam into the brickwall limiter and cancel out EQ boosts.
-    fun computePreEqHeadroomDb(effectiveBands: FloatArray): Float {
-        var maxBoost = 0f
-        for (v in effectiveBands) {
-            if (v.isFinite() && v > maxBoost) maxBoost = v
-        }
-        if (maxBoost <= 3.5f) return 0f
-        return -((maxBoost - 3.5f) * 0.60f).coerceIn(0f, 6.5f)
-    }
-
     fun resolveDspCommand(
         enabled: Boolean,
         preset: String,
@@ -163,22 +177,30 @@ internal object DspEffectMapper {
                 0f
             }
         }
-        val postBands = if (targetPostEqCount == EQ16_FREQS_HZ.size) {
+        val wide = targetPostEqCount == EQ16_FREQS_HZ.size
+        val mapped = enabled && resolveProfile(baseGains, cleanEq16, if (wide) 16 else 6)
+        val postBands = if (wide) {
             ArrayList<PostEqBandSpec>(EQ16_FREQS_HZ.size).apply {
                 for (i in EQ16_FREQS_HZ.indices) {
-                    val base = if (enabled) interpBasePostEqAt(baseGains, EQ16_FREQS_HZ[i]) else 0f
-                    val gain = if (enabled) (base + cleanEq16[i]).coerceIn(-12f, 12f) else 0f
+                    val gain = when {
+                        !enabled -> 0f
+                        mapped -> cleanEq16[i]
+                        else -> (interpBasePostEqAt(baseGains, EQ16_FREQS_HZ[i]) + cleanEq16[i]).coerceIn(-12f, 12f)
+                    }
                     add(PostEqBandSpec(EQ16_CUTOFF_FREQS[i], gain))
                 }
             }
         } else {
-            val foldSums = FloatArray(DEFAULT_POST_EQ_FREQS.size)
-            val foldCnt = IntArray(DEFAULT_POST_EQ_FREQS.size)
-            if (enabled && eq16Enabled && eq16GainsDb != null) {
+            if (!mapped && enabled && eq16Enabled && eq16GainsDb != null) {
+                val foldSums = FloatArray(DEFAULT_POST_EQ_FREQS.size)
+                val foldCnt = IntArray(DEFAULT_POST_EQ_FREQS.size)
                 for (i in EQ16_FREQS_HZ.indices) {
                     val bucket = nearestBasePostBandIndex(EQ16_FREQS_HZ[i])
                     foldSums[bucket] += cleanEq16[i]
                     foldCnt[bucket]++
+                }
+                for (i in baseGains.indices) {
+                    if (foldCnt[i] > 0) baseGains[i] = (baseGains[i] + foldSums[i] / foldCnt[i]).coerceIn(-12f, 12f)
                 }
             }
             ArrayList<PostEqBandSpec>(DEFAULT_POST_EQ_FREQS.size).apply {
@@ -186,8 +208,7 @@ internal object DspEffectMapper {
                     val item = postEqInputs.getOrNull(i)
                     val hz = finiteOr(item?.cutoffHz ?: DEFAULT_POST_EQ_CUTOFFS[i].toDouble(), DEFAULT_POST_EQ_CUTOFFS[i])
                         .coerceIn(20f, 22000f)
-                    val folded = if (foldCnt[i] > 0) foldSums[i] / foldCnt[i] else 0f
-                    val gdb = if (enabled) (baseGains[i] + folded).coerceIn(-12f, 12f) else 0f
+                    val gdb = if (mapped) cleanEq16[i] else baseGains[i]
                     add(PostEqBandSpec(hz, gdb))
                 }
             }
@@ -303,7 +324,7 @@ internal object DspEffectMapper {
         )
     }
 
-    private val lastAppliedByEffect = WeakHashMap<Any, Triple<DspCommand, Boolean, Float>>()
+    private val lastAppliedByEffect = WeakHashMap<Any, Pair<DspCommand, Boolean>>()
 
     fun invalidate(effect: Any?) {
         if (effect != null) synchronized(lastAppliedByEffect) { lastAppliedByEffect.remove(effect) }
@@ -313,7 +334,7 @@ internal object DspEffectMapper {
     fun diagnoseEffect(dp: DynamicsProcessing, cmd: DspCommand, full: Boolean, headroom: Float): String? {
         if (!dp.enabled) return "enabled=false"
         if (!dp.hasControl()) return "hasControl=false"
-        val expectedInput = (cmd.preGainDb + headroom).coerceIn(-18f, 12f)
+        val expectedInput = cmd.preGainDb + headroom
         for (channel in 0..1) {
             val input = dp.getInputGainByChannelIndex(channel)
             val eq = if (full) dp.getPostEqByChannelIndex(channel) else null
@@ -339,26 +360,16 @@ internal object DspEffectMapper {
     fun applyToDynamicsProcessing(
         dp: DynamicsProcessing,
         cmd: DspCommand,
-        fullStages: Boolean,
-        extraInputGainDb: Float = 0f
+        fullStages: Boolean
     ) {
         val prevEntry = synchronized(lastAppliedByEffect) { lastAppliedByEffect[dp] }
         val prevRaw = prevEntry?.first
-        val prevExtra = prevEntry?.third ?: Float.NaN
         val prevCmd = if (
             prevRaw != null &&
             prevEntry.second == fullStages &&
             prevRaw.postEqBands.size == cmd.postEqBands.size &&
             prevRaw.mbcBands.size == cmd.mbcBands.size
         ) prevRaw else null
-
-        val totalInGain = (cmd.preGainDb + extraInputGainDb).coerceIn(-18f, 12f)
-        val prevTotalInGain = if (prevCmd != null && prevExtra.isFinite()) {
-            (prevCmd.preGainDb + prevExtra).coerceIn(-18f, 12f)
-        } else Float.NaN
-        if (prevCmd == null || !prevTotalInGain.isFinite() || abs(prevTotalInGain - totalInGain) > 1e-4f) {
-            dp.setInputGainAllChannelsTo(totalInGain)
-        }
 
         if (fullStages) {
             val postActive = cmd.enabled && cmd.postEqBands.any { abs(it.gainDb) > 0.02f }
@@ -438,7 +449,7 @@ internal object DspEffectMapper {
         }
 
         synchronized(lastAppliedByEffect) {
-            lastAppliedByEffect[dp] = Triple(cmd, fullStages, extraInputGainDb)
+            lastAppliedByEffect[dp] = Pair(cmd, fullStages)
         }
     }
 }

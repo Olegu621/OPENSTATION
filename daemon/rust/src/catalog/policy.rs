@@ -13,9 +13,33 @@ pub const LEGACY: [&str; 4] = [
     "gpt-realtime-2025-08-28",
 ];
 
+pub const LIVE: &str = "gpt-live-1.2";
+
+// Shared by the Live offer, the settings validator and the Rust web panel.
+// The API-key Realtime model family has its own, incompatible voice IDs.
+pub const LIVE_VOICES: [(&str, &str, &str); 9] = [
+    ("cove", "Cove · спокойный и прямой", "male"),
+    ("juniper", "Juniper · открытая и жизнерадостная", "female"),
+    ("arbor", "Arbor · непринуждённый", "male"),
+    ("breeze", "Breeze · энергичный", "male"),
+    ("ember", "Ember · уверенный", "male"),
+    ("maple", "Maple · дружелюбная", "female"),
+    ("sol", "Sol · расслабленная", "female"),
+    ("spruce", "Spruce · мягкий и ободряющий", "male"),
+    ("vale", "Vale · яркая и любознательная", "female"),
+];
+
+pub fn live_voice(id: &str) -> &'static str {
+    LIVE_VOICES
+        .iter()
+        .find(|row| row.0 == id)
+        .unwrap_or(&LIVE_VOICES[0])
+        .0
+}
+
 pub fn oauth_voice(s: &str) -> bool {
     // Keep an explicit legacy selection. It isn't offered to other accounts.
-    DIRECT.contains(&s) || LEGACY.contains(&s) || s == "gpt-live-1.1-codex"
+    DIRECT.contains(&s) || LEGACY.contains(&s) || s == "gpt-live-1.1-codex" || s == LIVE
 }
 
 pub fn retired(s: &str) -> bool {

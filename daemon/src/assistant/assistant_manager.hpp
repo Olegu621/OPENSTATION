@@ -113,6 +113,10 @@ struct AssistantCallbacks {
                        std::string& out_err,
                        const std::atomic<bool>* abort_req)> mint_chatgpt_realtime_key;
     std::function<void(const std::string& reason)> mark_chatgpt_realtime_unavailable;
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+    std::function<std::string(const std::string&, const std::string&, const std::atomic<bool>*)> live_offer;
+    std::function<void(bool, const std::string&)> live_status;
+#endif
     std::function<bool(const std::vector<int16_t>& pcm,
                        std::string& out_text,
                        std::string& out_err,
@@ -124,7 +128,7 @@ struct AssistantCallbacks {
                        const json::Value& tools,
                        std::string& out_answer,
                        std::string& out_err,
-                       const std::atomic<bool>* abort_req)> chatgpt_oauth_turn;
+                       const std::atomic<bool>* abort_req, const void* live_task)> chatgpt_oauth_turn;
     // Triggered when Gemini closes due to location/region or proxy failure.
     std::function<void()> on_geo_blocked;
     // Triggered when local Sherpa KWS hears the wake word while mode == "wyoming".

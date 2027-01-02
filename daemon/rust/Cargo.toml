@@ -2,7 +2,7 @@
 name = "openstation-core"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.98"
 publish = false
 
 [features]
@@ -16,6 +16,8 @@ percent-encoding = "2"
 sha2 = "0.10"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
 libc = "0.2"
 ring = "0.17.14"
 openstation-plugin-ipc = { path = "host-sdk" }
@@ -37,6 +39,8 @@ features = ["std", "ring", "tls12"]
 # Exercise the exact station HTTP implementation against loopback servers
 # in Windows host tests too. These are not shipped with desktop tools.
 [target.'cfg(windows)'.dev-dependencies]
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+opus1 = { version = "=0.3.0", default-features = false, features = ["std", "heap"] }
 tungstenite = "0.24"
 webpki-roots = "1"
 ureq = { version = "=3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

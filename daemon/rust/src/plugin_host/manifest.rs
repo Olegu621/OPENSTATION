@@ -143,12 +143,11 @@ impl Contract {
         // A v4 service may never mix its restricted process contract with
         // legacy actions, hooks, scheduled runners or tool interpreters.
         for key in ["hooks", "actions", "tools", "schedule"] {
-            if let Some(value) = m.get(key) {
-                if !value.as_array().is_some_and(Vec::is_empty)
-                    && !value.as_object().is_some_and(serde_json::Map::is_empty)
-                {
-                    return None;
-                }
+            if let Some(value) = m.get(key)
+                && !value.as_array().is_some_and(Vec::is_empty)
+                && !value.as_object().is_some_and(serde_json::Map::is_empty)
+            {
+                return None;
             }
         }
         let ttl = match host.get("render") {

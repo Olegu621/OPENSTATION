@@ -2,6 +2,7 @@
 //! the web panel and voice fallback. No account IDs, tokens, or HTTP response
 //! bodies are kept in the cache. C++ supplies the existing authenticated GET.
 mod policy;
+pub(crate) use policy::{LIVE, live_voice};
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -82,6 +83,27 @@ struct State {
 #[derive(Default)]
 struct Cache(Mutex<State>);
 
+// Only upgrade a delegated task to an advertised expert model. Never persist
+// a per-turn decision or pick a hidden model from the recovery list.
+fn expert(rows: &Catalog) -> Option<&'static std::ffi::CStr> {
+    [c"gpt-6.3-astra", c"gpt-6.2-astra", c"gpt-6-astra"]
+        .into_iter()
+        .find(|candidate| {
+            rows.picker
+                .iter()
+                .any(|id| id.as_bytes() == candidate.to_bytes())
+        })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn os_catalog_expert(cache: *const Cache) -> *const c_char {
+    let Some(cache) = (unsafe { cache.as_ref() }) else {
+        return std::ptr::null();
+    };
+    let state = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+    expert(&state.catalog).map_or(std::ptr::null(), |id| id.as_ptr())
+}
+
 impl Cache {
     fn reset(&self) {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -159,7 +181,16 @@ unsafe extern "C" fn os_catalog_accept(kind: u8, id: *const u8, len: usize) -> b
         1 => policy::retired(s),
         2 => policy::DIRECT.contains(&s),
         3 => policy::oauth_voice(s),
+        4 => s == LIVE,
+        5 => live_voice(s) == s,
         _ => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn os_catalog_live_voices(ctx: *mut c_void, emit: Emit) {
+    for (id, _, _) in policy::LIVE_VOICES {
+        unsafe { emit(ctx, 0, id.as_ptr(), id.len()) };
     }
 }
 
@@ -167,6 +198,7 @@ unsafe extern "C" fn os_catalog_accept(kind: u8, id: *const u8, len: usize) -> b
 unsafe extern "C" fn os_catalog_realtime(oauth: bool, ctx: *mut c_void, emit: Emit) {
     for id in policy::DIRECT
         .into_iter()
+        .chain(oauth.then_some(LIVE))
         .chain(policy::LEGACY.into_iter().filter(|_| oauth))
     {
         unsafe { emit(ctx, 0, id.as_ptr(), id.len()) };
@@ -256,6 +288,22 @@ mod tests {
     }
 
     #[test]
+    fn expert_is_only_promoted_when_visible_to_this_subscription() {
+        assert!(expert(&Catalog::default()).is_none());
+        assert!(
+            expert(&parse(
+                br#"[{"id":"gpt-6.3-astra","visibility":"hide"},{"id":"gpt-6.2-sol"}]"#
+            ))
+            .is_none()
+        );
+        let both = parse(br#"[{"id":"gpt-6.2-astra"},{"id":"gpt-6.3-astra"}]"#);
+        assert_eq!(expert(&both), Some(c"gpt-6.3-astra"));
+        assert_eq!(expert(&sample("gpt-6.2-astra")), Some(c"gpt-6.2-astra"));
+        assert_eq!(live_voice("juniper"), "juniper");
+        assert_eq!(live_voice("alloy"), "cove");
+    }
+
+    #[test]
     fn selectable_and_recovery_orders_are_independent() {
         let c=parse(br#"{"data":[{"id":"gpt-6.3-astra","visibility":"list"},
             {"slug":"gpt-6.3-astra"},{"slug":"gpt-7.1-sol"},
@@ -332,8 +380,11 @@ mod tests {
             assert!(!policy::text_model(id));
         }
         assert!(policy::oauth_voice("gpt-live-1.1-codex"));
+        assert!(policy::oauth_voice(policy::LIVE));
+        assert!(!policy::text_model(policy::LIVE));
+        assert!(!policy::DIRECT.contains(&policy::LIVE));
         for id in [
-            "gpt-live-1.2",
+            "gpt-live-1.2-unverified",
             "gpt-6.2-sol",
             "gpt-realtime-mini-2025-10-06",
         ] {

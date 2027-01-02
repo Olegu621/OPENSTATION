@@ -4,6 +4,7 @@
 #include "utils/logger.hpp"
 
 #include <arpa/inet.h>
+#include <cerrno>
 #include <cctype>
 #include <chrono>
 #include <cstring>
@@ -225,7 +226,13 @@ void MdnsResponder::update_adb_port(int adb_port) {
 }
 
 void MdnsResponder::announce_now() {
-    if (running_.load()) send_announcement(120);
+    if (!running_.load()) return;
+    // The Wi-Fi interface may have been recreated with the same IPv4.
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        refresh_membership_ = true;
+    }
+    send_announcement(120);
 }
 
 void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
@@ -234,7 +241,8 @@ void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
     std::string prev_ip;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (sock_fd_ < 0 || ip_str == joined_ip_) return;
+        if (sock_fd_ < 0 || (ip_str == joined_ip_ && !refresh_membership_)) return;
+        refresh_membership_ = false;
         fd = sock_fd_;
         prev_ip = joined_ip_;
     }
@@ -254,8 +262,13 @@ void MdnsResponder::ensure_multicast_membership(const std::string& ip_str) {
     struct ip_mreq mreq {};
     mreq.imr_multiaddr.s_addr = inet_addr(kMdnsAddr);
     mreq.imr_interface = ina;
-    setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-    setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ina, sizeof(ina));
+    const bool joined = setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) == 0 ||
+                        errno == EADDRINUSE;
+    if (!joined || setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &ina, sizeof(ina)) != 0) {
+        std::lock_guard<std::mutex> lk(mu_);
+        joined_ip_.clear(); // The worker retries when the interface is routable.
+        return;
+    }
 
     std::string host_copy;
     {
@@ -520,7 +533,7 @@ void MdnsResponder::worker_loop() {
             bool ip_changed = false;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                ip_changed = (!cur_ip.empty() && cur_ip != joined_ip_);
+                ip_changed = !cur_ip.empty() && (cur_ip != joined_ip_ || refresh_membership_);
             }
             if (ip_changed || (n < 0 && (err == EAGAIN || err == EWOULDBLOCK) && ++ticks >= 25)) {
                 ticks = 0;

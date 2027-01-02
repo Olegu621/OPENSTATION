@@ -26,6 +26,7 @@
 
 #if defined(OPENSTATION_RUST_MEDIA) && (defined(__ANDROID__) || defined(__linux__))
 #define OS_STEREO_RX_RUST
+extern "C" uint64_t os_stereo_instance();
 extern "C" bool os_stereo_receive(int, int, const char*, void*,
                                   int (*)(void*, uint32_t, uint32_t),
                                   void (*)(void*, const int16_t*, size_t, int));
@@ -705,6 +706,11 @@ void StereoPairPlugin::restart_workers() {
         last_error_.clear();
         if (cached_device_id_.empty()) {
             cached_device_id_ = host_snap.get_device_id ? host_snap.get_device_id() : default_device_id();
+#ifdef OS_STEREO_RX_RUST
+            // Same ID on every interface and across worker restarts. Two Max
+            // units reporting the same MAC must not discard each other's hello.
+            cached_device_id_ += "-" + std::to_string(os_stereo_instance());
+#endif
         }
         eff_channel_ = snap.channel;
         if (!snap.enabled) {
@@ -899,7 +905,7 @@ void StereoPairPlugin::handle_ctrl_packet(int disc_sock, int disc_port, const st
     }
     const std::string type = msg.get("t") ? msg.get("t")->as_str() : "";
     const std::string peer_id = msg.get("id") ? msg.get("id")->as_str() : "";
-    if (peer_id.empty() || peer_id == self_id) return;
+    if (peer_id.empty() || peer_id == self_id || src_ip == self_ip) return;
 
     const int64_t now = steady_ms();
     StereoPeerInfo pinfo;
@@ -943,6 +949,10 @@ void StereoPairPlugin::handle_ctrl_packet(int disc_sock, int disc_port, const st
         }
 
         const bool is_connected_peer = (pair_state_ == "connected" && connected_peer_id_ == peer_id);
+        // A third station in auto discovery must not take over a live pair.
+        // Allow a restarted partner at the same address to renew its ID.
+        if (pair_state_ == "connected" && !is_connected_peer &&
+            connected_peer_ip_ != src_ip && (type == "hello" || type == "ack")) return;
         const bool allowed_target = cfg_.peer_ip.empty() || cfg_.peer_ip == src_ip;
 
         if (type == "probe") {

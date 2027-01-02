@@ -198,6 +198,8 @@
 #tab-home #haMcp summary:focus-visible {outline:2px solid currentColor;outline-offset:3px}
 #tab-home #haResponseList > div {display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--border);padding:8px 0}
 #tab-home #haResponseList span {min-width:0;flex:1;overflow-wrap:anywhere}
+#tab-home .ha-help-option {display:flex;align-items:center;gap:8px;min-height:40px;font-size:.88rem;cursor:pointer}
+#tab-home .ha-help-option input {width:18px;height:18px;flex-shrink:0;margin:0}
 #tab-home .ha-responses .btn {min-height:44px}
 #tab-home .ha-responses .btn-row {flex-wrap:wrap}
 #tab-home #haResponseStatus:empty {display:none}

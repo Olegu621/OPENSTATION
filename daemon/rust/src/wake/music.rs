@@ -237,6 +237,11 @@ pub unsafe extern "C" fn os_wake_music(
 ) -> u32 {
     // SAFETY: the decoder result stays alive through this call.
     let text = unsafe { label.read() };
+    // All primary results take this path even without a player or callback.
+    // Never dispatch decoder-only competitors, or alter a pending command.
+    if text.starts_with(super::keywords::REJECT) {
+        return FILTERED;
+    }
     let rule = if let Some(id) = text.strip_prefix(b"os_ic_") {
         Some(rule_id(id))
     } else if text.is_empty() && state.pending >= FIRST_RULE {
@@ -311,6 +316,20 @@ mod tests {
             )
         }
     }
+    #[test]
+    fn decoder_alternatives_cannot_trigger_actions_or_steal_a_pending_word() {
+        let (mut s, h) = prompt(10);
+        s.pending = PAUSE;
+        s.left = 5;
+        for flag in [0, GUARD, ELIGIBLE, LOCAL, ELIGIBLE | MUSIC_STOP] {
+            for label in ["os_reject_0", "os_reject_3"] {
+                assert_eq!(step(&mut s, &h, label, 4500, 0, flag), FILTERED);
+                assert_eq!((s.last, s.pending, s.left), (-10000, PAUSE, 5));
+            }
+        }
+        assert_eq!(step(&mut s, &h, "алиса", 4600, 0, GUARD), PASS);
+    }
+
     #[test]
     fn satellite_stop_is_consumed_even_after_the_track_ends() {
         let (mut s, h) = prompt(10);

@@ -101,12 +101,13 @@ impl Bank {
             .flatten()
             .take(20)
         {
-            if id != active && provider(id) && !b.profiles.contains_key(id) {
-                if let Ok(k) = key(raw.as_str().unwrap_or_default()) {
-                    if !k.is_empty() {
-                        b.keys.insert(id.clone(), k.into());
-                    }
-                }
+            if id != active
+                && provider(id)
+                && !b.profiles.contains_key(id)
+                && let Ok(k) = key(raw.as_str().unwrap_or_default())
+                && !k.is_empty()
+            {
+                b.keys.insert(id.clone(), k.into());
             }
         }
         b

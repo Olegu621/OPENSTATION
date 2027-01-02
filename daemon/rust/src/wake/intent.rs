@@ -123,29 +123,77 @@ fn request(s: &str) -> &str {
 fn single(q: &str, limit: usize) -> bool {
     if q.is_empty()
         || q.len() > limit
-        || q.contains(['\r', '\n', '\0'])
+        || q.contains(['\r', '\n', '\0', '?'])
         || q.trim_matches([' ', ',', '\t', '.', '?', '!']).is_empty()
     {
         return false;
     }
-    for word in [
-        "если ",
-        "когда ",
-        "не надо",
-        "не включай",
-        "не сейчас",
-        "не нужно",
-        "и выключи ",
-        "и включи ",
-        "и поставь ",
-        "и сделай ",
-        "и запусти ",
-    ] {
-        if q.match_indices(word).any(|(i, _)| {
-            i == 0 || q.as_bytes()[i - 1].is_ascii_whitespace() || q.as_bytes()[i - 1] == 0x0b
-        }) {
+    // ASR may omit spaces after punctuation. Keep ordinary titles with
+    // conjunctions ("волк и заяц"), but never eat a second imperative.
+    let mut previous = "";
+    for (i, clause) in q.split([',', ';', ':', '!', '.']).enumerate() {
+        let mut boundary = i != 0;
+        for word in clause.split_whitespace() {
+            if matches!(word, "если" | "когда" | "затем" | "потом")
+                || (previous == "не"
+                    && matches!(word, "надо" | "включай" | "сейчас" | "нужно" | "хочу"))
+                || ((boundary || matches!(previous, "и" | "а" | "или" | "либо"))
+                    && matches!(
+                        word,
+                        "выключи"
+                            | "включи"
+                            | "поставь"
+                            | "сделай"
+                            | "запусти"
+                            | "останови"
+                            | "отмени"
+                            | "отключи"
+                            | "переключи"
+                            | "прибавь"
+                            | "убавь"
+                            | "не"
+                    ))
+            {
+                return false;
+            }
+            previous = word;
+            boundary = false;
+        }
+    }
+    true
+}
+
+/// A fuzzy device or station lookup must never discard the requested delay
+/// or the end of a retracted request. Keep room numbers and radio frequencies.
+fn immediate_target(q: &str, limit: usize) -> bool {
+    if !single(q, limit) {
+        return false;
+    }
+    let mut previous = "";
+    for w in q
+        .split([' ', ',', ';', '!', '\t'])
+        .filter(|s| !s.is_empty())
+    {
+        if matches!(
+            w,
+            "через"
+                | "завтра"
+                | "позже"
+                | "послезавтра"
+                | "утром"
+                | "вечером"
+                | "отмена"
+                | "отбой"
+                | "передумал"
+                | "передумала"
+                | "погоди"
+                | "стой"
+        ) || (matches!(previous, "к" | "в" | "на" | "до")
+            && (w.contains(':') || duration::time_word(w)))
+        {
             return false;
         }
+        previous = w;
     }
     true
 }

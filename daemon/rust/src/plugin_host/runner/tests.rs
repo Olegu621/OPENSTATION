@@ -241,7 +241,7 @@ fn wake_packet_has_three_equal_local_datagrams_and_no_external_target() {
         assert_eq!(size, 102);
         assert!(from.ip().is_loopback());
         assert_eq!(bytes[..6], [0xff; 6]);
-        for chunk in bytes[6..size].chunks_exact(6) {
+        for &chunk in bytes[6..size].as_chunks::<6>().0 {
             assert_eq!(chunk, [0x10, 0x20, 0x30, 0xab, 0xcd, 0xef]);
         }
     }

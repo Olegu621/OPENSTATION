@@ -31,6 +31,7 @@
 #include "assistant/smart_dns.hpp"
 #include "config.hpp"
 #include "assistant/model_config.hpp"
+#include "assistant/speech_ffi.hpp"
 #include "hw/alsa_card_discovery.hpp"
 #include "hw/alsa_mixer.hpp"
 #include "hw/audio_engine.hpp"
@@ -208,7 +209,7 @@ extern "C" int os_menu_voice(bool, const char*, size_t, char*, size_t);
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.54";
+constexpr const char* kFirmwareVersion = "2.0.55";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2528,8 +2529,9 @@ int main(int argc, char** argv) {
             ym_playing = music_state.playing && !music_state.paused;
         }
         const bool sp_playing = is_spotify_playing_cb && is_spotify_playing_cb();
-        const bool any_playing = ym_playing || sp_playing || ext_session_playing.load() || ext_music_playing.load();
-        leds.set_music_playing(any_playing);
+        const bool external = ext_session_playing.load() || ext_music_playing.load();
+        const bool any_playing = ym_playing || sp_playing || external;
+        leds.set_music_playing(ym_playing || sp_playing || (external && !ext_session_is_video.load()));
         // Playback started by the launcher, Spotify, or an external Android player is a "first sound" too.
         if (any_playing && startup_ramp_trigger) startup_ramp_trigger();
     };
@@ -2558,6 +2560,11 @@ int main(int argc, char** argv) {
             music_state.duration_ms = 0;
             music_state.position_ms = s.position_ms;
             music_state.error = s.error;
+#ifdef OPENSTATION_RUST_PLAYER
+            if (s.playing && !s.buffering && !s.paused && s.error.empty())
+                voice_intent::player_ffi::os_media_playing(voice_intent::player_ffi::view(music_state.source),
+                                                         voice_intent::player_ffi::view(s.station_id));
+#endif
             music_state.updated_ms = steady_ms_now();
             if (bump) ++music_state.seq;
         }
@@ -4819,12 +4826,12 @@ int main(int argc, char** argv) {
         // The capture thread must not poll services or run network commands.
         // Exclude video/TV/movie apps (SmartTube, YouTube, Kinopoisk, VLC, etc.) so dialogue
         // in films does not trigger quick music volume commands ("громче"/"тише").
-        if (spotify_music.is_live_playing() || ext_music_playing.load()) return true;
+        if (spotify_music.is_live_playing() || (ext_music_playing.load() && !ext_session_is_video.load())) return true;
         if (phone_stream()) return true;
         if (ext_session_playing.load() && !ext_session_is_video.load() && !ext_session_is_phone.load()) return true;
         std::lock_guard<std::mutex> lk(music_mu);
         return music_state.playing && !music_state.paused && !music_state.buffering &&
-               steady_ms_now() - music_state.updated_ms <= 12000;
+               (is_midi || steady_ms_now() - music_state.updated_ms <= 12000);
     };
     acb.is_playback_or_tail_active = [&]() -> bool {
         return audio.is_playback_or_tail_active();
@@ -5800,6 +5807,9 @@ int main(int argc, char** argv) {
         uint64_t sp_seq = 0;
         const bool has_sp = spotify_music.live_snapshot_json(sp, now_ms, sp_updated, sp_seq);
         const bool sp_playing = has_sp && sp.get("playing") && sp.get("playing")->as_bool(false);
+#ifdef OPENSTATION_RUST_PLAYER
+        if (sp_playing) voice_intent::player_ffi::os_media_playing({}, {});
+#endif
 
         json::Value ext;
         int64_t ext_updated = 0;
@@ -5855,6 +5865,20 @@ int main(int argc, char** argv) {
     uint64_t last_pushed_spotify_seq = 0;
     bool last_pushed_spotify_playing = false;
     std::string last_announced_spotify_banner;
+    auto show_track_banner = [&](const std::string& title, bool video) {
+        {
+            std::lock_guard<std::mutex> clk(cfg_mu);
+            const auto& screen = cfg.led_screen;
+#ifdef OPENSTATION_RUST_PLAYER
+            if (!voice_intent::player_ffi::os_track_banner(screen.auto_music_visualizer,
+                    screen.mode == "off", screen.visualizer_style == "track_title", video)) return;
+#else
+            if (video || !screen.auto_music_visualizer || screen.mode == "off" ||
+                screen.visualizer_style == "track_title") return;
+#endif
+        }
+        leds.trigger_music_track_banner(title);
+    };
     auto sync_spotify_led_and_launcher = [&](bool force_push = false) {
         update_led_music_playing();
         const int64_t now_ms = steady_ms_now();
@@ -5886,19 +5910,7 @@ int main(int argc, char** argv) {
         }
         if (sp_playing && !banner.empty()) {
             leds.set_music_track_title(banner);
-            if (should_banner) {
-                bool skip_banner_for_track_vis = false;
-                {
-                    std::lock_guard<std::mutex> clk(cfg_mu);
-                    skip_banner_for_track_vis =
-                        cfg.led_screen.auto_music_visualizer &&
-                        cfg.led_screen.visualizer_style == "track_title" &&
-                        cfg.led_screen.mode != "off";
-                }
-                if (!skip_banner_for_track_vis) {
-                    leds.trigger_music_track_banner(banner);
-                }
-            }
+            if (should_banner) show_track_banner(banner, false);
         }
         if (should_push_udp && is_udp_port_bound(8086)) {
             json::Value u = has_sp ? std::move(sp) : json::Value::make_obj();
@@ -5928,7 +5940,7 @@ int main(int argc, char** argv) {
                                  ((ext.get("playing") && ext.get("playing")->as_bool(false)) ||
                                   (ext.get("buffering") && ext.get("buffering")->as_bool(false)));
         std::string banner;
-        if (ext_playing) {
+        if (ext_playing && !ext_session_is_video.load()) {
             const std::string t = ext.get("title") ? ext.get("title")->as_str() : "";
             const std::string a = ext.get("artist") ? ext.get("artist")->as_str() : "";
             if (!t.empty()) banner = a.empty() ? t : (a + " - " + t);
@@ -5949,25 +5961,13 @@ int main(int argc, char** argv) {
                     last_announced_ext_banner = key;
                     should_banner = true;
                 }
-            } else if (!ext_playing) {
+            } else {
                 last_announced_ext_banner.clear();
             }
         }
         if (ext_playing && !banner.empty()) {
             leds.set_music_track_title(banner);
-            if (should_banner) {
-                bool skip_banner_for_track_vis = false;
-                {
-                    std::lock_guard<std::mutex> clk(cfg_mu);
-                    skip_banner_for_track_vis =
-                        cfg.led_screen.auto_music_visualizer &&
-                        cfg.led_screen.visualizer_style == "track_title" &&
-                        cfg.led_screen.mode != "off";
-                }
-                if (!skip_banner_for_track_vis) {
-                    leds.trigger_music_track_banner(banner);
-                }
-            }
+            if (should_banner) show_track_banner(banner, ext_session_is_video.load());
         }
         if (should_push_udp && is_udp_port_bound(8086)) {
             json::Value u = has_ext ? std::move(ext) : json::Value::make_obj();
@@ -6026,6 +6026,9 @@ int main(int argc, char** argv) {
                     out_ext_changed = true;
                 }
                 ext_session_is_phone.store(phone);
+#ifdef OPENSTATION_RUST_PLAYER
+                if (best.playing && !best.buffering) voice_intent::player_ffi::os_media_playing({}, {});
+#endif
                 ext_session_playing.store(best.playing || best.buffering);
                 {
                     std::string p_low = best.package;
@@ -6240,6 +6243,29 @@ int main(int argc, char** argv) {
         (void)action; (void)service; (void)abort;
 #endif
     };
+#ifdef OPENSTATION_RUST_PLAYER
+    // Called only after a no_active_player decision, outside all player locks.
+    auto resume_last_radio = [&](const std::string& action, bool dialogue, const std::atomic<bool>* abort)
+        -> std::optional<json::Value> {
+        using namespace voice_intent::player_ffi;
+        if (g_stop.load() || (abort && abort->load())) return std::nullopt;
+        const auto station = internet_radio.last_station();
+        if (!station || !os_resume_radio(view(action), view(station->id), dialogue,
+                phone_stream() != 0 || ext_session_playing.load() || spotify_music.is_live_playing()))
+            return std::nullopt;
+        auto play = json::Value::make_obj();
+        play["action"] = json::Value::make_str("play_query");
+        play["service"] = json::Value::make_str("radio");
+        play["id"] = json::Value::make_str(station->id);
+        play["url"] = json::Value::make_str(station->url);
+        play["name"] = json::Value::make_str(station->name);
+        play["genre"] = json::Value::make_str(station->genre);
+        auto result = music_router.execute(play, abort);
+        result["handled"] = json::Value::make_bool(true);
+        if (!music::success(result)) result["shortReply"] = json::Value::make_str("Не удалось возобновить радио.");
+        return result;
+    };
+#endif
     acb.short_music_command = [&](const std::string& action, bool dialogue_context, const std::atomic<bool>* abort,
                                   std::optional<uint64_t> expected_phone) {
         agent_action::Event step(display_action, {"remote_control","MEDIA","Кнопка плеера"});
@@ -6278,6 +6304,10 @@ int main(int argc, char** argv) {
                     ext_res["shortReply"] = json::Value::make_str("Не удалось управлять текущим плеером.");
                 }
                 result = std::move(ext_res);
+#ifdef OPENSTATION_RUST_PLAYER
+            } else if (auto radio = resume_last_radio(action, dialogue_context, abort)) {
+                result = std::move(*radio);
+#endif
             }
         } else if (router_ok && music::str(result, "service") == "spotify") {
             sync_spotify_led_and_launcher(true);
@@ -6482,6 +6512,12 @@ int main(int argc, char** argv) {
                     feedback(music::success(ext_res));
                     return;
                 }
+#ifdef OPENSTATION_RUST_PLAYER
+                if (auto radio = resume_last_radio(media_key, false, &g_stop)) {
+                    feedback(music::success(*radio));
+                    return;
+                }
+#endif
             }
         }
         if (media_key) feedback(!is_midi && uinput.send_android_action(media_key));
@@ -6763,6 +6799,12 @@ int main(int argc, char** argv) {
     acb.mark_chatgpt_realtime_unavailable = [&](const std::string& reason) {
         chatgpt_oauth.mark_realtime_unavailable(reason);
     };
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+    acb.live_offer = [&](const auto& proxy, const auto& body, const auto* abort) {
+        return chatgpt_oauth.live_offer(proxy, body, abort);
+    };
+    acb.live_status = [&](bool ok, const auto& hint) { chatgpt_oauth.live_status(ok, hint); };
+#endif
     acb.transcribe_oauth_audio = [&](const std::vector<int16_t>& pcm,
                                      std::string& out_text,
                                      std::string& out_err,
@@ -6783,7 +6825,8 @@ int main(int argc, char** argv) {
                                  const json::Value& tools,
                                  std::string& out_answer,
                                  std::string& out_err,
-                                 const std::atomic<bool>* abort_req) -> bool {
+                                 const std::atomic<bool>* abort_req,
+                                 const void* live_task) -> bool {
         auto guarded_tool_fn = [&](const std::string& tname,
                                    const json::Value& targs,
                                    const std::atomic<bool>* tabort) -> json::Value {
@@ -6797,6 +6840,15 @@ int main(int argc, char** argv) {
             auto routed_args = targs;
             auto routed_tool = tname;
             voice_intent::route(user_text, routed_tool, routed_args);
+#ifdef OPENSTATION_RUST_WAKE
+            if (spoken_ffi::os_audio_conflict(spoken_ffi::bytes(routed_tool), spoken_ffi::bytes(user_text),
+                    spoken_ffi::bytes(acfg.kws_keywords), spoken_ffi::bytes(voice_intent::str_field(routed_args, "action")),
+                    spoken_ffi::bytes(routed_tool == "set_volume" ? routed_args.dump(-1) : std::string{})))
+                return music::error("unverified_request", "Уточни команду управления звуком.");
+#endif
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+            if (live_task) catalog::os_codex_live_progress(live_task, 1, routed_tool.data(), routed_tool.size());
+#endif
             return execute_tool_fn(routed_tool, routed_args, tabort);
         };
         return chatgpt_oauth.run_voice_turn(
@@ -6810,7 +6862,8 @@ int main(int argc, char** argv) {
             nullptr,
             out_answer,
             out_err,
-            abort_req);
+            abort_req,
+            live_task);
     };
     std::mutex search_sources_mu;
     json::Value latest_search_sources = json::Value::make_obj();
@@ -8140,7 +8193,15 @@ int main(int argc, char** argv) {
             else if (const auto* vp2 = args.get("voice_name"); vp2 && vp2->is_str()) req_voice = vp2->as_str();
 
             const auto profile = assistant.get_profile_override_json();
-            if (profile.get("active")->as_bool()) {
+            bool live_voice = false;
+#ifdef OPENSTATION_RUST_CATALOG
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu);
+                live_voice = cfg.assistant.routing == "chatgpt_oauth" &&
+                    catalog::accepts(catalog::Live, cfg.assistant.openai_oauth_realtime_model);
+            }
+#endif
+            if (!live_voice && profile.get("active")->as_bool()) {
                 const std::string current = profile.get("effectiveVoiceName")->as_str();
                 const auto chosen = openstation::voice_known("openai", current)
                     ? normalize_openai_voice(req_voice, current) : normalize_voice_name(req_voice, current);
@@ -8160,7 +8221,14 @@ int main(int argc, char** argv) {
                     changed = chosen != cfg.assistant.openai_voice;
                     cfg.assistant.openai_voice = chosen;
                 } else if (cfg.assistant.routing == "chatgpt_oauth") {
-                    chosen = normalize_openai_voice(req_voice, cfg.assistant.openai_oauth_voice);
+#ifdef OPENSTATION_RUST_CATALOG
+                    if (live_voice && !catalog::accepts(catalog::LiveVoice, req_voice)) {
+                        res["ok"] = Value::make_bool(false);
+                        res["error"] = Value::make_str("invalid ChatGPT Live voice");
+                        return res;
+                    }
+#endif
+                    chosen = live_voice ? req_voice : normalize_openai_voice(req_voice, cfg.assistant.openai_oauth_voice);
                     changed = chosen != cfg.assistant.openai_oauth_voice;
                     cfg.assistant.openai_oauth_voice = chosen;
                 } else {
@@ -9113,6 +9181,9 @@ int main(int argc, char** argv) {
                 }
             }
 #ifdef OPENSTATION_RUST_PLAYER
+            if (svc_low.empty() && music::allow_external_transport(result, svc_low, abort)) {
+                if (auto radio = resume_last_radio(act_low, false, abort)) result = std::move(*radio);
+            }
             announce_start(result, routed_args);
 #endif
             LOGI("MusicRouter", "action=%s service=%s ok=%d timingMs=%s",
@@ -12877,6 +12948,9 @@ fi
                     if (const auto* services = ha->get("responseServices");
                         services && !HomeAssistantConfig::valid_services(*services))
                         return HttpResponse::json("{\"error\":\"Укажите до 16 сервисов в формате домен.сервис\"}", 400);
+                    if (const auto* help = ha->get("helpServices"); help &&
+                        (!ha->get("responseServices") || !HomeAssistantConfig::valid_services(*help)))
+                        return json_err("Укажите разрешённые сервисы со справкой.");
                 }
 #ifdef OPENSTATION_RUST_HA
                 auto validate_ha = [&]() -> uint8_t {
@@ -12915,6 +12989,12 @@ fi
                                 for (const auto& id : expected->arr_val) seen.insert(id.as_str());
                                 stale |= seen != cfg.home_assistant.response_services;
                             }
+                        }
+                        if (const auto* prior = ha->get("expectedHelpServices")) {
+                            std::set<std::string> seen;
+                            if (!HomeAssistantConfig::valid_services(*prior)) stale = true;
+                            else for (const auto& id : prior->arr_val) seen.insert(id.as_str());
+                            stale |= seen != cfg.home_assistant.help_services;
                         }
                         if (stale)
                             return HttpResponse::json("{\"error\":\"Настройки Home Assistant изменились. Обновите страницу.\"}",409);
@@ -12975,10 +13055,16 @@ fi
                             args["name"] = json::Value::make_str(c.assistant.name);
                         const char* voice_key = c.assistant.mode == "openai" ? "openaiVoice" :
                             c.assistant.routing == "chatgpt_oauth" ? "openaiOauthVoice" : "voiceName";
-                        if (ast->get(voice_key)) args["voice"] = json::Value::make_str(active_voice(c.assistant));
+#ifdef OPENSTATION_RUST_CATALOG
+                        const bool separate_voice = c.assistant.routing == "chatgpt_oauth" &&
+                            catalog::accepts(catalog::Live, c.assistant.openai_oauth_realtime_model);
+#else
+                        constexpr bool separate_voice = false;
+#endif
+                        if (!separate_voice && ast->get(voice_key)) args["voice"] = json::Value::make_str(active_voice(c.assistant));
                         if (apply_persona) {
                             args["autoVoice"] = json::Value::make_bool(true);
-                            if (const auto* fallback = ast->get("fallbackVoice"); fallback && fallback->is_str())
+                            if (const auto* fallback = ast->get("fallbackVoice"); !separate_voice && fallback && fallback->is_str())
                                 args["voice"] = *fallback;
                         }
                         if (ast->get("followUpSec")) args["followUpSec"] = json::Value::make_int(c.assistant.follow_up_sec);
@@ -14018,7 +14104,20 @@ fi
                     }
                     std::string rt_key, rt_model, rt_err;
                     std::vector<std::string> rt_hosts;
-                    const bool rt_ok = chatgpt_oauth.mint_realtime_ephemeral_key(
+                    bool rt_ok;
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+                    if (catalog::accepts(catalog::Live, c.assistant.openai_oauth_realtime_model)) {
+                        speech_ffi::Live call{[&](const std::string& body) {
+                            return chatgpt_oauth.live_offer(proxy, body, nullptr);
+                        }, {}};
+                        const auto live = call.probe(c.assistant.openai_oauth_voice);
+                        rt_ok = voice_intent::flag(live, "ok");
+                        rt_model = voice_intent::str_field(live, "model");
+                        rt_err = voice_intent::str_field(live, "error");
+                        chatgpt_oauth.live_status(rt_ok, rt_ok ? rt_model : rt_err);
+                    } else
+#endif
+                    rt_ok = chatgpt_oauth.mint_realtime_ephemeral_key(
                         c.assistant.openai_oauth_realtime_model,
                         c.assistant.openai_oauth_voice,
                         proxy,
@@ -14032,6 +14131,12 @@ fi
                     pr["ok"] = json::Value::make_bool(true);
                     pr["latencyMs"] = json::Value::make_int(dt);
                     pr["realtimeOk"] = json::Value::make_bool(rt_ok);
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+                    if (!rt_ok && catalog::accepts(catalog::Live, c.assistant.openai_oauth_realtime_model)) {
+                        pr["ok"] = json::Value::make_bool(false);
+                        pr["error"] = json::Value::make_str(rt_err + " Резервный режим — Codex с озвучкой.");
+                    }
+#endif
                     pr["model"] = json::Value::make_str(rt_ok ? rt_model : c.assistant.openai_oauth_model);
                     if (!rt_ok && !rt_err.empty()) {
                         pr["note"] = json::Value::make_str(
@@ -14976,6 +15081,11 @@ fi
                     const bool was_playing = music_state.playing && !music_state.paused;
                     music_state.update_from_json(v, now_ms);
                     const bool active = music_state.playing && !music_state.paused;
+#ifdef OPENSTATION_RUST_PLAYER
+                    if (active && !music_state.buffering && music_state.error.empty())
+                        voice_intent::player_ffi::os_media_playing(voice_intent::player_ffi::view(music_state.source),
+                                                                 voice_intent::player_ffi::view(music_state.track_id));
+#endif
                     started_yandex_playback = !was_playing && active;
                     pause_spotify_for_yandex = started_yandex_playback || (active && spotify_music.is_live_playing());
                     if (!music_state.title.empty()) {
@@ -15011,19 +15121,7 @@ fi
                 } else if (clear_track_title) {
                     leds.set_music_track_title("");
                 }
-                if (should_banner) {
-                    bool skip_banner_for_track_vis = false;
-                    {
-                        std::lock_guard<std::mutex> clk(cfg_mu);
-                        skip_banner_for_track_vis =
-                            cfg.led_screen.auto_music_visualizer &&
-                            cfg.led_screen.visualizer_style == "track_title" &&
-                            cfg.led_screen.mode != "off";
-                    }
-                    if (!skip_banner_for_track_vis) {
-                        leds.trigger_music_track_banner(full_track_title);
-                    }
-                }
+                if (should_banner) show_track_banner(full_track_title, false);
                 return HttpResponse::json("{\"ok\":true}");
             }
             if (req.method == "POST" && req.path == "/api/music/fkcensor") {
@@ -16948,6 +17046,9 @@ fi
                 refresh_private_dns_cache();
                 bool first = true;
                 int64_t poll_network_at = 0;
+#ifdef OPENSTATION_RUST_DNS
+                int64_t resume_at = 0;
+#endif
                 while (!g_stop.load()) {
                     bool enabled;
                     {
@@ -16974,8 +17075,17 @@ fi
                         }
                         continue;
                     }
-                    const bool busy = dns_voice_busy() || ota.is_busy() || dns_scanning.load() ||
-                                      openstation::os_gemini_primary();
+                    const bool in_use = dns_voice_busy() || ota.is_busy() || dns_scanning.load();
+#ifdef OPENSTATION_RUST_DNS
+                    bool awake;
+                    { std::lock_guard<std::mutex> lk(power_mu); awake = power_tracker.is_awake(); }
+                    if (openstation::dns_rust::os_network_resume(&resume_at, awake, in_use, now)) {
+                        mdns.announce_now();
+                        assistant.invalidate_warm_gemini(true);
+                        poll_network_at = 0;
+                    }
+#endif
+                    const bool busy = in_use || openstation::os_gemini_primary();
                     auto due = openstation::DnsCheck::None;
                     if (enabled && !busy) {
                         if (now >= poll_network_at) {

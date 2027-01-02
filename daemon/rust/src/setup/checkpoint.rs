@@ -63,10 +63,10 @@ impl Saved {
             options.mode(0o600);
         }
         // Exactly one writer per station. Discard a partial write from power loss.
-        if let Err(e) = std::fs::remove_file(&tmp) {
-            if e.kind() != io::ErrorKind::NotFound {
-                return Err(e);
-            }
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            return Err(e);
         }
         let mut file = options.open(&tmp)?;
         file.write_all(body.as_bytes())?;

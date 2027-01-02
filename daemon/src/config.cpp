@@ -510,6 +510,12 @@ void DaemonConfig::sanitize_and_validate() {
 #endif
             assistant.openai_oauth_realtime_model = "gpt-realtime-1.5";
         }
+#ifdef OPENSTATION_RUST_CATALOG
+        if (catalog::accepts(catalog::Live, assistant.openai_oauth_realtime_model)) {
+            if (!catalog::accepts(catalog::LiveVoice, assistant.openai_oauth_voice))
+                assistant.openai_oauth_voice = "cove";
+        } else
+#endif
         if (!voice_known("openai", assistant.openai_oauth_voice)) {
             assistant.openai_oauth_voice = "marin";
         }
@@ -1006,6 +1012,9 @@ json::Value DaemonConfig::to_json() const {
     ha["responseServices"] = Value::make_arr();
     for (const auto& id : home_assistant.response_services)
         ha["responseServices"].push(Value::make_str(id));
+    ha["helpServices"] = Value::make_arr();
+    for (const auto& id : home_assistant.help_services)
+        if (home_assistant.response_services.count(id)) ha["helpServices"].push(Value::make_str(id));
     root["homeAssistant"] = std::move(ha);
 
     Value yiot = Value::make_obj();
@@ -1494,14 +1503,26 @@ std::string DaemonConfig::from_json(const json::Value& v, bool disk) {
             home_assistant.token = x->as_str();
         }
         // Never silently carry an allowlist over to a different HA server or user.
-        if (home_assistant.url != old_url || home_assistant.token != old_token)
+        if (home_assistant.url != old_url || home_assistant.token != old_token) {
             home_assistant.response_services.clear();
+            home_assistant.help_services.clear();
+        }
         if (const auto* ids = ha->get("responseServices")) {
             home_assistant.response_services.clear();
             if (HomeAssistantConfig::valid_services(*ids) &&
                 !home_assistant.url.empty() && !home_assistant.token.empty()) {
                 for (const auto& item : ids->arr_val) home_assistant.response_services.insert(item.as_str());
             }
+        }
+        auto& help = home_assistant.help_services;
+        if (const auto* ids = ha->get("helpServices")) {
+            help.clear();
+            if (HomeAssistantConfig::valid_services(*ids))
+                for (const auto& item : ids->arr_val) help.insert(item.as_str());
+        }
+        for (auto it = help.begin(); it != help.end(); ) {
+            if (!home_assistant.response_services.count(*it)) it = help.erase(it);
+            else ++it;
         }
     }
 

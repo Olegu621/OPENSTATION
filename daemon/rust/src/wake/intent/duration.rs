@@ -61,6 +61,19 @@ pub(super) fn number(text: &str) -> Option<i32> {
     Some((i as i32 + 2) * 10 + units)
 }
 
+pub(super) fn time_word(word: &str) -> bool {
+    // Product and room numbers can be part of a name. An out-of-range
+    // compact duration such as "25ч" must still be treated as a duration.
+    let tail =
+        word.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'));
+    if tail.len() != word.len() {
+        return unit(tail).is_some();
+    }
+    number(word).is_some()
+        || unit(word).is_some()
+        || matches!(word, "полтора" | "полторы" | "половиной")
+}
+
 fn unit(word: &str) -> Option<i32> {
     match word {
         "час" | "часа" | "часов" | "полчаса" | "ч" | "ч." => Some(3600),

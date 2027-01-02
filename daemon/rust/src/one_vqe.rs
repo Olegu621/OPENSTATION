@@ -82,13 +82,16 @@ impl<P: Processor> Capture<P> {
     }
 
     fn feed(&mut self, input: &[i16]) -> Result<Block<'_>, String> {
-        if input.is_empty() || input.len() % CHANNELS != 0 || input.len() > LIMIT * CHANNELS {
+        if input.is_empty()
+            || !input.len().is_multiple_of(CHANNELS)
+            || input.len() > LIMIT * CHANNELS
+        {
             return Err("Invalid Station One capture dimensions".into());
         }
         let frames = input.len() / CHANNELS;
         let mut energy = [0u64; CHANNELS];
         let mut written = 0;
-        for row in input.chunks_exact(CHANNELS) {
+        for row in input.as_chunks::<CHANNELS>().0 {
             for (sum, &sample) in energy.iter_mut().zip(row) {
                 let x = i32::from(sample);
                 *sum += (x * x) as u64;

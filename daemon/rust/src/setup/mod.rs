@@ -375,10 +375,10 @@ impl Controller {
         result["ok"] = json!(error.is_empty());
         result["error"] = json!(error);
         let mut response = json!({"view":result, "effect":effect.id()});
-        if effect == Effect::Install {
-            if let Some(target) = self.flow.saved.target.as_ref() {
-                response["install"] = target.as_json();
-            }
+        if effect == Effect::Install
+            && let Some(target) = self.flow.saved.target.as_ref()
+        {
+            response["install"] = target.as_json();
         }
         response
     }

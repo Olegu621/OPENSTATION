@@ -72,6 +72,7 @@ enum Due : uint32_t { Busy=1, Location=2, Changed=4 };
 static_assert(sizeof(Retry)==16 && sizeof(Route)==16);
 extern "C" {
 bool os_dns_assistant_only(bool is_one, bool explicit_action);
+bool os_network_resume(int64_t* state, bool awake, bool busy, int64_t now);
 uint32_t os_dns_due(uint32_t, int64_t, int64_t, int64_t);
 Retry os_dns_retry(int64_t, int32_t, uint32_t, uint32_t);
 int32_t os_dns_latency(Route);

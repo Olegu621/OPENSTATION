@@ -77,6 +77,42 @@ impl Event {
 #[derive(Default)]
 pub struct Session {
     seen: HashSet<String>,
+    caption: Caption,
+}
+
+// Model parts and audio transcripts may contain the same caption with
+// different packet boundaries. Never remove repetitions within one source.
+#[derive(Default)]
+struct Caption {
+    first: String,
+    voice: bool,
+    mirrored: usize,
+    distinct: bool,
+}
+
+impl Caption {
+    fn show(&mut self, voice: bool, delta: &str) -> bool {
+        if self.distinct {
+            return true;
+        }
+        if self.first.is_empty() {
+            self.voice = voice;
+        }
+        if voice == self.voice {
+            if self.first.len() + delta.len() <= 8192 {
+                self.first.push_str(delta);
+            } else {
+                self.distinct = true;
+            }
+            return true;
+        }
+        if self.first[self.mirrored..].starts_with(delta) {
+            self.mirrored += delta.len();
+            return false;
+        }
+        self.distinct = true;
+        true
+    }
 }
 
 fn text<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -107,7 +143,7 @@ type Result = std::result::Result<(), ()>;
 /// reach the sink, even if its functionCalls field was syntactically complete.
 fn parse(
     raw: &[u8],
-    session: Option<&mut Session>,
+    mut session: Option<&mut Session>,
     mut emit: impl FnMut(&Event) -> Result,
 ) -> Result {
     let v: Value = serde_json::from_slice(raw).map_err(|_| ())?;
@@ -192,10 +228,10 @@ fn parse(
         let mut opened = false;
         for call in list(tools, "functionCalls") {
             let id = text(call, "id");
-            if let Some(s) = session.as_ref() {
-                if (!id.is_empty() && (s.seen.contains(id) || !pending.insert(id))) || interrupted {
-                    continue;
-                }
+            if let Some(s) = session.as_ref()
+                && ((!id.is_empty() && (s.seen.contains(id) || !pending.insert(id))) || interrupted)
+            {
+                continue;
             }
             if !opened {
                 emit(&Event::new(Kind::Calls))?;
@@ -221,7 +257,22 @@ fn parse(
         }
     }
     if content.is_object() {
-        parse_content(content, interrupted, emit)?;
+        let mut stateless = Caption::default();
+        let caption = match session.as_deref_mut() {
+            Some(s) => &mut s.caption,
+            None => &mut stateless,
+        };
+        // Keep rejected batches replayable without cloning text per audio packet.
+        let prior = (caption.first.len(), caption.mirrored, caption.distinct);
+        if parse_content(content, interrupted, caption, emit).is_err() {
+            caption.first.truncate(prior.0);
+            caption.mirrored = prior.1;
+            caption.distinct = prior.2;
+            return Err(());
+        }
+        if interrupted || yes(content, "turnComplete") {
+            *caption = Caption::default();
+        }
     }
     if let Some(s) = session {
         s.seen.extend(pending.into_iter().map(str::to_owned));
@@ -232,6 +283,7 @@ fn parse(
 fn parse_content(
     content: &Value,
     interrupted: bool,
+    caption: &mut Caption,
     mut emit: impl FnMut(&Event) -> Result,
 ) -> Result {
     if interrupted {
@@ -256,18 +308,18 @@ fn parse_content(
                 let mime = inline
                     .get("mimeType")
                     .map_or("audio/pcm", |v| v.as_str().unwrap_or_default());
-                if let Some(rate) = audio::rate(mime) {
-                    if let Some(pcm) = audio::decode(text(inline, "data")) {
-                        emit(&Event {
-                            data: pcm.as_slice().into(),
-                            detail: rate,
-                            ..Event::new(Kind::Audio)
-                        })?;
-                    }
+                if let Some(rate) = audio::rate(mime)
+                    && let Some(pcm) = audio::decode(text(inline, "data"))
+                {
+                    emit(&Event {
+                        data: pcm.as_slice().into(),
+                        detail: rate,
+                        ..Event::new(Kind::Audio)
+                    })?;
                 }
             } else if !yes(part, "thought") {
                 let delta = text(part, "text");
-                if !delta.is_empty() {
+                if !delta.is_empty() && caption.show(false, delta) {
                     emit(&Event {
                         text: delta.into(),
                         ..Event::new(Kind::Output)
@@ -277,7 +329,7 @@ fn parse_content(
         }
     }
     let output = text(&content["outputTranscription"], "text");
-    if !output.is_empty() {
+    if !output.is_empty() && caption.show(true, output) {
         emit(&Event {
             text: output.into(),
             ..Event::new(Kind::Output)

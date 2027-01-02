@@ -91,12 +91,13 @@ impl Capture {
         }
         // Exclude the frame which closed the old pipeline. A delayed wake
         // detection must never become valid again after an echo or pause.
-        if !active && flags & (MUTED | VOTING | LOCAL | ELIGIBLE) == (LOCAL | ELIGIBLE) {
-            if let Some(end) = self.end.checked_add(pcm.len() as u64) {
-                self.end = end;
-                self.append(now, pcm);
-                return Step::Detect;
-            }
+        if !active
+            && flags & (MUTED | VOTING | LOCAL | ELIGIBLE) == (LOCAL | ELIGIBLE)
+            && let Some(end) = self.end.checked_add(pcm.len() as u64)
+        {
+            self.end = end;
+            self.append(now, pcm);
+            return Step::Detect;
         }
         self.valid = 0;
         if !active {

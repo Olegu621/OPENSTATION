@@ -210,6 +210,7 @@ pub unsafe extern "C" fn os_gate_bias(data: *const u8, count: usize, sensitivity
 }
 
 const CAP: usize = 96;
+pub(crate) const WAKE_ATTACK: usize = 4;
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Frame {
@@ -432,15 +433,15 @@ impl History {
                     return 0;
                 }
                 let onset = i - gap;
-                if initial_s && onset - end >= 6 {
-                    if let Some(first) = (0..6).find(|&j| {
+                if initial_s
+                    && onset - end >= 6
+                    && let Some(first) = (0..6).find(|&j| {
                         let start = self.ago(onset - j);
                         foreground.has(start) && start.sibilant
-                    }) {
-                        if first >= 3 {
-                            return 0;
-                        }
-                    }
+                    })
+                    && first >= 3
+                {
+                    return 0;
                 }
                 return if end < 16 { 2 } else { 1 };
             }
@@ -481,31 +482,127 @@ impl History {
     /// Two strong 32 ms frames after sustained background audio. The guard
     /// frame between them and the reference may already contain the vowel.
     /// Retain the full history for the independent mention/command filters.
-    pub(crate) fn foreground_onset(&self) -> bool {
-        if self.len() < 23 {
+    pub(crate) fn foreground_onset(&self, offset: usize, require_voice: bool) -> bool {
+        if self.len().saturating_sub(offset) < 23 {
             return false;
         }
-        let a = self.ago(0);
-        let b = self.ago(1);
+        let a = self.ago(offset);
+        let b = self.ago(offset + 1);
         let high = a.level.min(b.level);
         if !a.above_music_floor
             || !b.above_music_floor
             || high < 160.
-            || self.ago(2).level.min(self.ago(3).level) * 2. >= high
+            || self.ago(offset + 2).level.min(self.ago(offset + 3).level) * 2. >= high
         {
             return false;
         }
         let mut energy = 0.;
         let mut audible = 0;
-        for i in 3..23 {
+        for i in offset + 3..offset + 23 {
             let f = self.ago(i);
             if high < f.level * 1.22 {
                 return false;
             }
             energy += f.level * f.level;
-            audible += i32::from(f.above_music_floor);
+            audible += i32::from(if require_voice {
+                f.audible && f.voiced
+            } else {
+                f.above_music_floor
+            });
+        }
+        if require_voice
+            && (offset + 23..self.len().min(offset + 28)).any(|i| high < self.ago(i).level * 1.22)
+        {
+            return false;
         }
         audible >= 8 && high * high > energy * (2.15 * 2.15 / 20.)
+    }
+
+    // Called only for a confirmed attack within the first encoder shift.
+    // Avoid resetting when the last vowel gets louder just after the /s/.
+    pub(crate) fn follows_fricative(&self) -> bool {
+        (3..8.min(self.len()))
+            .filter(|&i| {
+                let f = self.ago(i);
+                f.sibilant && f.voiced && f.above_music_floor
+            })
+            .nth(1)
+            .is_some()
+    }
+
+    fn new_speaker(&self, start_ms: i32) -> bool {
+        // After replaying the attack, Sherpa first decodes at 800 ms.
+        // Its token timestamp can move with beam pruning. The capture
+        // boundary itself remains exact, even when the stream wraps.
+        const ATTACK_AGO: usize = 800 / 32 - WAKE_ATTACK;
+        if !(480..=800).contains(&start_ms) || !self.foreground_onset(ATTACK_AGO, true) {
+            return false;
+        }
+        let peak = self.peak(ATTACK_AGO + 2);
+        // Include another 160 ms so that a pause between two equally loud
+        // words is not mistaken for a speaker stepping in from the foreground.
+        (ATTACK_AGO + 3..self.len().min(ATTACK_AGO + 28)).all(|i| peak >= 1.5 * self.ago(i).level)
+    }
+
+    // The first token can be reported at the next encoder boundary. Only
+    // reconsider a mention when the entire utterance is present: silence,
+    // a single uninterrupted word with a fricative and a final vowel,
+    // then silence again. Never wait for more audio to prove isolation.
+    fn isolated_at_boundary(&self, start_ms: i32) -> bool {
+        if !(640..=800).contains(&start_ms) {
+            return false;
+        }
+        let n = self.len();
+        let tail = (0..n).take_while(|&i| !self.ago(i).audible).count();
+        if tail < 4 || tail >= start_ms as usize / 32 {
+            return false;
+        }
+        let length = (tail..n).take_while(|&i| self.ago(i).audible).count();
+        let onset = tail + length;
+        if !(10..=32).contains(&length)
+            || onset + 12 > n
+            || (onset..onset + 12).any(|i| self.ago(i).audible)
+        {
+            return false;
+        }
+        let mut word = (tail..onset).rev().map(|i| self.ago(i)).peekable();
+        let mut vowel = 0;
+        while let Some(f) = word.next_if(|f| !f.sibilant) {
+            vowel += u8::from(f.voiced);
+        }
+        let mut hiss = 0;
+        while word.next_if(|f| f.sibilant).is_some() {
+            hiss += 1;
+        }
+        let mut ending = 0;
+        for f in word {
+            if f.sibilant {
+                return false;
+            }
+            ending += u8::from(f.voiced);
+        }
+        vowel >= 5 && hiss >= 2 && ending >= 2
+    }
+
+    fn soft_tail(&self, span: usize) -> bool {
+        // Silero can first assert speech on the last loud vowel. Count the
+        // weaker voiced consonants only in a bounded window after that vowel,
+        // and never lower the floor for triggering the decoder itself.
+        let Some(vowel) = (0..span).find(|&i| {
+            let f = self.ago(i);
+            f.audible && f.voiced
+        }) else {
+            return false;
+        };
+        let (mut voice, mut hiss) = (0, 0);
+        for i in vowel.saturating_sub(14)..vowel {
+            let f = self.ago(i);
+            if f.voiced && f.above_music_floor {
+                voice += 1;
+                hiss += u8::from(f.sibilant);
+            }
+        }
+        voice >= 6 && hiss >= 2
     }
 }
 
@@ -628,6 +725,8 @@ pub enum Address {
     Mention,
 }
 
+pub(crate) const ADDRESS_LIMIT_MS: i32 = 2000;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn os_history_address(
     h: &History,
@@ -647,10 +746,17 @@ pub extern "C" fn os_history_address(
         whisper += i32::from(f.audible && f.sibilant);
         peak = peak.max(f.level);
     }
-    if audible < 3 || (!playback && voiced < 2 && !(audible >= 5 && whisper >= 2)) {
+    let uncertain = !(0..=ADDRESS_LIMIT_MS).contains(&start_ms);
+    if audible < 3 {
         return Address::NoSpeech;
     }
-    let uncertain = !(0..=2000).contains(&start_ms);
+    if !playback && voiced < 2 {
+        let soft =
+            whisper >= 2 || (voiced == 1 && sensitivity >= 80 && !uncertain && h.soft_tail(span));
+        if audible < 5 || !soft {
+            return Address::NoSpeech;
+        }
+    }
     if (playback || uncertain)
         && (sensitivity < 80
             || (uncertain && n < 52)
@@ -669,11 +775,17 @@ pub extern "C" fn os_history_address(
     let (mut speech, mut gap, mut sustained, mut continuous) = (0, 0, 0, 0);
     let mut preceding = 0f32;
     let mut power = 0f64;
-    // A pause closes the preceding sentence. The independent power estimate
-    // still uses the entire 672 ms of context, clipping individual transients.
+    // At rest allow a short pause before a name inside a sentence. Decoder
+    // jumps up to a chunk long are common for the first reported token.
+    // Preserve the shorter pause during playback and for unknown timestamps.
+    let gap_limit = if playback || uncertain || sensitivity < 80 {
+        7
+    } else {
+        11
+    };
     for i in begin..n.min(begin + 21) {
         let f = h.ago(i);
-        if gap < 7 {
+        if gap < gap_limit {
             if f.audible {
                 gap = 0;
                 speech += i32::from(f.voiced);
@@ -703,11 +815,19 @@ pub extern "C" fn os_history_address(
     } else {
         speech >= 6 && peak < 2.5 * preceding
     };
-    if mention {
-        Address::Mention
-    } else {
-        Address::Accept
+    if !mention {
+        return Address::Accept;
     }
+    // A second speaker can address the station over an ongoing conversation.
+    // Recheck the attack near the first token only. An unrelated loud syllable
+    // elsewhere in the history must not clear a mention.
+    if sensitivity >= 80
+        && ((!playback || music) && h.new_speaker(start_ms)
+            || !playback && h.isolated_at_boundary(start_ms))
+    {
+        return Address::Accept;
+    }
+    Address::Mention
 }
 
 #[cfg(test)]
@@ -721,6 +841,30 @@ mod tests {
                 count: 0,
             }
         }
+    }
+
+    #[test]
+    fn a_louder_last_vowel_should_not_reset_a_short_name() {
+        let history = |prior: usize, hiss: bool| {
+            let mut h = History::default();
+            for _ in 0..96 {
+                os_history_push(&mut h, 22., 30., false, false);
+            }
+            for _ in 0..prior {
+                os_history_push(&mut h, 400., 30., true, false);
+            }
+            for _ in 0..3 {
+                os_history_push(&mut h, 170., 30., true, hiss);
+            }
+            for _ in 0..2 {
+                os_history_push(&mut h, 1_500., 30., true, false);
+            }
+            h
+        };
+        assert!(history(9, true).foreground_onset(0, true));
+        assert!(history(9, true).follows_fricative());
+        assert!(!history(9, false).follows_fricative());
+        assert!(!History::default().follows_fricative());
     }
 
     #[test]
@@ -826,6 +970,166 @@ mod tests {
         }
         assert_eq!(os_history_music(&h, false, 18, 5, false, true), 1);
     }
+    #[test]
+    fn a_single_delayed_name_must_not_be_confused_with_a_sentence() {
+        let utterance = |before: usize, first: usize, hiss: usize, last: usize, after: usize| {
+            let mut h = History::default();
+            for _ in 0..before {
+                os_history_push(&mut h, 17., 30., false, false);
+            }
+            for _ in 0..first {
+                os_history_push(&mut h, 400., 30., true, false);
+            }
+            for _ in 0..hiss {
+                os_history_push(&mut h, 111., 30., true, true);
+            }
+            for _ in 0..last {
+                os_history_push(&mut h, 410., 30., true, false);
+            }
+            for _ in 0..after {
+                os_history_push(&mut h, 19., 30., true, false);
+            }
+            h
+        };
+        let h = utterance(80, 15, 3, 3, 18);
+        assert_eq!(
+            os_history_address(&h, 800, false, 85, false),
+            Address::Accept
+        );
+        assert_eq!(
+            os_history_address(&h, 760, false, 85, false),
+            Address::Accept
+        );
+        assert_eq!(
+            os_history_address(&h, 800, false, 70, false),
+            Address::Mention
+        );
+        for bad in [
+            utterance(4, 15, 3, 3, 18),
+            utterance(80, 15, 0, 6, 18),
+            utterance(80, 15, 5, 1, 18),
+            utterance(80, 31, 3, 3, 18),
+            utterance(80, 29, 3, 6, 0),
+        ] {
+            assert_eq!(
+                os_history_address(&bad, 800, false, 85, false),
+                Address::Mention
+            );
+        }
+        let mut two = utterance(80, 15, 3, 3, 18);
+        // A second speech fragment, even if separated by a short pause,
+        // must not be reclassified as a standalone name.
+        let old = (two.head as usize + CAP - 43) % CAP;
+        two.frames[old] = two.ago(20);
+        assert_eq!(
+            os_history_address(&two, 800, false, 85, false),
+            Address::Mention
+        );
+    }
+
+    #[test]
+    fn voice_at_the_tail_must_follow_a_clear_vowel() {
+        let mut h = History::default();
+        for _ in 0..4 {
+            os_history_push(&mut h, 120., 60., false, false);
+        }
+        os_history_push(&mut h, 120., 60., true, false);
+        for i in 0..5 {
+            os_history_push(&mut h, 80., 60., true, i < 2);
+        }
+        assert_eq!(
+            os_history_address(&h, 800, false, 85, false),
+            Address::NoSpeech
+        );
+        os_history_push(&mut h, 80., 60., true, false);
+        assert_eq!(
+            os_history_address(&h, 800, false, 85, false),
+            Address::Accept
+        );
+        assert_eq!(
+            os_history_address(&h, 800, false, 60, false),
+            Address::NoSpeech
+        );
+        assert_eq!(
+            os_history_address(&h, -1, false, 85, false),
+            Address::NoSpeech
+        );
+        // A separate sound well after an unsupported vowel is not a tail.
+        let mut h = History::default();
+        for _ in 0..4 {
+            os_history_push(&mut h, 120., 60., false, false);
+        }
+        os_history_push(&mut h, 120., 60., true, false);
+        for _ in 0..16 {
+            os_history_push(&mut h, 0., 60., false, false);
+        }
+        for _ in 0..6 {
+            os_history_push(&mut h, 88., 60., true, true);
+        }
+        assert_eq!(
+            os_history_address(&h, 800, false, 85, false),
+            Address::NoSpeech
+        );
+    }
+
+    #[test]
+    fn second_speaker_requires_a_fresh_local_attack() {
+        let build = |previous, since| {
+            let mut h = History::default();
+            for _ in 0..114 {
+                os_history_push(&mut h, 420., 50., true, false);
+            }
+            os_history_push(&mut h, previous, 50., true, false);
+            for _ in 0..24 {
+                os_history_push(&mut h, 420., 50., true, false);
+            }
+            for _ in 0..2 {
+                os_history_push(&mut h, 970., 50., true, false);
+            }
+            for _ in 0..since {
+                os_history_push(&mut h, 490., 50., true, false);
+            }
+            h
+        };
+        let h = build(420., 21);
+        assert_eq!(
+            os_history_address(&h, 800, false, 85, false),
+            Address::Accept
+        );
+        assert_eq!(
+            os_history_address(&h, 800, false, 79, false),
+            Address::Mention
+        );
+        for other in [build(420., 20), build(420., 22), build(870., 21)] {
+            assert_eq!(
+                os_history_address(&other, 800, false, 85, false),
+                Address::Mention
+            );
+        }
+    }
+
+    #[test]
+    fn short_pause_in_a_sentence_does_not_make_a_name_an_address() {
+        for pause in [7, 10, 11] {
+            let mut h = History::default();
+            for _ in 0..20 {
+                os_history_push(&mut h, 250., 50., true, false);
+            }
+            for _ in 0..pause {
+                os_history_push(&mut h, 35., 50., false, false);
+            }
+            for _ in 0..18 {
+                os_history_push(&mut h, 290., 50., true, false);
+            }
+            let expected = if pause < 11 {
+                Address::Mention
+            } else {
+                Address::Accept
+            };
+            assert_eq!(os_history_address(&h, 480, false, 85, false), expected);
+        }
+    }
+
     #[test]
     fn long_running_buffers_stay_bounded() {
         assert_eq!(os_vad_windows(false, 512), 131);

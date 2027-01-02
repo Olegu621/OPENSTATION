@@ -40,6 +40,15 @@ pub struct Span {
     size: usize,
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn os_ota_dns_hint(error: View) -> *const std::ffi::c_char {
+    if error.get().starts_with(b"DNS failed:") {
+        c"Станция не смогла найти сервер обновлений. Проверьте интернет и DNS на самой станции. Bluetooth соединяет пульт со станцией, но не даёт ей интернет.".as_ptr()
+    } else {
+        std::ptr::null()
+    }
+}
+
 fn span(source: &[u8], part: &[u8]) -> Span {
     if part.is_empty() {
         return Span::default();

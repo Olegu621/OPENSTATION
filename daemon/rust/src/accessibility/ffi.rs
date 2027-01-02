@@ -112,10 +112,10 @@ unsafe extern "C" fn os_a11y_reply(
     bound_json: *const c_char,
 ) {
     let input = unsafe { text(bound_json) };
-    if input.len() <= 32768 {
-        if let Ok(bound) = serde_json::from_str::<Vec<Value>>(input) {
-            unsafe { (*h).watch.reply(now, probe, &bound) };
-        }
+    if input.len() <= 32768
+        && let Ok(bound) = serde_json::from_str::<Vec<Value>>(input)
+    {
+        unsafe { (*h).watch.reply(now, probe, &bound) };
     }
 }
 

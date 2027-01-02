@@ -2,6 +2,8 @@ mod agents;
 mod caption;
 mod choreography;
 mod display;
+mod dsp;
+mod equalizer;
 #[cfg(not(test))]
 mod jni;
 mod keys;

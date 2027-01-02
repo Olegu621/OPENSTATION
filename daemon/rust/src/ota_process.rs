@@ -391,10 +391,10 @@ mod android {
 }
 
 fn retired_gone(c: &mut impl Control) -> io::Result<bool> {
-    if let Some(old) = c.inspect()? {
-        if old.which == Which::Live || !stop(c, old, 20)? {
-            return Ok(false);
-        }
+    if let Some(old) = c.inspect()?
+        && (old.which == Which::Live || !stop(c, old, 20)?)
+    {
+        return Ok(false);
     }
     Ok(c.inspect()?.is_none())
 }
@@ -431,10 +431,10 @@ mod tests {
         }
         fn wait(&mut self) {
             self.ticks += 1;
-            if let Some((at, next)) = self.changed {
-                if at == self.ticks {
-                    self.held = next
-                }
+            if let Some((at, next)) = self.changed
+                && at == self.ticks
+            {
+                self.held = next
             }
         }
     }

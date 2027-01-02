@@ -15,6 +15,50 @@ const BUSY: u32 = 1;
 const LOCATION: u32 = 2;
 const CHANGED: u32 = 4;
 
+/// One scheduler belongs to the existing network worker. Zero = no work,
+/// -1 = asleep, positive = earliest monotonic time for the next rebind.
+/// Don't drop an in-progress voice session or touch the user's Wi-Fi settings.
+#[derive(Default)]
+#[repr(transparent)]
+pub struct Resume(i64);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn os_network_resume(state: &mut Resume, awake: bool, busy: bool, now: i64) -> bool {
+    if !awake {
+        state.0 = -1;
+    } else if state.0 == -1 {
+        state.0 = now.saturating_add(1000);
+    } else if state.0 > 0 && !busy && now >= state.0 {
+        state.0 = 0;
+        return true;
+    }
+    false
+}
+
+#[test]
+fn network_resume_once_after_wake_only_when_idle() {
+    let mut state = Resume::default();
+    for (awake, busy, ms, should_rebind) in [
+        (true, false, 1, false),
+        (false, false, 10, false),
+        (true, false, 900, false),
+        (true, false, 1899, false),
+        (true, true, 3000, false),
+        (true, false, 5000, true),
+        (true, false, 5001, false),
+        (false, true, 5100, false),
+        (true, false, 5300, false),
+        (false, false, 6500, false),
+        (true, false, 6700, false),
+        (true, false, 7700, true),
+    ] {
+        assert_eq!(
+            os_network_resume(&mut state, awake, busy, ms),
+            should_rebind
+        );
+    }
+}
+
 /// Background route selection pins a peer only inside the assistant.
 /// A separate explicit DNS action may update Android settings on Max.
 #[unsafe(no_mangle)]
@@ -207,13 +251,12 @@ fn choose(rows: &[Route], mode: u32) -> usize {
     let Some((index, score)) = best else {
         return rows.len();
     };
-    if let Some((i, old)) = existing {
-        if mode & (COMPARISON | LIVE | REGION | KEEP) == KEEP
-            && old.0 == score.0
-            && (mode & PRESERVE != 0 || old.1 <= score.1.saturating_add(20.max(score.1 / 8)))
-        {
-            return i;
-        }
+    if let Some((i, old)) = existing
+        && mode & (COMPARISON | LIVE | REGION | KEEP) == KEEP
+        && old.0 == score.0
+        && (mode & PRESERVE != 0 || old.1 <= score.1.saturating_add(20.max(score.1 / 8)))
+    {
+        return i;
     }
     index
 }

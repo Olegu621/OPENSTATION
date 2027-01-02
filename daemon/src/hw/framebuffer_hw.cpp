@@ -437,6 +437,12 @@ void FramebufferHw::update_config(const LedRingConfig& ring_cfg, const LedScreen
         std::lock_guard<std::mutex> lk(mu_);
         ring_cfg_ = ring_cfg;
         screen_cfg_ = screen_cfg;
+        if ((!screen_cfg.auto_music_visualizer || screen_cfg.mode == "off") &&
+            scr_override_one_shot_ && !scr_wyoming_ && scr_text_until_ == last_music_banner_tp_) {
+            scr_override_text_.clear();
+            scr_override_one_shot_ = false;
+            scr_text_until_ = {};
+        }
         if (screen_cfg.disable_reply_marquee && scr_wyoming_) {
             scr_override_text_.clear();
             scr_text_until_ = {};

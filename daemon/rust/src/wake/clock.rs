@@ -2,6 +2,7 @@
 //! segment. ResetKeywordStream and the internal trailing-blank reset both
 //! clear the decoder offset without rewinding the submitted input samples.
 use super::Bytes;
+use crate::gate::ADDRESS_LIMIT_MS;
 
 // The station's ru-vosk-small transducer advances by 16 output frames per
 // decode, each spanning 40 ms. A 160 ms right context is already submitted.
@@ -58,19 +59,31 @@ pub(super) fn volume_window(packed: usize) -> (usize, usize) {
 fn result(submitted: usize, word: &[u8], base: f32, stamps: &[f32]) -> Option<i32> {
     let first = base + stamps.first()?;
     let last = base + stamps.last()?;
-    let age = age(
+    let offset = age(
         submitted,
         first,
         last,
         word.starts_with(b"os_ic_") || word.starts_with(b"music_"),
     );
+    // The three tokens of "а ли са" can follow a silent reset while the
+    // input counter is still running. Only repair an otherwise unusable age.
+    // Leave custom graphs, malformed timestamps and long matches alone.
+    if word == "алиса".as_bytes()
+        && stamps.len() == 3
+        && offset.is_some_and(|ms| ms > ADDRESS_LIMIT_MS)
+        && (first..=last).contains(&(base + stamps[1]))
+    {
+        return age(submitted, first, last, true)
+            .filter(|ms| (1..=ADDRESS_LIMIT_MS).contains(ms))
+            .or(offset);
+    }
     if !matches!(
         word,
         b"music_quieter" | b"music_louder" | b"music_quieter_long" | b"music_louder_long"
     ) {
-        return age;
+        return offset;
     }
-    let Some(start @ 1..=2400) = age else {
+    let Some(start @ 1..=2400) = offset else {
         return Some(MASK);
     };
     let end = start - ((last - first) * 1000.).round() as i32;
@@ -118,6 +131,24 @@ pub unsafe extern "C" fn os_wake_result_age(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn late_alice_after_decoder_reset_uses_the_current_speech_not_old_audio() {
+        let name = "алиса".as_bytes();
+        let first = [0., 0.08, 0.24];
+        assert_eq!(result(2720 * 16, name, 0., &first), Some(800));
+        assert_eq!(result(2720 * 16, name, 0.04, &first), Some(760));
+        assert_eq!(result(4000 * 16, name, 0., &[0., 0.24, 0.48]), Some(800));
+        // A genuine long utterance, or an unknown graph, keeps its old age.
+        assert_eq!(result(2080 * 16, name, 0., &[0., 0.6, 1.4]), Some(2080));
+        assert_eq!(result(1440 * 16, name, 0., &first), Some(1440));
+        assert_eq!(result(2720 * 16, b"custom", 0., &first), Some(2720));
+        assert_eq!(result(2720 * 16, name, 0., &[0., 0.24]), Some(2720));
+        for bad in [[0., 0.28, 0.24], [0., f32::NAN, 0.24], [0., 0.12, 0.25]] {
+            assert_eq!(result(2720 * 16, name, 0., &bad), Some(2720));
+        }
+        assert_eq!(result(2721 * 16, name, 0., &first), Some(2721));
+    }
+
     #[test]
     fn volume_only_combines_two_edges_and_checks_the_second_timestamp() {
         let word = b"music_quieter_long";

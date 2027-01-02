@@ -252,7 +252,8 @@ public:
         const uint32_t flags = (s.eq16_enabled ? 1U : 0U) |
             (s.pro_c2_enabled ? 2U : 0U) | (s.pro_l2_enabled ? 4U : 0U) |
             (s.pro_l2_true_peak ? 8U : 0U) | (s.pro_l2_oversampling >= 8 ? 16U : 0U) |
-            (ctx.idle ? 32U : 0U) | (new_utterance_ ? 64U : 0U);
+            (ctx.idle ? 32U : 0U) | (new_utterance_ ? 64U : 0U) |
+            (!ctx.clocked && (ctx.voice_stream() || ctx.wyoming) ? 128U : 0U);
         const uint32_t source = ctx.measurement ? 3U : ctx.wyoming ? 2U : (ctx.voice_stream() || ctx.clocked) ? 1U : 0U;
         const studio::Profile profile{
             s.eq16_bands, s.pre_gain_db, s.pro_c2_amount, s.pro_l2_ceiling_dbtp,

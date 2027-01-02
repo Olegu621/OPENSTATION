@@ -94,11 +94,11 @@ impl Session {
         self.expire(now);
         let mut v = json!({"generation":self.generation,"error":self.error,
             "busy":self.flight.is_some(),"supported":flag(f,"hasRemote")});
-        if let Some(g) = self.grant.as_ref() {
-            if now < g.expires {
-                v["userCode"] = json!(g.user);
-                v["poll"] = json!(self.flight.is_none() && now >= g.next);
-            }
+        if let Some(g) = self.grant.as_ref()
+            && now < g.expires
+        {
+            v["userCode"] = json!(g.user);
+            v["poll"] = json!(self.flight.is_none() && now >= g.next);
         }
         if self.confirming.is_some() {
             v["confirming"] = json!(true);

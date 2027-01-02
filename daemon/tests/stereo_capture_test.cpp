@@ -96,4 +96,28 @@ int main() {
     assert(!connected);
     slave.on_stop();
     std::puts("Stereo capture OK: silent reference fallback, 48k + 16k, 5 UDP packets, 1346 frames");
+#if defined(OPENSTATION_RUST_MEDIA) && (defined(__ANDROID__) || defined(__linux__))
+    // Two Max units can report the same Android placeholder address.
+    // Exercise the real automatic negotiation without pinned IPs or roles.
+    a.get_device_id = b.get_device_id = [] { return "mac-02:00:00:00:00:00"; };
+    a.get_device_name = b.get_device_name = [] { return "OpenStation Max"; };
+    a.set_master_capture = {};
+    b.play_pcm = {};
+    StereoPairPlugin first(a), second(b);
+    const std::map<std::string, Value> automatic{{"port", Value::make_int(32752)}};
+    assert(first.on_init(automatic, true));
+    assert(second.on_init(automatic, true));
+    wait_until([&] {
+        return first.get_runtime_json().get("state")->as_str() == "connected" &&
+               second.get_runtime_json().get("state")->as_str() == "connected";
+    });
+    const auto left = first.get_runtime_json(), right = second.get_runtime_json();
+    assert(left.get("peerIp")->as_str() == b.bind_ip_override);
+    assert(right.get("peerIp")->as_str() == a.bind_ip_override);
+    assert(left.get("effectiveRole")->as_str() != right.get("effectiveRole")->as_str());
+    assert(left.get("effectiveChannel")->as_str() != right.get("effectiveChannel")->as_str());
+    first.on_stop();
+    second.on_stop();
+    std::puts("Stereo auto discovery OK: identical MAC and station name");
+#endif
 }

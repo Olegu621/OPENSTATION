@@ -1,6 +1,7 @@
 //! Local, fully spoken requests. Keep dictation verbatim. Questions may
 //! read a clock but must not be reinterpreted as a request to operate hardware.
-use super::{Kind, Reply, duration, media, prefix, request, schedule, single, software, suffix};
+use super::super::volume::quantity;
+use super::{Kind, Reply, immediate_target, media, prefix, request, schedule, software, suffix};
 use std::borrow::Cow;
 
 fn clean(s: &str) -> &str {
@@ -9,19 +10,27 @@ fn clean(s: &str) -> &str {
 }
 pub(super) fn strip_name<'a>(s: &'a str, name: &str) -> &'a str {
     let s = clean(s);
-    if !name.is_empty() {
-        if let Some(q) = s
+    if !name.is_empty()
+        && let Some(q) = s
             .strip_prefix(name)
             .filter(|q| q.is_empty() || q.starts_with([' ', ',']))
-        {
-            return clean(q);
-        }
+    {
+        return clean(q);
     }
     s
 }
 
 fn single_device(q: &str) -> bool {
-    if !single(q, 120) || q.contains(['"', '\'', '«', '»', '“', '”', '„']) {
+    // Audio commands with a target or a future time must not be resolved
+    // as a fuzzy on/off match against the user's switches.
+    if !immediate_target(q, 120)
+        || q.contains(['"', '\'', '«', '»', '“', '”', '„'])
+        || q.starts_with("радио ")
+        || q.starts_with("звук ")
+        || q.starts_with("весь звук ")
+        || q.ends_with("мою волну")
+        || q.ends_with("режим моей волны")
+    {
         return false;
     }
     !q.split([' ', ',', '.', ':', ';', '!', '?', '(', ')', '-'])
@@ -29,6 +38,9 @@ fn single_device(q: &str) -> bool {
             matches!(
                 w,
                 "не" | "нет"
+                    | "и"
+                    | "или"
+                    | "либо"
                     | "если"
                     | "когда"
                     | "таймер"
@@ -157,40 +169,43 @@ fn words(s: &str) -> Cow<'_, str> {
 
 fn polite(s: &str) -> Cow<'_, str> {
     let s = request(s);
-    if let Some(pos) = s.find([' ', ',']) {
-        if let Some(tail) = prefix(&s[pos..], &[", пожалуйста, ", " пожалуйста "])
-        {
-            return Cow::Owned(format!("{} {tail}", &s[..pos]));
-        }
+    if let Some(pos) = s.find([' ', ','])
+        && let Some(tail) = prefix(&s[pos..], &[", пожалуйста, ", " пожалуйста "])
+    {
+        return Cow::Owned(format!("{} {tail}", &s[..pos]));
     }
     Cow::Borrowed(s)
 }
 
 fn volume(s: &str) -> Option<Reply> {
-    let q = if let Some(q) = prefix(s, &["сделай звук на ", "поставь звук на "])
-    {
-        q
-    } else {
-        let q = prefix(
-            s,
-            &[
-                "громкость ",
-                "поставь громкость ",
-                "установи громкость ",
-                "сделай громкость ",
-                "выставь громкость ",
-            ],
-        )?;
+    if let Some(target) = prefix(s, &["выключи ", "отключи "]) {
+        let target = target.strip_prefix("весь ").unwrap_or(target);
+        if matches!(target, "звук" | "звук на колонке" | "звук на станции")
+        {
+            return Some(Reply::value(Kind::Volume, 0));
+        }
+    }
+    let q = if let Some(q) = s.strip_prefix("громкость ") {
         prefix(q, &["на ", "до "]).unwrap_or(q)
-    };
-    let q = clean(suffix(q, &[" процентов", " процента", " процент", "%"]).unwrap_or(q));
-    let n = if matches!(q, "ноль" | "0") {
-        Some(0)
     } else {
-        duration::number(q).filter(|v| *v > 0)
+        let q = prefix(s, &["поставь ", "установи ", "сделай ", "выставь "])?;
+        let q = q.strip_prefix("мне ").unwrap_or(q);
+        if let Some(q) = q.strip_prefix("громкость ") {
+            prefix(q, &["на ", "до "]).unwrap_or(q)
+        } else {
+            prefix(q, &["звук на ", "звук до "])?
+        }
+    };
+    // Keep a leading decimal comma. ",5 процента" is not five percent.
+    let q = suffix(q, &[" процентов", " процента", " процент", "%"])
+        .unwrap_or(q)
+        .trim();
+    let n = match q.split_once(' ') {
+        None => quantity(&[q]),
+        Some((tens, units)) => quantity(&[tens, units]),
     };
     Some(match n {
-        Some(v @ 0..=100) => Reply::value(Kind::Volume, v),
+        Some(v) => Reply::value(Kind::Volume, v),
         _ => Reply::message(
             Kind::Invalid,
             0,
@@ -229,6 +244,8 @@ pub(super) fn parse(text: &str, name: &str) -> Reply {
         | "сколько осталось на таймере"
         | "сколько осталось до таймера"
         | "сколько времени осталось на таймере"
+        | "сколько осталось на текущем таймере"
+        | "сколько времени осталось на текущем таймере"
         | "сколько осталось по таймеру" => {
             return Reply::new(Kind::Remaining);
         }
@@ -258,7 +275,7 @@ pub(super) fn parse(text: &str, name: &str) -> Reply {
             .filter(|q| q.is_empty() || q.starts_with(' '))
         {
             let q = clean(q);
-            return if q.is_empty() || single(q, 240) {
+            return if q.is_empty() || immediate_target(q, 240) {
                 Reply::message(Kind::Library, 0, q)
             } else {
                 Reply::new(Kind::Unknown)
@@ -275,10 +292,16 @@ pub(super) fn parse(text: &str, name: &str) -> Reply {
             "сценарий ",
         ],
     ) {
-        let q = clean(q);
-        if !q.is_empty() && q.len() <= 80 {
+        let q = clean(prefix(q, &["с названием ", "под названием "]).unwrap_or(q));
+        let q = q
+            .strip_prefix('«')
+            .and_then(|v| v.strip_suffix('»'))
+            .or_else(|| q.strip_prefix('"').and_then(|v| v.strip_suffix('"')))
+            .unwrap_or(q);
+        if !q.contains(['"', '«', '»']) && immediate_target(q, 80) {
             return Reply::message(Kind::Scene, 1, q);
         }
+        return Reply::new(Kind::Unknown);
     }
     if matches!(
         s,
@@ -334,7 +357,135 @@ mod tests {
         }
     }
     #[test]
+    fn precise_local_requests_are_scoped_to_the_speaker() {
+        for (request, level) in [
+            ("алиса, поставь мне громкость на 37%", 37),
+            ("выставь, пожалуйста, громкость до сорока", 40),
+            ("сделай звук до тридцати трёх процентов", 33),
+            ("сделай мне звук на двадцать пять процентов", 25),
+            ("установи мне громкость сто", 100),
+        ] {
+            let r = parse(request, "алиса");
+            assert_eq!((r.kind, r.value), (Kind::Volume, level), "{request}");
+        }
+        for text in [
+            "не ставь будильник на 6:00, я передумал",
+            "музыку не останавливай, пусть себе играет",
+            "пожалуйста, не убавляй сейчас громкость",
+            "я не прошу тебя включать радио",
+            "нет, выключать звук не надо",
+            "громкость на колонке 25 процентов?",
+            "поставь мне громкость на телевизоре на 35",
+            "сделай мне громкость на 35 и выключи таймер",
+        ] {
+            assert!(
+                matches!(parse(text, "алиса").kind, Kind::Unknown | Kind::Invalid),
+                "{text}"
+            );
+        }
+        let r = parse("алиса, переключи, пожалуйста, на следующую песню", "алиса");
+        assert_eq!(r.media, super::super::Media::Next);
+        assert_eq!(
+            parse("сколько времени осталось на текущем таймере?", "алиса").kind,
+            Kind::Remaining
+        );
+    }
+
+    #[test]
+    fn audio_requests_must_not_look_up_relays() {
+        for text in [
+            "алиса выключи весь звук на колонке",
+            "отключи звук на станции",
+            "выключи звук",
+        ] {
+            let r = parse(text, "алиса");
+            assert_eq!((r.kind, r.value), (Kind::Volume, 0), "{text}");
+        }
+        for text in [
+            "выключи звук на телевизоре",
+            "включи мою волну",
+            "включи мне сейчас мою волну",
+            "включи спокойный режим моей волны",
+            "выключи звук на колонке и включи свет",
+            "выключи звук через 2 минуты",
+            "выключи звук если я усну",
+        ] {
+            assert_eq!(parse(text, "").kind, Kind::Unknown, "{text}");
+        }
+        assert_eq!(parse("выключи звуковую панель", "").kind, Kind::ZigbeeOff);
+    }
+
+    #[test]
+    fn fractions_never_turn_into_whole_volume_percentages() {
+        for request in [
+            "громкость ,5 процента",
+            "сделай громкость на ,5%",
+            "установи громкость ,25 процентов",
+            "поставь громкость на .5 процента",
+            "поставь громкость 1,5",
+        ] {
+            assert_eq!(parse(request, "").kind, Kind::Invalid, "{request}");
+        }
+        assert_eq!(parse("поставь громкость на 37 %", "").value, 37);
+    }
+
+    #[test]
+    fn commands_with_additional_actions_are_never_an_exact_target() {
+        for request in [
+            "включи лампу на пять минут",
+            "включи свет через минуту",
+            "выключи розетку в 22:00",
+            "включи гирлянду завтра",
+            "включи свет, нет, передумал",
+            "выключи вентилятор позже",
+            "сценарий тишина, ой, не надо",
+            "включи радио маяк через три минуты",
+            "запусти сценарий проветривание через час",
+            "включи лампу когда я вернусь",
+            "выключи люстру на час",
+            "включи свет на 30мин",
+            "включи свет, выключи лампу",
+            "включи радио маяк,выключи колонку",
+            "включи радио маяк а потом потише",
+            "выполни сценарий ночь если никого нет",
+            "включи сценарий кино и выключи лампу",
+            "включи радио маяк и останови таймер",
+            "включи лампу и чайник",
+            "включи радио маяк, затем отключи звук",
+            "включи радио маяк,если захочешь",
+            "включи радио маяк не надо",
+            "поставь будильник на 07:25 с радио мир потом выключи",
+            "поставь будильник на 07:25 с радио мир потом стоп",
+        ] {
+            assert_eq!(parse(request, "").kind, Kind::Unknown, "{request}");
+        }
+        for (request, kind) in [
+            ("включи розетку 2", Kind::ZigbeeOn),
+            ("включи свет на кухне", Kind::ZigbeeOn),
+            ("выключи свет в комнате 2", Kind::ZigbeeOff),
+            ("включи радио европа плюс", Kind::Media),
+            ("найди видео волк и заяц", Kind::Media),
+            ("запусти сценарий утро", Kind::Scene),
+        ] {
+            assert_eq!(parse(request, "").kind, kind, "{request}");
+        }
+    }
+
+    #[test]
     fn noun_and_note() {
+        for request in [
+            "выполни сценарий с названием «тихий вечер»",
+            "активируй сценарий под названием \"тихий вечер\"",
+            "включи сценарий тихий вечер",
+        ] {
+            let r = parse(request, "");
+            assert_eq!(r.kind, Kind::Scene);
+            assert_eq!(&r.text[..r.size], "тихий вечер".as_bytes());
+        }
+        assert_eq!(
+            parse("включи сценарий «сон» и «свет»", "").kind,
+            Kind::Unknown
+        );
         assert_eq!(noun("подсветку в кухне", true), ("подсветка", " в кухне"));
         assert_eq!(noun("лампы", true), ("лампы", ""));
         assert_eq!(noun("лампы", false), ("лампа", ""));

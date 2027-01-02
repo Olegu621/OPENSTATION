@@ -60,7 +60,7 @@ pub(crate) fn separate<T, U>(a: *const T, na: usize, b: *const U, nb: usize) -> 
 const MUSIC: i32 = 44_100;
 const STEP: u32 = 300;
 const POSITIONS: usize = (HZ / STEP) as usize;
-const _: () = assert!(HZ % STEP == 0 && MUSIC as u32 % STEP == 0);
+const _: () = assert!(HZ.is_multiple_of(STEP) && (MUSIC as u32).is_multiple_of(STEP));
 
 pub(crate) struct MusicTable {
     rows: [Kernel; POSITIONS],
@@ -380,7 +380,7 @@ pub(crate) fn write<const DITHER: bool>(
     pcm: &mut [i16],
     state: &mut u64,
 ) {
-    for ((&l, &r), frame) in left.iter().zip(right).zip(pcm.chunks_exact_mut(2)) {
+    for ((&l, &r), frame) in left.iter().zip(right).zip(pcm.as_chunks_mut::<2>().0) {
         frame[0] = encode::<DITHER>(l, state);
         frame[1] = encode::<DITHER>(r, state);
     }

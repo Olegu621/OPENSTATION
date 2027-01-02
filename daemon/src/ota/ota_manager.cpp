@@ -1652,6 +1652,12 @@ bool OtaManager::fetch_and_parse_manifest(std::string& out_err, bool allow_missi
             out_err.clear();
             return true;
         }
+#ifdef OPENSTATION_RUST_OTA
+        if (const auto* hint = ota_rust::os_ota_dns_hint(last_err)) {
+            out_err = hint;
+            return false;
+        }
+#endif
         out_err = "Не удалось получить manifest.json с GitHub: " + last_err;
         return false;
     }

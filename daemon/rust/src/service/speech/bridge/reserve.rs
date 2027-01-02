@@ -214,7 +214,9 @@ pub unsafe extern "C" fn os_kvant_speak(
         let mut player = Playback::new(output.ok_or(UNAVAILABLE)?, &consumer);
         for bytes in raw.chunks(1920) {
             let mono = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|p| i16::from_le_bytes([p[0], p[1]]))
                 .collect();
             player.enqueue(pcm::Block { rate: 48000, mono })?;

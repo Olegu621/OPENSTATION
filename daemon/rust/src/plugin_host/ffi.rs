@@ -164,12 +164,11 @@ unsafe extern "C" fn os_host_call(
         Some(unsafe { std::slice::from_raw_parts(input, len) })
     };
     let reply = request(data, !ctx.is_null());
-    if let Some((text, ms)) = reply.display {
-        if let Ok(line) = CString::new(text) {
-            if !ctx.is_null() {
-                unsafe { display(ctx, line.as_ptr(), ms) };
-            }
-        }
+    if let Some((text, ms)) = reply.display
+        && let Ok(line) = CString::new(text)
+        && !ctx.is_null()
+    {
+        unsafe { display(ctx, line.as_ptr(), ms) };
     }
     unsafe {
         *status = reply.status;

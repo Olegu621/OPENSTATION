@@ -56,6 +56,15 @@
 
 namespace openstation {
 
+// Video is eligible for addressed speech. Dialogue in a movie must not
+// authorize an unaddressed one-word change of volume.
+static bool addressed_playback(const AssistantCallbacks& cb) {
+#ifdef OPENSTATION_RUST_WAKE
+    if (cb.video_active && cb.video_active()) return true;
+#endif
+    return cb.is_music_playing && cb.is_music_playing();
+}
+
 namespace {
 
 constexpr const char* kGeminiHost = "generativelanguage.googleapis.com";
@@ -628,7 +637,9 @@ void AssistantManager::start_voice_stop_worker() {
             const bool alarm = check_player && cb_.is_alarm_ringing && cb_.is_alarm_ringing();
             const bool tail = trigger == MusicTrigger::Idle && cb_.is_playback_or_tail_active &&
                 cb_.is_playback_or_tail_active();
-            const bool track = check_player && !alarm && !tail && cb_.is_music_playing && cb_.is_music_playing();
+            const bool track = check_player && !alarm && !tail &&
+                (trigger == MusicTrigger::Named ? addressed_playback(cb_) :
+                    cb_.is_music_playing && cb_.is_music_playing());
 #ifdef OPENSTATION_RUST_WAKE
             if (music == QuickCommand::LocalPhrase) {
                 const auto flags = voice_dispatch_flags(
@@ -1122,7 +1133,7 @@ void AssistantManager::feed_audio_16k(const int16_t* samples, size_t count, floa
                 || wake_ffi::os_instant_revision(true)
 #endif
             ) &&
-            cb_.is_music_playing && cb_.is_music_playing();
+            addressed_playback(cb_);
         namespace wr = wake_route;
         const auto feed = wr::feed(
             wr::when(idle, wr::Idle) | wr::when(stock_active, wr::Stock) |
@@ -1444,7 +1455,7 @@ void AssistantManager::handle_voice_stop(bool bare_stop, uint64_t expected_epoch
     const auto target = voice_stop_target(reply_pending, playback, !idle,
         c.voice_commands_enabled(), c.quick_commands, bare_stop,
         steady_now_ms() < named_reply_stop_until_ms_.load(), initial,
-        initial && bare_stop && cb_.is_music_playing && cb_.is_music_playing(),
+        initial && bare_stop && addressed_playback(cb_),
         c.wake_word_enabled && c.quick_music_commands && cb_.short_music_command &&
             !remote_turn_ && !alarm_ringing_now);
     if (target == VoiceStopTarget::Ignore) return;
@@ -2163,6 +2174,11 @@ std::string AssistantManager::personalize_system_prompt(std::string custom_sp,
 }
 
 std::string AssistantManager::profile_voice_locked(const AssistantConfig& c) const {
+#ifdef OPENSTATION_RUST_CATALOG
+    // A Realtime/Gemini persona voice cannot override a ChatGPT Live choice.
+    if (uses_chatgpt_oauth(c) && catalog::accepts(catalog::Live, c.openai_oauth_realtime_model))
+        return c.openai_oauth_voice;
+#endif
     if (profile_override_active_ && !profile_override_.voice_name.empty()) {
         const char* provider = (uses_openai(c) || uses_chatgpt_oauth(c)) ? "openai" : "gemini";
         const auto mapped = personas::adapt_voice(provider, profile_override_.voice_name);
@@ -2351,6 +2367,16 @@ std::vector<int16_t> AssistantManager::capture_voice_for_chat(TriggerSource src,
     return collected;
 }
 
+#ifdef OPENSTATION_RUST_WAKE
+static bool audio_tool_conflicts(const std::string& tool, const json::Value& args,
+                                 const std::string& text, const std::string& names) {
+    using spoken_ffi::bytes;
+    return spoken_ffi::os_audio_conflict(bytes(tool), bytes(text), bytes(names),
+        bytes(voice_intent::str_field(args, "action")),
+        bytes(tool == "set_volume" ? args.dump(-1) : std::string{})) != 0;
+}
+#endif
+
 std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const std::string& text) {
     using json::Value;
     const bool hosted = cfg.routing == "cloud";
@@ -2502,6 +2528,12 @@ std::string AssistantManager::chat_completion(const AssistantConfig& cfg, const 
                 SessionToolCallScope scope;
                 std::string routed_tool = tool_name;
                 voice_intent::route(text, routed_tool, args_obj);
+#ifdef OPENSTATION_RUST_WAKE
+                if (audio_tool_conflicts(routed_tool, args_obj, text, cfg.kws_keywords)) {
+                    tool_res["ok"] = Value::make_bool(false);
+                    tool_res["error"] = Value::make_str("Нет прямой просьбы о таком изменении звука. Уточни команду.");
+                } else
+#endif
                 tool_res = cb_.execute_tool(routed_tool, args_obj, &session_abort_);
                 if (tool_res.is_obj()) {
                     if (routed_tool == "stop_assistant") return "";
@@ -2576,6 +2608,22 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
 #endif
     bool auto_followup = false;
     ArtistRequestContext cloud_artist;
+    // Both subscription paths use the same permission-filtered tool catalog.
+    auto codex_turn = [&](const std::string& input, std::string& output, std::string& error,
+                          const void* task = nullptr, const std::atomic<bool>* stop = nullptr) {
+        const auto instructions = build_session_prompt(cfg, style);
+        const auto opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
+        const auto tools = openai_rt::convert_tool_decls(
+            build_tool_decls(cfg, "openai", cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr(), opts));
+        const auto history = snapshot_context();
+        {
+            std::lock_guard<std::mutex> lk(hist_mu_);
+            const auto clean = trim_str(input);
+            if (!clean.empty()) conversation_.append("user", clean, 0);
+        }
+        return cb_.chatgpt_oauth_turn(cfg, instructions, history, input, tools, output, error,
+                                      stop ? stop : &session_abort_, task);
+    };
     for (unsigned turn=0; turn<8 && running_ && !session_abort_; ++turn) {
         route(oauth_route ? "chatgpt_oauth_codex"
                           : (cfg.routing == "pc" || cfg.routing == "cloud" || local ? cfg.routing : "local"));
@@ -2592,8 +2640,9 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                 const bool oauth_logged = oauth_route && cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in();
                 const bool giga_am_avail = !custom_stt && cfg.giga_am_asr_enabled && GigaAmAsr::model_files_available();
                 const bool vosk = local && OfflineAsr::shared().is_ready();
-                const bool deepseek_stt = !local && !custom_stt && !giga_am_avail && deepseek_voice::selected(cfg);
-                const bool whisper_stt = !local && !custom_stt && !giga_am_avail && !deepseek_stt && deepseek_voice::whisper_supported(cfg);
+                const bool other_stt = !local && !oauth_route && !custom_stt && !giga_am_avail;
+                const bool deepseek_stt = other_stt && deepseek_voice::selected(cfg);
+                const bool whisper_stt = other_stt && !deepseek_stt && deepseek_voice::whisper_supported(cfg);
                 if (local && !vosk && !giga_am_avail) {
                     answer="Локальное распознавание речи пока не готово.";
                 } else if (cfg.gemini_api_key.empty() && live_route) {
@@ -2626,6 +2675,43 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                             std::string stt_err;
                             bool stt_ok = false;
 #if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+                            if (oauth_logged && catalog::accepts(catalog::Live, cfg.openai_oauth_realtime_model) &&
+                                cb_.live_offer && cb_.speech_output && cb_.speech_block && cb_.chatgpt_oauth_turn) {
+                                route("chatgpt_oauth_live");
+                                speech_ffi::Turn stream{speech, cb_, cancelled, [&]{ set_state(AssistantState::Speaking); }};
+                                bool delegated = false;
+                                speech_ffi::Live call{
+                                    [&](const auto& body){ return cb_.live_offer(cfg.openai_oauth_proxy, body, &session_abort_); },
+                                    [&](const std::string& input, const void* task, const std::atomic<bool>* stop) -> std::string {
+                                        if (cancelled() || delegated) return {};
+                                        delegated = true;
+                                        std::string output, error;
+                                        if (!codex_turn(input, output, error, task, stop)) return "Нет подтверждения от Codex.";
+                                        return output;
+                                    }};
+                                auto result = speech_ffi::result(speech_ffi::os_codex_live_turn(
+                                    speech_ffi::view(MdnsResponder::detect_local_ipv4()), pcm.data(), pcm.size(),
+                                    cb_.speech_output, &stream, speech_ffi::Turn::block, &call, speech_ffi::Live::exchange,
+                                    speech_ffi::view(cfg.openai_oauth_voice)));
+                                if (cancelled()) return true;
+                                const bool ok = result["ok"].as_bool();
+                                const auto error = result["error"].as_str();
+                                if (cb_.live_status) cb_.live_status(ok, ok ? result["model"].as_str() : error);
+                                if (ok) {
+                                    text = result["input"].as_str();
+                                    answer = result["text"].as_str();
+                                    { std::lock_guard<std::mutex> lk(hist_mu_); last_user_text_=text; last_model_text_=answer; }
+                                    if (!text.empty()) { append_history("user", text, !delegated); emit_event("message","user",text); }
+                                    if (!answer.empty()) { append_history("model", answer, true); emit_event("message","model",answer); }
+                                    initial_wake_command_.store(false);
+                                    return true;
+                                }
+                                if (delegated || result["committed"].as_bool() || !stream.publish) {
+                                    set_error(error, false);
+                                    return true;
+                                }
+                                route("chatgpt_oauth_codex");
+                            }
                             if (custom_stt) {
                                 speech_ffi::Turn request{speech, cb_, cancelled, {}};
                                 auto heard = request.hear(pcm);
@@ -2646,7 +2732,7 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                                 } else if (!stt_ok && !session_abort_ && oauth_logged && cb_.transcribe_oauth_audio) {
                                     stt_ok = cb_.transcribe_oauth_audio(pcm, text, stt_err, &session_abort_) && !trim_str(text).empty();
                                 }
-                                if (!local && !deepseek_stt && !stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
+                                if (!local && !oauth_route && !deepseek_stt && !stt_ok && !session_abort_ && !cfg.gemini_api_key.empty() && cb_.transcribe_audio) {
                                     std::string g_err;
                                     stt_ok = cb_.transcribe_audio(pcm, text, g_err) && !trim_str(text).empty();
                                     if (!stt_ok && stt_err.empty()) stt_err = g_err;
@@ -2756,18 +2842,8 @@ bool AssistantManager::route_turn(uint64_t sid, TriggerSource& src, std::string&
                     if (!cb_.is_chatgpt_oauth_logged_in || !cb_.is_chatgpt_oauth_logged_in() || !cb_.chatgpt_oauth_turn) {
                         answer = "Выполните вход в ChatGPT через веб-панель в разделе Алиса.";
                     } else {
-                        const std::string instructions = build_session_prompt(cfg, style);
-                        const ToolCatalogOptions tool_opts = cb_.get_tool_options ? cb_.get_tool_options() : ToolCatalogOptions{};
-                        const json::Value tools = openai_rt::convert_tool_decls(
-                            build_tool_decls(cfg, "openai", cb_.get_plugin_tools ? cb_.get_plugin_tools() : json::Value::make_arr(), tool_opts));
-                        const auto history_snap = snapshot_context();
-                        {
-                            std::lock_guard<std::mutex> lk(hist_mu_);
-                            const std::string clean_u = trim_str(text);
-                            if (!clean_u.empty()) conversation_.append("user", clean_u, 0);
-                        }
                         std::string oa_err;
-                        if (!cb_.chatgpt_oauth_turn(cfg, instructions, history_snap, text, tools, answer, oa_err, &session_abort_)) {
+                        if (!codex_turn(text, answer, oa_err)) {
                             LOGW("Assistant", "ChatGPT OAuth turn failed: %s", oa_err.c_str());
                             answer = oa_err.empty() ? "Не удалось получить ответ от ChatGPT." : oa_err;
                         }
@@ -3562,6 +3638,9 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     if (running_.load() && !session_abort_.load() &&
         uses_chatgpt_oauth(cfg_snap) && style != SessionStyle::Home &&
         cb_.is_chatgpt_oauth_logged_in && cb_.is_chatgpt_oauth_logged_in() &&
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+        !catalog::accepts(catalog::Live, cfg_snap.openai_oauth_realtime_model) &&
+#endif
         cb_.mint_chatgpt_realtime_key) {
         std::string rt_err;
         if (cb_.mint_chatgpt_realtime_key(cfg_snap, oauth_rt_key, oauth_rt_model, oauth_rt_hosts, rt_err, &session_abort_) &&
@@ -4617,7 +4696,11 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         res = Value::make_obj();
                         res["ok"] = Value::make_bool(false);
                         res["error"] = Value::make_str("Уточни, какой таймер или будильник надо отменить.");
-                    } else if ((name == "bluetooth_control" &&
+                    } else if (
+#ifdef OPENSTATION_RUST_WAKE
+                               audio_tool_conflicts(name, args, request, wake_name) ||
+#endif
+                               (name == "bluetooth_control" &&
                                 bluetooth_change_conflicts(request, action.empty() ? "discoverable" : action, wake_name)) ||
                                (name == "set_mic_mute" &&
                                 (!muted || !muted->is_bool() || microphone_change_conflicts(request, muted->as_bool(), wake_name))) ||

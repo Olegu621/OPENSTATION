@@ -9,6 +9,13 @@ mod graphs;
 const MARKER: &str = "▁";
 const DEFAULT: &[u8] = "▁а ли са @алиса\n".as_bytes();
 
+pub(super) fn stock_alice(names: &[u8]) -> bool {
+    names.trim_ascii() == DEFAULT.trim_ascii()
+}
+
+// Private decoder alternatives, never valid names or local commands.
+pub(super) const REJECT: &[u8] = b"os_reject_";
+
 /// Byte offsets are stable across moves. One contiguous pool stores all tokens,
 /// including non-text entries from the model. Never borrow the input file.
 #[derive(Default)]

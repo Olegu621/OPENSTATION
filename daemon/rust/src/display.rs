@@ -54,18 +54,16 @@ impl Screen {
                     .find_map(|s| s.strip_prefix("cur="))?;
                 let (w, h) = current.split_once('x')?;
                 dims = Some((w.parse().ok()?, h.parse().ok()?));
-            } else if primary {
-                if let Some(v) = line.strip_prefix("mDisplayInfoOverscan=") {
-                    let (a, b) = v.strip_prefix('[')?.strip_suffix(']')?.split_once("][")?;
-                    let (l, t) = a.split_once(',')?;
-                    let (r, b) = b.split_once(',')?;
-                    insets = Some([
-                        l.parse().ok()?,
-                        t.parse().ok()?,
-                        r.parse().ok()?,
-                        b.parse().ok()?,
-                    ]);
-                }
+            } else if primary && let Some(v) = line.strip_prefix("mDisplayInfoOverscan=") {
+                let (a, b) = v.strip_prefix('[')?.strip_suffix(']')?.split_once("][")?;
+                let (l, t) = a.split_once(',')?;
+                let (r, b) = b.split_once(',')?;
+                insets = Some([
+                    l.parse().ok()?,
+                    t.parse().ok()?,
+                    r.parse().ok()?,
+                    b.parse().ok()?,
+                ]);
             }
         }
         let (width, height) = dims?;

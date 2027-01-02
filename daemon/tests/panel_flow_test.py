@@ -779,6 +779,41 @@ def assistant_connection(browser):
         print("OK assistant retry, key, subscription, wizard and reload", w, h)
 
 
+def quick_phrase_fallback(browser):
+    ui = Panel(browser, 390, 844)
+    p = ui.page
+    rule = {"id": "pause", "action": "media_pause", "phrase": "поставь на паузу",
+            "playingOnly": True, "enabled": True, "arg": ""}
+    revision = "a1234567890abcde"
+    plugin = {"id": "instant-commands", "enabled": True, "builtin": True, "name": "Быстрые фразы",
+              "settingsSchema": [], "runtime": {"revision": revision, "enabled": True,
+                                                "rules": [rule], "ruleLabels": ["Пауза"]}}
+    ui.status["plugins"] = [plugin]
+    writes = []
+    def save(route):
+        writes.append(route.request.post_data_json)
+        route.fulfill(status=409, json={"error": "Список уже изменён"})
+    p.route("**/plugin-panel.js*", lambda r: r.abort())
+    p.route("**/api/plugins/settings", save)
+    p.reload()
+    p.locator("#instantVoiceMount .js-pl-open").evaluate("e => e.click()")
+    form = p.locator("#plModalSettingsBox")
+    phrase = form.locator("input[type=text]")
+    assert phrase.input_value() == rule["phrase"]
+    assert form.evaluate("e => e.scrollWidth <= e.clientWidth+1")
+    phrase.fill("останови музыку")
+    form.locator("input[type=checkbox]").evaluate("e => e.click()")
+    button = p.locator("#btnPlSaveSettings")
+    button.click()
+    p.wait_for_function("() => !document.querySelector('#btnPlSaveSettings').disabled")
+    assert writes == [{"id": plugin["id"], "settings": {"baseRevision": revision,
+                       "rules": [dict(rule, phrase="останови музыку", enabled=False)]}}]
+    assert phrase.input_value() == "останови музыку"
+    assert phrase.is_editable()
+    ui.close()
+    print("OK mobile quick phrases without Wasm, revision conflict and draft")
+
+
 def response_services(browser):
     for w, h, model in ((320, 568, "one"), (390, 844, "max"), (1280, 800, "max")):
         ui = Panel(browser, w, h, model)
@@ -829,6 +864,13 @@ def response_services(browser):
         p.locator("#haResponses > summary").click()
         remove = p.locator("#haResponseList button")
         remove.wait_for()
+        help_option = p.locator("#haResponseList input[type=checkbox]")
+        assert not help_option.is_checked()
+        help_option.click()
+        status.filter(has_text="Настройка справки сохранена").wait_for()
+        assert help_option.is_checked()
+        assert ui.writes("config")[-1]["homeAssistant"]["helpServices"] == [service]
+        assert ui.writes("config")[-1]["homeAssistant"]["expectedHelpServices"] == []
         assert reads == ["GET"]
         assert p.evaluate("document.documentElement.scrollWidth <= innerWidth+1")
         ui.ignore_config = True
@@ -840,6 +882,7 @@ def response_services(browser):
         status.filter(has_text="отозвано").wait_for()
         assert remove.count() == 0
         assert ui.writes("config")[-1]["homeAssistant"]["responseServices"] == []
+        assert ui.writes("config")[-1]["homeAssistant"]["helpServices"] == []
         assert not ui.writes("ha/service")
         ui.close()
         print("OK HA permission, discovery, retry, revoke", w, h, model)
@@ -1122,6 +1165,7 @@ def main():
             music_volume(browser)
             track_wave_from_search(browser)
             response_services(browser)
+            quick_phrase_fallback(browser)
             yandex_devices(browser)
             ring_and_volume(browser)
             hdmi_modes(browser)

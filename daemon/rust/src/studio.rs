@@ -7,6 +7,7 @@ use crate::{
     limiter::{self, Limiter},
     pcm::{self, Converter, Input, separate, valid},
 };
+mod speech;
 
 const BLOCK: usize = 480;
 const EQ: u32 = 1;
@@ -16,6 +17,7 @@ const TRUE_PEAK: u32 = 8;
 const X8: u32 = 16;
 const IDLE: u32 = 32;
 const UTTERANCE: u32 = 64;
+const SPEECH: u32 = 128;
 const STREAM: u32 = 1;
 const WYOMING: u32 = 2;
 const MEASUREMENT: u32 = 3;
@@ -61,6 +63,7 @@ impl Default for Meters {
 }
 
 struct Filters {
+    speech: speech::Envelope,
     eq: Eq16,
     compressor: Compressor,
     limiter: Limiter,
@@ -71,6 +74,7 @@ struct Filters {
 struct Plan {
     pre: f64,
     voice: f64,
+    speech_ceiling: Option<f64>,
     dither: bool,
 }
 
@@ -123,13 +127,37 @@ impl Filters {
             && p.voice.is_finite()
             && (p.voice - 1.).abs() > 0.01
         {
-            p.voice
+            p.voice.clamp(0.10, 4.)
         } else {
             1.
         };
         // Preserve the TPDF sequence even at compressor amount zero.
         let dither = normal && (rate != 48000 || pre != 1. || active != 0 || flags & COMPRESS != 0);
-        Plan { pre, voice, dither }
+        // STREAM also carries clocked music. Only protect tagged replies
+        // and Wyoming, leaving the 48 kHz unity bypass bit exact.
+        let protect =
+            p.source == WYOMING || (p.source == STREAM && (flags & SPEECH != 0 || voice != 1.));
+        if reset || !protect || flags & UTTERANCE != 0 {
+            self.speech.reset();
+        }
+        let speech_ceiling = (protect && (dither || voice != 1.)).then(|| {
+            if active & LIMIT != 0 {
+                let db = if p.ceiling.is_finite() {
+                    p.ceiling.clamp(-6., -0.05)
+                } else {
+                    -1.
+                };
+                10_f64.powf(db / 20.).min(0.96)
+            } else {
+                0.96
+            }
+        });
+        Plan {
+            pre,
+            voice,
+            speech_ceiling,
+            dither,
+        }
     }
 
     fn apply(
@@ -158,26 +186,14 @@ impl Filters {
             meters.momentary = block.momentary;
             meters.short = block.short;
         }
-        if plan.voice != 1. {
-            for x in left.iter_mut().chain(right.iter_mut()) {
-                *x = voice_gain(*x * plan.voice);
-            }
+        if let Some(ceiling) = plan.speech_ceiling {
+            self.speech.apply(left, right, plan.voice, ceiling);
         }
         if plan.dither {
             pcm::write::<true>(left, right, out, &mut self.seed);
         } else {
             pcm::write::<false>(left, right, out, &mut self.seed);
         }
-    }
-}
-
-#[inline]
-fn voice_gain(x: f64) -> f64 {
-    let v = x.abs();
-    if v <= 0.85 {
-        x
-    } else {
-        (0.85 + 0.145 * ((v - 0.85) / 0.145).tanh()).copysign(x)
     }
 }
 
@@ -261,7 +277,7 @@ impl Studio {
                 let right = usize::from(input.channels > 1);
                 for (src, dst) in samples
                     .chunks_exact(input.channels as usize)
-                    .zip(output.chunks_exact_mut(2))
+                    .zip(output.as_chunks_mut::<2>().0)
                 {
                     dst[0] = src[0];
                     dst[1] = src[right];
@@ -378,6 +394,7 @@ mod tests {
             (WYOMING, 2., 2000),
             (0, 2., 1000),
             (STREAM, 0.5, 500),
+            (STREAM, 0.1, 100),
             (MEASUREMENT, 2., 1000),
             (WYOMING, 1., 1000),
             (WYOMING, f64::NAN, 1000),
@@ -390,6 +407,63 @@ mod tests {
             assert_eq!(n, 2);
             assert_eq!(&out[..2], &[expected, -expected]);
         }
+    }
+
+    #[test]
+    fn boosted_24khz_speech_has_no_flat_tops_after_conversion() {
+        // A 500 Hz probe at 75% full scale drives the previous per-sample
+        // saturator hard. Compare the third harmonic after startup and allow
+        // arbitrary resampler phase. Take an integral number of periods.
+        use std::f64::consts::TAU;
+        let tone: Vec<i16> = (0..4800)
+            .map(|n| (24576. * (TAU * f64::from(n) / 48.).sin()).round() as i16)
+            .collect();
+        let render = |gain| {
+            let mut s = blank();
+            let mut p = profile();
+            p.flags = SPEECH;
+            p.voice = gain;
+            let mut pcm = vec![0; tone.len() * 4];
+            let (n, _) = s
+                .render(input(&tone, 24000, 1), &p, &tone, &mut pcm)
+                .unwrap();
+            assert_eq!(n, 9600);
+            pcm[2 * 2400..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|lr| f64::from(lr[0]) / 32768.)
+                .collect::<Vec<_>>()
+        };
+        let mut old = render(1.);
+        for x in &mut old {
+            *x *= 4.;
+            if x.abs() > 0.85 {
+                *x = (0.85 + 0.145 * ((x.abs() - 0.85) / 0.145).tanh()).copysign(*x);
+            }
+        }
+        let new = render(4.);
+        let third = |pcm: &[f64]| {
+            let magnitude = |harmonic: f64| {
+                let mut re = 0.;
+                let mut im = 0.;
+                for (n, x) in pcm.iter().enumerate() {
+                    let (sn, cs) = (TAU * harmonic * n as f64 / 96.).sin_cos();
+                    re += x * cs;
+                    im += x * sn;
+                }
+                f64::hypot(re, im)
+            };
+            magnitude(3.) / magnitude(1.)
+        };
+        let peak = new.iter().map(|x| x.abs()).fold(0., f64::max);
+        assert!((0.93..=0.961).contains(&peak));
+        println!(
+            "500 Hz, gain 4x, H3/F1 before {:.6}, after {:.6}",
+            third(&old),
+            third(&new)
+        );
+        assert!(third(&old) > 0.1 && third(&new) < 0.001);
     }
 
     #[test]

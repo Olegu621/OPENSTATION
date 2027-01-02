@@ -21,10 +21,10 @@ fn active() -> std::sync::MutexGuard<'static, Login> {
 
 impl Login {
     fn configure(&mut self, view: Option<&View<'_>>) {
-        if let (Some(s), Some(v)) = (&self.server, view) {
-            if s.matches(v) {
-                return;
-            }
+        if let (Some(s), Some(v)) = (&self.server, view)
+            && s.matches(v)
+        {
+            return;
         }
         if let Some(old) = self.server.take() {
             old.revoke();

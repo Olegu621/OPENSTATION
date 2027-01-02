@@ -27,7 +27,7 @@ internal class DspReceipt {
         // Allow hardware rounding, but never acknowledge a different band layout.
         fun matches(expected: DspCommand, headroom: Float, inputDb: Float,
                     full: Boolean, enabled: Boolean, actual: FloatArray): Boolean {
-            val input = (expected.preGainDb + headroom).coerceIn(-18f, 12f)
+            val input = expected.preGainDb + headroom
             if (!inputDb.isFinite() || !input.isFinite() || abs(inputDb - input) > 0.1f) return false
             if (!full) return true
             val bands = expected.postEqBands

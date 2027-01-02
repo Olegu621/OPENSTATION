@@ -136,7 +136,7 @@ int main() {
         TestDirectory temp("ha-response");
         DaemonConfig writer, reader;
         writer.path = reader.path = temp.path() + "/settings.json";
-        const auto grant = parse_patch(R"({"homeAssistant":{"responseServices":["script.usage","esphome.voltage"]}})");
+        const auto grant = parse_patch(R"({"homeAssistant":{"responseServices":["script.usage","esphome.voltage"],"helpServices":["esphome.voltage","script.unlisted"]}})");
         writer.from_json(grant);
         assert(writer.home_assistant.response_services.empty());
         writer.from_json(parse_patch(R"({"homeAssistant":{"url":"http://ha.local:8123","token":"test-account"}})"));
@@ -145,6 +145,7 @@ int main() {
         assert(writer.save() && reader.load());
         const auto approved = writer.home_assistant.response_services;
         assert(reader.home_assistant.response_services == approved);
+        assert(reader.home_assistant.help_services == std::set<std::string>{"esphome.voltage"});
         reader.from_json(parse_patch(R"({"homeAssistant":{"token":""}})"));
         assert(reader.home_assistant.response_services == approved);
         for (const char* patch : {
@@ -156,11 +157,13 @@ int main() {
             auto changed = reader;
             changed.from_json(parse_patch(patch));
             assert(changed.home_assistant.response_services.empty());
+            assert(changed.home_assistant.help_services.empty());
         }
         reader.from_json(parse_patch(R"({"homeAssistant":{"responseServices":["script.usage"]}})"));
         assert(reader.save() && writer.load());
         assert(writer.home_assistant.response_services.size() == 1);
         assert(writer.home_assistant.response_services.count("script.usage"));
+        assert(writer.home_assistant.help_services.empty());
     }
     {
         DaemonConfig buttons, restored;

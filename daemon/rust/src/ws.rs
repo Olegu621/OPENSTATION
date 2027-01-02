@@ -138,11 +138,13 @@ fn parse(head: &[u8]) -> Upgrade {
         }
     }
     result.length = length.unwrap_or(-1);
-    if upgrade && connection && line.starts_with(b"HTTP/1.1 ") {
-        if let Some(value) = accept {
-            result.accept_at = (value.as_ptr().addr() - head.as_ptr().addr()) as u32;
-            result.accept_len = value.len() as u32;
-        }
+    if upgrade
+        && connection
+        && line.starts_with(b"HTTP/1.1 ")
+        && let Some(value) = accept
+    {
+        result.accept_at = (value.as_ptr().addr() - head.as_ptr().addr()) as u32;
+        result.accept_len = value.len() as u32;
     }
     result
 }

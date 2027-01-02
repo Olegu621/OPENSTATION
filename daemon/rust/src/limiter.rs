@@ -140,7 +140,7 @@ fn interpolate<const N: usize>(h: &[Pair], kernel: &[[f64; 7]; TAPS / 2], peak: 
             }
         }
         let mut high = peak[ch].max(sums[0].abs());
-        for v in sums[1..].chunks_exact(2) {
+        for v in sums[1..].as_chunks::<2>().0 {
             high = high.max(v[0].abs() + v[1].abs());
         }
         peak[ch] = high;

@@ -19,6 +19,27 @@ fn load_rule(s: &Registry, text: &str, action: &str, arg: &str, playing: bool) -
     s.current() << 6
 }
 #[test]
+fn basic_editor_uses_current_titles_without_altering_storage() {
+    let s = loaded();
+    let snapshot = s.event("runtime", &Value::Null, false).unwrap();
+    let labels = snapshot["ruleLabels"].as_array().unwrap();
+    let rules = rules::parse(&snapshot["rules"]).unwrap();
+    assert_eq!(labels.len(), rules.len());
+    for (label, rule) in labels.iter().zip(&rules) {
+        assert!(label.as_str().unwrap().starts_with(rule.action.title));
+    }
+    let saved = s
+        .event(
+            "settings",
+            &json!({
+                "rules":snapshot["rules"],"baseRevision":snapshot["revision"]
+            }),
+            false,
+        )
+        .unwrap();
+    assert_eq!(saved, json!({"rules":snapshot["rules"]}));
+}
+#[test]
 fn startup_toggle_and_stop_are_fail_closed() {
     let s = Registry::new();
     assert_eq!(s.current(), 0);

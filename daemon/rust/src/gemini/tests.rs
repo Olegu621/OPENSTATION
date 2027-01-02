@@ -19,6 +19,33 @@ fn events(frame: &[u8], session: &mut Session) -> Vec<(Kind, String, i32)> {
 const CALL: &[u8] = br#"{"toolCall":{"functionCalls":[{"id":"a","name":"read"}]}}"#;
 
 #[test]
+fn caption_unifies_text_and_voice_only_within_one_turn() {
+    let mut session = Session::default();
+    let mut caption = |content: Value| {
+        let frame = serde_json::to_vec(&serde_json::json!({"serverContent":content})).unwrap();
+        events(&frame, &mut session)
+            .into_iter()
+            .filter(|e| e.0 == Kind::Output)
+            .map(|e| e.1)
+            .collect::<String>()
+    };
+    let model = |s: &str| serde_json::json!({"modelTurn":{"parts":[{"text":s}]}});
+    let voice = |s: &str| serde_json::json!({"outputTranscription":{"text":s}});
+    for _ in 0..2 {
+        assert_eq!(caption(model("В Казани ")), "В Казани ");
+        assert_eq!(caption(model("−5 °C")), "−5 °C");
+        assert_eq!(caption(voice("В Казани −5 °C")), "");
+        caption(serde_json::json!({"turnComplete":true}));
+    }
+    assert_eq!(caption(voice("Тепло")), "Тепло");
+    assert_eq!(caption(model("Тепло")), "");
+    caption(serde_json::json!({"interrupted":true}));
+    assert_eq!(caption(model("Тепло")), "Тепло");
+    assert_eq!(caption(voice(" и ясно")), " и ясно");
+    assert_eq!(caption(voice(" и ясно")), " и ясно");
+}
+
+#[test]
 fn invalid_frames_produce_no_events_or_stale_ids() {
     let mut session = Session::default();
     for i in 0..CALL.len() {

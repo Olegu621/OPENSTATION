@@ -28,6 +28,7 @@ private:
 
     std::string hostname_ = "station-max";
     std::string joined_ip_;
+    bool refresh_membership_ = false;
     int web_port_ = 8080;
     int wyoming_port_ = 10700;
     int adb_port_ = 0;

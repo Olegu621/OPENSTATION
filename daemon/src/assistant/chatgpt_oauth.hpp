@@ -129,6 +129,10 @@ public:
                                      const std::atomic<bool>* abort_req = nullptr);
     void mark_realtime_unavailable(const std::string& reason);
     void reset_realtime_availability();
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+    std::string live_offer(const std::string& proxy, const std::string& body, const std::atomic<bool>* abort);
+    void live_status(bool ok, const std::string& hint);
+#endif
     std::vector<std::string> candidate_connect_hosts(const std::string& proxy_mode,
                                                      const std::string& target_host,
                                                      const std::atomic<bool>* abort_req = nullptr);
@@ -149,7 +153,8 @@ public:
                         const PartialTextCb& on_partial,
                         std::string& out_answer,
                         std::string& out_err,
-                        const std::atomic<bool>* abort_req = nullptr);
+                        const std::atomic<bool>* abort_req = nullptr,
+                        const void* live_task = nullptr);
 
 private:
     struct TokenState {

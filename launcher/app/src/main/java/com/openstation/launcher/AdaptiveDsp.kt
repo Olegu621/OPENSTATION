@@ -4,70 +4,80 @@ import kotlin.math.abs
 
 /** Stateful control of the global media mix. No application or stream volume writes. */
 internal class AdaptiveDsp {
-    private var attenuation = 0f
-    private var biOffsetDb = 0f
-    private var lastTrackKey = ""
-    private var lastBiUpdate = -1L
-    private var lastBiMeterMs = -1L
-    private var lastMeterMs = -1L
-    private var lastUpdate = -1L
+    // Each meter owns its clock. Native and fallback use the same unrounded
+    // history, so a change of backend never resets a running adjustment.
+    private class Meter(private val bidirectional: Boolean) {
+        private var level = 0f
+        private var lastMeterMs = -1L
+        private var lastUpdate = -1L
+        private var native = NativeNavigation.enabled
 
-    // Visualizer reports millibels, not the normalized FFT used by the LED display.
-    // Only attenuate sustained loud sections. Ignore silence and missing meter data.
-    fun meter(now: Long, rmsMb: Int?, enabled: Boolean): Float {
-        if (!enabled) {
-            attenuation = 0f
-            lastMeterMs = -1L
-            lastUpdate = -1L
-            return 0f
+        fun read(now: Long, rmsMb: Int?, enabled: Boolean, changed: Boolean = false): Float {
+            if (!enabled) {
+                level = 0f
+                lastMeterMs = -1L
+                lastUpdate = -1L
+                return 0f
+            }
+            val dt = if (lastUpdate < 0L) 250L else (now - lastUpdate).coerceIn(0L, 500L)
+            lastUpdate = now
+            val floor = if (bidirectional) -4800 else -5500
+            val rms = rmsMb?.takeIf { it in floor..0 }
+            if (rms != null) lastMeterMs = now
+            val age = if (lastMeterMs < 0L) -1L else now - lastMeterMs
+            level = nextLevel(dt, age, rms, changed)
+            return kotlin.math.round(level * 4f) / 4f
         }
-        val dt = if (lastUpdate < 0L) 250L else (now - lastUpdate).coerceIn(0L, 500L)
-        lastUpdate = now
-        val desired = if (rmsMb != null && rmsMb in -5500..0) {
-            lastMeterMs = now
-            ((rmsMb / 100f + 19f) * 0.72f).coerceIn(0f, 6f)
-        } else if (lastMeterMs >= 0 && now - lastMeterMs < 1200L) attenuation else 0f
-        val rate = if (desired > attenuation) 0.004f else 0.0012f
-        attenuation += (desired - attenuation).coerceIn(-dt * rate, dt * rate)
-        return kotlin.math.round(attenuation * 4f) / 4f
+
+        private fun nextLevel(dt: Long, age: Long, rms: Int?, changed: Boolean): Float {
+            if (native) {
+                try {
+                    return NativeNavigation.loudnessStep(level, dt, age, rms ?: Int.MIN_VALUE, bidirectional, changed)
+                } catch (_: UnsatisfiedLinkError) {
+                    native = false
+                }
+            }
+            val prev = if (changed) level * 0.35f else level
+            val hold = if (bidirectional) 1500L else 1200L
+            val desired = when {
+                rms != null -> ((rms / 100f + 19f) * 0.72f).coerceIn(if (bidirectional) -5f else 0f, 6f)
+                age in 0L until hold -> prev
+                else -> 0f
+            }
+            val rate = when {
+                desired > prev -> if (bidirectional) 0.0045f else 0.004f
+                changed -> 0.004f
+                bidirectional -> 0.0018f
+                else -> 0.0012f
+            }
+            return prev + (desired - prev).coerceIn(-dt * rate, dt * rate)
+        }
     }
 
-    // Bidirectional track loudness normalizer (-5..+6 dB reduction; negative values boost quiet tracks).
-    // Ignores silence (< -48 dB) so quiet passages and gaps are never amplified, and adapts faster right after track changes.
+    private val reduction = Meter(false)
+    private val tracks = Meter(true)
+    private var lastTrackKey = ""
+
+    fun meter(now: Long, rmsMb: Int?, enabled: Boolean) = reduction.read(now, rmsMb, enabled)
+
     fun meterBidirectional(now: Long, rmsMb: Int?, enabled: Boolean, trackKey: String): Float {
-        if (!enabled) {
-            biOffsetDb = 0f
-            lastTrackKey = ""
-            lastBiUpdate = -1L
-            lastBiMeterMs = -1L
-            return 0f
-        }
-        val trackChanged = trackKey.isNotEmpty() && trackKey != lastTrackKey
-        if (trackChanged) {
-            lastTrackKey = trackKey
-            biOffsetDb *= 0.35f
-        }
-        val dt = if (lastBiUpdate < 0L) 250L else (now - lastBiUpdate).coerceIn(0L, 500L)
-        lastBiUpdate = now
-        val desired = if (rmsMb != null && rmsMb in -4800..0) {
-            lastBiMeterMs = now
-            ((rmsMb / 100f + 19f) * 0.72f).coerceIn(-5f, 6f)
-        } else if (lastBiMeterMs >= 0 && now - lastBiMeterMs < 1500L) biOffsetDb else 0f
-        val rate = if (desired > biOffsetDb) 0.0045f else if (trackChanged) 0.004f else 0.0018f
-        biOffsetDb += (desired - biOffsetDb).coerceIn(-dt * rate, dt * rate)
-        return kotlin.math.round(biOffsetDb * 4f) / 4f
+        val changed = enabled && trackKey.isNotEmpty() && trackKey != lastTrackKey
+        if (!enabled) lastTrackKey = "" else if (changed) lastTrackKey = trackKey
+        return tracks.read(now, rmsMb, enabled, changed)
     }
 
     fun target(base: DspCommand, volume: Int, autoBass: Boolean, reduction: Float): DspCommand {
         if (!base.enabled) return base
         // Smoothly taper to zero by 45%. Keep bypass and night/speech profiles unboosted.
         val t = ((45 - volume.coerceIn(0, 100)) / 35f).coerceIn(0f, 1f)
-        val lift = if (autoBass && volume > 0 && base.preset !in listOf("night", "speech", "stock"))
+        val lift = if (autoBass && volume > 0 && base.preset != "night" && base.preset != "speech" && base.preset != "stock")
             2.5f * t * t * (3f - 2f * t) else 0f
+        val trim = (base.preGainDb - reduction.coerceIn(-5f, 6f) - lift * 0.4f).coerceIn(-12f, 8f)
+        if (lift == 0f) return if (trim == base.preGainDb) base else base.copy(preGainDb = trim)
         val bands = if (base.postEqBands.size == 6) {
             base.postEqBands.mapIndexed { i, band ->
                 val add = when (i) { 0 -> lift * 0.60f; 1 -> lift; else -> 0f }
-                band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
+                if (add == 0f) band else band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
             }
         } else {
             base.postEqBands.map { band ->
@@ -76,13 +86,10 @@ internal class AdaptiveDsp {
                     band.cutoffHz <= 180f -> lift
                     else -> 0f
                 }
-                band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
+                if (add == 0f) band else band.copy(gainDb = (band.gainDb + add).coerceAtMost(12f))
             }
         }
-        return base.copy(
-            preGainDb = (base.preGainDb - reduction.coerceIn(-5f, 6f) - lift * 0.4f).coerceIn(-12f, 8f),
-            postEqBands = bands
-        )
+        return base.copy(preGainDb = trim, postEqBands = bands)
     }
 
     // Always interpolate from the last frame actually sent, including mid-ramp retargets.

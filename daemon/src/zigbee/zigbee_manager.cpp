@@ -23,6 +23,14 @@
 namespace openstation {
 
 #ifdef OPENSTATION_RUST_ZIGBEE
+extern "C" uint32_t os_zigbee_probe_delay_ms(uint64_t missing_ms, bool expected);
+#else
+static uint32_t os_zigbee_probe_delay_ms(uint64_t missing_ms, bool expected) {
+    return missing_ms < 90000 ? 2500 : (expected ? 12000 : 30000);
+}
+#endif
+
+#ifdef OPENSTATION_RUST_ZIGBEE
 struct RelayLane { bool known, on, pending; };
 struct RelayBank { RelayLane lanes[3]; uint8_t primary; };
 struct RelayRequest {
@@ -185,6 +193,12 @@ bool ZigbeeManager::write_sysfs_gpio(const char* path, const char* val) {
     return w > 0;
 }
 
+static zigbee::ZigbeeProbeResult probe_station_uart(bool* insmod_tried) {
+    zigbee::ZigbeeProbePaths paths;
+    paths.prefer_tty_s2 = platform::current_profile().prefer_zigbee_zbhci;
+    return zigbee::probe_zigbee_hardware(paths, insmod_tried);
+}
+
 void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
     if (running_.load()) return;
     {
@@ -197,9 +211,7 @@ void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
         transport_.store(TransportMode::Zbhci);
     }
 
-    zigbee::ZigbeeProbePaths probe_paths;
-    probe_paths.prefer_tty_s2 = platform::current_profile().prefer_zigbee_zbhci;
-    const auto probe = zigbee::probe_zigbee_hardware(probe_paths, &insmod_tried_);
+    const auto probe = probe_station_uart(&insmod_tried_);
     {
         std::lock_guard<std::mutex> lk(state_mu_);
         dt_present_ = probe.dt_present;
@@ -214,6 +226,7 @@ void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
         LOGI("Zigbee", "Hardware detected at %s (dt=%d, pcba53=%d)",
              probe.uart_path.c_str(), probe.dt_present ? 1 : 0, probe.pcba_has_zigbee ? 1 : 0);
     } else {
+        db_loaded_ = false;
         hw_present_.store(false);
         ready_.store(false);
         LOGI("Zigbee", "Zigbee UART not ready yet at startup (expected=%d, dt=%d, pcba53=%d)%s%s",
@@ -223,14 +236,20 @@ void ZigbeeManager::start(const ZigbeeConfig& cfg, ZigbeeCallbacks cb) {
 
     // Always run the background worker so late init/hotplug, zb-power sequencing, and diagnostics work.
     running_.store(true);
-    worker_ = std::thread(&ZigbeeManager::worker_loop, this);
+    worker_ = std::thread(&ZigbeeManager::worker_loop, this, probe_station_uart);
 }
 
 void ZigbeeManager::stop() {
-    if (!running_.exchange(false)) {
+    bool was_running;
+    {
+        std::lock_guard<std::mutex> lk(cfg_mu_);
+        was_running = running_.exchange(false);
+    }
+    if (!was_running) {
         close_uart();
         return;
     }
+    cfg_cv_.notify_all();
     {
         std::lock_guard<std::mutex> lk(pending_mu_);
         pending_cv_.notify_all();
@@ -240,23 +259,22 @@ void ZigbeeManager::stop() {
         tx_cv_.notify_all();
     }
     if (worker_.joinable()) worker_.join();
-    save_network_db(true);
+    // No UART may have appeared since boot. Never replace an unread network
+    // with an empty coordinator snapshot when shutting down or updating.
+    if (db_loaded_) save_network_db(true);
     close_uart();
     ready_.store(false);
 }
 
 void ZigbeeManager::update_config(const ZigbeeConfig& cfg) {
-    bool ch_changed = false;
-    bool en_changed = false;
     {
         std::lock_guard<std::mutex> lk(cfg_mu_);
-        ch_changed = (cfg_.channel != cfg.channel);
-        en_changed = (cfg_.enabled != cfg.enabled);
+        const bool changed = cfg_.channel != cfg.channel || cfg_.enabled != cfg.enabled;
         cfg_ = cfg;
-        // A restored configuration may arrive while the UART is starting.
-        // Re-open with the new channel rather than losing that update.
-        if (en_changed || ch_changed) cfg_dirty_.store(true);
+        if (!changed) return;
+        cfg_dirty_.store(true);
     }
+    cfg_cv_.notify_one();
 }
 
 void ZigbeeManager::close_uart() {
@@ -377,62 +395,43 @@ bool ZigbeeManager::send_raw_mac_frame(const std::vector<uint8_t>& psdu,
     return true;
 }
 
-void ZigbeeManager::sleep_interruptible_ms(int ms) {
-    const int steps = std::max(1, ms / 50);
-    for (int i = 0; i < steps && running_.load() && !cfg_dirty_.load(); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
+void ZigbeeManager::wait_for_config(int timeout_ms) {
+    std::unique_lock<std::mutex> lk(cfg_mu_);
+    const auto interrupted = [this] { return !running_.load() || cfg_dirty_.load(); };
+    if (timeout_ms > 0) cfg_cv_.wait_for(lk, std::chrono::milliseconds(timeout_ms), interrupted);
+    else cfg_cv_.wait(lk, interrupted);
 }
 
-void ZigbeeManager::worker_loop() {
+bool ZigbeeManager::take_tx(QueuedTx& item) {
+    std::unique_lock<std::mutex> lk(tx_mu_);
+    while (running_.load()) {
+        const int64_t now = steady_ms_now();
+        int64_t earliest = 0;
+        for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
+            if (it->not_before_ms <= now) {
+                item = std::move(*it);
+                tx_queue_.erase(it);
+                return true;
+            }
+            if (!earliest || it->not_before_ms < earliest) earliest = it->not_before_ms;
+        }
+        // A newly queued request can bring the deadline forward.
+        if (earliest) tx_cv_.wait_for(lk, std::chrono::milliseconds(earliest - now));
+        else tx_cv_.wait(lk);
+    }
+    return false;
+}
+
+void ZigbeeManager::worker_loop(zigbee::ZigbeeProbeResult (*probe_uart)(bool*)) {
     LOGI("Zigbee", "Starting Zigbee coordinator worker");
 
     std::thread tx_thread;
     auto start_tx_thread = [&]() {
         if (tx_thread.joinable()) return;
-        tx_thread = std::thread([&]() {
-            while (running_.load()) {
-                QueuedTx item;
-                bool have_item = false;
-                {
-                    std::unique_lock<std::mutex> lk(tx_mu_);
-                    auto find_ready = [&](int64_t now_ms, int64_t& earliest_future_ms) -> std::deque<QueuedTx>::iterator {
-                        earliest_future_ms = 0;
-                        for (auto it = tx_queue_.begin(); it != tx_queue_.end(); ++it) {
-                            if (it->not_before_ms == 0 || it->not_before_ms <= now_ms) {
-                                return it;
-                            }
-                            if (earliest_future_ms == 0 || it->not_before_ms < earliest_future_ms) {
-                                earliest_future_ms = it->not_before_ms;
-                            }
-                        }
-                        return tx_queue_.end();
-                    };
-
-                    int64_t now_ms = steady_ms_now();
-                    int64_t earliest_future = 0;
-                    auto ready_it = find_ready(now_ms, earliest_future);
-                    if (ready_it == tx_queue_.end()) {
-                        int64_t wait_ms = 100;
-                        if (earliest_future > now_ms) {
-                            wait_ms = std::clamp<int64_t>(earliest_future - now_ms, 1, 100);
-                        }
-                        tx_cv_.wait_for(lk, std::chrono::milliseconds(wait_ms), [&]() {
-                            if (!running_.load()) return true;
-                            int64_t dummy = 0;
-                            return find_ready(steady_ms_now(), dummy) != tx_queue_.end();
-                        });
-                        if (!running_.load()) break;
-                        ready_it = find_ready(steady_ms_now(), earliest_future);
-                    }
-                    if (!running_.load()) break;
-                    if (ready_it != tx_queue_.end()) {
-                        item = std::move(*ready_it);
-                        tx_queue_.erase(ready_it);
-                        have_item = true;
-                    }
-                }
-                if (!have_item || !ready_.load()) continue;
+        tx_thread = std::thread([this]() {
+            QueuedTx item;
+            while (take_tx(item)) {
+                if (!running_.load() || !ready_.load()) continue;
                 std::vector<uint8_t> reply;
                 if (!item.raw_spinel.empty()) {
                     send_mux_spinel_wait(item.raw_spinel, reply, 250);
@@ -451,21 +450,21 @@ void ZigbeeManager::worker_loop() {
         });
     };
 
-    start_tx_thread();
-
-    int probe_attempts = 0;
+    int64_t missing_since_ms = -1;
     int spinel_timeouts = 0;
     int reset_attempt = 0;
 
     while (running_.load()) {
         if (!hw_present_.load()) {
-            if (platform::current_profile().prefer_zigbee_zbhci) {
-                transport_.store(TransportMode::Zbhci);
+            // Consume only the change that led here. A change during detection
+            // still wakes the next wait. On success we read the latest cfg_ below.
+            {
+                std::lock_guard<std::mutex> lk(cfg_mu_);
+                cfg_dirty_.store(false);
             }
-
-            zigbee::ZigbeeProbePaths probe_paths;
-            probe_paths.prefer_tty_s2 = platform::current_profile().prefer_zigbee_zbhci;
-            const auto probe = zigbee::probe_zigbee_hardware(probe_paths, &insmod_tried_);
+            if (missing_since_ms < 0) missing_since_ms = steady_ms_now();
+            const auto probe = probe_uart(&insmod_tried_);
+            if (!running_.load()) break;
             bool should_emit = false;
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
@@ -479,6 +478,9 @@ void ZigbeeManager::worker_loop() {
             }
             expected_by_hw_.store(probe.expected_by_hw);
             if (probe.hardware_present) {
+                missing_since_ms = -1;
+                if (platform::current_profile().prefer_zigbee_zbhci)
+                    transport_.store(TransportMode::Zbhci);
                 if (!db_loaded_) db_loaded_ = load_network_db();
                 hw_present_.store(true);
                 LOGI("Zigbee", "Hotplug detected Zigbee UART at %s", probe.uart_path.c_str());
@@ -486,11 +488,8 @@ void ZigbeeManager::worker_loop() {
             } else {
                 ready_.store(false);
                 if (should_emit) emit_zigbee_event("status_changed");
-                // Fast scan during the first ~90s of boot so late init scripts are caught immediately,
-                // then calm background polling.
-                ++probe_attempts;
-                const int wait_ms = (probe_attempts <= 36) ? 2500 : (probe.expected_by_hw ? 12000 : 30000);
-                sleep_interruptible_ms(wait_ms);
+                wait_for_config(os_zigbee_probe_delay_ms(steady_ms_now() - missing_since_ms,
+                                                         probe.expected_by_hw));
                 continue;
             }
         }
@@ -505,7 +504,7 @@ void ZigbeeManager::worker_loop() {
         if (!cfg_snap.enabled) {
             ready_.store(false);
             close_uart();
-            sleep_interruptible_ms(500);
+            wait_for_config();
             continue;
         }
 
@@ -533,9 +532,10 @@ void ZigbeeManager::worker_loop() {
             if (err_no == ENOENT || err_no == ENODEV) {
                 hw_present_.store(false);
             }
-            sleep_interruptible_ms(2500);
+            wait_for_config(2500);
             continue;
         }
+        start_tx_thread();
         struct ZigbeeBaudCandidate {
             speed_t speed;
             int rate;
@@ -808,6 +808,8 @@ void ZigbeeManager::worker_loop() {
         }
 
         if (init_ok) {
+            // First successful start may have created a network from scratch.
+            db_loaded_ = true;
             ready_.store(true);
             save_network_db(true);
             {
@@ -888,7 +890,7 @@ void ZigbeeManager::worker_loop() {
         }
         if (running_.load() && !cfg_dirty_.load()) {
             LOGW("Zigbee", "Restarting Zigbee radio link in 2s...");
-            sleep_interruptible_ms(2000);
+            wait_for_config(2000);
         }
     }
 
@@ -2702,7 +2704,11 @@ bool ZigbeeManager::set_channel(int channel, const std::function<bool()>& persis
         // The radio may have switched even if the acknowledgement was lost.
         // Restore the previous persisted channel on the next initialization.
         ready_.store(false);
-        cfg_dirty_.store(true);
+        {
+            std::lock_guard<std::mutex> lk(cfg_mu_);
+            cfg_dirty_.store(true);
+        }
+        cfg_cv_.notify_one();
         return false;
     }
     {

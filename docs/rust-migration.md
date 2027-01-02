@@ -17,12 +17,15 @@
 | `OPENSTATION_RUST_WAKE` | Словарь активации, усиление, эхо, команды плеера и громкости, паузы диалога, прерывание ответа и захват речи | `wake_policy_parity_test`, `gate_policy_parity_test`, `voice_command_parity_test`, `onset_parity_test`, `live_policy_parity_test`, `listening_parity_test`, `recording_parity_test` |
 | `OPENSTATION_RUST_WAKE` | История сигнала, решения о начале записи в Wyoming и очередь отправки в Home Assistant | `wake_input_parity_test`, `wyoming_capture_parity_test`, `wyoming_handshake_test`, `pulsar_wake_test` |
 | `OPENSTATION_RUST_GEMINI` | Разбор ответов Gemini Live, озвучки, действий и отмен | `gemini_frame_parity_test`, `live_event_gemini_parser_test` |
+| `OPENSTATION_RUST_ZIGBEE` | Каналы реле, показания датчиков и интервалы повторного поиска модуля | `zigbee_worker_test`, `zigbee_button_test`, `zigbee_color_test`, `zigbee_protocol_test`, `zigbee_mqtt_test` |
+
+Если UART отсутствует, первые 90 секунд служба повторяет поиск через 2,5 с. Затем интервал составляет 12 с на моделях с ожидаемым модулем и 30 с на остальных. Смена канала или включение Zigbee прерывает ожидание один раз. Тест `zigbee_worker_test` подменяет обнаружение UART и проверяет смену настроек во время поиска, очередь отложенных запросов и остановку службы. Физический радиомодуль для него не требуется.
 
 Rust владеет словарём, очередями и кольцевыми буферами речи. Служба передаёт их между потоками под блокировками и освобождает через функции той же библиотеки. Отправка в сеть происходит после освобождения блокировки микрофона. Формат аудио сохраняется на границе модулей. Для пересчёта частоты один генератор создаёт обе таблицы коэффициентов. Для чтения JSON и аудио используются `serde_json` и `base64`. Версии всех зависимостей закреплены в `daemon/rust/Cargo.lock`. Перед первой сборкой на машине без кэша нужен доступ к реестру Cargo. После `cargo fetch --locked` можно собирать и запускать тесты локально с `CARGO_NET_OFFLINE=true`. На колонке Cargo не требуется.
 
 ## Сборка и проверка
 
-Нужны Cargo, Rust 1.85 или новее и установленная цель `aarch64-linux-android` для Max. Для проверки использовались Rust 1.101.0 и NDK 26.3.11579264. Команды рассчитаны на PowerShell в корне проекта. `$BuildDir` задаёт уже настроенный каталог сборки Android с CMake и Ninja.
+Нужны Cargo, Rust 1.98 или новее для ядра с кодеком Opus и установленная цель `aarch64-linux-android` для Max. Для проверки использовались Rust 1.101.0 и NDK 26.3.11579264. Команды рассчитаны на PowerShell в корне проекта. `$BuildDir` задаёт уже настроенный каталог сборки Android с CMake и Ninja.
 
 В 32-битной сборке демона CMake проверяет поддержку NEON у компилятора NDK. Если она включена и установлен `thumbv7neon-linux-androideabi`, демон использует эту цель. В остальных случаях остаётся совместимая `armv7-linux-androideabi`. После установки новой цели повторите конфигурацию CMake.
 
@@ -45,6 +48,8 @@ cmake --build $BuildDir --target agent_runner_test startup_volume_policy_test re
 Для Midi с Zig или GCC под musl установите цель `aarch64-unknown-linux-musl`. Для GCC под glibc нужна `aarch64-unknown-linux-gnu`. Стандартный набор инструментов выбирает цель по имени компилятора. При нестандартном имени задайте `OPENSTATION_RUST_TARGET` вручную и сохраните его при повторной конфигурации. Сборка API 23 на Max проверяет совместимость кода и линковки. Микрофоны One и Midi нужно проверять на самих станциях.
 
 ### Лаунчер
+
+Модули `dsp.rs` и `equalizer.rs` рассчитывают уровни для 6 и 16 полос, запас усиления и адаптивную коррекцию громкости. Android по-прежнему управляет эффектами и передаёт значения через повторно используемый буфер JNI. Для проверки на устройстве запускайте `DspEffectMapperTest` и `AdaptiveDspTest` с загруженной библиотекой и свойством JVM `-Dopenstation.requireNative=true`. Эти тесты проверяют расчёты и передачу параметров. Звучание динамиков нужно оценивать отдельно.
 
 В каталоге `launcher` запустите Gradle с параметрами `testDebugUnitTest testReleaseUnitTest assembleDebug assembleRelease`. Нужны NDK и три цели Rust для Android — `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`. Сборку для конкретного стенда можно ограничить параметром `-PopenstationRustAbis=arm64-v8a`. Библиотека отвечает за порядок страниц, движение по доку, положение персонажа, интервал бездействия, переключение сцен и семь фаз анимации. При недоступной библиотеке работает резервный путь Kotlin. Для отдельной сборки без Rust и NDK передайте `-PopenstationRustSaver=false`.
 

@@ -50,6 +50,7 @@ impl Cancel {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Filter {
     family: c_int,
     socket: c_int,
@@ -177,17 +178,41 @@ impl Filter {
             self.flags |= AI_NUMERICHOST;
             self.query(host, port, getaddrinfo)
         } else {
-            let (host, port) = (host.to_owned(), port.to_owned());
             let stopped = || cancel.stopped();
-            let Some(answer) = shared().lookup(
-                timeout,
-                verify,
-                cancel.enabled().then_some(&stopped),
-                move || self.query(&host, &port, lookup.unwrap_or(getaddrinfo)),
-            ) else {
-                return Err(EAI_AGAIN);
+            let deadline = std::time::Instant::now() + timeout;
+            // Only retry a completed EAI_AGAIN. Never submit replacement work
+            // for a saturated pool, a blocked libc call or a cancelled turn.
+            let query = || {
+                let (host, port) = (host.to_owned(), port.to_owned());
+                shared()
+                    .lookup(
+                        deadline.saturating_duration_since(std::time::Instant::now()),
+                        verify,
+                        cancel.enabled().then_some(&stopped),
+                        move || self.query(&host, &port, lookup.unwrap_or(getaddrinfo)),
+                    )
+                    .ok_or(EAI_AGAIN)
             };
-            answer
+            let first = query()?;
+            if first.0 != EAI_AGAIN
+                || verify
+                || deadline.saturating_duration_since(std::time::Instant::now())
+                    < Duration::from_millis(400)
+            {
+                first
+            } else {
+                drop(first);
+                for _ in 0..6 {
+                    if stopped() {
+                        return Err(EAI_AGAIN);
+                    }
+                    std::thread::sleep(super::STOP_POLL);
+                }
+                if stopped() {
+                    return Err(EAI_AGAIN);
+                }
+                query()?
+            }
         };
         if cancel.stopped() {
             return Err(EAI_AGAIN);
@@ -250,6 +275,45 @@ mod tests {
         _: *mut *mut addrinfo,
     ) -> c_int {
         EAI_AGAIN
+    }
+
+    #[test]
+    fn transient_error_retries_once_but_a_missing_name_does_not() {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn again_then_ok(
+            _: *const c_char,
+            port: *const c_char,
+            hints: *const addrinfo,
+            out: *mut *mut addrinfo,
+        ) -> c_int {
+            match N.fetch_add(1, Ordering::SeqCst) {
+                0 => EAI_AGAIN,
+                1 => unsafe { getaddrinfo(c"127.0.0.1".as_ptr(), port, hints, out) },
+                _ => EAI_NONAME,
+            }
+        }
+        let running = AtomicBool::new(true);
+        let filter = Filter {
+            family: libc::AF_INET,
+            socket: libc::SOCK_STREAM,
+            protocol: libc::IPPROTO_TCP,
+            flags: 0,
+        };
+        let attempt = || {
+            filter.resolve(
+                c"station.invalid",
+                c"443",
+                Duration::from_secs(2),
+                Some(again_then_ok),
+                false,
+                &flags(&running),
+            )
+        };
+        assert!(attempt().is_ok());
+        assert_eq!(N.load(Ordering::SeqCst), 2);
+        assert!(matches!(attempt(), Err(EAI_NONAME)));
+        assert_eq!(N.load(Ordering::SeqCst), 3);
     }
 
     #[test]

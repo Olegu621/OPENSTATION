@@ -15,6 +15,15 @@ const CAPACITY: usize = 64;
 const BATCH: usize = 4800;
 const MAX_DELAY_MS: u32 = 120;
 
+/// Disambiguate stations with the same vendor MAC or fallback PID. Append once
+/// to the opaque discovery ID, never to the saved peer address. This is a
+/// collision discriminator, not a credential.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_stereo_instance() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(b"OSPD")
+}
+
 #[derive(Clone)]
 struct Chunk {
     arrival: Duration,
@@ -78,8 +87,8 @@ impl Queue {
         slot.arrival = now;
         slot.rate = rate;
         slot.len = frames;
-        for (sample, bytes) in slot.pcm.iter_mut().zip(data[HEADER..].chunks_exact(2)) {
-            *sample = i16::from_le_bytes([bytes[0], bytes[1]]);
+        for (sample, &bytes) in slot.pcm.iter_mut().zip(data[HEADER..].as_chunks::<2>().0) {
+            *sample = i16::from_le_bytes(bytes);
         }
         self.len += 1;
         Some(lost)

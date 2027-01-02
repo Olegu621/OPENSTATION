@@ -55,7 +55,7 @@ impl Wire {
                 let mut payload = [0u8; BASIC.len() * 2];
                 match op {
                     Write::Identify | Write::Read => {
-                        for (dst, attr) in payload.chunks_exact_mut(2).zip(attrs) {
+                        for (dst, attr) in payload.as_chunks_mut::<2>().0.iter_mut().zip(attrs) {
                             dst.copy_from_slice(&attr.to_le_bytes());
                         }
                         if cluster == 0 {
@@ -100,7 +100,7 @@ impl Wire {
                 } else {
                     let [hi, lo] = cluster.to_be_bytes();
                     payload[5..11].copy_from_slice(&[1, 4, 0, hi, lo, attrs.len() as u8]);
-                    for (dst, attr) in payload[11..].chunks_exact_mut(2).zip(attrs) {
+                    for (dst, attr) in payload[11..].as_chunks_mut::<2>().0.iter_mut().zip(attrs) {
                         dst.copy_from_slice(&attr.to_be_bytes());
                     }
                     frame.bytes = &payload[..11 + attrs.len() * 2];

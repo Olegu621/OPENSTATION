@@ -2,6 +2,19 @@ use super::abi::{os_relay_count, os_relay_id, os_relay_report, os_relay_resolve}
 use super::*;
 use std::ffi::c_void;
 
+#[test]
+fn missing_uart_retries_slowly_after_the_hotplug_window() {
+    use super::abi::os_zigbee_probe_delay_ms as delay;
+    for expected in [false, true] {
+        assert_eq!(delay(0, expected), 2500);
+        assert_eq!(delay(89_999, expected), 2500);
+    }
+    for elapsed in [90_000, u64::MAX] {
+        assert_eq!(delay(elapsed, true), 12_000);
+        assert_eq!(delay(elapsed, false), 30_000);
+    }
+}
+
 const TWO: (&[u8], &[u8]) = (b"TS0012", b"_TZ3000_jl7qyupf");
 const HOBEIAN: (&[u8], &[u8]) = (b"ZG-302Z2", b"HOBEIAN");
 const THREE: (&[u8], &[u8]) = (b"TS0013", b"_TZ3000_teuxbx4c");

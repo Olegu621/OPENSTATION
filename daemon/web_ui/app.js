@@ -2451,8 +2451,11 @@
     const r = rawRouting === undefined ? assistantSelection().routing : rawRouting;
     return m === "gemini" && r === "chatgpt_oauth";
   }
-  function voicesForProvider(pid) {
+  function voicesForProvider(pid, apiOnly = false) {
     const id = pid === "openai" ? "openai" : "gemini";
+    if (!apiOnly && id === "openai" && isChatGptOAuthActive() &&
+        $("astOauthRealtimeModel")?.value === "gpt-live-1.2" && window.osChatGptLiveVoices?.length)
+      return window.osChatGptLiveVoices;
     const a = state?.assistant || {};
     const clean = (list) => (Array.isArray(list) ? list.filter((v) => v && typeof v.id === "string") : []);
     const voiceProv = a.voiceProvider || a.provider;
@@ -3079,7 +3082,7 @@
         if (populateInputs || document.activeElement?.id !== "astOauthProxy") {
           if (canSyncAssistantChoice()) syncAssistantChoice(c);
           if (window.osChatGptOptions) {
-            window.osChatGptOptions(ast.chatgptOAuth, c, voicesForProvider("openai"), isChatGptOAuthActive());
+            window.osChatGptOptions(ast.chatgptOAuth, c, voicesForProvider("openai", true), isChatGptOAuthActive());
           } else {
             if ($("astOauthRealtimeModel")) $("astOauthRealtimeModel").value = c.openaiOauthRealtimeModel || "gpt-realtime-1.5";
             if ($("astOauthVoice") && document.activeElement !== $("astOauthVoice"))
@@ -6333,7 +6336,7 @@
       globalThis.osSpeechConfig?.(state.config.assistant);
       globalThis.osSpeechView?.($("astMode").value, isMidi);
       renderCloudPresetControls(state.config.assistant, $("astCloudProvider").value);
-      window.osChatGptOptions?.(state.assistant?.chatgptOAuth, effectiveAssistantConfig(state), voicesForProvider("openai"), isChatGptOAuthActive());
+      window.osChatGptOptions?.(state.assistant?.chatgptOAuth, effectiveAssistantConfig(state), voicesForProvider("openai", true), isChatGptOAuthActive());
     }
   };
 
@@ -8396,6 +8399,9 @@
     return Array.isArray(cfg?.responseServices)
       ? [...new Set(cfg.responseServices.filter(validHaService))].sort() : [];
   }
+  function haHelp(cfg, ids) {
+    return ids.filter(id => Array.isArray(cfg?.helpServices) && cfg.helpServices.includes(id));
+  }
   let haServicesKey = "", haEndpoint = "", haSaving = false, haScanId = 0;
   let haChoices = new Map();
   function haNotice(message, error = false) {
@@ -8410,6 +8416,7 @@
     $("haResponsePick").replaceChildren();
     $("haResponseDetail").textContent = "";
     $("haResponseId").value = "";
+    $("haResponseHelp").checked = false;
     $("haResponseFind").disabled = false;
     haNotice("");
   }
@@ -8423,7 +8430,8 @@
       resetHaChoices();
     }
     const ids = haGrants(cfg);
-    const key = JSON.stringify(ids);
+    const help = haHelp(cfg, ids);
+    const key = JSON.stringify([ids, help]);
     if (!endpoint || key === haServicesKey) return;
     haServicesKey = key;
     $("haResponseCount").textContent = ids.length ? "Разрешено " + ids.length : "Нет разрешений";
@@ -8433,6 +8441,19 @@
       const row = document.createElement("div");
       const name = document.createElement("span");
       name.textContent = id;
+      const option = document.createElement("label");
+      option.className = "ha-help-option";
+      const check = document.createElement("input");
+      check.type = "checkbox";
+      check.checked = help.includes(id);
+      check.setAttribute("aria-label", "Справка прибора для " + id);
+      check.addEventListener("change", () => {
+        const next = check.checked;
+        check.checked = !next;
+        changeHaPermission(id, true, next);
+      });
+      option.append(check, "Справка прибора");
+      name.append(option);
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn-sm";
@@ -8443,14 +8464,18 @@
       list.append(row);
     }
   }
-  async function changeHaPermission(id, grant) {
+  async function changeHaPermission(id, grant, editHelp) {
     if (haSaving || !haEndpoint) return;
     if (!validHaService(id)) return haNotice("Введите точное имя из двух частей, например script.energy_report.", true);
-    const current = haGrants(state?.config?.homeAssistant);
-    if (grant && current.includes(id)) return haNotice("Сервис уже разрешён.");
-    if (grant && current.length >= 16) return haNotice("Разрешено 16 сервисов. Сначала уберите один из списка.", true);
-    if (!grant && !current.includes(id)) return;
-    const ids = grant ? [...current, id].sort() : current.filter(v => v !== id);
+    const before = state?.config?.homeAssistant;
+    const current = haGrants(before);
+    const editing = editHelp !== undefined;
+    if (!editing && grant && current.includes(id)) return haNotice("Сервис уже разрешён.");
+    if (!editing && grant && current.length >= 16) return haNotice("Разрешено 16 сервисов. Сначала уберите один из списка.", true);
+    if ((editing || !grant) && !current.includes(id)) return;
+    const ids = editing ? current : grant ? [...current, id].sort() : current.filter(v => v !== id);
+    const previousHelp = haHelp(before, current);
+    const help = ids.filter(v => v === id ? (editHelp ?? $("haResponseHelp").checked) : previousHelp.includes(v));
     const endpoint = haEndpoint;
     haSaving = true;
     haNotice("Сохраняем…");
@@ -8458,21 +8483,24 @@
     controls.forEach(el => { el.disabled = true; });
     try {
       const saved = await pushPartialConfig({homeAssistant: {
-        responseServices: ids, expectedUrl: endpoint, expectedResponseServices: current
+        responseServices: ids, expectedUrl: endpoint, expectedResponseServices: current,
+        ...(help.length || previousHelp.length ? { helpServices: help, expectedHelpServices: previousHelp } : {})
       }});
       const cfg = saved?.config?.homeAssistant;
       if (!cfg?.tokenSet || cfg.url !== endpoint || !Array.isArray(cfg.responseServices) ||
-          JSON.stringify(haGrants(cfg)) !== JSON.stringify(ids)) {
+          JSON.stringify(haGrants(cfg)) !== JSON.stringify(ids) ||
+          JSON.stringify(haHelp(cfg, ids)) !== JSON.stringify(help)) {
         haNotice("Станция не подтвердила изменение. Обновите страницу и проверьте список.", true);
         return;
       }
       syncHaServices(cfg);
-      if (grant) {
+      if (grant && !editing) {
+        $("haResponseHelp").checked = false;
         $("haResponseId").value = "";
         $("haResponsePick").value = "";
         $("haResponseDetail").textContent = "";
       }
-      haNotice(grant ? "Сервис разрешён." : "Разрешение отозвано.");
+      haNotice(editing ? "Настройка справки сохранена." : grant ? "Сервис разрешён." : "Разрешение отозвано.");
     } finally {
       controls.forEach(el => { el.disabled = false; });
       haSaving = false;
@@ -8482,11 +8510,13 @@
     const id = $("haResponseId"), pick = $("haResponsePick"), find = $("haResponseFind");
     $("haResponseAdd").addEventListener("click", () => changeHaPermission(id.value.trim(), true));
     id.addEventListener("input", () => {
+      $("haResponseHelp").checked = false;
       pick.value = "";
       $("haResponseDetail").textContent = "";
       haNotice("");
     });
     pick.addEventListener("change", () => {
+      $("haResponseHelp").checked = false;
       const service = haChoices.get(pick.value);
       id.value = service?.id || "";
       const params = Object.keys(service?.fields || {});

@@ -93,11 +93,12 @@ pub(super) unsafe extern "C" fn os_persona_wake(
             enabled,
         )
     };
-    if let Some(next) = choice {
-        if next.name.len() < result.name.len() && next.keyword.len() < result.keyword.len() {
-            result.name[..next.name.len()].copy_from_slice(next.name.as_bytes());
-            result.keyword[..next.keyword.len()].copy_from_slice(next.keyword.as_bytes());
-        }
+    if let Some(next) = choice
+        && next.name.len() < result.name.len()
+        && next.keyword.len() < result.keyword.len()
+    {
+        result.name[..next.name.len()].copy_from_slice(next.name.as_bytes());
+        result.keyword[..next.keyword.len()].copy_from_slice(next.keyword.as_bytes());
     }
     result
 }

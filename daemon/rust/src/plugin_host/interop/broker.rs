@@ -212,10 +212,10 @@ impl Host {
         let seq = self.bus.state.next_id();
         for recipient in &delivery {
             let inbox = self.bus.state.inbox.entry(recipient.clone()).or_default();
-            if inbox.events.len() >= PER_SUBSCRIBER {
-                if let Some(first) = inbox.events.pop_front() {
-                    inbox.lost_until = first.seq;
-                }
+            if inbox.events.len() >= PER_SUBSCRIBER
+                && let Some(first) = inbox.events.pop_front()
+            {
+                inbox.lost_until = first.seq;
             }
             inbox.events.push_back(Event {
                 seq,

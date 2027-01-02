@@ -136,14 +136,15 @@ impl Watch {
         };
         self.next = 0;
         if let Some(path) = &self.marker {
-            if first && !resume {
-                if let Ok(saved) = std::fs::read_to_string(path) {
-                    for why in [Cause::Reset, Cause::Write] {
-                        if saved == self.signature(why) {
-                            self.phase = Phase::Paused(why);
-                            self.attempts = LIMIT;
-                            return;
-                        }
+            if first
+                && !resume
+                && let Ok(saved) = std::fs::read_to_string(path)
+            {
+                for why in [Cause::Reset, Cause::Write] {
+                    if saved == self.signature(why) {
+                        self.phase = Phase::Paused(why);
+                        self.attempts = LIMIT;
+                        return;
                     }
                 }
             }
@@ -170,12 +171,12 @@ impl Watch {
         self.bound.clear();
         // A service restart must not restart a known settings tug-of-war.
         // A missing launcher at boot, on the other hand, can be transient.
-        if let Some(path) = &self.marker {
-            if matches!(cause, Cause::Reset | Cause::Write) {
-                let tmp = path.with_extension("tmp");
-                if std::fs::write(&tmp, self.signature(cause)).is_ok() {
-                    let _ = std::fs::rename(tmp, path);
-                }
+        if let Some(path) = &self.marker
+            && matches!(cause, Cause::Reset | Cause::Write)
+        {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, self.signature(cause)).is_ok() {
+                let _ = std::fs::rename(tmp, path);
             }
         }
     }

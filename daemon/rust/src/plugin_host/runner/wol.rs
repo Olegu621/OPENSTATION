@@ -19,7 +19,7 @@ pub(super) fn packet(raw: &str) -> Result<[u8; 102], &'static str> {
         return Err(MAC_ERROR);
     }
     let mut pkt = [0xff; 102];
-    for chunk in pkt[6..].chunks_exact_mut(6) {
+    for chunk in pkt[6..].as_chunks_mut::<6>().0 {
         chunk.copy_from_slice(&mac);
     }
     Ok(pkt)

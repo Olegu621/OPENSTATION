@@ -32,6 +32,28 @@ class AdaptiveDspTest {
         assertEquals(0f, dsp.meter(24500, -500, false))
     }
 
+    @Test fun unchangedMixReusesBandsAndZeroDoesNotKeepTheRampAlive() {
+        val base = cmd()
+        assertSame(base, dsp.target(base, 70, true, 0f))
+        assertSame(base.postEqBands, dsp.target(base, 70, true, 2f).postEqBands)
+        val output = EqOutput()
+        assertTrue(output.matches(FloatArray(10) { -0f }))
+        assertFalse(output.matches(FloatArray(10) { if (it == 2) 1f else 0f }))
+        assertFalse(output.matches(FloatArray(9)))
+    }
+
+    @Test fun trackChangeAndStaleDataDoNotCarryOverTheOldBoost() {
+        fun read(t: Long, rms: Int?, track: String = "a") =
+            dsp.meterBidirectional(t, rms, true, track)
+        repeat(24) { read(it * 350L, -4100) }
+        assertEquals(-5f, read(8400, -4100), 0f)
+        assertEquals(-1.75f, read(8750, null, "b"), 0f)
+        assertEquals(-1.75f, read(9000, -9600, "b"), 0f)
+        assertEquals(0f, read(10000, null, "b"), 0f)
+        assertEquals(0f, dsp.meterBidirectional(10400, -500, false, "b"), 0f)
+        assertEquals(1f, read(10800, -500, "b"), 0f)
+    }
+
     @Test fun rampReversesFromLastFrameAndLandsOnExactTarget() {
         val a = cmd()
         val b = cmd(enabled=false)

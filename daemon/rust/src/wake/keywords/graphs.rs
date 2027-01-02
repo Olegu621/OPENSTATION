@@ -1,6 +1,6 @@
 //! Build the optional Sherpa streams when configuration changes.
 //! The base and echo-reference streams must not inherit music triggers.
-use super::{Bytes, EMPTY, Lexicon, Output};
+use super::{Bytes, EMPTY, Lexicon, Output, REJECT, stock_alice};
 use crate::gate::os_gate_confidence;
 
 struct Phrase(&'static str, f64, f64, &'static str);
@@ -120,7 +120,21 @@ fn alert(lex: &Lexicon, names: &[u8], timer: bool, out: &mut Output<'_>) {
     }
 }
 
-fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
+fn idle(lex: &Lexicon, names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
+    // Let the same decoder prefer a near-homophone ("лиса", "Лиза",
+    // "а леса") over forcing it into the name. Raise the name bias only
+    // when the entire competing set is present in the stock graph.
+    const NEAR: [&str; 4] = ["▁а ли за", "▁ли са", "▁ли за", "▁а ле са"];
+    let guarded = stock_alice(names)
+        && NEAR
+            .iter()
+            .flat_map(|s| s.split_ascii_whitespace())
+            .all(|s| lex.contains(s.as_bytes()));
+    let floor = if guarded && sensitivity >= 80 {
+        0.40
+    } else {
+        0.35
+    };
     for line in names.split(|&v| v == b'\n').filter(|l| !l.is_empty()) {
         // Keep explicit calibration and custom label bytes exactly as supplied.
         if line.contains(&b':') || line.contains(&b'#') {
@@ -134,7 +148,7 @@ fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
             let stock = line.starts_with("▁а ли са".as_bytes())
                 || line.windows(alisa.len()).any(|s| s == alisa);
             let (score, base) = if stock {
-                (name_score.max(0.35), 0.24)
+                (name_score.max(floor), 0.24)
             } else {
                 (1.25, 0.20)
             };
@@ -144,6 +158,14 @@ fn idle(names: &[u8], sensitivity: i32, name_score: f32, out: &mut Output<'_>) {
             out.push(&line[at..]);
         }
         out.push(b"\n");
+    }
+    if guarded {
+        for (i, tokens) in NEAR.iter().enumerate() {
+            out.push(tokens.as_bytes());
+            out.push(b" :0.40 #0.11 @");
+            out.push(REJECT);
+            out.push(&[b'0' + i as u8, b'\n']);
+        }
     }
 }
 
@@ -169,7 +191,15 @@ pub unsafe extern "C" fn os_wake_graph(
     let mut dst = unsafe { Output::new(out, capacity) };
     match mode {
         // SAFETY: the owner keeps all inputs live for this call.
-        0 => idle(unsafe { names.read() }, sensitivity, name_score, &mut dst),
+        0 => unsafe {
+            idle(
+                value.as_ref().unwrap_or(&EMPTY),
+                names.read(),
+                sensitivity,
+                name_score,
+                &mut dst,
+            )
+        },
         // SAFETY: null represents the empty lexicon, otherwise a live handle.
         1 | 3 => music(
             unsafe { value.as_ref() }.unwrap_or(&EMPTY),
@@ -239,6 +269,34 @@ mod tests {
         assert_eq!(run(&EMPTY, text, 1, 100), "");
         assert_eq!(run(&EMPTY, text, 9, 10), "");
     }
+    #[test]
+    fn alternatives_only_compete_with_the_stock_name() {
+        let lex = Lexicon::parse(include_bytes!(
+            "../../../../../assets/alice/models/ru-vosk-small/tokens.txt"
+        ));
+        let name = "▁а ли са @алиса\n";
+        let full = run(&lex, name, 0, 85);
+        assert_eq!(full.lines().next(), Some("▁а ли са :0.40 #0.1566 @алиса"));
+        assert!(run(&EMPTY, name, 0, 85).starts_with("▁а ли са :0.35 #"));
+        assert!(run(&lex, name, 0, 79).starts_with("▁а ли са :0.35 #"));
+        assert_eq!(full.matches("@os_reject_").count(), 4);
+        for line in full.lines().skip(1) {
+            assert!(line.split_once(" @").unwrap().1.starts_with("os_reject_"));
+        }
+        let sparse = Lexicon::parse("▁а 1\nли 2\nса 3\n".as_bytes());
+        assert_eq!(run(&sparse, name, 0, 85), run(&EMPTY, name, 0, 85));
+        for mode in 1..=5 {
+            assert!(!run(&lex, name, mode, 85).contains("os_reject_"));
+        }
+        for custom in [
+            "▁а ли са #0.45 @алиса",
+            "▁а ли са @друг",
+            "▁а ли са @алиса\n▁ли са @лиса",
+        ] {
+            assert_eq!(run(&lex, custom, 0, 85), run(&EMPTY, custom, 0, 85));
+        }
+    }
+
     #[test]
     fn neutral_base_has_no_spoken_label_and_requires_a_known_blank() {
         for raw in ["<blk> 0\n▁а 1\n", "<blk>\t0\r\n▁а 1\n"] {

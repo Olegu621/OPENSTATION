@@ -64,6 +64,7 @@ inline bool sensor(std::string_view d, std::string_view dc, bool filtered) {
     return os_ha_sensor(bytes(d), bytes(dc), filtered) != 0;
 }
 extern "C" uint8_t os_ha_call(Bytes domain, Bytes service, Bytes entity, uint8_t flags);
+extern "C" const char* os_ha_help_example(Bytes domain, Bytes service, Bytes fields);
 inline bool field(Field kind, std::string_view value) {
     return os_ha_field(kind, bytes(value)) != 0;
 }

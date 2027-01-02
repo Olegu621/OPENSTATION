@@ -325,6 +325,7 @@ struct Reply {
 static_assert(offsetof(Reply, text) == 16 + sizeof(size_t));
 static_assert(int(QuickCommand::RadioStop)==19 && int(AlarmTarget::Alarm)==2);
 extern "C" Reply os_parse_spoken(Bytes, Bytes, uint8_t);
+extern "C" uint8_t os_audio_conflict(Bytes, Bytes, Bytes, Bytes, Bytes);
 extern "C" int32_t os_quick_duration(Bytes, int32_t);
 extern "C" size_t os_spoken_target(Bytes, Bytes, uint8_t, uint8_t*, size_t);
 inline QuickAction media(const Reply& r) {

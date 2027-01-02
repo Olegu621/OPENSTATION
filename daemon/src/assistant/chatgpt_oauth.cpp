@@ -23,6 +23,8 @@
 namespace openstation {
 namespace chatgpt_oauth {
 namespace {
+constexpr const char* kLiveCallUrl =
+    "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas";
 
 int64_t epoch_now() {
     return static_cast<int64_t>(std::time(nullptr));
@@ -786,6 +788,7 @@ bool ChatGptOAuthManager::perform_post(const std::string& url,
         req.headers["User-Agent"] = kCodexCliUserAgent;
         req.headers["Content-Type"] = content_type;
         req.headers["Accept"] = sse_accept ? "text/event-stream" : "application/json";
+        if (url == kLiveCallUrl) req.headers["OpenAI-Alpha"] = "quicksilver=v2";
         if (!bearer.empty()) req.headers["Authorization"] = "Bearer " + bearer;
         if (!account_id.empty()) req.headers["chatgpt-account-id"] = account_id;
         if (target_host == "chatgpt.com") {
@@ -1330,6 +1333,25 @@ void ChatGptOAuthManager::reset_realtime_availability() {
     learned_codex_model_.clear();
 }
 
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+std::string ChatGptOAuthManager::live_offer(const std::string& proxy, const std::string& body,
+                                           const std::atomic<bool>* abort) {
+    std::string token, account, error, answer;
+    if (!ensure_valid_access_token(proxy, token, account, error, false, abort)) return {};
+    int status = 0;
+    if (!perform_post(kLiveCallUrl,
+                      "chatgpt.com", proxy, "application/json", body, token, account, false,
+                      8000, 65536, abort, status, answer, error) || status < 200 || status >= 300) return {};
+    return answer;
+}
+
+void ChatGptOAuthManager::live_status(bool ok, const std::string& hint) {
+    std::lock_guard<std::mutex> lk(mu_);
+    realtime_state_ = ok ? "ready" : "fallback";
+    realtime_hint_ = hint;
+}
+#endif
+
 bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& requested_model,
                                                       const std::string& voice,
                                                       const std::string& proxy_mode,
@@ -1342,6 +1364,10 @@ bool ChatGptOAuthManager::mint_realtime_ephemeral_key(const std::string& request
     out_effective_model = canonical_realtime_model(requested_model);
     out_connect_hosts.clear();
     out_err.clear();
+#ifdef OPENSTATION_RUST_CATALOG
+    // Live uses a WebRTC offer, never a Realtime client secret.
+    if (catalog::accepts(catalog::Live, requested_model)) return false;
+#endif
 
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1472,7 +1498,8 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
                                          const PartialTextCb& on_partial,
                                          std::string& out_answer,
                                          std::string& out_err,
-                                         const std::atomic<bool>* abort_req) {
+                                         const std::atomic<bool>* abort_req,
+                                         const void* live_task) {
     out_answer.clear();
     out_err.clear();
     using json::Value;
@@ -1515,6 +1542,13 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
         }
     }
 
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+    if (live_task && catalog::os_codex_live_expert(live_task)) {
+        catalog::os_codex_live_progress(live_task, 0, nullptr, 0);
+        fetch_available_models(proxy_mode, abort_req, true);
+        if (const char* expert = catalog::os_catalog_expert(catalog_.get())) active_model = expert;
+    }
+#endif
     // Prevent runaway tool loops while still allowing multi-device Zigbee/HA turns.
     constexpr int kMaxCodexRounds = 10;
     std::map<std::string, int> seen_tool_calls;
@@ -1524,6 +1558,9 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
             return false;
         }
         const bool final_synth_round = (round == kMaxCodexRounds - 1);
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+        if (live_task && round) catalog::os_codex_live_progress(live_task, 2, nullptr, 0);
+#endif
 
         auto post_responses_for_model = [&](const std::string& candidate_model,
                                             int& out_st,
@@ -1564,6 +1601,7 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
                  status, active_model.c_str());
 
             std::vector<std::string> fallbacks = fetch_available_models(proxy_mode, abort_req);
+            if (live_task && active_model != model) fallbacks.insert(fallbacks.begin(), model);
             for (const char* builtin : {"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna", "gpt-5.6-luna"}) {
                 if (std::find(fallbacks.begin(), fallbacks.end(), builtin) == fallbacks.end()) {
                     fallbacks.emplace_back(builtin);
@@ -1646,6 +1684,10 @@ bool ChatGptOAuthManager::run_voice_turn(const std::string& model,
                     LOGI("ChatGptOAuth", "Tool call [%s] (r%d): %s", tc.call_id.c_str(), round + 1, tc.name.c_str());
                     tool_res = execute_tool(tc.name, args_obj, abort_req);
                 }
+#if defined(OPENSTATION_RUST_CATALOG) && defined(OPENSTATION_RUST_WAKE)
+                if (live_task && tool_res.get("ok") && !tool_res.get("ok")->as_bool(true))
+                    catalog::os_codex_live_progress(live_task, 3, nullptr, 0);
+#endif
                 // Extract live screen image (e.g. look_at_screen) and attach as input_image
                 std::string img_b64, img_mime;
                 if (tool_res.is_obj()) {

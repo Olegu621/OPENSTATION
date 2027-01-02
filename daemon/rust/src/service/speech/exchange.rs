@@ -299,7 +299,8 @@ fn ws_recognizer_merges_finals_skips_interim_and_finishes_cleanly() {
                     break;
                 }
                 Message::Binary(b) => {
-                    assert!(b.chunks_exact(2).all(|c| c == [0x01, 0x04]));
+                    let (samples, tail) = b.as_chunks::<2>();
+                    assert!(tail.is_empty() && samples.iter().all(|&c| c == [0x01, 0x04]));
                     bytes += b.len();
                 }
                 _ => panic!("unexpected data"),

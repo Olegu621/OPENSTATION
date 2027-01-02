@@ -15,14 +15,14 @@ pub(super) fn rate(mime: &str) -> Option<i32> {
         return None;
     }
     for part in parts {
-        if let Some((name, value)) = part.split_once('=') {
-            if name.trim().eq_ignore_ascii_case("rate") {
-                let rate = value.trim().parse::<i32>().unwrap_or_default();
-                if (8000..=48000).contains(&rate) {
-                    return Some(rate);
-                }
-                break;
+        if let Some((name, value)) = part.split_once('=')
+            && name.trim().eq_ignore_ascii_case("rate")
+        {
+            let rate = value.trim().parse::<i32>().unwrap_or_default();
+            if (8000..=48000).contains(&rate) {
+                return Some(rate);
             }
+            break;
         }
     }
     Some(24000)

@@ -1245,7 +1245,6 @@ void WakeWordEngine::worker_loop() {
                             hangover_wins = 0;
                             energy = {};
                             music_cont_wins = 0;
-                            frames->lead = 0;
 
                             const auto now = Clock::now();
                             if (during_reply_ && near_reference) {
@@ -1266,6 +1265,7 @@ void WakeWordEngine::worker_loop() {
                             } else {
                                 emit_wake(hit, now, window_end_sample, audio_ms);
                             }
+                            frames->lead = 0;
                             break;
                         }
                     }

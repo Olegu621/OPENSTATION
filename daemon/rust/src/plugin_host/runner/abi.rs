@@ -126,7 +126,7 @@ pub(super) unsafe extern "C" fn os_package_sha256(p: *const u8, n: usize, output
     let digest = Sha256::digest(data);
     let dst = unsafe { std::slice::from_raw_parts_mut(output, 64) };
     let hex = b"0123456789abcdef";
-    for (byte, pair) in digest.iter().zip(dst.chunks_exact_mut(2)) {
+    for (byte, pair) in digest.iter().zip(dst.as_chunks_mut::<2>().0) {
         pair[0] = hex[usize::from(byte >> 4)];
         pair[1] = hex[usize::from(byte & 15)];
     }

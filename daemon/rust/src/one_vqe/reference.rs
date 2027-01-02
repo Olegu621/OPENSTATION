@@ -202,7 +202,10 @@ fn stereo(samples: &[u8], frame: u64) -> [i16; 2] {
 fn estimate(mic: &[f32], samples: &[u8], written: u64) -> (i32, f32) {
     let mut mono = [0.; N / 4];
     let mut energy = 0.;
-    for (dst, row) in mono.iter_mut().zip(mic.chunks_exact(MICS).step_by(4)) {
+    for (dst, row) in mono
+        .iter_mut()
+        .zip(mic.as_chunks::<MICS>().0.iter().step_by(4))
+    {
         *dst = f64::from(row[0] * PCM);
         energy += *dst * *dst;
     }
@@ -277,7 +280,7 @@ impl Reference {
         enabled: bool,
         clock: impl Fn() -> u64,
     ) -> Status {
-        for row in reference.chunks_exact_mut(REFS) {
+        for row in reference.as_chunks_mut::<REFS>().0 {
             row[ANALOG..].fill(0.);
         }
         let epoch = lock(state).route_epoch;
@@ -326,7 +329,9 @@ impl Reference {
 
         let mut energy = 0u64;
         for (row, frame) in reference
-            .chunks_exact_mut(REFS)
+            .as_chunks_mut::<REFS>()
+            .0
+            .iter_mut()
             .zip(window.start..window.end)
         {
             let [left, right] = stereo(&self.samples, frame);

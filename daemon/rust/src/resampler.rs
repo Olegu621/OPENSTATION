@@ -64,7 +64,7 @@ impl State {
     }
 
     fn process(&mut self, taps: &Filter, input: &[i16], output: &mut [i16]) {
-        let mut frames = output.chunks_exact_mut(3);
+        let mut frames = output.as_chunks_mut::<3>().0.iter_mut();
         for &sample in input {
             if self.has_pending == 0 {
                 self.pending = sample;

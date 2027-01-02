@@ -20,6 +20,8 @@
 
 namespace openstation {
 
+namespace zigbee { struct ZigbeeProbeResult; }
+
 struct RelayObservation {
     uint32_t values[5]{};
     uint8_t seen{};
@@ -350,8 +352,9 @@ private:
         std::vector<uint8_t> raw_spinel; // if non-empty, sends arbitrary Spinel cmd instead of STREAM_RAW
     };
 
-    void worker_loop();
-    void sleep_interruptible_ms(int ms);
+    void worker_loop(zigbee::ZigbeeProbeResult (*probe_uart)(bool*));
+    bool take_tx(QueuedTx& item);
+    void wait_for_config(int timeout_ms = 0);
     void close_uart();
     static bool write_sysfs_gpio(const char* path, const char* val);
 
@@ -383,6 +386,7 @@ private:
     void restore_reporting_locked(ZigbeeDevice& dev);
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
+    friend struct ZigbeeWorkerTest;
 
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,
@@ -438,6 +442,7 @@ private:
 
     ZigbeeConfig cfg_;
     mutable std::mutex cfg_mu_;
+    std::condition_variable cfg_cv_;
     std::atomic<bool> cfg_dirty_{false};
     ZigbeeCallbacks cb_;
 

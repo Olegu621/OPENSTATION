@@ -1,6 +1,7 @@
 //! Home Assistant REST access policies and opt-in MCP transport.
 use std::slice;
 
+mod help;
 mod mcp;
 
 const UI: &[&[u8]] = &[
