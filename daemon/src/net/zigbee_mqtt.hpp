@@ -221,6 +221,15 @@ inline bool is_mqtt_button(const ZigbeeDevice& dev) {
            (is_aqara_t1_button(dev.model) || is_tuya_ts0044_button(dev.model, dev.manufacturer));
 }
 
+// Permanent id of an entity in Home Assistant. The first channel is the device itself,
+// others are <device>_l2, _l3... The first supported switches had separate ids already.
+inline std::string mqtt_id(const ZigbeeDevice& dev) {
+    const bool own_id = dev.is_ts0013() || dev.hobeian_switch() ||
+                        (dev.model == "TS0012" && dev.manufacturer == "_TZ3000_jl7qyupf");
+    if (!dev.physical || own_id) return "openstation_zb_" + ieee_to_hex(dev.ieee);
+    return "openstation_zb_" + ieee_to_hex(dev.physical) + "_l" + std::to_string(dev.on_ep);
+}
+
 inline json::Value button_device(const ZigbeeDevice& dev, const std::string& id) {
     using json::Value;
     auto info = Value::make_obj();
@@ -360,9 +369,10 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                              : (dev.category == "switch" || dev.category == "plug") ? "switch"
                              : (dev.category == "motion" || dev.category == "contact") ? "binary_sensor"
                              : "sensor";
+            const std::string dev_id = mqtt_id(dev);
             Value cfg_j = Value::make_obj();
             cfg_j["name"] = Value::make_str(dev.name);
-            cfg_j["uniq_id"] = Value::make_str("openstation_zb_" + ieee_hex);
+            cfg_j["uniq_id"] = Value::make_str(dev_id);
             if (is_mqtt_button(dev)) {
                 // Upgrade the pre-existing generic sensor in place. It remains
                 // diagnostic only, never the source of a button automation.
@@ -457,14 +467,23 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                 }
             }
             if (comp == "switch") {
-                const auto id = "openstation_zb_" + ieee_hex;
-                auto device = button_device(dev, id);
-                if (!dev.room.empty()) {
-                    device["name"] = Value::make_str(dev.room + " · " + dev.name);
-                    device["suggested_area"] = Value::make_str(dev.room);
+                if (dev.physical && dev_id != "openstation_zb_" + ieee_hex) {
+                    // Another entity of the same device, the first channel describes it
+                    auto device = Value::make_obj();
+                    device["identifiers"] = Value::make_arr();
+                    device["identifiers"].push(Value::make_str("openstation_zb_" + ieee_to_hex(dev.physical)));
+                    cfg_j["device"] = std::move(device);
+                    const auto channel = std::to_string(dev.on_ep);
+                    if (dev.name == dev.model + " " + channel) cfg_j["name"] = Value::make_str("Channel " + channel);
+                } else {
+                    auto device = button_device(dev, dev_id);
+                    if (!dev.room.empty()) {
+                        device["name"] = Value::make_str(dev.room + " · " + dev.name);
+                        device["suggested_area"] = Value::make_str(dev.room);
+                    }
+                    cfg_j["device"] = std::move(device);
+                    cfg_j["name"] = Value::make_null();
                 }
-                cfg_j["device"] = std::move(device);
-                cfg_j["name"] = Value::make_null();
                 const auto availability = base_topic + "/zigbee/" + ieee_hex + "/availability";
                 result[availability] = dev.online ? "online" : "offline";
                 auto channels = Value::make_arr();
@@ -479,9 +498,8 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             // Older builds retained a climate entity for this wall switch across restarts.
             if (dev.hobeian_switch() && comp == "switch")
                 result["homeassistant/climate/openstation_zb_" + ieee_hex + "/config"] = "";
-            result["homeassistant/" + comp + "/openstation_zb_" + ieee_hex + "/config"] = cfg_j.dump(-1);
+            result["homeassistant/" + comp + "/" + dev_id + "/config"] = cfg_j.dump(-1);
 
-            const std::string dev_id = "openstation_zb_" + ieee_hex;
 #ifdef OPENSTATION_RUST_ZIGBEE
             if (comp == "binary_sensor" && dev.ias_class()) {
                 result["homeassistant/climate/" + dev_id + "/config"] = "";
