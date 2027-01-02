@@ -2,6 +2,22 @@
 #include <cassert>
 using namespace std::chrono_literals;
 int main() {
+    using openstation::cloud_followup_ready;
+    assert(cloud_followup_ready(true, false, true, true, true));
+    assert(!cloud_followup_ready(false, false, true, true, true)); // text
+    assert(!cloud_followup_ready(true, true, true, true, true)); // farewell
+    assert(!cloud_followup_ready(true, false, false, true, true)); // disabled or muted
+    assert(!cloud_followup_ready(true, false, true, false, true)); // unconfirmed speech
+    assert(!cloud_followup_ready(true, false, true, true, false)); // last turn
+
+    using openstation::FollowupCue;
+    using openstation::followup_cue;
+    assert(followup_cue(0, 0) == FollowupCue::Wait);
+    assert(followup_cue(0, 1999) == FollowupCue::Wait);
+    assert(followup_cue(0, 2000) == FollowupCue::End);
+    assert(followup_cue(100, 200) == FollowupCue::Listen);
+    assert(followup_cue(-1, 200) == FollowupCue::Listen);
+
     using openstation::finishing_live_input;
     using openstation::listening_deadline_expired;
     // A provider can publish the first fragments long before it speaks.

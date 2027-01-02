@@ -40,6 +40,7 @@ TESTS=(
   "volume_command_test|daemon/tests/volume_command_test.cpp"
   "grounded_search_test|daemon/tests/grounded_search_test.cpp daemon/src/net/grounded_search.cpp"
   "conversation_context_test|daemon/tests/conversation_context_test.cpp"
+  "cloud_dialogue_test|daemon/tests/cloud_dialogue_test.cpp"
   "wake_interrupt_policy_test|daemon/tests/wake_interrupt_policy_test.cpp"
   "wake_recovery_test|daemon/tests/wake_recovery_test.cpp"
   "music_speech_gate_test|daemon/tests/music_speech_gate_test.cpp"
