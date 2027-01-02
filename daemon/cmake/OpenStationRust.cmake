@@ -192,9 +192,9 @@ function(openstation_rust_backend switch parity)
     endforeach()
 endfunction()
 
-openstation_rust_backend(OPENSTATION_RUST_ZIGBEE "" zigbee_battery_test)
 openstation_rust_backend(OPENSTATION_RUST_ACCESSIBILITY "")
-openstation_rust_backend(OPENSTATION_RUST_ZIGBEE "" zigbee_button_test zigbee_color_test zigbee_worker_test zigbee_protocol_test zigbee_mqtt_test)
+openstation_rust_backend(OPENSTATION_RUST_ZIGBEE "" zigbee_button_test zigbee_color_test zigbee_worker_test
+    zigbee_protocol_test zigbee_mqtt_test zigbee_tclk_test zigbee_route_test zigbee_battery_test)
 openstation_rust_backend(OPENSTATION_RUST_CATALOG "" chatgpt_oauth_test openai_realtime_test
     assistant_personality_config_test yandex_iot_access_test stability_test tuya_runtime_test
     connect_test native_vqe_config_test station_weather_test local_commands_test pulsar_config_test)
