@@ -49,8 +49,8 @@ def packaging_steps(model):
     if model == "one":
         return (setup + src[src.index('. "$PSScriptRoot\\release_track.ps1"'):src.index("if ($Clean")]
                 + MOCK_GRADLE + src[src.index('foreach ($app in @("launcher", "ime"))'):])
-    return (setup + src[src.index("$buildDir = "):src.index("if ($Clean")]
-            + MOCK_GRADLE + src[src.index("$fwImePrebuilt = "):])
+    return (setup + MOCK_GRADLE + src[src.index("$buildDir = "):src.index("if ($Clean")]
+            + src[src.index("$fwImePrebuilt = "):])
 
 
 def snapshot(directory, skip=None):
@@ -94,12 +94,15 @@ class ReleaseTrackTests(unittest.TestCase):
         file.parent.mkdir(exist_ok=True, parents=True)
         file.write_bytes(data.encode("utf-8"))
 
-    def package(self, model, track=None, *, reject=False, version=None):
+    def package(self, model, track=None, *, reject=False, version=None, bridge=False):
         args = [PWSH, "-NoProfile", "-NonInteractive", "-File", str(self.scripts / MODELS[model][0])]
         if model != "midi":
             for app in ("launcher", "ime"):
                 self.write(f"{app}/input", f"{model} {app} {track or 'stable'}")
             args += ["-Changelog", f"{model} {track or 'stable'}"]
+        if bridge:
+            self.write("launcher/input", "compact launcher")
+            args.append("-BuildBridge")
         if version is not None:
             args += ["-Version", version]
         if track is not None:
@@ -177,6 +180,30 @@ class ReleaseTrackTests(unittest.TestCase):
                 if model == "max":
                     self.assertEqual((firmware / "manifest.json").read_text(), "legacy 32 MiB bridge")
                 self.check_manifest(model, False)
+
+    def test_max_bridge_reuses_published_files_and_epoch(self):
+        self.package("max")
+        firmware = self.root / "firmware"
+        full = firmware / "manifest-v2.json"
+        base = json.loads(full.read_text(encoding="utf-8"))
+        base["buildTimeUtc"] = "2026-01-01T10:00:00Z"
+        full.write_text(json.dumps(base), encoding="utf-8")
+        original = snapshot(firmware)
+        self.write("daemon/build/openstationd", "unreleased daemon")
+        self.package("max", bridge=True)
+        after = snapshot(firmware)
+        self.assertEqual(original, {key: after[key] for key in original})
+        stage = json.loads((firmware / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(stage["buildTimeUtc"], base["buildTimeUtc"])
+        apk = stage["files"].pop("launcher")
+        self.assertEqual(apk["fileName"], "OpenStationLauncher.apk")
+        self.assertTrue(apk["url"].endswith("/OpenStationLauncherBridge.apk"))
+        base["files"].pop("launcher")
+        self.assertEqual(stage["files"], base["files"])
+        self.write("firmware/openstationd", "modified after release")
+        previous = snapshot(firmware)
+        self.package("max", bridge=True, reject=True)
+        self.assertEqual(snapshot(firmware), previous)
 
     def test_bad_ha_pin_leaves_existing_beta_untouched(self):
         firmware = self.root / "firmware"

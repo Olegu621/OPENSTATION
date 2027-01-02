@@ -96,6 +96,20 @@ if ([string]::IsNullOrWhiteSpace($Changelog)) {
 Write-Host "=== Сборка OpenStation Max $($release.Tag) в $fwDir ===" -ForegroundColor Cyan
 if ($CheckVersion) { return }
 
+# A bridge built after the full release may replace only the launcher. Reuse
+# the pinned files and timestamp so step two is never treated as a rollback.
+$pairedFull = $null
+if ($BuildBridge -and (Test-Path -LiteralPath "$fwDir\manifest-v2.json")) {
+    $full = Get-Content -Raw -Encoding UTF8 -LiteralPath "$fwDir\manifest-v2.json" | ConvertFrom-Json
+    if ($full.version -eq $Version) {
+        if ($full.device -ne "yandexstation_2" -or $full.isBeta -or !$full.buildTimeUtc) {
+            throw "Invalid Max stable manifest for the bridge"
+        }
+        if ($RebuildIme) { throw "Rebuild the full release before building its bridge" }
+        $pairedFull = $full
+    }
+}
+
 $sdkRoot = Resolve-AndroidSdkRoot
 $javaHome = Resolve-Java17Home
 $cmakePaths = @(Get-ChildItem "$sdkRoot\cmake\*\bin\cmake.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName) + @("C:\Program Files\CMake\bin\cmake.exe")
@@ -116,70 +130,76 @@ $gradle = Resolve-FirstTool -Paths $gradlePaths -CommandName "gradle.bat" -HelpM
 
 Write-Host "SDK=$sdkRoot | JDK=$javaHome | NDK=$(Split-Path -Leaf $ndk)" -ForegroundColor Gray
 
-$buildDir = "$RootDir\daemon\build"
-if ($release.Track -eq "beta") { $buildDir += "-beta" }
-if ($Clean -and (Test-Path $buildDir)) {
-    Remove-Item -Recurse -Force $buildDir
-}
-
-# Reconfigure the release even when an older Ninja cache disabled Rust.
-Write-Host "[1/4] Конфигурирование CMake (arm64-v8a / android-28 / Release)..." -ForegroundColor Yellow
-& $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
-    "-DCMAKE_MAKE_PROGRAM=$ninja" `
-    "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
-    "-UOPENSTATION_RUST_*" `
-    "-DOPENSTATION_RUST_CORE=ON" `
-    "-DANDROID_ABI=arm64-v8a" `
-    "-DANDROID_PLATFORM=android-28" `
-    "-DANDROID_STL=c++_static" `
-    "-DCMAKE_BUILD_TYPE=Release"
-if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
-
-Write-Host "[2/4] Сборка и оптимизация размера openstationd + bootlogod (Release + strip)..." -ForegroundColor Yellow
-& $cmake --build $buildDir
-if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
-
-$stripExe = Get-ChildItem "$ndk\toolchains\llvm\prebuilt\*\bin\llvm-strip.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($stripExe) {
-    & $stripExe.FullName --strip-unneeded "$buildDir\openstationd"
-    if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed" }
-    if (Test-Path "$buildDir\bootlogod") {
-        & $stripExe.FullName --strip-unneeded "$buildDir\bootlogod"
-        if ($LASTEXITCODE -ne 0) { throw "llvm-strip bootlogod failed" }
-    }
-}
-
 $env:JAVA_HOME = $javaHome
 $env:ANDROID_HOME = $sdkRoot
 $env:ANDROID_SDK_ROOT = $sdkRoot
 $env:ANDROID_NDK_HOME = $ndk
 
-$fwImePrebuilt = "$RootDir\firmware\OpenStationIME.apk"
-$imeNeedsRebuild = $RebuildIme -or $release.Track -eq "beta" -or -not (Test-Path $fwImePrebuilt)
-if (-not $imeNeedsRebuild) {
-    $prebuiltUtc = (Get-Item $fwImePrebuilt).LastWriteTimeUtc
-    $newerIme = Get-ChildItem -Path "$RootDir\ime\app\src","$RootDir\ime\app\build.gradle.kts" -Recurse -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTimeUtc -gt $prebuiltUtc } | Select-Object -First 1
-    if ($newerIme) {
-        Write-Host "[*] Обнаружены изменения в ime/ ($($newerIme.Name)) — включаем пересборку OpenStationIME.apk" -ForegroundColor Cyan
-        $imeNeedsRebuild = $true
-    }
-}
-if ($imeNeedsRebuild) {
-    Write-Host "[3/4] Сборка OpenStationIME и OpenStationLauncher..." -ForegroundColor Yellow
-    Push-Location "$RootDir\ime"
-    try {
-        if ($Clean) {
-            & $gradle clean assembleRelease --no-daemon --console=plain
-        } else {
-            & $gradle assembleRelease --no-daemon --console=plain
-        }
-        if ($LASTEXITCODE -ne 0) { throw "OpenStationIME Gradle build failed" }
-    } finally { Pop-Location }
-    $imeSrcPath = "$RootDir\ime\app\build\outputs\apk\release\app-release.apk"
+$buildDir = "$RootDir\daemon\build"
+if ($release.Track -eq "beta") { $buildDir += "-beta" }
+if ($pairedFull) {
+    $daemonDir = $fwDir
+    $imeSrcPath = "$fwDir\OpenStationIME.apk"
 } else {
-    Write-Host "[3/4] Сборка OpenStationLauncher (OpenStationIME.apk без изменений — сохранён для совместимости OTA v1.3.x)..." -ForegroundColor Yellow
-    $imeSrcPath = $fwImePrebuilt
+    $daemonDir = $buildDir
+    if ($Clean -and (Test-Path $buildDir)) {
+        Remove-Item -Recurse -Force $buildDir
+    }
+
+    # Reconfigure the release even when an older Ninja cache disabled Rust.
+    Write-Host "[1/4] Конфигурирование CMake (arm64-v8a / android-28 / Release)..." -ForegroundColor Yellow
+    & $cmake -S "$RootDir\daemon" -B $buildDir -G Ninja `
+        "-DCMAKE_MAKE_PROGRAM=$ninja" `
+        "-DCMAKE_TOOLCHAIN_FILE=$ndk\build\cmake\android.toolchain.cmake" `
+        "-UOPENSTATION_RUST_*" `
+        "-DOPENSTATION_RUST_CORE=ON" `
+        "-DANDROID_ABI=arm64-v8a" `
+        "-DANDROID_PLATFORM=android-28" `
+        "-DANDROID_STL=c++_static" `
+        "-DCMAKE_BUILD_TYPE=Release"
+    if ($LASTEXITCODE -ne 0) { throw "CMake configure failed" }
+
+    Write-Host "[2/4] Сборка и оптимизация размера openstationd + bootlogod (Release + strip)..." -ForegroundColor Yellow
+    & $cmake --build $buildDir
+    if ($LASTEXITCODE -ne 0) { throw "CMake build failed" }
+
+    $stripExe = Get-ChildItem "$ndk\toolchains\llvm\prebuilt\*\bin\llvm-strip.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($stripExe) {
+        & $stripExe.FullName --strip-unneeded "$buildDir\openstationd"
+        if ($LASTEXITCODE -ne 0) { throw "llvm-strip failed" }
+        if (Test-Path "$buildDir\bootlogod") {
+            & $stripExe.FullName --strip-unneeded "$buildDir\bootlogod"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-strip bootlogod failed" }
+        }
+    }
+
+    $fwImePrebuilt = "$RootDir\firmware\OpenStationIME.apk"
+    $imeNeedsRebuild = $RebuildIme -or $release.Track -eq "beta" -or -not (Test-Path $fwImePrebuilt)
+    if (-not $imeNeedsRebuild) {
+        $prebuiltUtc = (Get-Item $fwImePrebuilt).LastWriteTimeUtc
+        $newerIme = Get-ChildItem -Path "$RootDir\ime\app\src","$RootDir\ime\app\build.gradle.kts" -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.LastWriteTimeUtc -gt $prebuiltUtc } | Select-Object -First 1
+        if ($newerIme) {
+            Write-Host "[*] Обнаружены изменения в ime/ ($($newerIme.Name)) — включаем пересборку OpenStationIME.apk" -ForegroundColor Cyan
+            $imeNeedsRebuild = $true
+        }
+    }
+    if ($imeNeedsRebuild) {
+        Write-Host "[3/4] Сборка OpenStationIME и OpenStationLauncher..." -ForegroundColor Yellow
+        Push-Location "$RootDir\ime"
+        try {
+            if ($Clean) {
+                & $gradle clean assembleRelease --no-daemon --console=plain
+            } else {
+                & $gradle assembleRelease --no-daemon --console=plain
+            }
+            if ($LASTEXITCODE -ne 0) { throw "OpenStationIME Gradle build failed" }
+        } finally { Pop-Location }
+        $imeSrcPath = "$RootDir\ime\app\build\outputs\apk\release\app-release.apk"
+    } else {
+        Write-Host "[3/4] Сборка OpenStationLauncher (OpenStationIME.apk без изменений — сохранён для совместимости OTA v1.3.x)..." -ForegroundColor Yellow
+        $imeSrcPath = $fwImePrebuilt
+    }
 }
 
 Push-Location "$RootDir\launcher"
@@ -194,7 +214,7 @@ try {
 } finally { Pop-Location }
 
 New-Item -ItemType Directory -Force -Path $fwDir | Out-Null
-if (Test-Path "$RootDir\mobile\app\build.gradle.kts") {
+if (!$BuildBridge -and (Test-Path "$RootDir\mobile\app\build.gradle.kts")) {
     $mobileVer = [regex]::Match((Get-Content -Raw -Encoding UTF8 -LiteralPath "$RootDir\mobile\app\build.gradle.kts"), '(?m)^\s*versionName\s*=\s*"([^"]+)"').Groups[1].Value
     Write-Host "[3b/4] Сборка мобильного пульта OpenStationMobile v$mobileVer..." -ForegroundColor Yellow
     Push-Location "$RootDir\mobile"
@@ -233,8 +253,8 @@ Write-Host "[4/4] Упаковка firmware/ и генерация manifest.json
 $launcherFileName = if ($BuildBridge) { "OpenStationLauncherBridge.apk" } else { "OpenStationLauncher.apk" }
 $maxOtaBytes = if ($BuildBridge) { 32MB } else { 64MB }
 $sources = @(
-    @{ Key = "daemon";        FileName = "openstationd";      Src = "$buildDir\openstationd" },
-    @{ Key = "bootlogod";     FileName = "bootlogod";         Src = "$buildDir\bootlogod" },
+    @{ Key = "daemon";        FileName = "openstationd";      Src = "$daemonDir\openstationd" },
+    @{ Key = "bootlogod";     FileName = "bootlogod";         Src = "$daemonDir\bootlogod" },
     @{ Key = "launcher";      FileName = $launcherFileName;   Src = "$RootDir\launcher\app\build\outputs\apk\release\app-release.apk" },
     @{ Key = "ime";           FileName = "OpenStationIME.apk"; Src = $imeSrcPath },
     # Older installers abort the firmware swap if /system/media is read-only.
@@ -255,8 +275,13 @@ foreach ($s in $sources) {
         throw "OTA не примет $($s.FileName): размер превышает $limitMiB МиБ."
     }
     $hash = (Get-FileHash -LiteralPath $s.Src -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($pairedFull -and $s.Key -ne "launcher" -and $pairedFull.files.($s.Key).sha256 -ne $hash) {
+        throw "Bridge component differs from the full release: $($s.FileName)"
+    }
     $filesManifest[$s.Key] = [ordered]@{
-        fileName = $s.FileName
+        # Old Max clients download to fileName but always install OpenStationLauncher.apk.
+        # Keep the separate bridge asset on GitHub and in the local staging directory.
+        fileName = if ($BuildBridge -and $s.Key -eq "launcher") { "OpenStationLauncher.apk" } else { $s.FileName }
         size     = [int64]$item.Length
         sha256   = $hash
         url      = "$($release.AssetUrl)/$($s.FileName)"
@@ -277,6 +302,12 @@ $manifest = [ordered]@{
     files        = $filesManifest
 }
 
+if ($pairedFull) {
+    if ($pairedFull.files.launcher.sha256 -eq $filesManifest.launcher.sha256) {
+        throw "The bridge must use its compact launcher"
+    }
+    $manifest.buildTimeUtc = ([datetime]$pairedFull.buildTimeUtc).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+}
 if ($release.Track -eq "beta") { $manifest["releaseTrack"] = "beta" }
 $manifestJson = ($manifest | ConvertTo-Json -Depth 6) + "`n"
 # Validate the complete set before replacing the first file. Keep the old files

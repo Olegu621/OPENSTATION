@@ -46,7 +46,7 @@ class FirmwarePackageTest(unittest.TestCase):
                 source = (ROOT / path).read_text(encoding="utf-8-sig")
                 self.assertEqual(re.findall(r'\b' + key + r'\s*=\s*"([^"]+)"', source), [version])
 
-    def _check_max_manifest(self, manifest, required_files, max_bytes, check_local=True):
+    def _check_max_manifest(self, manifest, required_files, max_bytes, check_local=True, asset_names=None):
         files = manifest["files"]
         keys = set(files).intersection(("bootanimation", "optionalBootanimation"))
         self.assertEqual(len(keys), 1)
@@ -60,13 +60,14 @@ class FirmwarePackageTest(unittest.TestCase):
                 self.assertNotIn(name.casefold(), names)
                 names.add(name.casefold())
                 self.assertGreater(entry["size"], 0)
+                asset = (asset_names or {}).get(key, name)
                 if check_local:
-                    path = FIRMWARE / name
+                    path = FIRMWARE / asset
                     self.assertTrue(path.is_file())
                     self.assertEqual(path.stat().st_size, entry["size"])
                     self.assertEqual(sha256(path), entry["sha256"])
                 expected = "https://github.com/Olegu621/OPENSTATION/releases/download"
-                self.assertEqual(entry["url"], f"{expected}/v{manifest['version']}/{name}")
+                self.assertEqual(entry["url"], f"{expected}/v{manifest['version']}/{asset}")
                 if key in ("daemon", "launcher", "ime"):
                     self.assertLessEqual(entry["size"], max_bytes)
 
@@ -74,14 +75,17 @@ class FirmwarePackageTest(unittest.TestCase):
         self._check_max_manifest(self.manifest, REQUIRED, 64 * 1024**2)
 
     def test_max_legacy_32mib_bridge(self):
-        bridge_required = dict(REQUIRED, launcher="OpenStationLauncherBridge.apk")
+        # 2.0.4 saves by fileName, then both install paths open this literal name.
+        # The URL must still point to the separate APK below the old 32 MiB cap.
+        self.assertEqual(self.bridge["files"]["launcher"]["fileName"], "OpenStationLauncher.apk")
         same_ver = self.manifest["version"] == self.bridge["version"]
-        self._check_max_manifest(self.bridge, bridge_required, 32 * 1024**2, check_local=same_ver)
-        self.assertEqual(self.bridge["version"], "2.0.52")
+        self._check_max_manifest(self.bridge, REQUIRED, 32 * 1024**2, check_local=same_ver,
+                                 asset_names={"launcher": "OpenStationLauncherBridge.apk"})
+        self.assertEqual(self.bridge["version"], "2.0.55")
         self.assertEqual(self.bridge["files"]["daemon"]["sha256"],
-                         "8f0ddf5aef375f42ff2a15cca2e795be148529031ef321c09c4d73d858ec90a7")
+                         "d6ee085df23b67925c5f1280c465464f99b7ae9fa77ec261dacfb58fb6390ebf")
         self.assertEqual(self.bridge["files"]["launcher"]["sha256"],
-                         "5fc58c4a8521d8dcf7b0bcd4979645fceb77e6e8ee2e083fc0b171cf005e89c7")
+                         "1860601604535a02073f69ca6c34dd0658e5d204843e500fb257c68ba98eb82b")
         self.assertNotEqual(self.bridge["files"]["launcher"]["sha256"],
                             self.manifest["files"]["launcher"]["sha256"])
         if not same_ver:
@@ -91,7 +95,12 @@ class FirmwarePackageTest(unittest.TestCase):
             self.assertEqual(bridge_apk.stat().st_size, self.bridge["files"]["launcher"]["size"])
             self.assertEqual(sha256(bridge_apk), self.bridge["files"]["launcher"]["sha256"])
         if same_ver:
+            # A 2.0.4 daemon can coexist with the latest launcher. Both steps
+            # must work on production Android without downgrade permission.
+            gradle = (ROOT / "launcher/app/build.gradle.kts").read_text(encoding="utf-8-sig")
+            self.assertRegex(gradle, r"(?m)^\s*versionCode\s*=\s*145\s*$")
             self.assertGreaterEqual(self.manifest["buildTimeUtc"], self.bridge["buildTimeUtc"])
+            self.assertEqual(self.bridge["files"].keys(), self.manifest["files"].keys())
             different = {key for key, entry in self.manifest["files"].items()
                          if entry["sha256"] != self.bridge["files"][key]["sha256"]}
             self.assertEqual(different, {"launcher"})

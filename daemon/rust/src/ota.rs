@@ -459,6 +459,18 @@ mod tests {
     }
 
     #[test]
+    fn same_release_max_bridge_offers_full_launcher_exactly_once() {
+        let version = || view(b"2.0.55");
+        let stamp = || view(b"2027-01-02T01:11:54Z");
+        let bridge = || view(b"compact-apk");
+        let full = || view(b"full-apk");
+        let order = os_ota_compare(version(), version());
+        assert_eq!(os_ota_older(order, stamp(), stamp()), 0);
+        assert_eq!(os_ota_changed(0, bridge(), full(), order), 1);
+        assert_eq!(os_ota_changed(0, full(), full(), order), 0);
+    }
+
+    #[test]
     fn no_cross_device_release_and_no_stale_beta() {
         let stable = || view(b"stable");
         assert_eq!(
