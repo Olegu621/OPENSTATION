@@ -328,6 +328,13 @@ void assert_catalog_contract(const json::Value& decls, const AssistantConfig& cf
     assert(actual == expected);
     if (plugin) assert(decls.arr_val.back().dump(-1) == stub_plugin_tool().dump(-1));
 
+    const auto& weather = catalog_function(decls, "get_weather");
+    expect_properties(weather, {{"city", "STRING"}, {"days", "INTEGER"}, {"dayOffset", "INTEGER"}}, {});
+    const auto& day = *catalog_properties(weather).get("dayOffset");
+    assert(day.obj_val.size() == 2);
+    assert(day.get("description")->as_str() ==
+           "Day to display: 0 now (default), 1 tomorrow, 2 day after tomorrow. For future days report the daytime high (maxC).");
+
     const auto& radio = catalog_function(decls, "radio_control");
     expect_properties(radio, {{"action", "STRING"}, {"query", "STRING"}, {"url", "STRING"},
                             {"open_ui", "BOOLEAN"}}, {"action"});
@@ -600,6 +607,11 @@ json::Value project_known_additions(json::Value fresh, const Variant& v) {
             const auto name = fn.get("name")->as_str();
             if (is_non_blocking_tool_name(name)) {
                 fn["behavior"] = json::Value::make_str("BLOCKING");
+            }
+            // Only project the already verified display-day selector out of the
+            // comparison. The legacy city and forecast length must still match.
+            if (name == "get_weather") {
+                assert(fn["parameters"]["properties"].obj_val.erase("dayOffset") == 1);
             }
             if (name == "draw_led_icon") remove_enum_id(fn["parameters"]["properties"]["icon"], "drone");
             if (name == "set_led_screen") remove_enum_id(fn["parameters"]["properties"]["mode"], "face");
