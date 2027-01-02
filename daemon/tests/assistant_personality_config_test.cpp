@@ -133,6 +133,17 @@ int main() {
         return value;
     };
     {
+        TestDirectory temp("mcp-servers");
+        DaemonConfig writer, reader;
+        writer.path = reader.path = temp.path() + "/settings.json";
+        writer.mcp_servers = parse_patch(R"([{"id":"shop","url":"https://example.org/mcp","token":"mcp-secret","allowed":["stock"]}])");
+        assert(writer.save() && reader.load());
+        assert(reader.mcp_servers.dump(-1) == writer.mcp_servers.dump(-1));
+        assert(reader.to_json().dump(-1).find("mcp-secret") == std::string::npos);
+        reader.from_json(parse_patch(R"({"mcpServers":[]})"));
+        assert(reader.mcp_servers.dump(-1) == writer.mcp_servers.dump(-1));
+    }
+    {
         TestDirectory temp("ha-response");
         DaemonConfig writer, reader;
         writer.path = reader.path = temp.path() + "/settings.json";

@@ -66,8 +66,10 @@ impl Session {
                 .post(url)
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json, text/event-stream")
-                .header("Accept-Encoding", "identity")
-                .header("Authorization", format!("Bearer {token}"));
+                .header("Accept-Encoding", "identity");
+            if !token.is_empty() {
+                req = req.header("Authorization", format!("Bearer {token}"));
+            }
             if let Some(version) = version {
                 req = req.header("MCP-Protocol-Version", version);
             }

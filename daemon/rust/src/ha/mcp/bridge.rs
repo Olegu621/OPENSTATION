@@ -43,7 +43,7 @@ impl Login {
     }
 }
 
-fn output(v: Value) -> *mut c_char {
+pub(super) fn output(v: Value) -> *mut c_char {
     // serde_json escapes all NULs, including those from remote servers.
     CString::new(v.to_string()).map_or(std::ptr::null_mut(), CString::into_raw)
 }
@@ -130,13 +130,18 @@ pub unsafe extern "C" fn os_ha_mcp_call(
     ctx: *const c_void,
     cancelled: unsafe extern "C" fn(*const c_void) -> bool,
 ) -> *mut c_char {
-    let Some(server) = active().server.clone() else {
-        return output(outcome::unavailable());
-    };
     let Some((name, body)) = (unsafe { name.text(64).zip(raw.text(32 * 1024)) }) else {
         return output(outcome::unavailable());
     };
     let Ok(args) = serde_json::from_str(body) else {
+        return output(outcome::unavailable());
+    };
+    if name.starts_with("mcp_") {
+        return output(super::external::call(turn, name, args, &|| unsafe {
+            cancelled(ctx)
+        }));
+    }
+    let Some(server) = active().server.clone() else {
         return output(outcome::unavailable());
     };
     let result = server.call(turn, name, args, &|| unsafe { cancelled(ctx) });

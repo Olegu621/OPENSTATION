@@ -38,6 +38,7 @@ impl State {
 }
 
 pub(super) struct Server {
+    prefix: String,
     url: String,
     token: String,
     mode: Mode,
@@ -55,15 +56,27 @@ impl Server {
         if mode == Mode::Rest || !valid_key(v.token) {
             return None;
         }
-        Some(Self {
-            url: target(v.base, v.mcp)?,
-            token: v.token.to_owned(),
+        Some(Self::new(
+            target(v.base, v.mcp)?,
+            v.token,
+            mode,
+            "ha_mcp_".into(),
+        ))
+    }
+    pub fn external(url: String, token: &str, id: &str) -> Self {
+        Self::new(url, token, Mode::Mcp, format!("mcp_{id}_"))
+    }
+    fn new(url: String, token: &str, mode: Mode, prefix: String) -> Self {
+        Self {
+            url,
+            prefix,
+            token: token.to_owned(),
             mode,
             scope: RandomState::new().hash_one("ha-mcp"),
             state: Mutex::default(),
             socket: Mutex::default(),
             revoked: false.into(),
-        })
+        }
     }
     pub fn matches(&self, v: &View<'_>) -> bool {
         Some(self.mode) == Mode::parse(v.mode)
@@ -119,7 +132,7 @@ impl Server {
         };
         let result = session.list(&access).and_then(|rows| {
             let empty = rows.is_empty();
-            let catalog = Catalog::from_rows(rows, &self.token, self.scope);
+            let catalog = Catalog::from_rows(rows, &self.token, self.scope, &self.prefix);
             if !empty && catalog.0.is_empty() {
                 return Err(Error::Protocol);
             }
@@ -144,11 +157,11 @@ impl Server {
             }
         }
     }
+    pub fn catalog(&self) -> Option<Arc<Catalog>> {
+        self.lock().catalog().cloned().filter(|_| !self.retired())
+    }
     pub fn declarations(&self) -> Vec<Value> {
-        if self.retired() {
-            return vec![];
-        }
-        let catalog = self.lock().catalog().cloned();
+        let catalog = self.catalog();
         catalog.map_or_else(Vec::new, |c| c.0.values().map(|(_, v)| v.clone()).collect())
     }
 
@@ -192,12 +205,8 @@ impl Server {
         if self.retired() || stopped() {
             return outcome::unavailable();
         }
-        let busy = || {
-            outcome::failure(
-                "ha_mcp_busy",
-                "Home Assistant ещё выполняет предыдущий запрос.",
-            )
-        };
+        let busy =
+            || outcome::failure("ha_mcp_busy", "Сервер MCP ещё выполняет предыдущий запрос.");
         let Ok(mut session) = self.socket.try_lock() else {
             return busy();
         };
@@ -210,17 +219,15 @@ impl Server {
             |schema| schema::accepts(schema, &args),
         );
         if !valid {
-            return outcome::failure(
-                "ha_mcp_arguments",
-                "Проверьте параметры команды Home Assistant.",
-            );
+            return outcome::failure("ha_mcp_arguments", "Проверьте параметры команды MCP.");
         }
         // Never allow an arbitrary tool to bypass the fence based on its
         // server-supplied description or annotations.
-        let read = matches!(
-            raw.as_str(),
-            "GetLiveContext" | "HassGetState" | "HassGetWeather" | "GetDateTime"
-        );
+        let read = self.prefix == "ha_mcp_"
+            && matches!(
+                raw.as_str(),
+                "GetLiveContext" | "HassGetState" | "HassGetWeather" | "GetDateTime"
+            );
         {
             let mut state = self.lock();
             if !read && state.uncertain == Some(turn) {

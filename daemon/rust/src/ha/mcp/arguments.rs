@@ -51,8 +51,8 @@ fn stable_names_and_bounded_discovery_do_not_include_credentials() {
     let mut list: Vec<_> = names.into_iter().map(tool).collect();
     list.push(tool(&"a".repeat(155)));
     list.push(tool("Чайник"));
-    let first = Catalog::from_rows(list.clone(), TOKEN, 1);
-    let other_login = Catalog::from_rows(list.clone(), TOKEN, 2);
+    let first = Catalog::from_rows(list.clone(), TOKEN, 1, "ha_mcp_");
+    let other_login = Catalog::from_rows(list.clone(), TOKEN, 2, "ha_mcp_");
     assert!(
         other_login
             .0
@@ -60,7 +60,7 @@ fn stable_names_and_bounded_discovery_do_not_include_credentials() {
             .all(|alias| !first.0.contains_key(alias))
     );
     list.reverse();
-    let second = Catalog::from_rows(list, TOKEN, 1);
+    let second = Catalog::from_rows(list, TOKEN, 1, "ha_mcp_");
     assert_eq!(first.0.len(), 7);
     assert_eq!(first.0, second.0);
     for (name, (_, entry)) in first.0 {
@@ -82,7 +82,12 @@ fn skip_a_broken_tool_without_damaging_its_neighbors() {
     let hidden = json!({"name":"hidden","inputSchema":{"type":"object","properties":{
         TOKEN:{"type":"integer"}}}});
     let unknown = json!({"name":"mismatch","inputSchema":{"type":"object","required":["target"]}});
-    let catalog = Catalog::from_rows(vec![bad, many, hidden, unknown, tool("Allowed")], TOKEN, 1);
+    let catalog = Catalog::from_rows(
+        vec![bad, many, hidden, unknown, tool("Allowed")],
+        TOKEN,
+        1,
+        "ha_mcp_",
+    );
     assert_eq!(catalog.0.len(), 1);
     assert_eq!(catalog.0.values().next().unwrap().0, "Allowed");
 }

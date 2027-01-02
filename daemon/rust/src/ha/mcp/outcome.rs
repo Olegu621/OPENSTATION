@@ -10,13 +10,13 @@ pub(super) fn failure(code: &str, message: &str) -> Value {
 pub(super) fn unknown() -> Value {
     failure(
         "mcp_outcome_unknown",
-        "Home Assistant не подтвердил действие. Проверьте состояние устройства. Не повторяйте команду автоматически.",
+        "Сервер MCP не подтвердил действие. Проверьте результат. Не повторяйте команду автоматически.",
     )
 }
 pub(super) fn unavailable() -> Value {
     failure(
         "ha_mcp_unavailable",
-        "Нет актуального списка команд Home Assistant. Обновите его в разделе «Умный дом».",
+        "Нет актуального списка команд MCP. Обновите его в разделе «Умный дом».",
     )
 }
 
@@ -36,7 +36,7 @@ fn safe_data(v: &Value, token: &str, depth: usize, n: &mut usize) -> Option<Valu
             let mut out = json!({});
             for (key, value) in obj {
                 if key.len() > 128
-                    || key.contains(token)
+                    || (!token.is_empty() && key.contains(token))
                     || key.chars().any(char::is_control)
                     || matches!(
                         key.to_ascii_lowercase().as_str(),
@@ -68,7 +68,7 @@ pub(super) fn result(reply: Result<Value, Error>, token: &str) -> (Value, bool) 
             return (
                 failure(
                     "ha_mcp_access",
-                    "Home Assistant отклонил токен или не разрешил действие.",
+                    "Сервер MCP отклонил токен или не разрешил действие.",
                 ),
                 false,
             );
@@ -79,7 +79,7 @@ pub(super) fn result(reply: Result<Value, Error>, token: &str) -> (Value, bool) 
         return (
             failure(
                 "ha_mcp_request",
-                "Home Assistant не распознал команду или её параметры.",
+                "Сервер MCP не распознал команду или её параметры.",
             ),
             false,
         );
@@ -89,7 +89,7 @@ pub(super) fn result(reply: Result<Value, Error>, token: &str) -> (Value, bool) 
         return (
             failure(
                 "ha_mcp_failed",
-                "Home Assistant сообщил об ошибке выполнения команды.",
+                "Сервер MCP сообщил об ошибке выполнения команды.",
             ),
             true,
         );

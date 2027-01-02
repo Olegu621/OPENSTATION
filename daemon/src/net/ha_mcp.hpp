@@ -17,6 +17,10 @@ extern "C" uint8_t os_ha_mcp_mode();
 extern "C" char* os_ha_mcp_rest(Bytes, uint64_t);
 extern "C" char* os_ha_mcp_status(bool refresh);
 extern "C" char* os_ha_mcp_tools();
+extern "C" void os_mcp_configure(Bytes);
+extern "C" char* os_mcp_edit(Bytes);
+extern "C" char* os_mcp_status(bool refresh);
+extern "C" char* os_mcp_tools();
 extern "C" char* os_ha_mcp_call(uint64_t, Bytes, Bytes, const void*, bool (*)(const void*));
 extern "C" void os_ha_mcp_free(char*);
 

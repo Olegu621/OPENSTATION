@@ -8431,6 +8431,104 @@
     showToast("Отложено на 5 минут");
   }).catch((e) => showToast(e.message, true)));
 
+  function installMcpPanel() {
+    const card = $("mcpCard"), form = $("mcpAdd"), list = $("mcpList");
+    if (!card) return;
+    let revision, busy = false;
+    const states = {
+      checking: "Запрашиваем команды…", waiting: "Ожидаем подключения…",
+      auth: "Проверьте токен и права доступа.", missing: "Проверьте путь к серверу.",
+      redirect: "Укажите конечный адрес без переадресации.",
+      protocol: "Сервер вернул несовместимый ответ.", unavailable: "Нет связи с сервером."
+    };
+    function element(tag, style, text) {
+      const node = document.createElement(tag);
+      node.className = style;
+      node.textContent = text;
+      return node;
+    }
+    function render(data) {
+      revision = data.revision;
+      list.replaceChildren();
+      $("mcpCount").textContent = data.servers.length + " из 4";
+      $("mcpNew").hidden = data.servers.length >= 4;
+      if (!data.servers.length) $("mcpNew").open = true;
+      for (const server of data.servers) {
+        const {id, url, tools, allowed, status} = server;
+        const row = element("section", "ha-responses", "");
+        row.append(element("h3", "", id), element("p", "hint", url));
+        const ready = status === "ready";
+        row.append(element("p", "hint", ready
+          ? (tools.length ? "Команды для голоса · до 16" : "Нет совместимых команд.")
+          : states[status] || "Нет связи с сервером."));
+        const choices = [];
+        for (const name of tools) {
+          const label = element("label", "form-row toggle-row", "");
+          const input = document.createElement("input");
+          input.type = "checkbox";
+          input.checked = allowed.includes(name);
+          choices.push({name, input});
+          label.append(element("span", "", name), input);
+          row.append(label);
+        }
+        const buttons = element("div", "btn-row", "");
+        if (ready && (tools.length || allowed.length)) {
+          const save = element("button", "btn btn-sm", "Сохранить команды");
+          save.type = "button";
+          save.onclick = () => update({op:"select", id,
+            allowed: choices.filter(c => c.input.checked).map(c => c.name)});
+          buttons.append(save);
+        }
+        const remove = element("button", "btn btn-sm btn-danger", "Удалить сервер");
+        remove.type = "button";
+        remove.onclick = () => {
+          if (confirm("Удалить сервер " + id + " и его токен?")) update({op:"remove", id});
+        };
+        buttons.append(remove);
+        row.append(buttons);
+        list.append(row);
+      }
+    }
+    async function update(action) {
+      if (busy) return;
+      busy = true;
+      const message = $("mcpMessage");
+      message.textContent = "Обновляем список…";
+      $("mcpSubmit").disabled = $("mcpRefresh").disabled = true;
+      list.inert = form.inert = true;
+      try {
+        let data = action ? await api("/api/mcp", "POST", {...action, revision}) : await api("/api/mcp");
+        if (!Array.isArray(data?.servers) || !data.revision) throw Error("Проверьте версию станции.");
+        if (action?.op === "add") form.reset();
+        if (data.servers.length && (!action || action.op === "add")) $("mcpNew").open = false;
+        for (let i = 0; i < 20 && card.open && data.servers.some(s => s.status === "checking"); i++) {
+          if (!i) render(data);
+          await new Promise(resolve => setTimeout(resolve, 500));
+          data = await api("/api/mcp");
+        }
+        render(data);
+        message.textContent = action?.op === "select" ? "Сохранено. Начните новый разговор." : "";
+      } catch (e) {
+        message.textContent = e.message;
+      } finally {
+        list.inert = form.inert = busy = false;
+        $("mcpSubmit").disabled = !revision;
+        $("mcpRefresh").disabled = false;
+      }
+    }
+    card.addEventListener("toggle", () => {
+      if (card.open) update();
+      else $("mcpKey").value = "";
+    });
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (revision) update({op:"add", id:$("mcpId").value, url:$("mcpUrl").value.trim(),
+        token:$("mcpKey").value.trim()});
+    };
+    $("mcpRefresh").onclick = () => update({op:"refresh"});
+  }
+  installMcpPanel();
+
   // ===================== Умный дом (Home Assistant) =====================
   const HA_ICONS = {
     light: "M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.8.7 1 1.5 1 2.5h6c0-1 .2-1.8 1-2.5A6 6 0 0 0 12 3z",

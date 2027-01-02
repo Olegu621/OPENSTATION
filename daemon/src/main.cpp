@@ -1359,6 +1359,7 @@ int main(int argc, char** argv) {
     AssistantManager assistant;
 #ifdef OPENSTATION_RUST_HA
     ha_mcp::configure(cfg.home_assistant);
+    ha_mcp::os_mcp_configure(ha_mcp::bytes(cfg.mcp_servers.dump(-1)));
 #endif
     DictationManager dictation;
     TimerManager timers;
@@ -6971,16 +6972,18 @@ int main(int argc, char** argv) {
     auto assistant_extensions = [&](std::vector<std::string>* home_tools) -> json::Value {
         auto tools = plugins.get_assistant_tool_decls();
 #ifdef OPENSTATION_RUST_HA
-        auto ha = ha_mcp::take(ha_mcp::os_ha_mcp_tools());
-        if (ha.is_arr()) {
+        auto append_mcp = [&](json::Value list, bool home) {
+            if (!list.is_arr()) return;
             if (!tools.is_arr()) tools = json::Value::make_arr();
-            for (auto& tool : ha.arr_val) {
+            for (auto& tool : list.arr_val) {
                 const auto* name = tool.get("name");
                 if (!name || !name->is_str() || plugins.has_tool(name->as_str())) continue;
-                if (home_tools) home_tools->push_back(name->as_str());
+                if (home && home_tools) home_tools->push_back(name->as_str());
                 tools.push(std::move(tool));
             }
-        }
+        };
+        append_mcp(ha_mcp::take(ha_mcp::os_ha_mcp_tools()), true);
+        append_mcp(ha_mcp::take(ha_mcp::os_mcp_tools()), false);
 #endif
         return tools;
     };
@@ -10022,7 +10025,7 @@ int main(int argc, char** argv) {
             return plugins.execute_tool(name, args, abort);
         }
 #ifdef OPENSTATION_RUST_HA
-        if (name.rfind("ha_mcp_",0) == 0)
+        if (name.rfind("ha_mcp_",0) == 0 || name.rfind("mcp_",0) == 0)
             return ha_mcp::invoke(assistant.session_number(), name, args, abort);
 #endif
 
@@ -12084,7 +12087,7 @@ fi
             return HttpResponse::json(e.dump(-1), code);
         };
         const char* read_error = "Настройки не прочитаны. Нажмите «Прочитать снова» в панели станции.";
-        if (req.method == "POST" && (req.path == "/api/config" || req.path == "/api/config/reset" ||
+        if (req.method == "POST" && (req.path == "/api/config" || req.path == "/api/config/reset" || req.path == "/api/mcp" ||
             req.path == "/api/system/dns" || req.path == "/api/system/dns/auto" ||
             req.path == "/api/location/detect" || req.path == "/api/alarms" ||
             req.path == "/api/audio/eq" || req.path == "/api/setup/complete" ||
@@ -12160,6 +12163,9 @@ fi
                         if (result == Result::WriteFailed) return json_err("Не удалось записать настройки", 500);
                         next = cfg;
                     }
+#ifdef OPENSTATION_RUST_HA
+                    ha_mcp::os_mcp_configure(ha_mcp::bytes(cfg.mcp_servers.dump(-1)));
+#endif
                     mic_muted_by_assistant.store(false);
                 }
                 apply_hw_config(next, inputs.headphone_plugged());
@@ -12783,6 +12789,29 @@ fi
             }
             if (req.path == "/api/ha/local") return local_home_assistant.handle(req);
 #ifdef OPENSTATION_RUST_HA
+            if (req.path == "/api/mcp" && (req.method == "GET" || req.method == "POST")) {
+                bool refresh = false;
+                if (req.method == "POST") {
+                    json::Value patch;
+                    if (!json::Parser::parse(req.body, patch) || !patch.is_obj())
+                        return json_err("Некорректный запрос MCP.");
+                    refresh = patch.get("op") && patch.get("op")->as_str() == "refresh";
+                    if (!refresh) {
+                        std::lock_guard<std::mutex> apply_lk(config_apply_mu);
+                        auto next = ha_mcp::take(ha_mcp::os_mcp_edit(ha_mcp::bytes(req.body)));
+                        if (!next.is_arr()) {
+                            const auto* error = next.get("error");
+                            return json_err(error ? error->as_str() : "Проверьте настройки MCP.");
+                        }
+                        std::scoped_lock lk(cfg_mu, save_mu);
+                        DaemonConfig c = cfg;
+                        c.mcp_servers = std::move(next);
+                        if (!cfg.commit(c)) return json_err("Не удалось сохранить настройки MCP.", 500);
+                        ha_mcp::os_mcp_configure(ha_mcp::bytes(cfg.mcp_servers.dump(-1)));
+                    }
+                }
+                return HttpResponse::json(ha_mcp::take(ha_mcp::os_mcp_status(refresh)).dump(-1), 200);
+            }
             if (req.path == "/api/ha/mcp" && (req.method == "GET" || req.method == "POST"))
                 return HttpResponse::json(ha_mcp::take(ha_mcp::os_ha_mcp_status(req.method == "POST")).dump(-1), 200);
 #endif
@@ -13214,6 +13243,7 @@ fi
                         }
                         c.mqtt = std::move(def_mqtt);
                         c.home_assistant = std::move(def_ha);
+                        if (!keep_secrets) c.mcp_servers = json::Value::make_arr();
                         c.yandex_iot = std::move(def_yiot);
                         c.tuya = std::move(def_tuya);
                         c.intercom = std::move(def_intercom);
@@ -13232,7 +13262,10 @@ fi
                     }
                     if (wanted.count("smart_home")) tuya_runtime.reset();
 #ifdef OPENSTATION_RUST_HA
-                    if (wanted.count("smart_home")) ha_mcp::configure(cfg.home_assistant);
+                    if (wanted.count("smart_home")) {
+                        ha_mcp::configure(cfg.home_assistant);
+                        ha_mcp::os_mcp_configure(ha_mcp::bytes(cfg.mcp_servers.dump(-1)));
+                    }
 #endif
                 }
 

@@ -1094,6 +1094,10 @@ json::Value DaemonConfig::to_json() const {
 
 std::string DaemonConfig::from_json(const json::Value& v, bool disk) {
     if (!v.is_obj()) return "Некорректный формат настроек.";
+    if (disk) {
+        const auto* servers = v.get("mcpServers");
+        mcp_servers = servers && servers->is_arr() ? *servers : json::Value::make_arr();
+    }
 #ifdef OPENSTATION_RUST_CATALOG
     if (const auto* ast = v.get("assistant"); ast && ast->is_obj()) {
         auto error = model_config::read(assistant, *ast, disk);
@@ -1737,6 +1741,7 @@ bool DaemonConfig::save() const {
         return false;
     }
     auto persisted = to_json();
+    persisted["mcpServers"] = mcp_servers;
     model_config::write_speech_keys(persisted["assistant"], assistant);
     for (const auto& [name,prefs] : saved_listeners) {
         auto& p = persisted["savedListeners"][name];
