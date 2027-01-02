@@ -150,6 +150,19 @@ int main(int argc, char** argv) {
     assert(!other.parse_tokens_text("<unk> 0\n#1 33\n"));
     assert(other.empty() && !active.empty() && active.has_token("▁"));
     assert(other.music_graph(85).empty());
+    // Rust adds four private rejection labels only for the unmodified Alice
+    // graph with a complete dictionary. Validate the entire graph, including
+    // the original threshold and the sensitivity boundary, byte for byte.
+    const std::string stock = "▁а ли са @алиса\n";
+    const std::string alternatives =
+        "▁а ли за :0.40 #0.11 @os_reject_0\n"
+        "▁ли са :0.40 #0.11 @os_reject_1\n"
+        "▁ли за :0.40 #0.11 @os_reject_2\n"
+        "▁а ле са :0.40 #0.11 @os_reject_3\n";
+    bool complete = true;
+    for (const char* token : {"▁а", "ли", "са", "за", "▁ли", "ле"})
+        complete = complete && previous.has_token(token);
+    assert(complete == (argc > 1));
     for (int s=10;s<=100;++s) {
         const auto words=active.music_graph(s);
         assert(words==previous.music_graph(s));
@@ -158,11 +171,16 @@ int main(int argc, char** argv) {
             assert(words.find("@music_pause_long")!=std::string::npos);
             assert(words.find("▁у м ень ши ▁гр ом ко сть :1.20")!=std::string::npos);
         }
-        for (const auto& entry:entries) {
-            const auto names=active.format_keywords_buf(entry);
+        auto check_idle = [&](const std::string& names) {
             const float bias=idle_name_score(names,s);
-            assert(active.idle_graph(names,s,bias)==previous.idle_graph(names,s,bias));
-        }
+            const bool guarded = complete && names == stock;
+            const float reference = guarded && s >= 80 ? std::max(bias, 0.40f) : bias;
+            auto expected = previous.idle_graph(names,s,reference);
+            if (guarded) expected += alternatives;
+            assert(active.idle_graph(names,s,bias)==expected);
+        };
+        check_idle(stock);
+        for (const auto& entry:entries) check_idle(active.format_keywords_buf(entry));
     }
     std::puts("music: 91 sensitivities, identical keyword graphs");
     for (const auto* token : {"#", "#1", "<blk>", "▁", "▁а", "-", "ё", " ", "я", "к", "♭"})

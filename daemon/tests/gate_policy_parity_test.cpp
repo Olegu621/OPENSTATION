@@ -16,6 +16,29 @@ static void near(float v,float ref) {
     // NDK Clang may fuse a multiply+add, unlike strict IEEE Rust arithmetic.
     assert(std::abs(v-ref) <= 0.00001f * std::max(1.f,std::abs(ref)));
 }
+// In quiet high-sensitivity mode a gap of 7 to 10 frames no longer
+// separates a mention from its sentence. Evaluate that case independently
+// on the same legacy history. All other windows retain their original oracle.
+static int expected_address(const old::WakeAddressHistory& h, int ms, bool playback,
+                            int sensitivity, bool music) {
+    using Decision = old::WakeAddressHistory::Decision;
+    const auto legacy = h.check(ms,playback,sensitivity,music);
+    if (legacy != Decision::Accept || playback || sensitivity < 80 || ms < 0 || ms > 2000)
+        return int(legacy);
+    const int begin = ms / 32 + 3;
+    float peak = 0, prior = 0;
+    for (int i=0; i<std::min(h.count,std::max(38,begin)); ++i)
+        peak = std::max(peak,h.ago(i).level);
+    int voiced = 0, last = begin-1;
+    for (int i=begin; i<std::min(h.count,begin+21) && i-last<=11; ++i) {
+        const auto& f = h.ago(i);
+        if (!f.audible) continue;
+        last = i;
+        prior = std::max(prior,f.level);
+        voiced += f.voiced;
+    }
+    return int(voiced>=6 && peak<2.5f*prior ? Decision::Mention : legacy);
+}
 template<class History>
 static long long decisions(const History& history,int rounds) {
     volatile int result=0;
@@ -100,7 +123,7 @@ int main() {
         const int gap=1+gen()%12;
         const int start=int(gen()%3400)-200;
         const auto answer=static_cast<int>(now.check(start,flags&4,sensitivity,flags&8));
-        assert(answer==static_cast<int>(prev.check(start,flags&4,sensitivity,flags&8)));
+        assert(answer==expected_address(prev,start,flags&4,sensitivity,flags&8));
         ++count[answer];
         const auto response=static_cast<int>(now.music_decision(flags&16,limit,gap,flags&32,flags&64));
         assert(response==static_cast<int>(prev.music_decision(flags&16,limit,gap,flags&32,flags&64)));
