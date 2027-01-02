@@ -44,6 +44,28 @@ int main() {
     cfg.base_topic = "room";
     cfg.enabled = true;
     {
+        ZigbeeDevice d;
+        d.ieee = 0x54EF441000000001ULL;
+        d.name = "Door";
+        d.category = "contact";
+        d.has_contact = d.has_battery = true;
+        const auto id = "openstation_zb_" + ieee_to_hex(d.ieee);
+        const auto voltage = "homeassistant/sensor/" + id + "_voltage/config";
+        // The voltage of the mains (a plug with a meter) is another thing
+        d.has_voltage = true;
+        d.voltage_v = 230;
+        assert(!device_state(d).get("battery_voltage") && !make_topics(cfg, {d}, false).count(voltage));
+        d.battery_mv = 2800;
+        assert(device_state(d).dump(-1).find("\"battery_voltage\":2.8") != std::string::npos);
+        const auto topics = make_topics(cfg, {d}, false);
+        auto info = parse(topics.at(voltage));
+        assert(info["uniq_id"].as_str() == id + "_voltage" && info["name"].as_str() == "Door Voltage");
+        assert(info["dev_cla"].as_str() == "voltage" && info["unit_of_meas"].as_str() == "V");
+        assert(info["entity_category"].as_str() == "diagnostic");
+        assert(info["val_tpl"].as_str() == "{{ value_json.battery_voltage }}");
+        assert(!parse(topics.at("homeassistant/sensor/" + id + "_bat/config")).get("entity_category"));
+    }
+    {
         int value = 0;
         std::string action = "brightness";
         for (const char* json : {"{}", R"({"value":null})", R"({"value":-1})",

@@ -1,6 +1,7 @@
 //! Independent outputs of verified Tuya switches. The physical IEEE address
 //! is always used on air. Existing automations keep their local TS0013 IDs.
 mod abi;
+mod battery;
 mod frames;
 mod hobeian;
 mod retained;

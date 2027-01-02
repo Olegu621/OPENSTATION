@@ -152,7 +152,7 @@ fn adjust(profile: Profile, cluster: u16, rx: bool, key: &[u8], value: bool) -> 
         value,
     };
     match (cluster, key) {
-        (0 | 0xfcc0, b"battery") if rx => change.drop = true,
+        (0 | 0xfcc0, b"battery_voltage") if rx => change.drop = true,
         (_, b"zone_type") => change.drop = true,
         (_, b"target_temp" | b"cool_setpoint" | b"hvac_mode") | (0xef00, b"on")
             if profile.sensor =>
@@ -269,12 +269,7 @@ fn battery_mv(mut tags: &[u8]) -> Option<u16> {
     None
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn os_zb_battery_pct(mv: u32) -> i32 {
-    // CR2032 estimate. Integer rounding for 1.5 mV per percent.
-    ((mv.clamp(2850, 3000) - 2850) * 2 + 1) as i32 / 3
-}
-
+/// Voltage in mV. battery.rs turns it into a percentage, that needs the model.
 fn aqara(cluster: u16, attr: u16, ty: u8, manufacturer: i32, field: &[u8]) -> Option<i32> {
     if !matches!((cluster, attr), (0, 0xff01 | 0x00f7) | (0xfcc0, 0x00f7))
         || !matches!(ty, 0x41 | 0x42)
@@ -286,7 +281,7 @@ fn aqara(cluster: u16, attr: u16, ty: u8, manufacturer: i32, field: &[u8]) -> Op
     if count == 0xff || tags.len() != usize::from(count) {
         return None;
     }
-    battery_mv(tags).map(|v| os_zb_battery_pct(v.into()))
+    battery_mv(tags).map(i32::from)
 }
 
 /// # Safety

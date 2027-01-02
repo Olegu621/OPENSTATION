@@ -11,7 +11,7 @@ fn aqara_measured_battery_and_unrelated_packets() {
     for (cluster, id) in [(0, 0xff01), (0, 0xf7), (0xfcc0, 0xf7)] {
         for ty in [0x41, 0x42] {
             for mfg in [0x115f, -1] {
-                assert_eq!(aqara(cluster, id, ty, mfg, &bytes), Some(90));
+                assert_eq!(aqara(cluster, id, ty, mfg, &bytes), Some(2985));
                 for end in 0..bytes.len() {
                     assert_eq!(aqara(cluster, id, ty, mfg, &bytes[..end]), None);
                 }
@@ -24,18 +24,8 @@ fn aqara_measured_battery_and_unrelated_packets() {
     assert_eq!(aqara(0xfcc0, 0xff01, 0x42, -1, &bytes), None);
     assert_eq!(
         aqara(0, 0xf7, 0x41, -1, &[4, 1, 0x21, 0x6d, 0x0b]),
-        Some(50)
+        Some(2925)
     );
-    for (mv, pct) in [
-        (2000, 0),
-        (2850, 0),
-        (2851, 1),
-        (2925, 50),
-        (3000, 100),
-        (3577, 100),
-    ] {
-        assert_eq!(os_zb_battery_pct(mv), pct);
-    }
 }
 
 #[test]
@@ -73,10 +63,10 @@ fn tag_parser_respects_zcl_boundaries() {
 fn battery_exclusion_is_local_to_aqara_lists() {
     let mains = profile(b"lumi.plug", -1, false, false);
     for cluster in [0, 0xfcc0] {
-        assert!(adjust(mains, cluster, true, b"battery", false).drop);
-        assert!(!adjust(mains, cluster, false, b"battery", false).drop);
+        assert!(adjust(mains, cluster, true, b"battery_voltage", false).drop);
+        assert!(!adjust(mains, cluster, false, b"battery_voltage", false).drop);
     }
-    assert!(!adjust(mains, 1, true, b"battery", false).drop);
+    assert!(!adjust(mains, 1, true, b"battery_voltage", false).drop);
 }
 
 #[test]

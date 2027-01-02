@@ -1507,13 +1507,17 @@ void ZigbeeManager::handle_zdo_message(ZigbeeDevice& dev,
         return;
     }
     if (cluster_id == 0x0002) { // Node_Desc_req
+        uint16_t mfg = 0;
+#ifdef OPENSTATION_RUST_ZIGBEE
+        mfg = zigbee::os_zb_coordinator_code(dev.ieee);
+#endif
         // Coordinator Node Descriptor with Zigbee 3.0 stack compliance rev 22 (0x2C00) + TrustCenter/NwkMgr (0x0041)
         std::vector<uint8_t> body{
             0x00,       // Status SUCCESS
             0x00, 0x00, // NWKAddrOfInterest = 0x0000
             0x00, 0x40, // LogicalType=Coord(0), FreqBand=2.4GHz(0x4000)
             0x8F,       // MAC Cap: AltCoord|FFD|Mains|RxOn|AllocAddr
-            0x00, 0x00, // Mfg Code
+            static_cast<uint8_t>(mfg), static_cast<uint8_t>(mfg >> 8), // Mfg Code
             0x50,       // MaxBufferSize = 80
             0xA0, 0x00, // MaxIncomingTransferSize = 160
             0x41, 0x2C, // ServerMask: PrimaryTC|NwkMgr|StackComplianceRev=22 (0x2C41)
@@ -1967,6 +1971,14 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
             if (u.key == "zone_type") dev.zone_type = static_cast<int32_t>(u.num_val);
     }
     const auto zone = dev.sensor();
+    const bool lumi_battery = !dev.rx_on_when_idle && zigbee::os_zb_lumi(dev.model.data(), dev.model.size());
+    if (lumi_battery && !dev.has_battery) log_lumi_raw_locked(dev, cluster_id, zcl_pay);
+    // Some Aqara sensors leave the percentage at 0
+    if (cluster_id == 0x0001 && lumi_battery)
+        updates.erase(std::remove_if(updates.begin(), updates.end(), [](const auto& u) {
+            return u.key == "battery" && u.num_val <= 0;
+        }), updates.end());
+    const bool has_percent = std::any_of(updates.begin(), updates.end(), [](const auto& u) { return u.key == "battery"; });
 #endif
     if (cluster_id == 0x0300) {
         apply_color_report(dev, src_ep, updates);
@@ -1985,6 +1997,22 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
         if (change.rename) {
             u.key = change.rename;
             u.bool_val = change.value;
+        }
+        if (u.key == "battery_voltage") {
+            const int64_t now = steady_ms_now();
+            const auto mv = static_cast<uint32_t>(std::lround(u.num_val * 1000));
+            const auto cell = zigbee::os_zb_battery_reading(dev.model.data(), dev.model.size(), !dev.rx_on_when_idle,
+                cluster_id, mv, dev.battery_exact_ms < 0 ? -1 : now - dev.battery_exact_ms, has_percent);
+            if (!cell.accept) continue;
+            dev.battery_mv = static_cast<int>(mv);
+            if (cell.exact) dev.battery_exact_ms = now;
+            if (cell.percent >= 0) {
+                dev.has_battery = true;
+                dev.battery_pct = cell.percent;
+                dev.reported.push_back("battery");
+            }
+            dev.reported.push_back(u.key);
+            continue;
         }
 #endif
         if ((cluster_id == 0x0006 && u.key == "on" && !any_button) ||
@@ -2178,6 +2206,10 @@ void ZigbeeManager::handle_zcl_message(ZigbeeDevice& dev,
 #ifdef OPENSTATION_RUST_ZIGBEE
     if (dev.zone_type < 0 && dev.has_cluster(0x0500))
         read_zone_locked(dev, cluster_id == 0x0500 ? src_ep : 0);
+    if (lumi_battery) {
+        const bool answered = std::find(dev.reported.begin(), dev.reported.end(), "battery") != dev.reported.end();
+        if (answered || (!any_button && !dev.has_pending_link_key)) read_lumi_battery_locked(dev, answered);
+    }
 #endif
     configure_button_locked(dev);
     if (!was_multi_gang && dev.multi_gang()) restore_reporting_locked(dev);
@@ -2194,6 +2226,51 @@ void ZigbeeManager::read_zone_locked(ZigbeeDevice& dev, uint8_t ep) {
     dev.zone_reads = probe.attempts;
     dev.zone_ep = probe.endpoint;
     if (probe.request) send_zcl_frame(dev, probe.request, 0x0500, 0x00, 0x00, {1, 0, 2, 0});
+}
+
+// The hourly private report of an Aqara sensor may never come. Ask for the battery
+// while it is awake: the standard attributes, then the private list.
+void ZigbeeManager::read_lumi_battery_locked(ZigbeeDevice& dev, bool answered) {
+    using Action = zigbee::BatteryAction;
+    constexpr auto kind = zigbee::PendingWrite::BatteryRead;
+    if (answered && dev.battery_reads > 0)
+        LOGI("Zigbee", "Battery of %s (%s): %d%%, %d mV", zigbee::ieee_to_hex(dev.ieee).c_str(), dev.model.c_str(),
+             dev.battery_pct, dev.battery_mv);
+    const auto waiting = std::count_if(indirect_queue_.begin(), indirect_queue_.end(),
+        [&](const auto& e) { return e.dst_ieee == dev.ieee && e.kind == kind; });
+    const auto next = zigbee::os_zb_battery_schedule({dev.next_battery_read_ms, dev.battery_reads, Action::None},
+        steady_ms_now(), answered, static_cast<uint32_t>(waiting));
+    dev.next_battery_read_ms = next.due_ms;
+    dev.battery_reads = next.attempts;
+    if (next.action == Action::None) return;
+    if (next.action == Action::Ask)
+        LOGI("Zigbee", "Battery of %s (%s) is %s, asked for it (%u)", zigbee::ieee_to_hex(dev.ieee).c_str(),
+             dev.model.c_str(), dev.has_battery ? "more than a day old" : "unknown", dev.battery_reads);
+    zigbee::replace_pending_write(indirect_queue_, dev.ieee, kind);
+    if (next.action == Action::Cancel) { // the sensor has told it by itself
+        sync_src_match_locked(dev.ieee, dev.short_addr);
+        return;
+    }
+    send_zcl_frame(dev, 1, 0x0001, 0x00, 0x00, {0x20, 0x00, 0x21, 0x00}, kind); // voltage, percentage
+    const std::vector<uint8_t> read{0x04, 0x5F, 0x11, zcl_tsn_++, 0x00, 0xF7, 0x00};
+    send_nwk_aps_to_device(dev.ieee, zigbee::build_aps_data(1, 0xFCC0, 0x0104, 1, aps_seq_++, true, read),
+                           true, !dev.rx_on_when_idle, false, 0, false, false, false, kind);
+}
+
+// Until the battery is known, show what the sensor sends. Sensor data only, there
+// are no keys in ZCL attributes. The log is short: one line per attribute in 30 min.
+void ZigbeeManager::log_lumi_raw_locked(const ZigbeeDevice& dev, uint16_t cluster_id,
+                                        const std::vector<uint8_t>& zcl_pay) {
+    const int attr = zigbee::os_zb_lumi_raw(cluster_id, zcl_pay.data(), zcl_pay.size());
+    if (attr < 0) return;
+    const uint64_t key = dev.ieee ^ (static_cast<uint64_t>(cluster_id) << 48) ^ (static_cast<uint64_t>(attr) << 32);
+    const int64_t now = steady_ms_now();
+    const auto [it, first] = raw_logged_ms_.emplace(key, now);
+    if (!first && now - it->second < 1800000) return;
+    it->second = now;
+    LOGI("Zigbee", "Raw %s (%s) cluster=0x%04X attr=0x%04X len=%zu: %s", zigbee::ieee_to_hex(dev.ieee).c_str(),
+         dev.model.c_str(), cluster_id, attr, zcl_pay.size(),
+         bytes_to_hex(zcl_pay.data(), std::min<size_t>(zcl_pay.size(), 64)).c_str());
 }
 #endif
 
@@ -2297,7 +2374,9 @@ void ZigbeeManager::send_nwk_aps_to_device(uint64_t ieee,
             indirect_queue_.pop_front();
             sync_src_match_locked(ev_ieee, ev_short);
         }
-        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + 600000, false, now_ms, kind};
+        // A sensor may poll as rarely as once an hour
+        const int64_t ttl_ms = kind == zigbee::PendingWrite::BatteryRead ? 7200000 : 600000;
+        IndirectTxEntry entry{ieee, dst_short, std::move(mac_psdu), true, now_ms + ttl_ms, false, now_ms, kind};
         if (prioritize) indirect_queue_.push_front(std::move(entry));
         else indirect_queue_.push_back(std::move(entry));
         sync_src_match_locked(ieee, dst_short, prioritize);
@@ -3335,6 +3414,7 @@ json::Value ZigbeeManager::get_status_json() const {
         if (d.has_alarm) st["alarm"] = Value::make_bool(d.alarm);
         if (d.has_contact) st["contact"] = Value::make_bool(d.contact);
         if (d.has_battery) st["battery"] = Value::make_int(d.battery_pct);
+        if (d.battery_mv > 0) st["batteryVoltage"] = Value::make_num(d.battery_mv / 1000.0);
         if (d.has_power) st["power"] = Value::make_num(d.power_w);
         if (d.has_voltage) st["voltage"] = Value::make_num(d.voltage_v);
         if (!d.last_action.empty()) st["action"] = Value::make_str(d.last_action);

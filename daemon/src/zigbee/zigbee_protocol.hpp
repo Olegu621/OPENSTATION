@@ -1157,7 +1157,14 @@ inline bool skip_or_read_zcl_value(const uint8_t* p,
         off += sl;
         return true;
     }
-    return false;
+    // Remaining fixed-size types, only skipped: data, bitmap, uint, int of 1 to 8
+    // bytes and floats
+    size_t size = 0;
+    if ((type >= 0x08 && type <= 0x0F) || (type >= 0x18 && type <= 0x2F)) size = (type & 7u) + 1;
+    else if (type >= 0x38 && type <= 0x3A) size = size_t{2} << (type - 0x38);
+    if (!size || off + size > len) return false;
+    off += size;
+    return true;
 }
 
 // Aqara Wireless Mini Switch T1 omits both FCC0 and Multistate Input from
@@ -1417,10 +1424,10 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
         if (!skip_or_read_zcl_value(payload.data(), payload.size(), off, dtype, iv, uv, bv, sv)) break;
 #ifdef OPENSTATION_RUST_ZIGBEE
         if (cluster_id == 0 || cluster_id == 0xFCC0) {
-            const auto pct = os_zb_aqara(cluster_id, attr_id, dtype, mfg_spec ? read_le16(payload.data() + 1) : -1,
-                                         payload.data() + value_start, off - value_start);
-            if (pct >= 0)
-                updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, double(pct), ""});
+            const auto mv = os_zb_aqara(cluster_id, attr_id, dtype, mfg_spec ? read_le16(payload.data() + 1) : -1,
+                                        payload.data() + value_start, off - value_start);
+            if (mv >= 0)
+                updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, mv / 1000.0, ""});
         }
 #endif
 
@@ -1429,7 +1436,7 @@ inline std::vector<ZclAttrUpdate> decode_zcl_frame(uint16_t cluster_id,
             if (attr_id == 0x0005 && !sv.empty()) updates.push_back({cluster_id, src_ep, "model", false, false, true, false, 0.0, sv});
         } else if (cluster_id == 0x0001) {
             if (attr_id == 0x0021 && dtype == 0x20 && uv <= 200) updates.push_back({cluster_id, src_ep, "battery", false, true, false, false, static_cast<double>(uv) * 0.5, ""});
-            if (attr_id == 0x0020 && dtype == 0x20 && uv < 255) updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, static_cast<double>(uv) * 0.1, ""});
+            if (attr_id == 0x0020 && dtype == 0x20 && uv > 0 && uv < 255) updates.push_back({cluster_id, src_ep, "battery_voltage", false, true, false, false, static_cast<double>(uv) * 0.1, ""});
         } else if (aqara_t1 && cluster_id == 0x0012 && src_ep == 1 && attr_id == 0x0055 &&
                    (fc & 0x03) == 0 && out_cmd_id == 0x0A &&
                    (dtype == 0x20 || dtype == 0x21 || dtype == 0x30 || dtype == 0x31)) {
@@ -1532,7 +1539,7 @@ inline bool is_yndx_00518_device(std::string_view model,
 
 // Only supersede earlier writes for the same property. A sleeping valve
 // may still be waiting for its mode change when a new setpoint arrives.
-enum class PendingWrite : uint8_t { Other, Setpoint, Mode, AqaraEventMode, RejoinResponse };
+enum class PendingWrite : uint8_t { Other, Setpoint, Mode, AqaraEventMode, RejoinResponse, BatteryRead };
 
 template <typename Queue>
 void replace_pending_write(Queue& queue, uint64_t ieee, PendingWrite kind) {

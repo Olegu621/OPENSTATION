@@ -117,6 +117,7 @@ struct ZigbeeDevice {
             v.room = gangs[ep].room;
             v.has_on = gangs[ep].known;
             v.on_state = gangs[ep].on;
+            v.battery_mv = 0; // one battery, one voltage entity
             // Motion belongs to the physical device, not a second MQTT entity.
             v.has_occupancy = v.occupancy = false;
             // The meter, if there is one, counts all channels together
@@ -202,6 +203,10 @@ struct ZigbeeDevice {
     bool contact = true;
     bool has_battery = false;
     int battery_pct = 100;
+    int battery_mv = 0; // 0 until the device tells its voltage
+    int64_t battery_exact_ms = -1; // when the voltage came in mV, not in steps of 0.1 V
+    uint32_t battery_reads = 0; // requests since the last answer
+    int64_t next_battery_read_ms = 0;
     bool has_power = false;
     double power_w = 0.0;
     bool has_voltage = false;
@@ -391,6 +396,7 @@ private:
     friend struct ZigbeeButtonTest;
     friend struct ZigbeeColorTest;
     friend struct ZigbeeWorkerTest;
+    friend struct ZigbeeBatteryTest;
 
     void send_nwk_aps_to_device(uint64_t ieee,
                                 const std::vector<uint8_t>& aps_payload,
@@ -433,6 +439,9 @@ private:
     static void update_device_category_locked(ZigbeeDevice& d);
 #ifdef OPENSTATION_RUST_ZIGBEE
     void read_zone_locked(ZigbeeDevice& dev, uint8_t ep);
+    void read_lumi_battery_locked(ZigbeeDevice& dev, bool answered);
+    void log_lumi_raw_locked(const ZigbeeDevice& dev, uint16_t cluster_id, const std::vector<uint8_t>& zcl_pay);
+    std::unordered_map<uint64_t, int64_t> raw_logged_ms_;
 #endif
     static std::string normalize_ascii_lower(const std::string& s);
 

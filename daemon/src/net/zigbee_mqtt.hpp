@@ -268,6 +268,7 @@ inline json::Value device_state(const ZigbeeDevice& dev) {
 #endif
     if (dev.has_soil_moisture) st["soilMoisture"] = Value::make_num(dev.soil_moisture_pct);
     if (dev.has_battery) st["battery"] = Value::make_int(dev.battery_pct);
+    if (dev.battery_mv > 0) st["battery_voltage"] = Value::make_num(dev.battery_mv / 1000.0);
     if (dev.has_contact) st["contact"] = Value::make_bool(dev.contact);
     if (dev.has_occupancy) st["occupancy"] = Value::make_bool(dev.occupancy);
     if (dev.has_power) st["power"] = Value::make_num(dev.power_w);
@@ -516,7 +517,8 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                                             !dev.has_contact && dev.has_occupancy);
 
             auto add_aux_entity = [&](const char* aux_comp, const char* suffix, const char* label,
-                                      const char* dev_cla, const char* unit, const char* val_tpl) {
+                                      const char* dev_cla, const char* unit, const char* val_tpl,
+                                      bool diagnostic = false) {
                 Value ej = Value::make_obj();
                 ej["name"] = Value::make_str(dev.name.empty() ? std::string(label) : (dev.name + " " + label));
                 if (cfg_j.get("device")) ej["device"] = cfg_j["device"];
@@ -525,6 +527,7 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
                 if (dev_cla && *dev_cla) ej["dev_cla"] = Value::make_str(dev_cla);
                 if (unit && *unit) ej["unit_of_meas"] = Value::make_str(unit);
                 ej["val_tpl"] = Value::make_str(val_tpl);
+                if (diagnostic) ej["entity_category"] = Value::make_str("diagnostic");
                 ej["avty_t"] = Value::make_str(base_topic + "/availability");
                 result[std::string("homeassistant/") + aux_comp + "/" + dev_id + suffix + "/config"] = ej.dump(-1);
             };
@@ -553,6 +556,9 @@ inline Topics make_topics(const MqttConfig& cfg, const std::vector<ZigbeeDevice>
             }
             if (dev.has_battery) {
                 add_aux_entity("sensor", "_bat", "Battery", "battery", "%", "{{ value_json.battery }}");
+            }
+            if (dev.battery_mv > 0) {
+                add_aux_entity("sensor", "_voltage", "Voltage", "voltage", "V", "{{ value_json.battery_voltage }}", true);
             }
         }
     }
