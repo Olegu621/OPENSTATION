@@ -186,7 +186,7 @@ int main() {
             R"({"inlineData":{"mimeType":"audio/pcm;rate=24000","data":"AAECAwQF"}},)"
             R"({"text":"Let me think about the weather","thought":true},)"
             R"({"text":"Привет! Сейчас расскажу."}]},)"
-            R"("outputTranscription":{"text":"Привет! Сейчас расскажу."},)"
+            R"("outputTranscription":{"text":" В Казани ясно."},)"
             R"("turnComplete":true}})";
         auto evs = parse_gemini_server_json(frame);
         const std::string got = signature(evs);
@@ -198,7 +198,7 @@ int main() {
         assert(evs[3].audio == std::vector<uint8_t>({0x00, 0x01, 0x02, 0x03, 0x04, 0x05}));
         assert(evs[3].audio_rate == 24000 && evs[3].item_id.empty());
         assert(evs[4].kind == Kind::ModelTextDelta && evs[4].text == "Привет! Сейчас расскажу.");
-        assert(evs[5].kind == Kind::ModelTextDelta && evs[5].text == "Привет! Сейчас расскажу.");
+        assert(evs[5].kind == Kind::ModelTextDelta && evs[5].text == " В Казани ясно.");
         assert(evs[6].kind == Kind::TurnDone && evs[6].text.empty());
         // Nothing leaked into the audio/text fields of unrelated events.
         for (const auto& ev : evs) {
@@ -207,6 +207,21 @@ int main() {
             assert(ev.error_kind == ErrorKind::None && !ev.fatal && !ev.before_ready);
             assert(ev.calls.empty() && ev.close_code == 0 && ev.close_reason.empty() && ev.expires_at_unix == 0);
         }
+    }
+
+    // Both channels can carry the same caption. Rust coalesces the mirror
+    // while the legacy parser forwards both. Keep testing both contracts.
+    {
+        const auto evs = parse_gemini_server_json(
+            R"({"serverContent":{"modelTurn":{"parts":[{"text":"Привет! Сейчас расскажу."}]},)"
+            R"("outputTranscription":{"text":"Привет! Сейчас расскажу."},"turnComplete":true}})");
+#ifdef OPENSTATION_RUST_GEMINI
+        assert(signature(evs) == "model_turn_begin|model_text_delta|turn_done");
+#else
+        assert(signature(evs) == "model_turn_begin|model_text_delta|model_text_delta|turn_done");
+        assert(evs[2].text == "Привет! Сейчас расскажу.");
+#endif
+        assert(evs[1].text == "Привет! Сейчас расскажу.");
     }
 
     // --- modelTurn details ---
