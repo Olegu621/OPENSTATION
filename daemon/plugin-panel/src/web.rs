@@ -52,6 +52,7 @@ struct Panel {
     listeners: RefCell<Vec<Listener>>,
     timer: RefCell<Option<Timer>>,
     epoch: Cell<u64>,
+    pasting: Cell<bool>,
     stream_id: Cell<u64>,
     ticket: RefCell<String>,
     deadline: Cell<f64>,
@@ -124,6 +125,7 @@ impl Panel {
             listeners: RefCell::default(),
             timer: RefCell::default(),
             epoch: Cell::default(),
+            pasting: Cell::default(),
             stream_id: Cell::default(),
             ticket: RefCell::default(),
             deadline: Cell::default(),
@@ -436,6 +438,7 @@ impl Panel {
             return;
         }
         self.epoch.set(self.epoch.get() + 1);
+        self.pasting.set(false);
         self.stop_stream(false);
         self.timer.take();
         self.revoke(self.token.take(), self.ticket.take());

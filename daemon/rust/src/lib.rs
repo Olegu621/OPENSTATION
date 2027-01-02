@@ -23,6 +23,7 @@ mod hdmi;
 mod iot;
 mod limiter;
 mod live;
+mod matrix_output;
 mod media;
 #[cfg(any(
     test,
@@ -50,8 +51,11 @@ mod plugin_host;
 mod proxy;
 mod recording;
 mod resampler;
+mod remote_text;
+mod ring_output;
 mod service;
 mod setup;
+mod song_request;
 mod speech_gain;
 mod startup_volume;
 #[cfg(any(test, target_os = "android", target_os = "linux"))]
@@ -59,6 +63,7 @@ mod stereo;
 mod studio;
 mod timing;
 mod wake;
+mod weather_visual;
 mod wifi;
 mod ws;
 mod wyoming;

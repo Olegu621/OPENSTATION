@@ -24,8 +24,8 @@ android {
         targetSdk = 28
         // A legacy service can coexist with the latest launcher. Both APKs must
         // use the same code so Android accepts either step as a replacement.
-        versionCode = 145
-        versionName = "2.0.55"
+        versionCode = 146
+        versionName = "2.0.56"
     }
 
     if (bridgeLauncher == "true") {
@@ -143,6 +143,7 @@ run {
         // A bare object can lose the bounds checks' failure paths at link time.
         val link = tasks.register<Exec>("linkRustSaver_$abi") {
             inputs.files(bridge, fileTree("rust-saver/src") { include("**/*.rs") })
+            inputs.file(file("../../daemon/rust/src/song_request.rs"))
             outputs.file(lib)
             // Rust embeds source locations for bounds checks even with symbols stripped.
             // Keep the build machine's path out of the APK and the resulting binary stable.

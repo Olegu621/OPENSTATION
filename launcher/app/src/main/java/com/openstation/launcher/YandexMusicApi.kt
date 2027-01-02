@@ -729,7 +729,8 @@ class YandexMusicApi(private val context: Context) {
         query: String,
         limit: Int = 30,
         trackTitle: String = "",
-        artist: String = ""
+        artist: String = "",
+        forPlayback: Boolean = false
     ): List<YmTrack> {
         val rawQ = YandexMusicSearchPolicy.buildStructuredQuery(query, trackTitle, artist)
         if (rawQ.isEmpty()) return emptyList()
@@ -744,6 +745,7 @@ class YandexMusicApi(private val context: Context) {
         val wantsSpoken = YandexMusicSearchPolicy.wantsSpokenContent(rawQ)
         val wantsNewestFirst = YandexMusicSearchPolicy.wantsPodcastNewestFirst(rawQ)
         val wantsMyPlaylist = Regex("""\b(мой|моего|мою|мои|моих|свой|своего|свои)\s+плейлист""").containsMatchIn(lowRaw)
+        val namedRecording = forPlayback && trackTitle.isNotBlank() && artist.isNotBlank()
         val explicitTrackHint = trackTitle.isNotBlank() ||
             Regex("""\b(трек|песню|песня|песни|композицию|композиция|сингл)\b""").containsMatchIn(lowRaw)
 
@@ -985,7 +987,10 @@ class YandexMusicApi(private val context: Context) {
         val hasSpokenTrack = candidates.any {
             YandexMusicSearchPolicy.isSpokenMeta(it.contentType, "", it.genre)
         }
+        val matchRecording = forPlayback && !wantsAlbum && !wantsPlaylist &&
+            (!wantsSpoken || namedRecording) && !wantsPodcast
         val needClassicAll = out.size < 3 ||
+            (matchRecording && YandexMusicSearchPolicy.songMatch(rawQ, trackTitle, artist, out) < 0) ||
             ((wantsSpoken || wantsPodcast) && firstPodcastHit == null && !hasSpokenTrack)
         if (needClassicAll) {
             try {
@@ -1078,9 +1083,7 @@ class YandexMusicApi(private val context: Context) {
         val normCleanQ = cleanQ.lowercase().replace(Regex("""\s+"""), " ").trim()
         val normArtistName = firstArtistName.lowercase().replace(Regex("""\s+"""), " ").trim()
         val isPureArtistQuery = !explicitTrackHint && !wantsSpoken &&
-            normArtistName.isNotEmpty() &&
-            (normCleanQ == normArtistName || normArtistName.contains(normCleanQ) ||
-                (normCleanQ.contains(normArtistName) && normCleanQ.length <= normArtistName.length + 4))
+            normArtistName.isNotEmpty() && normCleanQ == normArtistName
 
         // Podcasts, audiobooks & fairy-tale collections (e.g. "Машкины страшилки"):
         // expand the matching spoken collection instead of playing an unrelated rap/music track!
@@ -1176,8 +1179,8 @@ class YandexMusicApi(private val context: Context) {
             if (plTracks.isNotEmpty()) {
                 return plTracks
             }
-        } else if (firstArtistId.isNotEmpty() && !wantsAlbum && !wantsPlaylist &&
-            (isPureArtistQuery || (bestEntityType == "artist" && out.isEmpty()))
+        } else if (firstArtistId.isNotEmpty() && !explicitTrackHint && !wantsAlbum && !wantsPlaylist &&
+            (isPureArtistQuery || (!forPlayback && bestEntityType == "artist" && out.isEmpty()))
         ) {
             val artistTracks = ArrayList<YmTrack>()
             val artistSeen = HashSet<String>()
@@ -1223,6 +1226,9 @@ class YandexMusicApi(private val context: Context) {
             out.addAll(ranked.sortedByDescending { it.restored && lib?.exact(it, cleanQ) == true })
         }
 
+        if (matchRecording && !isPureArtistQuery) {
+            return YandexMusicSearchPolicy.chooseRecording(rawQ, trackTitle, artist, out)
+        }
         return out
     }
 

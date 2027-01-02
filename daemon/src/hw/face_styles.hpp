@@ -36,7 +36,7 @@ struct MatrixPose {
 struct MatrixIconWindow { int64_t start_ns, end_ns; };
 extern "C" MatrixIconWindow os_face_icon_window(const char*, bool, const char*, bool,
                                               MatrixIconWindow, int64_t, int);
-extern "C" void os_face_display(const char*, const char*, bool, bool);
+extern "C" bool os_face_display(const char*, const char*, bool, bool, bool, bool);
 extern "C" void os_face_bitmap(const char*, size_t, MatrixRgb, float, uint32_t, uint32_t, void*);
 struct MatrixScene { int voice; bool alert; };
 static_assert(sizeof(MatrixRgb) == 3, "packed RGB required");

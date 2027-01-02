@@ -3,6 +3,25 @@
 
 use super::Bytes;
 
+/// Each Sherpa submodel gets its own intra-op pool. On Max even a request
+/// for two threads keeps three extra workers spinning between audio windows.
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wake_model_threads(requested: i32, max_station: bool) -> i32 {
+    if max_station {
+        1
+    } else {
+        requested.clamp(1, 4)
+    }
+}
+
+#[test]
+fn legacy_thread_counts_do_not_create_extra_workers_on_max() {
+    for n in [i32::MIN, 0, 1, 2, 3, 4, i32::MAX] {
+        assert_eq!(os_wake_model_threads(n, true), 1);
+        assert_eq!(os_wake_model_threads(n, false), n.clamp(1, 4));
+    }
+}
+
 const ENABLED: u32 = 1;
 const KWS: u32 = 2;
 const GIGA: u32 = 4;

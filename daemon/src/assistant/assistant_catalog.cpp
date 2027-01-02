@@ -377,6 +377,7 @@ json::Value build_tool_decls(const AssistantConfig& c,
         Value p = Value::make_obj();
         p["city"] = make_prop("STRING", "Optional city name in Russian or English; omit or leave empty to use the speaker's detected location automatically");
         p["days"] = make_prop("INTEGER", "Forecast days 1..3 (default 3)");
+        p["dayOffset"] = make_prop("INTEGER", "Day to display: 0 now (default), 1 tomorrow, 2 day after tomorrow. For future days report the daytime high (maxC).");
         decls.push(make_func_decl(
             "get_weather",
             "Get live weather and forecast for a city (or automatically for speaker's location) and display animated weather visuals on both TV and LED screen.",

@@ -95,6 +95,8 @@ std::string normalize_voice_name(const std::string& raw, const std::string& curr
 size_t find_nearest_eq_band(int freq_hz);
 void parse_hex_rgb(const std::string& hex, uint8_t& r, uint8_t& g, uint8_t& b);
 void dispatch_remote_text(const std::string& txt);
+// Returns nullptr only when the active Android editor accepted the paste.
+const char* paste_remote_text(const std::string& txt);
 std::string read_first_line(const char* path);
 
 struct ShellResult {

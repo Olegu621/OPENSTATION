@@ -6,12 +6,17 @@ use std::ffi::{CString, c_char};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+mod preference;
 
 const OUTPUT: &str = "/sys/class/display/mode";
 const TX: &str = "/sys/class/amhdmitx/amhdmitx0";
 const MAX_REQUEST: usize = 4096;
-static SWITCH: Mutex<()> = Mutex::new(());
+static SWITCH: LazyLock<Mutex<preference::State>> = LazyLock::new(|| {
+    Mutex::new(preference::State::load(std::path::Path::new(
+        preference::FILE,
+    )))
+});
 
 #[derive(Default, Debug)]
 struct Modes {
@@ -371,9 +376,6 @@ fn apply(hw: &impl Driver, body: &[u8]) -> (u32, Value) {
     if req_mode.is_none() && req_color.is_none() {
         return problem(400, "missing mode");
     }
-    let Ok(_lock) = SWITCH.try_lock() else {
-        return problem(409, "display busy");
-    };
     let caps = Modes::read(hw);
     if hw.read("hpd_state") == "0" {
         return problem(400, "mode not available on connected display");
@@ -479,10 +481,10 @@ pub unsafe extern "C" fn os_hdmi_request(
         return std::ptr::null_mut();
     }
     let (code, body) = match op {
-        0 => (200, inspect(&Android)),
+        0 => (200, preference::status(&Android)),
         1 if !buf.is_null() && (1..=MAX_REQUEST).contains(&len) => {
             // SAFETY: bounded by MAX_REQUEST, borrowed only during apply.
-            apply(&Android, unsafe { std::slice::from_raw_parts(buf, len) })
+            preference::request(&Android, unsafe { std::slice::from_raw_parts(buf, len) })
         }
         2 => show_native_settings(),
         _ => problem(400, "invalid display request"),
@@ -510,6 +512,7 @@ mod tests {
     #[derive(Default)]
     struct Sink<'a> {
         caps: &'a str,
+        raw: String,
         edid: &'a str,
         color: &'a str,
         color_state: RefCell<String>,
@@ -526,6 +529,7 @@ mod tests {
         fn read(&self, attr: &str) -> String {
             match attr {
                 "disp_cap" => self.caps.into(),
+                "rawedid" => self.raw.clone(),
                 "attr" => {
                     let st = self.color_state.borrow();
                     if st.is_empty() {
@@ -568,6 +572,118 @@ mod tests {
             }
             !self.refuse
         }
+    }
+
+    fn test_panel(id: u8) -> Sink<'static> {
+        let mut bytes = [0u8; 128];
+        bytes[..9].copy_from_slice(&[0, 255, 255, 255, 255, 255, 255, 0, id]);
+        bytes[127] = 6u8.wrapping_sub(id);
+        Sink {
+            caps: "1080p60hz*\n1080i50hz\n1080i60hz",
+            raw: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+            current: RefCell::new("1080p60hz".into()),
+            plugged: Cell::new(Some(true)),
+            ..Sink::default()
+        }
+    }
+
+    fn temp_mode(test: &str) -> std::path::PathBuf {
+        let file = std::env::temp_dir().join(format!("os-hdmi-{}-{test}", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        file
+    }
+
+    #[test]
+    fn interlaced_choice_survives_reload_then_respects_native_changes() {
+        let file = temp_mode("interlaced");
+        let s = test_panel(1);
+        let mut state = preference::State::load(&file);
+        let (_, reply) = state.command(&s, &file, br#"{"mode":"1080i50hz"}"#);
+        assert_eq!(reply["saved"], true);
+        let mut restarted = preference::State::load(&file);
+        s.current.replace("1080p60hz".into());
+        restarted.tick(&s, 100, 1);
+        restarted.tick(&s, 5099, 1);
+        assert_eq!(s.read("current"), "1080p60hz");
+        restarted.tick(&s, 5100, 1);
+        assert_eq!(s.read("current"), "1080i50hz");
+        s.current.replace("1080i60hz".into());
+        restarted.tick(&s, 12000, 1);
+        assert_eq!(s.read("current"), "1080i60hz");
+        restarted.tick(&s, 13000, 0);
+        restarted.tick(&s, 15000, -1);
+        restarted.tick(&s, 20100, -1);
+        assert_eq!(&*s.writes.borrow(), &["1080i50hz"; 3]);
+        assert_eq!(
+            restarted.command(&s, &file, br#"{"forgetMode":true}"#).0,
+            200
+        );
+        assert!(!file.exists());
+        let mut reset = preference::State::load(&file);
+        s.current.replace("1080p60hz".into());
+        reset.tick(&s, 0, 1);
+        reset.tick(&s, 10000, 1);
+        assert_eq!(s.read("current"), "1080p60hz");
+    }
+
+    #[test]
+    fn pin_without_writes_and_never_switch_unknown_or_unsupported_tv() {
+        let file = temp_mode("pin");
+        let s = test_panel(2);
+        s.current.replace("1080i60hz".into());
+        let mut state = preference::State::load(&file);
+        assert_eq!(
+            state.command(&s, &file, br#"{"rememberCurrent":true}"#).1["saved"],
+            true
+        );
+        assert!(s.writes.borrow().is_empty());
+        for case in 0..5 {
+            let mut other = test_panel(2);
+            match case {
+                0 => other = test_panel(3),
+                1 => other.raw.truncate(255),
+                2 => other.raw.replace_range(30..32, "ff"),
+                3 => other.caps = "1080p60hz\n1080i50hz",
+                _ => other.lose_signal = true,
+            }
+            let mut restarted = preference::State::load(&file);
+            for t in [0, 6000, 31000, 60000] {
+                restarted.tick(&other, t, 1);
+            }
+            assert!(other.writes.borrow().is_empty(), "case {case}");
+        }
+        let mut late = test_panel(2);
+        let mut restarted = preference::State::load(&file);
+        late.caps = "";
+        restarted.tick(&late, 0, 1);
+        restarted.tick(&late, 5200, 1);
+        assert!(late.writes.borrow().is_empty());
+        late.caps = "1080i60hz";
+        late.refuse = true;
+        restarted.tick(&late, 9000, 1);
+        restarted.tick(&late, 18000, 1);
+        assert_eq!(late.writes.borrow().len(), 1);
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn reject_bad_modes_unconfirmed_writes_and_broken_files() {
+        let file = temp_mode("invalid");
+        let mut s = test_panel(4);
+        let mut state = preference::State::load(&file);
+        assert_eq!(state.command(&s, &file, br#"{"mode":"2160p60hz"}"#).0, 400);
+        s.refuse = true;
+        assert_ne!(
+            state.command(&s, &file, br#"{"mode":"1080i60hz"}"#).1["saved"],
+            true
+        );
+        assert!(!file.exists());
+        std::fs::write(&file, b"{invalid").unwrap();
+        let mut state = preference::State::load(&file);
+        state.tick(&s, 0, 1);
+        state.tick(&s, 10000, 1);
+        assert_eq!(s.writes.borrow().len(), 1);
+        std::fs::remove_file(file).unwrap();
     }
 
     #[test]

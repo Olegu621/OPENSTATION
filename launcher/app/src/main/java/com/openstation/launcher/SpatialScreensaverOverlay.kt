@@ -158,7 +158,8 @@ internal class SpatialScreensaverOverlay(
         }
     }
 
-    private fun refreshSleeper() {
+    fun refreshSleeper() {
+        if (!isOpen) return
         sleeping = showAlice() && StationActions.live.visible(android.os.SystemClock.elapsedRealtime()) == null
         sleeper.setSleepProgress(if (sleeping && active) phases.alice else 0f)
     }

@@ -301,6 +301,10 @@ struct OtaConfig {
     }
 };
 
+#ifdef OPENSTATION_RUST_WIFI
+extern "C" bool os_wifi_power_save_supported(bool max_station);
+#endif
+
 struct NetworkConfig {
     bool wifi_adb_enabled = true;
     int wifi_adb_port = 5555;

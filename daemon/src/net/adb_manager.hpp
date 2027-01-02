@@ -62,7 +62,7 @@ public:
 private:
     void worker_loop();
     void poll_kernel_and_props(AdbLiveStatus& st, int listen_port) const;
-    void check_and_fix_wifi_power_save(AdbLiveStatus& st, bool apply_fix);
+    void check_and_fix_wifi_power_save(AdbLiveStatus& st, bool force_off, bool restore = false);
     void sync_disabled_marker(bool enabled) const;
     bool pause_guard_active() const;
     void apply_enable_props_if_needed(const AdbLiveStatus& st, int target_port) const;

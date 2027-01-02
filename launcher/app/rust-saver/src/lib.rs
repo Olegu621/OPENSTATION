@@ -12,6 +12,10 @@ mod navigation;
 mod pairing;
 mod path;
 mod playback;
+mod sleep;
+mod song;
+#[path = "../../../../daemon/rust/src/song_request.rs"]
+mod song_request;
 mod sprites;
 mod transport;
 

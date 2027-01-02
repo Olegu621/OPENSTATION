@@ -471,6 +471,7 @@
                         <path d="M3 11V9a4 4 0 0 1 4-4h14"/>
                         <polyline points="7 23 3 19 7 15"/>
                         <path d="M21 13v2a4 4 0 0 1-4 4H3"/>
+                        <text id="repeatMark" x="12" y="15.7" fill="currentColor" stroke="none" text-anchor="middle" font-size="11" font-weight="700"></text>
                       </svg>
                     </button>
                   </div>
@@ -2807,9 +2808,11 @@
               <div class="btn-row">
                 <button type="button" class="btn btn-sm btn-accent" id="btnHdmiModeApply" disabled>Применить</button>
                 <button type="button" class="btn btn-sm" id="btnHdmiModeRefresh">Обновить</button>
+                <button type="button" class="btn btn-sm" id="btnHdmiRemember" hidden>Запомнить текущий</button>
                 <button type="button" class="btn btn-sm" id="btnHdmiNative" hidden>Настройки экрана на ТВ</button>
               </div>
               <p class="hint" id="hdmiDisplayHint" role="status">Проверяем режимы телевизора…</p>
+              <p class="hint" id="hdmiRememberHint" role="status" hidden></p>
             </div>
             <div class="card" id="stationNetwork">
               <h2>Станция в сети</h2>

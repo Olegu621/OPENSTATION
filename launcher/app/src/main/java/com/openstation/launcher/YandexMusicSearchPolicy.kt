@@ -350,8 +350,41 @@ internal object YandexMusicSearchPolicy {
 
     fun buildStructuredQuery(query: String, hintTitle: String, hintArtist: String): String {
         val q = query.trim()
-        if (q.isNotEmpty()) return q
+        if (q.isNotEmpty() && (hintTitle.isBlank() || hintArtist.isBlank() ||
+                normalize(q) !in setOf(normalize(hintArtist), normalize(hintTitle)))) return q
         return listOf(hintArtist.trim(), hintTitle.trim()).filter { it.isNotEmpty() }.joinToString(" ")
+    }
+
+    // One JNI crossing for the whole result set. A missing native backend
+    // keeps the legacy ranking used by older builds and JVM tests.
+    fun songMatch(query: String, title: String, artist: String, tracks: List<YmTrack>): Int {
+        if (!NativeNavigation.enabled || tracks.size > 256) return 0
+        val fields = ArrayList<String>(3 + 2 * tracks.size)
+        fields.add(query)
+        fields.add(title)
+        fields.add(artist)
+        for (track in tracks) {
+            fields.add(track.title)
+            fields.add(track.artists)
+        }
+        if (fields.any { '\u0000' in it } || fields.sumOf { it.length.toLong() } > 131072L) return 0
+        val bytes = fields.joinToString("\u0000").toByteArray(Charsets.UTF_8)
+        if (bytes.size > 131072) return 0
+        val packet = java.nio.ByteBuffer.allocateDirect(bytes.size)
+        packet.put(bytes)
+        packet.rewind()
+        return try {
+            NativeNavigation.songMatch(packet, bytes.size)
+        } catch (_: UnsatisfiedLinkError) {
+            0
+        }
+    }
+
+    fun chooseRecording(query: String, title: String, artist: String, ranked: List<YmTrack>): List<YmTrack> {
+        val pick = songMatch(query, title, artist, ranked)
+        if (pick < 0) return emptyList()
+        if (pick < 2 || pick > ranked.size) return ranked
+        return ranked.toMutableList().apply { add(0, removeAt(pick - 1)) }
     }
 
     fun rankCandidates(

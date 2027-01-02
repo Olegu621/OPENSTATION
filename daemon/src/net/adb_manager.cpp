@@ -432,36 +432,35 @@ void AdbManager::poll_kernel_and_props(AdbLiveStatus& st, int listen_port) const
     st.usb_gadget_ok = check_usb_gadget_ok();
 }
 
-void AdbManager::check_and_fix_wifi_power_save(AdbLiveStatus& st, bool apply_fix) {
+#ifdef OPENSTATION_RUST_WIFI
+extern "C" bool os_wifi_restore_pending(bool force_off, bool synced, bool restored);
+#endif
+
+void AdbManager::check_and_fix_wifi_power_save(AdbLiveStatus& st, bool force_off, bool restore) {
     if (access("/system/bin/iw", X_OK) != 0) {
         st.wifi_power_save_state = "unsupported";
         return;
     }
-    CmdResult r = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256, &stop_req_);
-    if (r.exit_code != 0 || r.output.empty()) {
-        // wlan0 might be initializing at early boot
-        return;
-    }
-    std::string low = r.output;
-    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-    if (low.find(": on") != std::string::npos) {
-        st.wifi_power_save_state = "on";
-        if (apply_fix) {
-            CmdResult fx = run_sh_timeout("/system/bin/iw dev wlan0 set power_save off 2>&1", 2, 256, &stop_req_);
-            CmdResult r2 = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256, &stop_req_);
-            std::string low2 = r2.output;
-            for (char& c : low2) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (low2.find(": off") != std::string::npos) {
-                st.wifi_power_save_state = "off";
-                LOGI("WiFiADB", "Disabled wlan0 power_save (was on -> off)");
-            } else {
-                LOGW("WiFiADB", "Failed to turn off wlan0 power_save (rc=%d, out=%s)",
-                     fx.exit_code, fx.output.c_str());
-            }
-        }
-    } else if (low.find(": off") != std::string::npos) {
-        st.wifi_power_save_state = "off";
+    auto read_state = [&]() -> const char* {
+        auto r = run_sh_timeout("/system/bin/iw dev wlan0 get power_save 2>&1", 2, 256, &stop_req_);
+        if (r.exit_code != 0 || r.timed_out) return "unknown";
+        for (char& c : r.output) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (r.output.find(": on") != std::string::npos) return "on";
+        if (r.output.find(": off") != std::string::npos) return "off";
+        return "unknown";
+    };
+    st.wifi_power_save_state = read_state();
+    const char* desired = force_off ? "off" : "on";
+    if ((!force_off && !restore) || st.wifi_power_save_state == "unknown" ||
+        st.wifi_power_save_state == desired || stop_req_.load()) return;
+    auto result = run_sh_timeout(force_off ? "/system/bin/iw dev wlan0 set power_save off 2>&1"
+                                           : "/system/bin/iw dev wlan0 set power_save on 2>&1",
+                                 2, 256, &stop_req_);
+    st.wifi_power_save_state = read_state();
+    if (st.wifi_power_save_state == desired) {
+        LOGI("WiFiADB", "Set wlan0 power_save %s", desired);
+    } else {
+        LOGW("WiFiADB", "Failed to set wlan0 power_save %s (rc=%d)", desired, result.exit_code);
     }
 }
 
@@ -898,6 +897,8 @@ bool AdbManager::repair_now(const std::string& reason, bool force_restart) {
 }
 
 void AdbManager::worker_loop() {
+    bool wifi_restored = false;
+    bool previous_force_off = false;
     // Allow early boot init/rc_local scripts 3s on fresh boot, or 1s on warm daemon restart
     double up = read_os_uptime_sec();
     int grace_ms = (up > 0.0 && up < 45.0) ? 3000 : 1000;
@@ -926,9 +927,19 @@ void AdbManager::worker_loop() {
         auto now = std::chrono::steady_clock::now();
 
         // Throttled Wi-Fi 802.11 power save check (every 30s, fast native iw binary)
-        if ((now - last_pwrsave_check_tp_) >= std::chrono::seconds(30)) {
+        if (previous_force_off != c.wifi_power_save_off ||
+            (now - last_pwrsave_check_tp_) >= std::chrono::seconds(30)) {
             last_pwrsave_check_tp_ = now;
-            check_and_fix_wifi_power_save(cur, c.wifi_power_save_off);
+            previous_force_off = c.wifi_power_save_off;
+            bool restore = false;
+#ifdef OPENSTATION_RUST_WIFI
+            if (c.wifi_power_save_off) wifi_restored = false;
+            restore = os_wifi_restore_pending(c.wifi_power_save_off,
+                cur.boot_completed && settings_synced_after_boot_, wifi_restored) &&
+                os_wifi_power_save_supported(platform::current_profile().kind == platform::DeviceKind::Max);
+#endif
+            check_and_fix_wifi_power_save(cur, c.wifi_power_save_off, restore);
+            if (restore && cur.wifi_power_save_state == "on") wifi_restored = true;
         }
 
         // Android framework settings sync: once after boot_completed, then every 5 min

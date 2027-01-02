@@ -24,7 +24,8 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.SocketTimeoutException
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -66,6 +67,7 @@ class OpenStationImeService : InputMethodService() {
 
     private val lifecycleLock = Any()
     @Volatile private var running = false
+    @Volatile private var editorGeneration = 0L
     @Volatile private var udpSocket: DatagramSocket? = null
 
     private val gridButtons = ArrayList<List<Button>>()
@@ -210,6 +212,16 @@ class OpenStationImeService : InputMethodService() {
         }
     }
 
+    override fun onStartInput(info: EditorInfo?, restarting: Boolean) {
+        editorGeneration++
+        super.onStartInput(info, restarting)
+    }
+
+    override fun onFinishInput() {
+        editorGeneration++
+        super.onFinishInput()
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         if ((!restarting || isPasswordField(info ?: currentInputEditorInfo)) && dictState != DictState.IDLE) {
@@ -246,7 +258,6 @@ class OpenStationImeService : InputMethodService() {
                 try {
                     sock = DatagramSocket(null).apply {
                         reuseAddress = true
-                        soTimeout = 1000
                         bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), UDP_PORT))
                     }
                     val keepRunning = synchronized(lifecycleLock) {
@@ -260,14 +271,12 @@ class OpenStationImeService : InputMethodService() {
                     if (!keepRunning || !running) {
                         break
                     }
-                    val buf = ByteArray(8192)
+                    // onDestroy closes this socket, unblocking receive without idle polling.
+                    val buf = ByteArray(65507)
+                    val pkt = DatagramPacket(buf, buf.size)
                     while (running) {
-                        val pkt = DatagramPacket(buf, buf.size)
-                        try {
-                            sock.receive(pkt)
-                        } catch (_: SocketTimeoutException) {
-                            continue
-                        }
+                        pkt.length = buf.size
+                        sock.receive(pkt)
                         if (!running) break
                         val raw = String(pkt.data, 0, pkt.length, Charsets.UTF_8)
                         val obj = try { JSONObject(raw) } catch (_: Exception) { continue }
@@ -275,9 +284,19 @@ class OpenStationImeService : InputMethodService() {
                             "text" -> {
                                 val txt = obj.optString("text", "")
                                 val seq = obj.optString("seq", "")
-                                if (txt.isNotEmpty() && markSeqNew(seq)) {
-                                    mainHandler.post { if (running) commitRemoteText(txt) }
-                                }
+                                if (txt.isEmpty() || !markSeqNew(seq)) continue
+                                val generation = editorGeneration
+                                val task = FutureTask { commitRemoteText(txt, generation) }
+                                if (!mainHandler.post(task)) continue
+                                if (!obj.optBoolean("ack") || seq.length !in 1..64) continue
+                                // Reply on the receiving socket. Never block the UI thread or
+                                // send any part of the entered text back over the network.
+                                val result = try { task.get(800, TimeUnit.MILLISECONDS) }
+                                catch (_: Exception) { task.cancel(false); "unknown" }
+                                val reply = JSONObject().put("seq", seq).put("status", result)
+                                    .toString().toByteArray(Charsets.UTF_8)
+                                try { sock.send(DatagramPacket(reply, reply.size, pkt.socketAddress)) }
+                                catch (_: java.io.IOException) { /* caller has gone away */ }
                             }
                             "dictation" -> mainHandler.post { if (running) onDictationEvent(obj) }
                             "dictation_toggle" -> mainHandler.post {
@@ -308,10 +327,14 @@ class OpenStationImeService : InputMethodService() {
         return true
     }
 
-    private fun commitRemoteText(txt: String) {
+    private fun commitRemoteText(txt: String, generation: Long): String {
+        if (!running || generation != editorGeneration) return "no_editor"
+        val info = currentInputEditorInfo ?: return "no_editor"
+        // Android also supplies a dummy connection for a window without an editor.
+        if (info.inputType == InputType.TYPE_NULL && !isInputViewShown) return "no_editor"
+        val ic = currentInputConnection ?: return "no_editor"
         if (dictState != DictState.IDLE) endDictationLocal(null)
-        val ic = currentInputConnection ?: return
-        ic.commitText(txt, 1)
+        return if (ic.commitText(txt, 1)) "accepted" else "rejected"
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -701,6 +701,26 @@ void parse_hex_rgb(const std::string& hex, uint8_t& r, uint8_t& g, uint8_t& b) {
     }
 }
 
+#ifdef OPENSTATION_RUST_PLAYER
+extern "C" int32_t os_remote_text(const char*, size_t);
+#endif
+
+const char* paste_remote_text(const std::string& txt) {
+#ifdef OPENSTATION_RUST_PLAYER
+    switch (os_remote_text(txt.data(), txt.size())) {
+        case 0: return nullptr;
+        case 1: return "Сначала выберите поле ввода на телевизоре.";
+        case 2: return "Приложение на ТВ отклонило вставку.";
+        case 4: return "Клавиатура OpenStation недоступна. Выберите её на ТВ.";
+        case 5: return "Введите текст без нулевых символов.";
+        case 6: return "Текст слишком длинный. Разделите его на части до 16 КБ.";
+    }
+#else
+    dispatch_remote_text(txt);
+#endif
+    return "Клавиатура не подтвердила вставку. Проверьте поле на ТВ перед повтором.";
+}
+
 void dispatch_remote_text(const std::string& txt) {
     static std::atomic<uint64_t> text_seq{1};
     std::string seq = std::to_string(static_cast<long>(getpid())) + "_" + std::to_string(text_seq.fetch_add(1));

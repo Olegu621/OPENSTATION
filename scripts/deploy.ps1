@@ -1309,14 +1309,6 @@ export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
     return 1
   }
 
-  disable_wifi_power_save() {
-    [ -x /system/bin/iw ] || return 0
-    ps_out=$(/system/bin/iw dev wlan0 get power_save 2>/dev/null)
-    case "$ps_out" in
-      *": on"*) /system/bin/iw dev wlan0 set power_save off 2>/dev/null || true ;;
-    esac
-  }
-
   ensure_adb_props_and_gadget() {
     if [ -f /data/local/openstation/wifi_adb_disabled ]; then
       [ -f /data/local/openstation/pause_usb_guard ] && return 0
@@ -1418,7 +1410,6 @@ export DOWNLOAD_CACHE=${DOWNLOAD_CACHE:-/data/cache}
       apply_setting_if_needed global install_non_market_apps 1
       apply_setting_if_needed global stay_on_while_plugged_in 7
       apply_setting_if_needed global wifi_sleep_policy 2
-      disable_wifi_power_save
       sleep 2
       ensure_adb_props_and_gadget
       break

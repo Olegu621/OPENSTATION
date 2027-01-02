@@ -71,6 +71,12 @@ class Panel:
                 self.calls.append((path, body))
             if path == "/api/display/modes":
                 return route.fulfill(json=self.hdmi)
+            if path == "/api/display/mode" and post and body == {"rememberCurrent": True}:
+                self.hdmi["savedMode"] = self.hdmi["current"]
+                return route.fulfill(json={"ok": True, "saved": True, "appliedNow": True})
+            if path == "/api/display/mode" and post and body == {"forgetMode": True}:
+                self.hdmi.pop("savedMode", None)
+                return route.fulfill(json={"ok": True, "saved": False})
             if path == "/api/display/mode" and post and body.get("mode") in self.hdmi["modes"]:
                 self.hdmi["current"] = body["mode"]
                 if "color" in body:
@@ -1086,6 +1092,23 @@ def hdmi_modes(browser):
         p.wait_for_function("() => !document.querySelector('#hdmiColorFormat').disabled")
         assert ui.writes("display/mode")[-1] == {"mode":"2160p60hz420", "color":"rgb,8bit"}
         assert color.input_value() == "rgb,8bit" and apply.is_disabled()
+        pin = p.locator("#btnHdmiRemember")
+        assert pin.is_hidden()
+        ui.hdmi.update(current="1080i50hz", modes=["1080i50hz", "1080p60hz"], canRememberMode=True)
+        p.locator("#btnHdmiModeRefresh").click()
+        pin.wait_for(state="visible")
+        assert pin.inner_text() == "Запомнить текущий"
+        sel.select_option("1080p60hz")
+        assert pin.is_disabled()
+        sel.select_option("1080i50hz")
+        pin.click()
+        p.wait_for_function("() => document.querySelector('#btnHdmiRemember').dataset.action === 'forget'")
+        assert ui.writes("display/mode")[-1] == {"rememberCurrent": True}
+        assert "1080i50hz" in p.locator("#hdmiRememberHint").inner_text()
+        assert p.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        pin.click()
+        p.wait_for_function("() => document.querySelector('#btnHdmiRemember').dataset.action === 'save'")
+        assert ui.writes("display/mode")[-1] == {"forgetMode": True}
         for update, expected in [({"modes": ["1080p60hz"], "edid4k": True}, "драйвер"),
                                  ({"connected": False}, "Подключите телевизор")]:
             ui.hdmi.update(update)

@@ -99,6 +99,7 @@ struct Reply {
 };
 static_assert(offsetof(Reply, has_action) == 4 * sizeof(Bytes) + 12);
 extern "C" uint8_t os_player_yandex_source(Bytes source);
+extern "C" int32_t os_weather_day(const char*, size_t);
 extern "C" void os_media_playing(Bytes source, Bytes item);
 extern "C" uint8_t os_resume_radio(Bytes action, Bytes id, uint8_t dialogue, uint8_t occupied);
 extern "C" uint8_t os_track_banner(uint8_t automatic, uint8_t off, uint8_t title_style, uint8_t video);
@@ -117,6 +118,7 @@ extern "C" uint8_t os_player_choice(const Reply* reply, uint8_t for_ui);
     extern "C" void os_ym_state_changed();
     extern "C" char* os_ym_await_start(void*, uint8_t(*)(void*, Frame*), Bytes, int64_t, uint64_t, Bytes, uint8_t, uint8_t);
     extern "C" void os_music_string_free(char*);
+    extern "C" char* os_song_query(Bytes, Bytes, Bytes, Bytes);
     extern "C" int32_t os_music_preference(Bytes request);
     extern "C" char* os_music_announcement(Bytes result, Bytes args, uint8_t enabled);
     extern "C" char* os_music_set_preference(void*, uint8_t(*)(void*,uint8_t), Bytes);
@@ -199,10 +201,23 @@ inline std::string station_name(const std::string& text) {
 // play request only. Never change the stored default or route transport keys.
 inline void route(const std::string& request, std::string& tool, Value& args) {
 #ifdef OPENSTATION_RUST_PLAYER
+    if (tool == "get_weather" && args.is_obj() && !args.get("__invalid_args") && !args.get("__over_budget")) {
+        const auto day = player_ffi::os_weather_day(request.data(), request.size());
+        if (day >= 0) args["dayOffset"] = Value::make_int(day);
+        return;
+    }
     // A provider may attempt to change the preference on a one-off song
     // query. Persist only a choice explicitly present in this transcript.
     if (args.is_obj() && !args.get("__invalid_args") && !args.get("__over_budget") &&
         (tool == "music_control" || tool == "set_music_announcements")) {
+        if (tool == "music_control" && str_field(args, "action") == "play_query" &&
+            !flag(args, "podcast") && str_field(args, "kind") != "playlist" &&
+            str_field(args, "kind") != "album") {
+            namespace p = player_ffi;
+            p::Owned search(p::os_song_query(p::view(request), p::field(args.get("query")),
+                p::field(args.get("trackTitle")), p::field(args.get("artist"))), p::os_music_string_free);
+            if (search) args["query"] = Value::make_str(search.get());
+        }
         const auto choice = player_ffi::os_music_preference(player_ffi::view(request));
         if (choice >= 0 || tool == "set_music_announcements") {
             tool = "set_music_announcements";

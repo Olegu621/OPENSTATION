@@ -113,6 +113,7 @@ private:
         int fd = -1;
         std::string dev_path;
         std::string bl_path;
+        bool matrix_controller = false;
         uint32_t xres = 0;
         uint32_t yres = 0;
         uint32_t bpp = 0;
@@ -130,7 +131,7 @@ private:
     void worker_loop();
     bool open_fb_by_name(const char* preferred_name, const char* fallback_dev, FbDevice& out);
     void close_fb(FbDevice& dev);
-    void flush_fb(FbDevice& dev);
+    void flush_fb(FbDevice& dev, bool idle_rainbow = false);
     bool write_backlight(const std::string& bl_path, int value, int max_val);
     void poll_sensors();
     void update_needs_spectrum_locked();
@@ -254,6 +255,7 @@ private:
     std::array<Rgb, 24> ring_last_out_{};
     std::string ring_last_key_;
     std::chrono::steady_clock::time_point ring_trans_start_{};
+    std::chrono::steady_clock::time_point ring_last_write_{};
     double ring_trans_dur_ = 0.0;
     SnakeArenaState snake_arena_{};
     double scroll_px_f_ = 0.0;
@@ -276,6 +278,7 @@ private:
     int fb5_max_bl_ = 255;
     int last_fb4_bl_ = -1;
     int last_fb5_bl_ = -1;
+    int matrix_readback_ = -1;
 
     std::atomic<bool> lux_valid_{false};
     int cached_lux_idx_ = -1;

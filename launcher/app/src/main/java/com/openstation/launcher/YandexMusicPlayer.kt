@@ -652,7 +652,7 @@ class YandexMusicPlayer(private val context: Context) {
                     synchronized(lock) { sourceLabel = title }
                     items
                 } else {
-                    api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist)
+                    api.searchTracks(q, limit = 25, trackTitle = trackTitle, artist = artist, forPlayback = true)
                 }
                 if (tracks.isEmpty()) {
                     throw Exception("По запросу «$q» ничего не найдено")

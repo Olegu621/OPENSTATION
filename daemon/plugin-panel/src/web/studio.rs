@@ -87,6 +87,7 @@ struct Panel {
     selected: Cell<usize>,
     config: Cell<Studio>,
     busy: Cell<bool>,
+    pending_show: Cell<bool>,
     generation: Cell<u32>,
     changed: Cell<bool>,
 }
@@ -155,6 +156,7 @@ impl Panel {
             selected: Cell::new(3),
             config: Cell::new(Studio::default()),
             busy: Cell::new(false),
+            pending_show: Cell::new(false),
             generation: Cell::new(0),
             changed: Cell::new(false),
         });
@@ -186,11 +188,13 @@ impl Panel {
     fn event(self: &Rc<Self>, kind: &str, e: Event) {
         if kind == "visibilitychange" {
             if doc().hidden() {
+                self.pending_show.set(false);
                 self.stop();
             }
             return;
         }
         if kind == "close" {
+            self.pending_show.set(false);
             self.stop();
             self.generation.set(self.generation.get().wrapping_add(1));
             flag(&self.dialog, "data-plugin-editing", false);
@@ -204,7 +208,7 @@ impl Panel {
         };
         if !self.dialog.open() {
             if kind == "click"
-                && el.has_attribute("data-pv-open")
+                && el.closest("[data-pv-open]").ok().flatten().is_some()
                 && self.dialog.show_modal().is_ok()
             {
                 self.generation.set(self.generation.get().wrapping_add(1));
@@ -236,11 +240,26 @@ impl Panel {
         match key.as_str() {
             "close" => self.dialog.close(),
             "apply" => self.send(self.config.get().action),
-            "replay" => self.choose(self.selected.get(), true),
+            "replay" => self.preview(self.selected.get(), true),
             _ => {
                 if let Ok(i) = key.parse() {
-                    self.choose(i, false);
+                    self.preview(i, false);
                 }
+            }
+        }
+    }
+
+    fn preview(self: &Rc<Self>, i: usize, replay: bool) {
+        if i >= GALLERY.len() {
+            return;
+        }
+        self.choose(i, replay);
+        // Coalesce rapid taps. Browsing never changes screen or plug-in settings.
+        if self.config.get().action == Action::Show {
+            if self.busy.get() {
+                self.pending_show.set(true);
+            } else {
+                self.send(Action::Show);
             }
         }
     }
@@ -384,12 +403,13 @@ impl Panel {
         spawn_local(async move {
             let reply = net::api(path, payload).await;
             if generation != s.generation.get() {
-                if reply.is_ok() && action != Action::Reload {
+                if reply.is_ok() && !matches!(action, Action::Reload | Action::Show) {
                     sync_plugins();
                 }
                 return;
             }
             s.lock(false);
+            let pending = s.pending_show.replace(false);
             match reply {
                 Ok(v) => {
                     let mut state = Studio::read(&v);
@@ -425,16 +445,28 @@ impl Panel {
                         });
                     }
                     if let Some(new) = state {
-                        s.config.set(new);
-                        s.fields();
-                        if action != Action::Reload {
+                        if action != Action::Show || new != s.config.get() {
+                            s.config.set(new);
+                            s.fields();
+                        }
+                        if !matches!(action, Action::Reload | Action::Show) {
                             s.changed.set(true);
+                        }
+                        if pending
+                            && new.action == Action::Show
+                            && s.dialog.open()
+                            && !doc().hidden()
+                        {
+                            s.send(Action::Show);
+                            return;
                         }
                         match action {
                             Action::Show if v["shown"] == true => {
-                                s.message(&format!("На станции — «{}»", GALLERY[choice].2), false);
                                 if choice == s.selected.get() {
-                                    s.choose(choice, false);
+                                    s.message(
+                                        &format!("На станции — «{}»", GALLERY[choice].2),
+                                        false,
+                                    );
                                 }
                             }
                             Action::Show => s.message("Станция не подтвердила показ", true),

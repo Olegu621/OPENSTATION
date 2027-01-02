@@ -11,12 +11,14 @@ internal object NativeNavigation {
         false
     }
     val enabled = loaded && try {
-        version() == 11
+        version() == 12
     } catch (_: UnsatisfiedLinkError) {
         false
     }
 
     private external fun version(): Int
+    external fun songMatch(data: java.nio.ByteBuffer, bytes: Int): Int
+    external fun sleepPoseChanged(drawn: Float, next: Float, unit: Float): Boolean
     external fun remotePairing(current: Int, event: Int): Int
     external fun remoteTimeout(state: Int): Int
     external fun refreshRate(currentWidth: Int, currentHeight: Int, width: Int, height: Int, hz: Float): Int

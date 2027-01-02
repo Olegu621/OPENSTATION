@@ -43,6 +43,7 @@
 #ifdef OPENSTATION_RUST_DISPLAY
 extern "C" char* os_hdmi_request(uint32_t, const char*, size_t, uint32_t*);
 extern "C" void os_hdmi_release(char*);
+extern "C" void os_hdmi_poll(uint64_t, int);
 #else
 #include "hw/hdmi_modes.hpp"
 #endif
@@ -212,7 +213,7 @@ extern "C" int os_menu_voice(bool, const char*, size_t, char*, size_t);
 
 namespace {
 
-constexpr const char* kFirmwareVersion = "2.0.55";
+constexpr const char* kFirmwareVersion = "2.0.56";
 constexpr const char* kBtExplicitOffPath = "/data/local/openstation/.bt_explicit_off";
 constexpr const char* kPostOtaWizardPath = "/data/local/openstation/post_ota_wizard.ver";
 constexpr const char* kLastBootedFwPath = "/data/local/openstation/.last_booted_fw_ver";
@@ -2648,7 +2649,7 @@ int main(int argc, char** argv) {
 
     std::mutex last_weather_mu;
     json::Value last_weather_json = json::Value::make_obj();
-    auto trigger_weather_visuals = [&](const json::Value& w, bool show_visuals = true) {
+    auto trigger_weather_visuals = [&](const json::Value& w, bool show_visuals, int day) {
         if (!w.get("ok") || !w.get("ok")->as_bool(false)) return;
         const json::Value* cur = w.get("current");
         if (!cur || !cur->is_obj()) cur = &w;
@@ -2688,8 +2689,36 @@ int main(int argc, char** argv) {
             last_weather_json = flat;
         }
         if (show_visuals) {
-            leds.trigger_weather(temp_i, cond_code, 12000);
             json::Value u = flat;
+            // Only the transient overlay changes. The station widget and WS
+            // subscribers must continue to receive current weather.
+            if (day > 0) {
+                const auto* fc = w.get("forecast");
+                if (!fc || !fc->is_arr() || fc->arr_val.size() <= static_cast<size_t>(day)) return;
+                const auto& row = fc->arr_val[day];
+                const auto* high = row.get("maxC");
+                if (!high) return;
+                double degrees;
+                if (high->is_num()) {
+                    degrees = high->as_double();
+                } else {
+                    const auto value = high->as_str();
+                    char* end = nullptr;
+                    degrees = std::strtod(value.c_str(), &end);
+                    if (end == value.c_str() || end != value.c_str() + value.size()) return;
+                }
+                if (!std::isfinite(degrees) || degrees < -100 || degrees > 70) return;
+                temp_i = static_cast<int>(std::lround(degrees));
+                cond_code = row.get("conditionCode") ? row.get("conditionCode")->as_str() : "";
+                std::string label = day == 1 ? "Завтра днём" : "Послезавтра днём";
+                if (auto* desc = row.get("dayCondition"); desc && !desc->as_str().empty()) label += " · " + desc->as_str();
+                u["dayOffset"] = json::Value::make_int(day);
+                u["tempNum"] = json::Value::make_int(temp_i);
+                u["tempC"] = json::Value::make_str(std::to_string(temp_i));
+                u["conditionCode"] = json::Value::make_str(cond_code);
+                u["condition"] = json::Value::make_str(label);
+            }
+            leds.trigger_weather(temp_i, cond_code, 12000);
             u["cmd"] = json::Value::make_str("weather_event");
             u["durationMs"] = json::Value::make_int(15000);
             send_udp_json(8086, u.dump(-1));
@@ -2728,7 +2757,9 @@ int main(int argc, char** argv) {
         return "Не удалось определить город по IP. Укажите его вручную.";
     };
     // Voice, the TV widget and the remote must all use the same station location.
-    auto request_weather = [&](const std::string& query, int days, const std::atomic<bool>* abort, bool show) {
+    auto request_weather = [&](const std::string& query, int days, const std::atomic<bool>* abort, bool show, int day) {
+        if (day < 0 || day > 2) day = 0;
+        days = std::max(days, day + 1);
         const auto city = trim_ws_copy(query);
         auto loc = location_snapshot();
         if (city.empty() && loc.uses_ip() && loc.effective_city().empty() && !loc.has_coords()) {
@@ -2746,7 +2777,7 @@ int main(int argc, char** argv) {
                 result["ok"] = json::Value::make_bool(false);
                 result["error"] = json::Value::make_str(location_error(409));
             } else {
-                trigger_weather_visuals(result, show);
+                trigger_weather_visuals(result, show, day);
             }
         }
         return result;
@@ -7303,7 +7334,7 @@ int main(int argc, char** argv) {
         if (name == "get_weather") {
             std::string city = args.get("city") ? args.get("city")->as_str() : "";
             int days = args.get("days") ? args.get("days")->as_int(3) : 3;
-            return request_weather(city, days, abort, true);
+            return request_weather(city, days, abort, true, args.get("dayOffset") ? args.get("dayOffset")->as_int(0) : 0);
         }
 
         if (name == "fetch_url") {
@@ -9126,7 +9157,11 @@ int main(int argc, char** argv) {
                 return res;
             }
             bool press_enter = args.get("press_enter") ? args.get("press_enter")->as_bool(false) : false;
-            dispatch_remote_text(txt);
+            if (const auto* error = openstation::paste_remote_text(txt)) {
+                res["ok"] = Value::make_bool(false);
+                res["error"] = Value::make_str(error);
+                return res;
+            }
             if (press_enter) {
                 usleep(80000);
                 uinput.send_android_action("ok");
@@ -13733,7 +13768,8 @@ fi
                 if (!ds.empty()) days = std::clamp(atoi(ds.c_str()), 1, 3);
                 bool silent = (get_query_param(req.query, "silent") == "1");
 
-                json::Value wres = request_weather(city, days, &g_stop, !silent);
+                const auto day = get_query_param(req.query, "dayOffset");
+                json::Value wres = request_weather(city, days, &g_stop, !silent, day == "1" ? 1 : day == "2" ? 2 : 0);
                 return HttpResponse::json(wres.dump(-1), (wres.get("ok") && wres.get("ok")->as_bool(false)) ? 200 : 502);
             }
             if (req.method == "POST" && req.path == "/api/location/detect") {
@@ -15541,10 +15577,15 @@ fi
             }
             if (req.method == "POST" && req.path == "/api/remote/text") {
                 json::Value v;
-                if (!json::Parser::parse(req.body, v) || !v.get("text")) {
+                if (!json::Parser::parse(req.body, v) || !v.get("text") || !v.get("text")->is_str()) {
                     return HttpResponse::json("{\"error\":\"missing text\"}", 400);
                 }
-                dispatch_remote_text(v.get("text")->as_str());
+                if (const auto* error = openstation::paste_remote_text(v.get("text")->as_str())) {
+                    json::Value reply = json::Value::make_obj();
+                    reply["ok"] = json::Value::make_bool(false);
+                    reply["error"] = json::Value::make_str(error);
+                    return HttpResponse::json(reply.dump(-1), 409);
+                }
                 return HttpResponse::json("{\"ok\":true}");
             }
             if (req.method == "POST" && req.path == "/api/remote/cec") {
@@ -17386,7 +17427,11 @@ fi
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 automatic = cfg.audio.output_route == "auto";
             }
-            const bool plugged = automatic && read_first_line("/sys/class/amhdmitx/amhdmitx0/hpd_state") == "1";
+            const auto hpd = automatic ? read_first_line("/sys/class/amhdmitx/amhdmitx0/hpd_state") : std::string{};
+            const bool plugged = hpd == "1";
+#ifdef OPENSTATION_RUST_DISPLAY
+            os_hdmi_poll(steady_ms_now(), hpd == "1" ? 1 : hpd == "0" ? 0 : -1);
+#endif
             bool next = false;
             if (plugged) {
                 if (!monitoring) {

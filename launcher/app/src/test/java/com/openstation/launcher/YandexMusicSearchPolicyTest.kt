@@ -18,6 +18,34 @@ class YandexMusicSearchPolicyTest {
     )
 
     @Test
+    fun incompleteQueryUsesBothCatalogFields() {
+        val p = YandexMusicSearchPolicy
+        assertEquals("Big Baby Tape Windows", p.buildStructuredQuery("Windows", "Windows", "Big Baby Tape"))
+        assertEquals("Big Baby Tape Windows", p.buildStructuredQuery("Big Baby Tape", "Windows", "Big Baby Tape"))
+        assertEquals("Windows Big Baby Tape", p.buildStructuredQuery("Windows Big Baby Tape", "Windows", "Big Baby Tape"))
+        assertEquals("Кино", p.buildStructuredQuery("Кино", "", "Кино"))
+    }
+
+    @Test
+    fun voiceMatchUsesCatalogCreditsWhenModelReversesTheFields() {
+        org.junit.Assume.assumeTrue(NativeNavigation.enabled)
+        val p = YandexMusicSearchPolicy
+        val rows = listOf(
+            tr("1", "Windows", "Другой артист"),
+            tr("2", "Сингл", "Big Baby Tape"),
+            tr("3", "Windows (Remix)", "Big Baby Tape"),
+            tr("4", "Windows", "Big Baby Tape, kizaru")
+        )
+        for ((title, artist) in listOf("Windows" to "Big Baby Tape", "Big Baby Tape" to "Windows", "" to "")) {
+            val ranked = p.chooseRecording("биг бейби тейп виндовс", title, artist, rows)
+            assertEquals("4", ranked.first().id)
+            assertEquals(4, ranked.map { it.id }.distinct().size)
+        }
+        assertTrue(p.chooseRecording("Windows", "Windows", "Big Baby Tape", rows.take(1)).isEmpty())
+        assertEquals("3", p.chooseRecording("Windows remix", "Windows remix", "Big Baby Tape", rows).first().id)
+    }
+
+    @Test
     fun likedQueryDetectionHandlesRussianVariants() {
         assertTrue(YandexMusicSearchPolicy.isLikedTracksQuery("избранное"))
         assertTrue(YandexMusicSearchPolicy.isLikedTracksQuery("включи плейлист избранное"))

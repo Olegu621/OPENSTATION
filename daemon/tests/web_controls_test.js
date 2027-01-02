@@ -733,6 +733,80 @@ test("vertical scroll rolls back, an immediate new horizontal drag still works",
   assert.equal(slider.dataset.touchPending, undefined);
 });
 
+test("repeat selects one track first, renders the confirmed mode and targets the active player", () => {
+  const mark = {textContent:""}, calls = [];
+  const button = {
+    dataset: {repeatMode:"off"}, classList: {toggle() {}},
+    setAttribute(k,v) { this[k] = v; }, addEventListener(k,f) { this[k] = f; }
+  };
+  const ctx = {
+    state:{}, isMidi:false, voiceMusicProvider:"yandex",
+    document: {
+      body:{classList:{toggle(){}}}, querySelectorAll:()=>[],
+      getElementById:id=>({btnMusicRepeat:button, repeatMark:mark})[id]
+    },
+    sendMusicCmd: body=>calls.push(["yandex",body.action]),
+    api:async (url,method,body)=>calls.push([url,body.action])
+  };
+  vm.runInNewContext(
+    fragment("app.js", "const $ =", "const isPostOtaValid") +
+    fragment("app.js", "function applyMusicState(", "function applyBootanimState(") +
+    fragment("app.js", "function dispatchActiveMusicAction(", 'if ($("btnMusicPrev"))') +
+    fragment("app.js", 'if ($("btnMusicRepeat"))', 'if ($("btnMusicLikedList"))'), ctx);
+  const render = m => ctx.applyMusicState(ctx.state.music = m);
+  for (const sourceType of ["my_wave","navidrome","qobuz","tidal"]) {
+    for (const [mode, symbol, next] of [["off","","track"],["track","1","all"],["all","∞","off"]]) {
+      render({sourceType, paused:true, repeatMode:mode});
+      assert.equal(button.disabled,false);
+      assert.equal(button.dataset.repeatMode,mode);
+      assert.equal(mark.textContent,symbol);
+      assert.equal(button["aria-pressed"],String(mode !== "off"));
+      for (let tap = 0; tap < 2; tap++) {
+        button.click({currentTarget:button});
+        assert.deepEqual(calls.shift(),sourceType === "my_wave"
+          ? ["yandex","REPEAT_" + next.toUpperCase()]
+          : ["/api/music/" + sourceType + "/command","repeat_" + next]);
+      }
+    }
+  }
+  for (const sourceType of ["radio","external","spotify","soundcloud","plugin:test"]) {
+    render({sourceType,playing:true,repeatMode:"track"});
+    assert.ok(button.disabled);
+    assert.equal(mark.textContent,"");
+  }
+  render({});
+  assert.ok(button.disabled);
+  ctx.isMidi = true;
+  render({sourceType:"my_wave",playing:true});
+  assert.ok(button.disabled);
+});
+
+test("TV paste retains an unconfirmed draft and never clears new input after a delayed reply", async () => {
+  let resolve;
+  const field = {value:"Я".repeat(4300),addEventListener(k,f){this[k]=f;}};
+  const button = {addEventListener(k,f){this[k]=f;}};
+  const api = () => new Promise(done=>{resolve=done;});
+  const $ = id=>({btnSendRemoteText:button,remoteTextInput:field})[id];
+  vm.runInNewContext(fragment("app.js", 'if ($("btnSendRemoteText")) {', "async function loadApps()"), {
+    $, api, showToast(){}
+  });
+  let sent = button.click();
+  assert.ok(button.disabled);
+  resolve({ok:false});
+  await sent;
+  assert.equal(field.value.length,4300);
+  assert.equal(button.disabled,false);
+  sent = button.click();
+  field.value = "Новый текст 🙂";
+  resolve({ok:true});
+  await sent;
+  assert.equal(field.value,"Новый текст 🙂");
+  sent = button.click();
+  resolve({ok:true});
+  await sent;
+  assert.equal(field.value,"");
+});
+
 test("leaving radio resets all covers and re-enables shuffle", () => {
   const controls = [0, 1, 2].map(() => ({
     classList: { toggle() {} }, setAttribute(name, val) { this[name] = val; }

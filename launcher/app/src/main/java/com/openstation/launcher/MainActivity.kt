@@ -142,7 +142,10 @@ class MainActivity : Activity() {
 
         internal fun refreshCompanionMode() {
             activeInstance?.get()?.let { activity ->
-                if (!activity.isDestroyed && !activity.isFinishing) activity.syncCompanion()
+                if (!activity.isDestroyed && !activity.isFinishing) {
+                    activity.syncCompanion()
+                    if (activity::screensaverOverlay.isInitialized) activity.screensaverOverlay.refreshSleeper()
+                }
             }
         }
 

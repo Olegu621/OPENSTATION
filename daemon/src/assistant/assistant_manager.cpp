@@ -55,6 +55,10 @@
 #include <unistd.h>
 
 namespace openstation {
+#ifdef OPENSTATION_RUST_PLAYER
+extern "C" int32_t os_local_forecast_day(const char*, size_t, const char*, size_t);
+extern "C" size_t os_weather_brief(int32_t, const char*, size_t, char*, size_t);
+#endif
 
 // Video is eligible for addressed speech. Dialogue in a movie must not
 // authorize an unaddressed one-word change of volume.
@@ -4087,6 +4091,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     bool had_interaction = false;
     ListeningPhase listening_phase;
     std::string search_question; // current user turn only; never use a stale previous question
+    bool forecast_handled = false;
     uint64_t active_context_turn = 0; // the sent/transcribed user request, not a queued UI prompt
     std::vector<std::pair<std::string, std::string>> pending_context_receipts;
     CommandTranscriptGate command_gate;
@@ -4097,6 +4102,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
     // transcript arrives later than the short acoustic stop grace window.
     bool input_interrupted_reply = steady_now_ms() < named_reply_stop_until_ms_.load();
     auto begin_context_input = [&]() {
+        forecast_handled = false;
         command_gate.begin_audio_input(openai, last_voice_ms_.load());
         { std::lock_guard<std::mutex> lock(hist_mu_); command_has_context = !conversation_.snapshot().empty(); }
         search_question.clear();
@@ -4607,6 +4613,43 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             return true;
         };
+        // A short typed query can be grounded before the first response.
+        // For audio, only recover a completed promise with no tool call.
+        auto forecast_prompt = [&](const std::string* reply) -> std::string {
+#ifdef OPENSTATION_RUST_PLAYER
+            if (openai || announcement || command_error_mode || forecast_handled ||
+                !cb_.execute_tool || search_question.empty() || session_abort_.load() ||
+                name_interrupt_pending_.load()) return {};
+            const auto day = os_local_forecast_day(search_question.data(), search_question.size(),
+                reply ? reply->c_str() : nullptr, reply ? reply->size() : 0);
+            if (day < 1 || day > 2) return {};
+            forecast_handled = true;
+            auto args = json::Value::make_obj();
+            args["dayOffset"] = json::Value::make_int(day);
+            args["days"] = json::Value::make_int(day + 1);
+            args["city"] = json::Value::make_str("");
+            set_state(AssistantState::Thinking);
+            tool_abort_.store(session_abort_.load() || name_interrupt_pending_.load());
+            tool_deadline_ms_.store(steady_now_ms() + 12000);
+            const auto result = execute_search("get_weather", args);
+            tool_deadline_ms_.store(0);
+            if (tool_abort_.load() || session_abort_.load() || name_interrupt_pending_.load()) return {};
+            const auto raw = result.dump(-1);
+            char brief[256];
+            const auto n = os_weather_brief(day, raw.data(), raw.size(), brief, sizeof(brief));
+            if (!n) return "Прогноз не получен. Скажи, что узнать погоду сейчас не удалось.";
+            if (active_context_turn) {
+                std::lock_guard<std::mutex> lock(hist_mu_);
+                conversation_.record_tool_receipt(active_context_turn, "local-forecast",
+                    ConversationContext::tool_receipt("get_weather", args, result));
+            }
+            return "Прогноз уже получен через get_weather. Ответь сразу, без вступления и вызова инструментов. "
+                   "Скажи только эту фразу: " + std::string(brief, n);
+#else
+            (void)reply;
+            return {};
+#endif
+        };
         auto dispatch_event_raw = [&](const live::LiveEvent& ev) -> bool {
             using json::Value;
             switch (ev.kind) {
@@ -4697,6 +4740,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 model_turn_done = false;
                 set_state(AssistantState::Thinking);
                 if (!openai && ev.calls.empty()) return true; // legacy: no functionCalls array -> nothing to answer
+                forecast_handled = true;
                 record(Metric::Tools, static_cast<int64_t>(ev.calls.size()));
                 if (proto) proto->mark_tools_running(true);
 
@@ -5122,6 +5166,21 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             }
             case live::LiveEvent::Kind::TurnDone: {
                 if (timer_reply.pending()) return true;
+                if (!openai && !forecast_handled && !silent_turn && !stop_after_turn &&
+                    !search_question.empty() && !go_away_received) {
+                    std::string reply;
+                    { std::lock_guard<std::mutex> lock(hist_mu_); reply = live_model_text_; }
+                    const auto prompt = forecast_prompt(&reply);
+                    if (!prompt.empty()) {
+                        flush_live_user();
+                        flush_live_model();
+                        response_tag_open = false;
+                        model_turn_done = false;
+                        awaiting_playback_drain = false;
+                        turn_closed_ms = steady_now_ms();
+                        return send_client_text(prompt);
+                    }
+                }
                 record(Metric::Complete);
                 {
                     std::lock_guard<std::mutex> lk(hist_mu_);
@@ -6087,7 +6146,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 artist_context.clear();
                 search_question = service_text ? std::string() : t;
                 if (!service_text && route_short_command(t)) break;
-                if (!send_client_text(t)) {
+                forecast_handled = false;
+                const auto forecast = forecast_prompt(nullptr);
+                if (session_abort_.load() || name_interrupt_pending_.load()) break;
+                if (!send_client_text(forecast.empty() ? t : forecast)) {
                     set_error(std::string("Ошибка отправки текста в ") + prov + " Live", src != TriggerSource::Text);
                     fatal_error = true;
                     break;

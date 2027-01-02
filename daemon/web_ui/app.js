@@ -1807,7 +1807,8 @@
 
   function applyMusicState(m) {
     m = m || {};
-    const defaultProv = (typeof isMidi !== "undefined" && isMidi) ? "radio" : "yandex";
+    const midiPlayer = typeof isMidi !== "undefined" && isMidi;
+    const defaultProv = midiPlayer ? "radio" : "yandex";
     const voicePref = typeof voiceMusicProvider !== "undefined" ? voiceMusicProvider : defaultProv;
     const servicesList = (typeof musicServices !== "undefined" && Array.isArray(musicServices)) ? musicServices : [];
     const pref = m.preferredProvider || voicePref || defaultProv;
@@ -1832,7 +1833,7 @@
       if (id === "yandex") return "Моя волна";
       return prefLabel(id);
     };
-    const src = m.sourceType || "idle";
+    const src = typeof m.sourceType === "string" ? m.sourceType : "idle";
     const isRadio = src === "radio";
     const isSpotify = src === "spotify";
     const isSoundCloud = src === "soundcloud";
@@ -1939,13 +1940,18 @@
     if (ashChk && typeof m.alwaysShuffle === "boolean" && document.activeElement !== ashChk) {
       ashChk.checked = m.alwaysShuffle;
     }
-    const noRepeat = isRadio || isSoundCloud || isSpotify || isExternal || (!hasActive && pref !== "yandex" && pref !== "qobuz" && pref !== "tidal" && pref !== "navidrome");
+    const noRepeat = midiPlayer || isRadio || isSoundCloud || isSpotify || isExternal ||
+      src.startsWith("plugin:") || !hasActive;
     const repMode = noRepeat ? "off" : (m.repeatMode === "track" || m.repeatMode === "all" ? m.repeatMode : "off");
     const repLabel = repMode === "track" ? "Повтор: один трек" : repMode === "all" ? "Повтор: очередь" : "Повтор: выкл";
     const repBtn = $("btnMusicRepeat");
     if (repBtn) {
       repBtn.disabled = noRepeat;
-      repBtn.dataset.repeatMode = repMode;
+      if (repBtn.dataset.repeatMode !== repMode) {
+        repBtn.dataset.repeatMode = repMode;
+        const mark = $("repeatMark");
+        if (mark) mark.textContent = repMode === "track" ? "1" : repMode === "all" ? "∞" : "";
+      }
       repBtn.classList.toggle("active", repMode !== "off");
       repBtn.title = repLabel;
       repBtn.setAttribute("aria-label", repLabel);
@@ -4920,7 +4926,7 @@
     const m = state?.music || {};
     const src = typeof m.sourceType === "string" ? m.sourceType : "";
     const pref = m.preferredProvider || voiceMusicProvider || (isMidi ? "radio" : "yandex");
-    const active = Boolean(m.playing || m.paused || m.buffering);
+    const active = Boolean(m.playing || m.paused || m.buffering || (action.startsWith("REPEAT_") && m.title));
     if (active && src === "external") {
       const extAct = { PLAY_PAUSE: "play_pause", NEXT: "next", PREV: "prev" }[action];
       if (extAct) {
@@ -4958,7 +4964,9 @@
         NEXT: "next",
         PREV: "prev",
         LIKE: m.liked ? "unlike" : "like",
-        REPEAT: "repeat"
+        REPEAT_TRACK: "repeat_track",
+        REPEAT_ALL: "repeat_all",
+        REPEAT_OFF: "repeat_off"
       }[action];
       if (stAct) {
         const body = { action: stAct };
@@ -5021,7 +5029,11 @@
       }
     });
   }
-  if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", () => dispatchActiveMusicAction("REPEAT"));
+  if ($("btnMusicRepeat")) $("btnMusicRepeat").addEventListener("click", (e) => {
+    // Send an explicit mode so a second tap before the next snapshot is idempotent.
+    const mode = e.currentTarget.dataset.repeatMode;
+    dispatchActiveMusicAction(mode === "track" ? "REPEAT_ALL" : mode === "all" ? "REPEAT_OFF" : "REPEAT_TRACK");
+  });
   if ($("btnMusicLikedList")) $("btnMusicLikedList").addEventListener("click", () => sendMusicCmd({ cmd: "music_action", action: "PLAY_LIKED" }, "Включаем «Мне нравится»..."));
 
   document.querySelectorAll('[data-mini="seek"]').forEach((el) => {
@@ -5784,7 +5796,7 @@
       send.disabled = true;
       try {
         const response = await api("/api/remote/text", "POST", { text: val });
-        if (response.ok === false) throw Error("Выберите поле ввода на телевизоре.");
+        if (response?.ok !== true) throw Error(response?.error || "Клавиатура не подтвердила вставку.");
         if (inp.value === val) inp.value = "";
         showToast("Текст отправлен на ТВ");
       } catch (e) { showToast("Ошибка отправки текста: " + e.message, true); }
@@ -5793,7 +5805,10 @@
   }
   if ($("remoteTextInput")) {
     $("remoteTextInput").addEventListener("keydown", (e) => {
-      if (!e.isComposing && e.key === "Enter" && $("btnSendRemoteText")) $("btnSendRemoteText").click();
+      if (!e.isComposing && e.key === "Enter") {
+        e.preventDefault();
+        if (!e.repeat) $("btnSendRemoteText")?.click();
+      }
     });
   }
 
@@ -7745,6 +7760,8 @@
   const hdmiColorRow = $("hdmiColorRow");
   const hdmiColorSelect = $("hdmiColorFormat");
   const hdmiApply = $("btnHdmiModeApply");
+  const hdmiRemember = $("btnHdmiRemember");
+  const hdmiRememberHint = $("hdmiRememberHint");
   const hdmiReload = $("btnHdmiModeRefresh");
   const hdmiNative = $("btnHdmiNative");
 
@@ -7763,6 +7780,7 @@
     if (hdmiColorSelect) hdmiColorSelect.disabled = busy || !hdmiColorSelect.options.length || !!hdmiColorRow?.hidden;
     hdmiApply.disabled = busy || (!modeChanged && !colorChanged);
     hdmiReload.disabled = busy;
+    if (hdmiRemember) hdmiRemember.disabled = busy || hdmiSelect.value !== hdmiCurrent;
     if (hdmiNative) hdmiNative.disabled = busy;
     hdmiReload.textContent = busy ? "Проверяем…" : "Обновить";
   }
@@ -7772,6 +7790,8 @@
     const badge = $("hdmiDisplayBadge");
     const hint = $("hdmiDisplayHint");
     const pending = hdmiSelect.value !== hdmiCurrent ? hdmiSelect.value : "";
+    if (hdmiRemember) hdmiRemember.hidden = true;
+    if (hdmiRememberHint) hdmiRememberHint.hidden = true;
     hdmiState(true);
     try {
       const r = await api("/api/display/modes");
@@ -7781,6 +7801,14 @@
       const modes = r.connected === false ? [] : r.choices ??
         names.map(displayModeInfo).sort((a, b) => b.height - a.height || b.hz - a.hz);
       hdmiCurrent = r.connected === false ? "" : r.selection || r.current || "";
+      if (hdmiRemember && hdmiRememberHint && r.canRememberMode && (r.savedMode || names.includes(hdmiCurrent))) {
+        hdmiRemember.hidden = hdmiRememberHint.hidden = false;
+        hdmiRemember.dataset.action = r.savedMode ? "forget" : "save";
+        hdmiRemember.textContent = r.savedMode ? "Забыть режим" : "Запомнить текущий";
+        hdmiRememberHint.textContent = r.savedMode
+          ? "После перезапуска и подключения этого ТВ станция вернёт " + (r.savedLabel || r.savedMode) + ", если режим доступен."
+          : "Станция запомнит выбранный режим для этого телевизора.";
+      }
       hdmiCurrentColor = r.connected === false ? "" : r.color || "";
       if (hdmiColorRow && hdmiColorSelect) {
         const colors = r.connected === false || !Array.isArray(r.colorFormats) ? [] : r.colorFormats;
@@ -7841,6 +7869,22 @@
       } finally { hdmiState(false); }
     });
     hdmiReload.addEventListener("click", loadHdmiDisplayModes);
+    hdmiRemember?.addEventListener("click", async () => {
+      if (hdmiBusy || hdmiRemember.hidden || hdmiSelect.value !== hdmiCurrent) return;
+      const forget = hdmiRemember.dataset.action === "forget";
+      hdmiState(true);
+      try {
+        const r = await api("/api/display/mode", "POST", forget ? { forgetMode: true } : { rememberCurrent: true });
+        if (forget && r.ok) showToast("Сохранённый режим HDMI удалён");
+        else if (r.saved) showToast("Режим HDMI сохранён");
+        else showToast("Не удалось сохранить режим HDMI.", true);
+      } catch {
+        showToast("Не удалось изменить настройку HDMI. Проверьте подключение ТВ.", true);
+      } finally {
+        hdmiState(false);
+        await loadHdmiDisplayModes();
+      }
+    });
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden && document.body.classList.contains("tab-system")) loadHdmiDisplayModes();
     });
@@ -7858,7 +7902,8 @@
         const r = await api("/api/display/mode", "POST", body);
         if (r.appliedNow && (!colorChanged || r.colorAppliedNow !== false)) {
           const suffix = colorChanged ? " · " + formatHdmiColorLabel(r.activeColor || color) : "";
-          showToast("Режим HDMI изменён на " + (r.activeLabel || displayModeInfo(r.activeMode || mode).label) + suffix);
+          const result = "Режим HDMI изменён на " + (r.activeLabel || displayModeInfo(r.activeMode || mode).label) + suffix;
+          showToast(result + (r.saved === false ? ". Сохранить для следующего включения не удалось." : ""), r.saved === false);
         } else {
           showToast("Станция пока не подтвердила новый режим или цвет HDMI. Проверьте изображение.", true);
         }

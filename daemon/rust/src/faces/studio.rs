@@ -190,12 +190,16 @@ struct State {
     settings: Settings,
     display: Display,
     last_frame: Option<Instant>,
+    background: Option<Instant>,
+    manual_until: Option<Instant>,
     last_auto: Option<Instant>,
     timeline: Timeline,
 }
 
 impl State {
     fn clear(&mut self) {
+        self.background = None;
+        self.manual_until = None;
         self.timeline = Timeline::default();
         self.last_auto = None;
     }
@@ -208,6 +212,24 @@ impl State {
         }
     }
 
+    // A user preview can temporarily cover music and seasonal animations.
+    // It may never hide a notification, a timer, weather, sleep or an update.
+    fn preview(&mut self, now: Instant, busy: bool, background: bool) -> bool {
+        if busy || !self.enabled || self.display != Display::Selected {
+            self.background = None;
+            self.last_frame = None;
+            if self.manual_until.take().is_some() {
+                self.timeline = Timeline::default();
+            }
+            return false;
+        }
+        self.background = background.then_some(now);
+        if self.manual_until.is_some_and(|end| now >= end) {
+            self.manual_until = None;
+        }
+        self.manual_until.is_some()
+    }
+
     fn ready(&self, now: Instant) -> Result<(), &'static str> {
         if !self.enabled {
             return Err("Включите студию Петровича");
@@ -217,7 +239,7 @@ impl State {
             Display::NoEmotions => Err("Включите эмоции в настройках экрана"),
             Display::Asleep => Err("Станция спит. Повторите после пробуждения"),
             Display::Selected
-                if self.last_frame.is_some_and(|t| {
+                if self.background.or(self.last_frame).is_some_and(|t| {
                     now.saturating_duration_since(t) < Duration::from_millis(300)
                 }) =>
             {
@@ -239,6 +261,9 @@ impl State {
             if self.settings.mode == Frequency::Manual {
                 return Err("В студии выбран ручной режим");
             }
+            if self.background.is_some() || self.manual_until.is_some_and(|end| now < end) {
+                return Ok(false);
+            }
             let interval_ms = if self.settings.mode == Frequency::Natural {
                 4800
             } else {
@@ -252,6 +277,8 @@ impl State {
                 return Ok(false);
             }
             self.last_auto = Some(now);
+        } else {
+            self.manual_until = Some(now + Duration::from_millis(ms.into()));
         }
         self.timeline.trigger(now, emotion, ms);
         Ok(true)
@@ -263,14 +290,23 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     f(&mut LIVE.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-pub(super) fn observe(selected: bool, emotions: bool, asleep: bool) {
+pub(super) fn observe(
+    selected: bool,
+    emotions: bool,
+    asleep: bool,
+    busy: bool,
+    background: bool,
+) -> bool {
     let display = match (selected, emotions, asleep) {
         (false, _, _) => Display::Other,
         (_, _, true) => Display::Asleep,
         (_, false, _) => Display::NoEmotions,
         _ => Display::Selected,
     };
-    with_state(|s| s.observe(display));
+    with_state(|s| {
+        s.observe(display);
+        display == Display::Selected && s.preview(Instant::now(), busy, background)
+    })
 }
 
 pub(super) fn on_frame() -> FrameCue {
@@ -457,6 +493,28 @@ mod tests {
     }
 
     #[test]
+    fn explicit_preview_covers_music_temporarily_but_never_alerts() {
+        let t = Instant::now();
+        let mut s = State {
+            enabled: true,
+            ..Default::default()
+        };
+        s.observe(Display::Selected);
+        assert!(!s.preview(t, false, true));
+        assert_eq!(s.trigger(t, Joy, 700, true), Ok(false));
+        assert_eq!(s.trigger(t, Joy, 700, false), Ok(true));
+        assert!(s.preview(t, false, true));
+        assert!(!s.preview(t + Duration::from_millis(700), false, true));
+        assert!(
+            s.trigger(t + Duration::from_secs(2), Joy, 700, false)
+                .is_err()
+        );
+        assert!(!s.preview(t, true, true));
+        assert!(s.trigger(t, Wink, 700, false).is_err());
+        assert!(!s.preview(t, false, true));
+    }
+
+    #[test]
     fn disabled_stale_and_hidden_screens_never_claim_success() {
         let now = Instant::now();
         let mut s = State::default();
@@ -499,7 +557,7 @@ mod tests {
         assert!(call(b"settings", json!({"reactionMode":"no"})).is_err());
         assert!(event(b"action:show", &[0; 4200], true).is_err());
         call(b"init", json!({})).unwrap();
-        observe(false, true, false);
+        observe(false, true, false, false, false);
         assert!(!assistant_enabled());
         let args = json!({"emotion":"wink","durationMs":9001});
         assert!(call(b"action:show", args.clone()).is_err());
@@ -509,7 +567,7 @@ mod tests {
         assert_eq!(frames.len(), 72);
         assert!(frames.iter().all(|f| f.as_str().unwrap().len() == 800));
         assert_eq!(p["shown"], false);
-        observe(true, true, false);
+        observe(true, true, false, false, false);
         assert!(assistant_enabled());
         assert!(call(b"action:show", json!({"emotion":"wink"})).is_err());
         on_frame();
@@ -527,6 +585,16 @@ mod tests {
         .unwrap();
         assert!(r.get("frames").is_none());
         assert_eq!(r["durationMs"], 1234);
+        assert_eq!(r["shown"], false);
+        // After the manual cue ends an automatic reaction may take over.
+        let end = with_state(|s| s.manual_until.unwrap());
+        with_state(|s| s.last_frame = Some(end));
+        let r = invoke(
+            b"tool:show_mishanya_emotion",
+            &json!({"emotion":"surprise"}),
+            end,
+        )
+        .unwrap();
         assert_eq!(r["shown"], true);
         assert!(call(b"tool:other", json!({"emotion":"wink"})).is_err());
         assert!(call(b"action:show", json!({"emotion":"unknown"})).is_err());
@@ -547,6 +615,6 @@ mod tests {
         assert!(!assistant_enabled());
         assert!(call(b"action:show", json!({"emotion":"love"})).is_err());
         assert!(with_state(|s| s.timeline.cue.is_none()));
-        observe(false, true, false);
+        observe(false, true, false, false, false);
     }
 }

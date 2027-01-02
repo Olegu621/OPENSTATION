@@ -1,5 +1,5 @@
-//! State and exact wire payloads for the Max studio. Opening / browsing a
-//! gallery is read-only. Screen and plug-in changes require separate actions.
+//! Opening the gallery is read-only. Only a configured face accepts live
+//! previews. Screen and plug-in changes require separate actions.
 use crate::petrovich::{DEFAULT_MS, Emotion, duration};
 use serde_json::{Value, json};
 
@@ -41,7 +41,7 @@ impl Action {
             Self::Enable => "Студия отключена. Предпросмотр доступен без подключения.",
             Self::Choose => "Петрович займёт экран станции. Имя и голос ассистента сохранятся.",
             Self::Emotions => "Петрович выбран, но мимика отключена в настройках экрана.",
-            Self::Show => "Эмоция появится на экране Max и плавно погаснет.",
+            Self::Show => "Нажмите на эмоцию, чтобы показать её на Max.",
             Self::Save => "Сохраняем настройки…",
         }
     }

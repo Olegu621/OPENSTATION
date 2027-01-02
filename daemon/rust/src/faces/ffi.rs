@@ -9,12 +9,14 @@ pub unsafe extern "C" fn os_face_display(
     mode: *const c_char,
     emotions: bool,
     asleep: bool,
-) {
+    busy: bool,
+    background: bool,
+) -> bool {
     let active = !selected.is_null()
         && !mode.is_null()
         && unsafe { CStr::from_ptr(selected) } == NAMES[super::PETROVICH].0
         && unsafe { CStr::from_ptr(mode) } == c"face";
-    super::studio::observe(active, emotions, asleep);
+    super::studio::observe(active, emotions, asleep, busy, background)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

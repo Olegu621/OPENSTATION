@@ -11,7 +11,18 @@ pub extern "system" fn Java_com_openstation_launcher_NativeNavigation_version(
     _: Opaque,
     _: Opaque,
 ) -> i32 {
-    11
+    12
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_openstation_launcher_NativeNavigation_sleepPoseChanged(
+    _: Opaque,
+    _: Opaque,
+    drawn: f32,
+    next: f32,
+    unit: f32,
+) -> u8 {
+    crate::sleep::needs_pose(drawn, next, unit) as u8
 }
 
 #[no_mangle]
@@ -213,6 +224,25 @@ extern "C" {
 }
 
 #[no_mangle]
+pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_songMatch(
+    env: Opaque,
+    _: Opaque,
+    buf: Opaque,
+    bytes: i32,
+) -> i32 {
+    if !(1..=131072).contains(&bytes) {
+        return 0;
+    }
+    // SAFETY: NDK requires an exact capacity. Java owns this immutable packet
+    // until the call returns. No pointer to it survives the call.
+    let data = unsafe { os_saver_buffer(env, buf, bytes as i64) }.cast::<u8>();
+    if data.is_null() {
+        return 0;
+    }
+    crate::song::select(unsafe { core::slice::from_raw_parts(data, bytes as usize) })
+}
+
+#[no_mangle]
 pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_equalizerProfile(
     env: Opaque,
     _: Opaque,
@@ -222,7 +252,8 @@ pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_equ
     use crate::dsp::Profile;
     // SAFETY: private thread-local direct storage of 22 native-endian floats.
     // The NDK shim rejects non-direct buffers and mismatched byte lengths.
-    let profile = unsafe { os_saver_buffer(env, buf, size_of::<Profile>() as i64) }.cast::<Profile>();
+    let profile =
+        unsafe { os_saver_buffer(env, buf, size_of::<Profile>() as i64) }.cast::<Profile>();
     if profile.is_null() || !profile.is_aligned() {
         return 0;
     }
@@ -240,7 +271,14 @@ pub extern "system" fn Java_com_openstation_launcher_NativeNavigation_loudnessSt
     bidirectional: u8,
     new_track: u8,
 ) -> f32 {
-    crate::dsp::loudness(previous, elapsed_ms, age_ms, rms_mb, bidirectional != 0, new_track != 0)
+    crate::dsp::loudness(
+        previous,
+        elapsed_ms,
+        age_ms,
+        rms_mb,
+        bidirectional != 0,
+        new_track != 0,
+    )
 }
 
 #[no_mangle]
@@ -255,9 +293,13 @@ pub unsafe extern "system" fn Java_com_openstation_launcher_NativeNavigation_equ
 ) -> f32 {
     use crate::equalizer::Frame;
     // SAFETY: private direct buffer, locked by StationDSP for this call.
-    let frame = unsafe { os_saver_buffer(env, buf, core::mem::size_of::<Frame>() as i64) }
-        .cast::<Frame>();
-    if frame.is_null() || !frame.is_aligned() || !(0..=16).contains(&post) || !(0..=3).contains(&mbc) {
+    let frame =
+        unsafe { os_saver_buffer(env, buf, core::mem::size_of::<Frame>() as i64) }.cast::<Frame>();
+    if frame.is_null()
+        || !frame.is_aligned()
+        || !(0..=16).contains(&post)
+        || !(0..=3).contains(&mbc)
+    {
         return f32::NAN;
     }
     unsafe { &mut *frame }.plan(input, post as usize, mbc as usize, advance != 0)

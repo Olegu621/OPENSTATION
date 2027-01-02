@@ -215,7 +215,7 @@ pub fn mount(node: &Element, icon: &str) -> Option<ShadowRoot> {
         <div id="directions">{north}{left}<button id="key-center" aria-label="Подтвердить">ОК</button>{right}{south}</div>
         <div class="controls"><div class="tools">{back}{home}</div><div class="tools">{down}{pause}{up}</div></div>
         <div id="extra">
-          <div class="fields"><input id="text" aria-label="Текст для станции" placeholder="Текст для станции" maxlength="1024">{send}</div>
+          <div class="fields"><input id="text" aria-label="Текст для станции" placeholder="Текст для станции">{send}</div>
           <div class="fields"><select id="apps" aria-label="Приложение"><option value="">Приложения</option></select>{go}</div>
         </div>
         <p id="help">Проведите по экрану, чтобы переместить курсор. Коснитесь для выбора. На клавиатуре используйте стрелки и Enter.</p>

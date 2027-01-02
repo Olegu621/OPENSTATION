@@ -64,17 +64,34 @@ impl Panel {
             if !p.ready() || p.epoch.get() != epoch {
                 return;
             }
+            let paste = path == "/api/remote/text";
+            if paste && p.pasting.replace(true) {
+                return;
+            }
             let result = net::api(path, Some(data.clone())).await;
+            if paste && p.epoch.get() == epoch {
+                p.pasting.set(false);
+            }
             if !p.ready() || p.epoch.get() != epoch {
                 return;
             }
-            if result.is_err() {
-                p.problem("remote");
-            } else if path == "/api/remote/text" {
+            if let Err(reason) = result {
+                if !paste {
+                    p.problem("remote");
+                } else if matches!(reason.as_str(), "response" | "network") {
+                    p.notice(
+                        "Нет подтверждения вставки. Проверьте поле на ТВ перед повтором.",
+                        true,
+                    );
+                } else {
+                    p.notice(&reason, true);
+                }
+            } else if paste {
                 let input: HtmlInputElement = element(&p.root, "text").unchecked_into();
                 if data["text"] == input.value() {
                     input.set_value("");
                 }
+                p.notice("Текст вставлен", false);
             }
         });
     }
@@ -83,10 +100,12 @@ impl Panel {
             "send" => {
                 let input: HtmlInputElement = element(&self.root, "text").unchecked_into();
                 let text = input.value();
-                if !text.trim().is_empty()
-                    && text.len() <= 4096
-                    && !text.chars().any(char::is_control)
-                {
+                if text.len() > 16384 || text.chars().any(char::is_control) {
+                    self.notice(
+                        "Введите одну строку до 16 КБ без управляющих символов.",
+                        true,
+                    );
+                } else if !text.is_empty() {
                     self.send("/api/remote/text", json!({"text":text}));
                 }
             }

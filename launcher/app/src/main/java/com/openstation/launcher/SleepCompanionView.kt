@@ -92,7 +92,10 @@ internal class SleepCompanionView(context: Context) : FrameLayout(context) {
         repeatCount = ValueAnimator.INFINITE
         interpolator = LinearInterpolator()
         addUpdateListener {
-            phase = it.animatedFraction
+            val next = it.animatedFraction
+            if (NativeNavigation.enabled && !NativeNavigation.sleepPoseChanged(phase, next, unit))
+                return@addUpdateListener
+            phase = next
             drawPhase()
         }
     }

@@ -13,6 +13,10 @@ extern "C" bool os_setup_frame(double, void*, void*, size_t, size_t);
 #endif
 #include "hw/led_ring_policy.hpp"
 #include "hw/face_styles.hpp"
+#ifdef OPENSTATION_RUST_FACE
+extern "C" bool os_ring_defer_rainbow(const uint8_t*, const uint8_t*, size_t, int64_t);
+extern "C" float os_matrix_pixel_gain(int, int, int);
+#endif
 #include "hw/screen_animation_policy.hpp"
 #include "net/timezone_db.hpp"
 #include "utils/logger.hpp"
@@ -956,6 +960,7 @@ bool FramebufferHw::open_fb_by_name(const char* preferred_name, const char* fall
     auto slash = dev_path.find_last_of('/');
     std::string base = slash != std::string::npos ? dev_path.substr(slash + 1) : "fb4";
     out.bl_path = "/sys/class/backlight/" + base;
+    out.matrix_controller = ::access((out.bl_path + "/device/lp_common").c_str(), F_OK) == 0;
     out.xres = vinfo.xres > 0 ? vinfo.xres : 24;
     out.yres = vinfo.yres > 0 ? vinfo.yres : 1;
     out.bpp = vinfo.bits_per_pixel > 0 ? vinfo.bits_per_pixel : 24;
@@ -990,12 +995,22 @@ void FramebufferHw::close_fb(FbDevice& dev) {
     dev.prev_buf.clear();
 }
 
-void FramebufferHw::flush_fb(FbDevice& dev) {
+void FramebufferHw::flush_fb(FbDevice& dev, [[maybe_unused]] bool idle_rainbow) {
     if (dev.fd < 0 || dev.buf.empty()) return;
-    if (dev.has_prev && dev.prev_buf.size() == dev.buf.size() &&
-        std::memcmp(dev.buf.data(), dev.prev_buf.data(), dev.buf.size()) == 0) {
+    const bool comparable = dev.has_prev && dev.prev_buf.size() == dev.buf.size();
+    if (comparable && std::memcmp(dev.buf.data(), dev.prev_buf.data(), dev.buf.size()) == 0) {
         return;
     }
+#ifdef OPENSTATION_RUST_FACE
+    // The ring driver writes all 72 channels synchronously. A deferred
+    // frame must never replace the reference for the next comparison.
+    const auto now = idle_rainbow ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (idle_rainbow && comparable && os_ring_defer_rainbow(
+            dev.prev_buf.data(), dev.buf.data(), dev.buf.size(),
+            std::chrono::duration_cast<std::chrono::microseconds>(now - ring_last_write_).count())) {
+        return;
+    }
+#endif
     size_t total_written = 0;
     while (total_written < dev.buf.size()) {
         ssize_t wr = pwrite(dev.fd,
@@ -1027,6 +1042,9 @@ void FramebufferHw::flush_fb(FbDevice& dev) {
     } else {
         dev.prev_buf = dev.buf;
         dev.has_prev = true;
+#ifdef OPENSTATION_RUST_FACE
+        if (&dev == &fb4_) ring_last_write_ = now;
+#endif
         if (&dev == &fb5_) {
             last_fb5_ok_tp_ = std::chrono::steady_clock::now();
         }
@@ -1443,7 +1461,9 @@ void FramebufferHw::render_ring(double t_sec, const LedRingConfig& cfg) {
                 set_pixel(fb4_, static_cast<uint32_t>(phys), 0, c.r, c.g, c.b);
             }
         }
-        flush_fb(fb4_);
+        const bool idle_rainbow = ring_key == "mode:rainbow" && !ring_override &&
+            now - ring_trans_start_ >= std::chrono::duration<double>(ring_trans_dur_);
+        flush_fb(fb4_, idle_rainbow);
     }
 
     std::lock_guard<std::mutex> lk(mu_);
@@ -1676,7 +1696,6 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     }
     const bool asleep = sleep_mode_.load();
 #ifdef OPENSTATION_RUST_FACE
-    os_face_display(face_style_name.c_str(), cfg.mode.c_str(), cfg.face_emotions, asleep);
     const auto scene = os_face_scene(face_style_name.c_str(), static_cast<int>(vstate),
                                     led_alert_active, led_alert_kind.c_str());
     vstate = static_cast<VoiceVisualState>(scene.voice);
@@ -1686,6 +1705,15 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     const int timer_sec = timer_remaining_sec_.load(std::memory_order_relaxed);
     const bool timer_active_scr =
         (timer_sec >= 0) && cfg.timer_countdown && (cfg.mode != "off") && (!asleep || cfg.sleep_show_clock);
+#ifdef OPENSTATION_RUST_FACE
+    const bool screen_busy = scr_override_active || osd_active || startup_active || bt_active ||
+        task_active || weather_active || ota_active || led_alert_active || timer_active_scr;
+    if (os_face_display(face_style_name.c_str(), cfg.mode.c_str(), cfg.face_emotions, asleep,
+                        screen_busy, (music_vis_active || ny_active) && vstate == VoiceVisualState::Idle)) {
+        music_vis_active = false;
+        ny_active = false;
+    }
+#endif
     const bool scr_has_override =
         (vstate != VoiceVisualState::Idle || scr_override_active || osd_active || startup_active || bt_active ||
          task_active || weather_active || ota_active || led_alert_active ||
@@ -1712,9 +1740,16 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     scr_bl_smooth_ = smooth_backlight_step(scr_bl_smooth_, static_cast<float>(bl), static_cast<float>(dt_sec));
     int bl_out = std::clamp(static_cast<int>(std::lround(scr_bl_smooth_)), 0, max_bl);
     if (bl > 0 && bl_out < 1) bl_out = 1;
-    if ((last_fb5_bl_ < 0 || bl_out != last_fb5_bl_) &&
-        write_backlight(fb5_.bl_path, bl_out, max_bl)) {
-        last_fb5_bl_ = bl_out;
+    if (bl_out != last_fb5_bl_) {
+        matrix_readback_ = -1;
+        if (write_backlight(fb5_.bl_path, bl_out, max_bl)) {
+            last_fb5_bl_ = bl_out;
+            std::string actual;
+            if (fb5_.matrix_controller && bl_out > 0 &&
+                read_trimmed_file(fb5_.bl_path + "/actual_brightness", actual)) {
+                matrix_readback_ = std::atoi(actual.c_str());
+            }
+        }
     }
 
     uint32_t W = fb5_.xres;
@@ -4127,11 +4162,13 @@ void FramebufferHw::render_screen(double t_sec, const LedScreenConfig& cfg) {
     if (scr_curr_frame_.size() != npix) {
         scr_curr_frame_.assign(npix, FloatRgb{});
     }
-    // /sys/class/backlight/fb5 is a virtual fbdev stub on YNDX-00052/00053/0008 (actual_brightness=0);
-    // the physical IS31FL3733 25x16 matrix dims strictly through per-pixel PWM bytes in fb5_.
-    const float scr_bri_scale = (max_bl > 0)
-        ? std::clamp(static_cast<float>(bl_out) / static_cast<float>(max_bl), 0.0f, 1.0f)
-        : 1.0f;
+    // fb5_ denotes the screen by role, even when the SPI controller is fb4.
+#ifdef OPENSTATION_RUST_FACE
+    const float scr_bri_scale = os_matrix_pixel_gain(bl_out, max_bl, matrix_readback_);
+#else
+    const int drive = matrix_readback_ > 0 && matrix_readback_ <= max_bl ? matrix_readback_ : max_bl;
+    const float scr_bri_scale = std::min(1.0f, static_cast<float>(bl_out) / drive);
+#endif
     auto scale_fb5_chan = [scr_bri_scale, bl_out](float v) -> uint8_t {
         if (bl_out <= 0 || v <= 0.5f) return 0;
         int raw = std::clamp(static_cast<int>(std::lround(v)), 0, 255);

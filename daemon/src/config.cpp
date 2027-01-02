@@ -25,6 +25,10 @@
 
 namespace openstation {
 
+#ifdef OPENSTATION_RUST_WAKE
+extern "C" int os_wake_model_threads(int requested, bool max_station);
+#endif
+
 void apply_eq_preset_defaults(const std::string& preset,
                               std::array<float, 10>& out_bands,
                               int& out_bass_boost) {
@@ -558,7 +562,12 @@ void DaemonConfig::sanitize_and_validate() {
     assistant.giga_ezh_threshold = std::clamp(assistant.giga_ezh_threshold, 0.10f, 0.99f);
     if (!std::isfinite(assistant.kws_score)) assistant.kws_score = 1.5f;
     assistant.kws_score = std::clamp(assistant.kws_score, 0.1f, 10.0f);
+#ifdef OPENSTATION_RUST_WAKE
+    assistant.kws_threads = os_wake_model_threads(assistant.kws_threads,
+        platform::current_profile().kind == platform::DeviceKind::Max);
+#else
     assistant.kws_threads = std::clamp(assistant.kws_threads, 1, 4);
+#endif
     assistant.pre_roll_ms = std::clamp(assistant.pre_roll_ms, 0, 2000);
     assistant.follow_up_sec = std::clamp(assistant.follow_up_sec, 0, 30);
     assistant.max_session_sec = std::clamp(assistant.max_session_sec, 15, 600);
@@ -1649,6 +1658,11 @@ std::string DaemonConfig::from_json(const json::Value& v, bool disk) {
 }
 
 bool DaemonConfig::load_at_startup() {
+#ifdef OPENSTATION_RUST_WIFI
+    // Apply the hardware default before parsing explicit settings from disk.
+    network.wifi_power_save_off = !os_wifi_power_save_supported(
+        platform::current_profile().kind == platform::DeviceKind::Max);
+#endif
     if (load()) return true;
     if (read_state == ReadState::Missing) return false;
     // Storage can become available shortly after the process starts. Do not

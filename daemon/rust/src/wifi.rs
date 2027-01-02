@@ -1,6 +1,37 @@
 //! Scan results are byte strings, not necessarily UTF-8. The network module
 //! decodes SSIDs and merges observations across bands.
 
+/// Older Max boot images disable power saving once after Android starts.
+/// Restore it once for the verified radio, leaving subsequent changes
+/// (e.g. Android high-performance Wi-Fi locks) to the system.
+fn intel_radio(driver: &std::path::Path) -> bool {
+    driver.file_name().is_some_and(|name| name == "iwlwifi")
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wifi_power_save_supported(max_station: bool) -> bool {
+    max_station
+        && std::fs::read_link("/sys/class/net/wlan0/device/driver")
+            .is_ok_and(|driver| intel_radio(&driver))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn os_wifi_restore_pending(force_off: bool, synced: bool, restored: bool) -> bool {
+    synced && !force_off && !restored
+}
+
+#[test]
+fn restore_is_scoped_to_the_verified_driver_and_respects_overrides() {
+    assert!(intel_radio("../../bus/pci/drivers/iwlwifi".as_ref()));
+    assert!(!intel_radio("otheriwlwifi".as_ref()));
+    assert!(!intel_radio("".as_ref()));
+    assert!(!os_wifi_power_save_supported(false));
+    assert!(!os_wifi_restore_pending(false, false, false));
+    assert!(os_wifi_restore_pending(false, true, false));
+    assert!(!os_wifi_restore_pending(false, true, true));
+    assert!(!os_wifi_restore_pending(true, true, false));
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 #[repr(u32)]
 pub enum Security {

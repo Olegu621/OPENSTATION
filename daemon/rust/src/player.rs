@@ -12,6 +12,26 @@ fn owned(text: String) -> *mut c_char {
 }
 
 /// # Safety
+/// All four views are borrowed for this call. Free the result with os_music_string_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_song_query(
+    request: Bytes,
+    query: Bytes,
+    title: Bytes,
+    artist: Bytes,
+) -> *mut c_char {
+    // SAFETY: the router owns all string storage until this function returns.
+    let (request, query, title, artist) =
+        unsafe { (request.text(), query.text(), title.text(), artist.text()) };
+    let search = crate::song_request::prepare(request, query, title, artist);
+    if search.is_empty() || search == query {
+        std::ptr::null_mut()
+    } else {
+        owned(search)
+    }
+}
+
+/// # Safety
 /// Only accepts null or a string returned by one of the music functions once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn os_music_string_free(p: *mut c_char) {
