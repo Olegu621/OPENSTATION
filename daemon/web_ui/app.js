@@ -7725,15 +7725,28 @@
 
   let hdmiBusy = false;
   let hdmiCurrent = "";
+  let hdmiCurrentColor = "";
   const hdmiSelect = $("hdmiDisplayMode");
+  const hdmiColorRow = $("hdmiColorRow");
+  const hdmiColorSelect = $("hdmiColorFormat");
   const hdmiApply = $("btnHdmiModeApply");
   const hdmiReload = $("btnHdmiModeRefresh");
   const hdmiNative = $("btnHdmiNative");
 
+  function formatHdmiColorLabel(tok) {
+    const [space, depth] = String(tok || "").split(",");
+    const s = space === "rgb" ? "RGB" : space === "444" ? "4:4:4" : space === "422" ? "4:2:2" : space === "420" ? "4:2:0" : space;
+    const d = (depth || "").replace("bit", " бит");
+    return d ? `${s} · ${d}` : s;
+  }
+
   function hdmiState(busy) {
     hdmiBusy = busy;
+    const modeChanged = !!hdmiSelect.value && hdmiSelect.value !== hdmiCurrent;
+    const colorChanged = !!hdmiColorSelect && !hdmiColorRow?.hidden && !!hdmiColorSelect.value && hdmiColorSelect.value !== hdmiCurrentColor;
     hdmiSelect.disabled = busy || !hdmiSelect.value && hdmiSelect.options.length <= 1;
-    hdmiApply.disabled = busy || !hdmiSelect.value || hdmiSelect.value === hdmiCurrent;
+    if (hdmiColorSelect) hdmiColorSelect.disabled = busy || !hdmiColorSelect.options.length || !!hdmiColorRow?.hidden;
+    hdmiApply.disabled = busy || (!modeChanged && !colorChanged);
     hdmiReload.disabled = busy;
     if (hdmiNative) hdmiNative.disabled = busy;
     hdmiReload.textContent = busy ? "Проверяем…" : "Обновить";
@@ -7753,6 +7766,17 @@
       const modes = r.connected === false ? [] : r.choices ??
         names.map(displayModeInfo).sort((a, b) => b.height - a.height || b.hz - a.hz);
       hdmiCurrent = r.connected === false ? "" : r.selection || r.current || "";
+      hdmiCurrentColor = r.connected === false ? "" : r.color || "";
+      if (hdmiColorRow && hdmiColorSelect) {
+        const colors = r.connected === false || !Array.isArray(r.colorFormats) ? [] : r.colorFormats;
+        hdmiColorRow.hidden = !colors.length;
+        hdmiColorSelect.replaceChildren();
+        if (!colors.includes(hdmiCurrentColor)) hdmiColorSelect.add(new Option("Не менять", ""));
+        for (const tok of colors) {
+          hdmiColorSelect.add(new Option(formatHdmiColorLabel(tok), tok));
+        }
+        hdmiColorSelect.value = colors.includes(hdmiCurrentColor) ? hdmiCurrentColor : "";
+      }
       badge.textContent = hdmiCurrent ? r.currentLabel || displayModeInfo(hdmiCurrent).label : "—";
       if (hdmiNative) hdmiNative.hidden = !r.choices || r.connected === false;
       hdmiSelect.replaceChildren();
@@ -7791,6 +7815,7 @@
   }
   if (hdmiSelect && hdmiApply && hdmiReload) {
     hdmiSelect.addEventListener("change", () => hdmiState(hdmiBusy));
+    hdmiColorSelect?.addEventListener("change", () => hdmiState(hdmiBusy));
     hdmiNative?.addEventListener("click", async () => {
       hdmiState(true);
       try {
@@ -7806,14 +7831,24 @@
     });
     hdmiApply.addEventListener("click", async () => {
       const mode = hdmiSelect.value;
-      if (hdmiBusy || !mode || mode === hdmiCurrent) return;
+      const color = hdmiColorSelect && !hdmiColorRow?.hidden ? hdmiColorSelect.value : "";
+      const modeChanged = !!mode && mode !== hdmiCurrent;
+      const colorChanged = !!color && color !== hdmiCurrentColor;
+      if (hdmiBusy || (!modeChanged && !colorChanged)) return;
       hdmiState(true);
       try {
-        const r = await api("/api/display/mode", "POST", { mode });
-        if (r.appliedNow) showToast("Режим HDMI изменён на " + (r.activeLabel || displayModeInfo(r.activeMode || mode).label));
-        else showToast("Станция пока не подтвердила новый режим HDMI. Проверьте изображение.", true);
+        const body = {};
+        if (mode) body.mode = mode;
+        if (colorChanged) body.color = color;
+        const r = await api("/api/display/mode", "POST", body);
+        if (r.appliedNow && (!colorChanged || r.colorAppliedNow !== false)) {
+          const suffix = colorChanged ? " · " + formatHdmiColorLabel(r.activeColor || color) : "";
+          showToast("Режим HDMI изменён на " + (r.activeLabel || displayModeInfo(r.activeMode || mode).label) + suffix);
+        } else {
+          showToast("Станция пока не подтвердила новый режим или цвет HDMI. Проверьте изображение.", true);
+        }
       } catch {
-        showToast("Не удалось переключить HDMI. Проверьте список доступных режимов.", true);
+        showToast("Не удалось переключить HDMI. Проверьте список доступных режимов и цвета.", true);
       } finally {
         hdmiSelect.value = "";
         hdmiState(false);
