@@ -33,7 +33,8 @@ int main() {
     // or when the model already spoke in this turn; errors and BLOCKING queries stay audible.
     assert(is_non_blocking_tool_name("music_control"));
     assert(is_non_blocking_tool_name("set_volume"));
-    assert(is_non_blocking_tool_name("set_alarm"));
+    assert(!is_non_blocking_tool_name("set_alarm"));
+    assert(!is_non_blocking_tool_name("manage_timer"));
     assert(!is_non_blocking_tool_name("web_search"));
     {
         auto ok_res = json::Value::make_obj();
@@ -44,8 +45,13 @@ int main() {
         err_res["ok"] = json::Value::make_bool(false);
 
         assert(should_use_silent_scheduling("set_volume", ok_silent, false, false));
-        assert(should_use_silent_scheduling("set_alarm", ok_res, true, false));
-        assert(!should_use_silent_scheduling("set_alarm", ok_res, false, false));
+        for (const char* name : {"set_alarm", "manage_timer"}) {
+            for (bool spoke : {false, true}) {
+                assert(!should_use_silent_scheduling(name, ok_res, spoke, false));
+                assert(!should_use_silent_scheduling(name, ok_silent, spoke, false));
+                assert(!should_use_silent_scheduling(name, err_res, spoke, true));
+            }
+        }
         assert(!should_use_silent_scheduling("set_volume", err_res, true, false));
         assert(!should_use_silent_scheduling("set_volume", ok_silent, true, true));
         assert(!should_use_silent_scheduling("web_search", ok_silent, true, false));

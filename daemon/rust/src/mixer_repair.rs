@@ -69,6 +69,36 @@ trait Mixer {
     fn write(&mut self, name: &CStr, level: i32) -> bool;
 }
 
+const INPUT_GAINS: [&CStr; 4] = [
+    c"Loopback PGA1_setting",
+    c"Loopback PGA2_setting",
+    c"Loopback PGA3_setting",
+    c"Loopback PGA4_setting",
+];
+
+// Only initialise a complete, uncalibrated ES7210 bank. Do not mix different
+// gains in one microphone array, or overwrite a board/user calibration.
+fn prepare_capture(mixer: &mut impl Mixer, chip: &str) -> i32 {
+    const GAIN: i32 = 8;
+    if !matches!(chip.trim(), "es7210" | "es7210_2ch" | "es7210_4ch")
+        || INPUT_GAINS.iter().any(|key| mixer.read(key) != 0)
+    {
+        return 0;
+    }
+    for (i, key) in INPUT_GAINS.iter().enumerate() {
+        if !mixer.write(key, GAIN) || mixer.read(key) != GAIN {
+            let mut restored = true;
+            for prior in INPUT_GAINS[..=i].iter().rev() {
+                if mixer.read(prior) != 0 {
+                    restored &= mixer.write(prior, 0) && mixer.read(prior) == 0;
+                }
+            }
+            return if restored { -1 } else { -2 };
+        }
+    }
+    GAIN
+}
+
 #[repr(C)]
 #[derive(Default, Debug)]
 pub struct Report {
@@ -216,6 +246,28 @@ impl Mixer for Adapter {
         unsafe { (self.set)(self.ctx, key.as_ptr(), v) != 0 }
     }
 }
+
+/// # Safety
+/// Max owns the mixer during this synchronous call. The callbacks must not
+/// unwind. No register names or callback pointers are retained.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn os_mixer_prepare_capture(
+    ctx: *mut c_void,
+    get: Option<Read>,
+    set: Option<Write>,
+) -> i32 {
+    let (Some(get), Some(set)) = (get, set) else {
+        return 0;
+    };
+    if ctx.is_null() {
+        return 0;
+    }
+    let Ok(chip) = std::fs::read_to_string("/sys/bus/i2c/devices/2-0040/name") else {
+        return 0;
+    };
+    prepare_capture(&mut Adapter { ctx, get, set }, &chip)
+}
+
 /// # Safety
 /// Caller owns one mixer, its read/write functions and a valid control
 /// snapshot until return. No callback may unwind or reenter this function.
@@ -254,6 +306,7 @@ mod tests {
         regs: BTreeMap<String, i32>,
         writes: Vec<(String, i32)>,
         refuse: bool,
+        refuse_key: Option<String>,
     }
     impl Mixer for Mock {
         fn read(&mut self, name: &CStr) -> i32 {
@@ -262,11 +315,56 @@ mod tests {
         fn write(&mut self, name: &CStr, level: i32) -> bool {
             let key = name.to_str().unwrap().to_string();
             self.writes.push((key.clone(), level));
-            if self.refuse {
+            if self.refuse || self.refuse_key.as_deref() == Some(&key) {
                 return false;
             }
             self.regs.insert(key, level);
             true
+        }
+    }
+
+    fn microphone() -> Mock {
+        let mut m = Mock::default();
+        for key in INPUT_GAINS {
+            m.regs.insert(key.to_str().unwrap().to_string(), 0);
+        }
+        m
+    }
+
+    #[test]
+    fn es7210_boot_and_reset_only_initialise_the_zero_bank() {
+        let mut m = microphone();
+        assert_eq!(prepare_capture(&mut m, "es7210_2ch\n"), 8);
+        assert_eq!(m.writes.len(), 4);
+        assert!(m.regs.values().all(|v| *v == 8));
+        assert_eq!(prepare_capture(&mut m, "es7210"), 0);
+        assert_eq!(m.writes.len(), 4);
+        m.regs.values_mut().for_each(|v| *v = 0);
+        assert_eq!(prepare_capture(&mut m, "es7210"), 8);
+        assert_eq!(m.writes.len(), 8);
+    }
+
+    #[test]
+    fn unrecognised_or_calibrated_arrays_are_untouched() {
+        let mut m = microphone();
+        for chip in ["", "es7210_other", "es8156", "unknown"] {
+            assert_eq!(prepare_capture(&mut m, chip), 0);
+        }
+        let last = INPUT_GAINS[3].to_str().unwrap();
+        m.regs.insert(last.to_string(), 4);
+        assert_eq!(prepare_capture(&mut m, "es7210"), 0);
+        m.regs.remove(last);
+        assert_eq!(prepare_capture(&mut m, "es7210"), 0);
+        assert!(m.writes.is_empty());
+    }
+
+    #[test]
+    fn failed_pga_writes_restore_previous_channels() {
+        for key in INPUT_GAINS {
+            let mut m = microphone();
+            m.refuse_key = Some(key.to_str().unwrap().to_string());
+            assert_eq!(prepare_capture(&mut m, "es7210"), -1);
+            assert!(m.regs.values().all(|v| *v == 0));
         }
     }
     fn speakers() -> Desired {

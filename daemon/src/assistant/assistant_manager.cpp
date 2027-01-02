@@ -4488,6 +4488,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         bool profile_switch = false; // persona/profile override changed by a plugin tool
         bool silent_turn = false;
         bool model_spoke_this_turn = false;
+        GeminiTimerReply timer_reply;
         bool session_done = false;
         bool text_in_flight = !pending_voice_greeting.empty();
         bool text_dispatched = false; // per connection, survives the gap between replies
@@ -4549,6 +4550,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             barge_suppress_deadline_ms = 0;
             model_turn_done = false;
             model_spoke_this_turn = false;
+            timer_reply.clear();
             awaiting_playback_drain = false;
             stop_after_turn = false;
             self_stop_requested = false;
@@ -4702,6 +4704,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 std::vector<std::pair<std::string, json::Value>> results;
                 std::vector<std::pair<std::string, std::string>> pending_media_images;
                 bool tool_error_seen = false;
+                uint32_t timer_wait_ms = 0;
                 for (const auto& call : ev.calls) {
                     const std::string& id = call.id;
                     std::string name = call.name;
@@ -4849,6 +4852,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         res.obj_val.erase("__liveImageMime");
                     }
                     res = ma_reply_policy(name, args, std::move(res));
+                    if (!openai && !timer_wait_ms) {
+                        const auto* quiet = res.get("silent");
+                        timer_wait_ms = GeminiTimerReply::wait_ms(name, quiet && quiet->as_bool(false));
+                    }
                     // Store the outcome before a silent action closes the connection.
                     // UI transcripts stay unchanged; replay receives inert receipts only.
                     if (!announcement) {
@@ -4901,7 +4908,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 }
 
                 // A successful silent action must not swallow another tool's failure.
-                if (tool_error_seen) { silent_turn = false; music_speech.allow_reply(); }
+                if (tool_error_seen || timer_wait_ms) { silent_turn = false; music_speech.allow_reply(); }
                 if (openai) {
                     if (proto) proto->mark_tools_running(false);
                     const bool continue_turn = !(silent_turn && stop_after_turn) &&
@@ -4943,6 +4950,10 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                     if (!ws.send_text(tr_msg.dump(-1))) {
                         set_error("Соединение с Gemini разорвалось при отправке ответа инструмента");
                         return false;
+                    }
+                    if (timer_wait_ms) {
+                        timer_reply.sent(timer_wait_ms, steady_now_ms());
+                        awaiting_playback_drain = false;
                     }
                 }
                 if (switch_voice_now || switch_persona_now) {
@@ -5056,6 +5067,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                         if (!openai && (!progress.pending || progress.first_audio_ms < 0))
                             record(Metric::Audio);
                         model_audio_ms = steady_now_ms();
+                        timer_reply.clear();
                         turn_closed_ms = 0;
                         set_state(AssistantState::Speaking);
                         if (quiet_reply_active_) {
@@ -5109,6 +5121,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 return true;
             }
             case live::LiveEvent::Kind::TurnDone: {
+                if (timer_reply.pending()) return true;
                 record(Metric::Complete);
                 {
                     std::lock_guard<std::mutex> lk(hist_mu_);
@@ -5395,7 +5408,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
             command_gate.bytes = 0;
             for (const auto& event : pending) {
                 if (!dispatch_music_event(event)) return false;
-                if (event.kind == live::LiveEvent::Kind::TurnDone && !openai) {
+                if (event.kind == live::LiveEvent::Kind::TurnDone && !openai && !timer_reply.pending()) {
                     command_gate.reset();
                     search_question.clear();
                     command_has_context = true;
@@ -5462,7 +5475,7 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
                 return resolve_command_gate();
             }
             const bool ok = dispatch_music_event(ev);
-            if (ev.kind == K::TurnDone && !openai) {
+            if (ev.kind == K::TurnDone && !openai && !timer_reply.pending()) {
                 command_gate.reset();
                 search_question.clear();
                 command_has_context = true;
@@ -5666,6 +5679,13 @@ void AssistantManager::run_turn(uint64_t sid, TriggerSource src, std::string ini
         // OpenAI adapter timers: ToolCalls after the transcript wait, cancel and response watchdogs.
         auto process_due = [&]() -> bool {
             if (!resolve_command_gate()) return false;
+            if (timer_reply.pending() && timer_reply.expired(steady_now_ms())) {
+                timer_reply.clear();
+                LOGW("Assistant", "Gemini timer result sent without reply audio within 8s");
+                live::LiveEvent done;
+                done.kind = live::LiveEvent::Kind::TurnDone;
+                return dispatch_event(done);
+            }
             if (!openai || !proto) return true;
             std::vector<std::string> tx;
             auto due = proto->take_due(steady_now_ms(), tx);

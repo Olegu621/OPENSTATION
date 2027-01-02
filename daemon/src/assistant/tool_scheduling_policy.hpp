@@ -1,23 +1,42 @@
 #pragma once
 
 #include "utils/json_min.hpp"
+#include <cstdint>
 #include <string_view>
 
 namespace openstation {
 
+// One instance per socket. Only the result of a non-silent timer tool arms
+// the wait. Text may precede the voice by several frames.
+#ifdef OPENSTATION_RUST_GEMINI
+extern "C" uint32_t os_gemini_timer_wait_ms(const char*, size_t, bool);
+#endif
+struct GeminiTimerReply {
+    int64_t until = 0;
+    static uint32_t wait_ms(std::string_view name, bool silent) {
+#ifdef OPENSTATION_RUST_GEMINI
+        return os_gemini_timer_wait_ms(name.data(), name.size(), silent);
+#else
+        return !silent && (name == "manage_timer" || name == "set_alarm") ? 8000 : 0;
+#endif
+    }
+    void sent(uint32_t delay, int64_t now) { if (delay) until = now + delay; }
+    void clear() { until = 0; }
+    bool pending() const { return until != 0; }
+    bool expired(int64_t now) const { return pending() && now >= until; }
+};
+
 /**
  * Gemini Live v1beta FunctionResponse.scheduling = "SILENT" requires the
  * corresponding FunctionDeclaration to carry behavior = "NON_BLOCKING".
- * Pure query/search/diagnostic tools remain BLOCKING so the model waits cleanly
- * for their output before replying.
+ * Timer queries and alarm changes need an audible result. Like searches, they
+ * must not receive SILENT or WHEN_IDLE, even after an introductory phrase.
  */
 inline bool is_non_blocking_tool_name(std::string_view name) {
     return name == "set_volume" ||
            name == "music_control" ||
            name == "radio_control" ||
            name == "play_video" ||
-           name == "manage_timer" ||
-           name == "set_alarm" ||
            name == "tv_hdmi_cec" ||
            name == "remote_control" ||
            name == "set_led_ring" ||

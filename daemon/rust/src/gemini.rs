@@ -8,6 +8,7 @@ mod audio;
 mod diagnostics;
 mod error;
 mod resumption;
+mod timer_reply;
 
 #[repr(u32)]
 #[derive(Clone, Copy, PartialEq, Debug)]

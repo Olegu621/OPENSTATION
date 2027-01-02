@@ -286,7 +286,7 @@ pub extern "C" fn os_chat_done(
 #[unsafe(no_mangle)]
 pub extern "C" fn os_wake_preroll_ms(ms: i32) -> i32 {
     // Same upper bound as the config loader. The stored buffer includes
-    // up to 1.5 s of decoder lag in addition to this speech prefix.
+    // a separate lag reserve. Never increase a fast or untimestamped request.
     ms.clamp(1500, 2000)
 }
 
@@ -295,7 +295,7 @@ pub extern "C" fn os_wake_preroll_samples(ms: i32, captured: u64, detected: u64)
     let lag = if detected == 0 {
         0
     } else {
-        captured.saturating_sub(detected).min(1500 * 16)
+        captured.saturating_sub(detected).min(3000 * 16)
     };
     os_wake_preroll_ms(ms) as usize * 16 + lag as usize
 }
@@ -390,7 +390,9 @@ mod tests {
             1000,
             true
         ));
-        assert_eq!(os_wake_preroll_samples(i32::MAX, u64::MAX, 1), 56000);
+        assert_eq!(os_wake_preroll_samples(i32::MAX, u64::MAX, 1), 80000);
+        assert_eq!(os_wake_preroll_samples(750, 64000, 64000), 24000);
+        assert_eq!(os_wake_preroll_samples(750, 64000, 16000), 72000);
         assert_eq!(os_wake_preroll_samples(i32::MIN, 64, 100), 24000);
         assert_eq!(os_wake_preroll_samples(1800, 64000, 0), 28800);
         assert!(!os_awaiting_answer(2000, 0, 1999));

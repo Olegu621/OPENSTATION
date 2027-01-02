@@ -87,6 +87,6 @@ int main() {
         }
     }
     assert(closed>100 && closed<119000 && sends>100);
-    assert(wake_preroll_samples(std::numeric_limits<int>::max(),60000,1)==56000);
+    assert(wake_preroll_samples(std::numeric_limits<int>::max(),60000,1)==80000);
     std::printf("timing: 120000 ticks, %u closes, %u end markers, 24500 subsecond boundaries\n",closed,sends);
 }

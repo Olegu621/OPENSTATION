@@ -6,6 +6,7 @@
 
 #include "assistant/gemini_live_parser.hpp"
 #include "assistant/live_event.hpp"
+#include "assistant/tool_scheduling_policy.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -141,6 +142,26 @@ int main() {
         assert(session.parse(R"({"toolCall":{"functionCalls":[{"id":"e","name":"timer"}]}})", held).empty());
         openstation::GeminiSessionEvents fresh;
         assert(fresh.parse(batch, held).front().calls.size() == 2);
+    }
+
+    // A tool-only completion must not release the session while the alarm
+    // reply is still in flight. A silent dismissal does not need a reply.
+    for (const std::string name : {"set_alarm", "manage_timer"}) {
+        openstation::GeminiTimerReply wait;
+        const auto batch = parse_gemini_server_json(
+            R"({"toolCall":{"functionCalls":[{"name":")" + name +
+            R"("}]},"serverContent":{"turnComplete":true}})");
+        assert(signature(batch) == "tool_calls|turn_done");
+        const auto& fn = batch.front().calls.front().name;
+        assert(!openstation::is_non_blocking_tool_name(fn));
+        wait.sent(wait.wait_ms(fn, true), 100);
+        assert(!wait.pending());
+        wait.sent(wait.wait_ms(fn, false), 100);
+        wait.sent(wait.wait_ms("set_volume", false), 103);
+        assert(wait.pending() && !wait.expired(114));
+        assert(!wait.expired(8099) && wait.expired(8100));
+        wait.clear();
+        assert(!wait.pending() && !wait.expired(9000));
     }
 
     // --- toolCall with two calls ---

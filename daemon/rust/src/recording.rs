@@ -336,6 +336,24 @@ mod tests {
     }
 
     #[test]
+    fn three_seconds_of_decoder_lag_retain_the_whole_address() {
+        let mut history = Pcm::default();
+        let mut out = Pcm::default();
+        // Half a second of unrelated sound, 1.5 s of address, 3 s of command.
+        let limit = 4500 * 16;
+        history.history(&vec![1; RATE / 2], limit);
+        let detected = history.history(&vec![2; RATE * 3 / 2], limit);
+        history.history(&vec![3; RATE * 3], limit);
+        assert!(history.snapshot(&mut out, detected, 750, false));
+        assert_eq!(out.data.len(), limit);
+        assert_eq!(out.data[0], 2);
+        assert_eq!(out.data[RATE * 3 / 2], 3);
+        assert!(history.snapshot(&mut out, history.end, 750, false));
+        assert_eq!(out.data.len(), RATE * 3 / 2);
+        assert!(out.data.iter().all(|&x| x == 3));
+    }
+
+    #[test]
     fn history_never_rotates_retained_samples_or_reserves_another_block() {
         let mut history = Pcm::default();
         history.history(&[0; 320], HISTORY);

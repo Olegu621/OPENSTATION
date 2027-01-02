@@ -147,6 +147,8 @@ extern "C" Applied os_mixer_apply_gains(void*, uint8_t(*)(void*, const char*, in
     const Desired*, Applied, bool);
 extern "C" Report os_mixer_repair(void*, int32_t(*)(void*, const char*),
     uint8_t(*)(void*, const char*, int32_t), const Desired*, int32_t, int64_t);
+extern "C" int32_t os_mixer_prepare_capture(void*, int32_t(*)(void*, const char*),
+    uint8_t(*)(void*, const char*, int32_t));
 }
 #endif
 #include "system/alarm_schedule.hpp"
@@ -2093,6 +2095,10 @@ int main(int argc, char** argv) {
 
     // Must hold vol_apply_mu; preserves lock order vol_apply_mu -> cfg_mu -> mixer::mu_.
 #ifdef OPENSTATION_RUST_VOLUME
+    const auto read_alsa = [](void* m, const char* key) -> int32_t {
+        long value = 0;
+        return static_cast<AlsaMixer*>(m)->get_int(key, value) ? static_cast<int32_t>(value) : INT32_MIN;
+    };
     const auto write_alsa = [](void* m, const char* key, int32_t value) -> uint8_t {
         return static_cast<AlsaMixer*>(m)->set_int(key, value, -1);
     };
@@ -2381,12 +2387,7 @@ int main(int argc, char** argv) {
         const char* want_lb = openstation::loopback_source_for_revision(route_snap == "hdmi", mixer.hw_revision());
         const int32_t lb = mixer.get_enum("Loopback tmdin lb source", actual_lb)
             ? static_cast<int32_t>(actual_lb != want_lb) : INT32_MIN;
-        const auto report = output_ffi::os_mixer_repair(&mixer,
-            [](void* m, const char* key) -> int32_t {
-                long value = 0;
-                return static_cast<AlsaMixer*>(m)->get_int(key, value) ? static_cast<int32_t>(value) : INT32_MIN;
-            },
-            write_alsa, &desired, lb, steady_ms_now());
+        const auto report = output_ffi::os_mixer_repair(&mixer, read_alsa, write_alsa, &desired, lb, steady_ms_now());
         last_amp = report.applied;
         if (report.attempted) {
             const bool lb_error = report.loopback && !mixer.set_enum("Loopback tmdin lb source", want_lb);
@@ -2771,6 +2772,13 @@ int main(int argc, char** argv) {
         mixer.set_int("PDM HCIC shift gain (~ 6dB * value)", c.audio.pdm_gain, 0);
         mixer.set_enum_idx("PDM Filter Mode", static_cast<unsigned int>(c.audio.pdm_filter));
         mixer.set_enum("Loopback Enable", c.audio.loopback_enable && c.audio.capture_mode != "stock_vqe" ? "Enable" : "Disable");
+#ifdef OPENSTATION_RUST_VOLUME
+        if (dev_prof.kind == platform::DeviceKind::Max && mixer.card_index() == 0) {
+            const auto gain = output_ffi::os_mixer_prepare_capture(&mixer, read_alsa, write_alsa);
+            if (gain > 0) LOGI("Audio", "ES7210 microphone gain initialised on all four channels (%d)", gain);
+            if (gain < 0) LOGW("Audio", "ES7210 gain verification failed, rollback=%s", gain == -1 ? "ok" : "failed");
+        }
+#endif
         reapply_current_volume_and_route(true, true);
 
         audio.update_config(c.audio);
@@ -8841,7 +8849,6 @@ int main(int argc, char** argv) {
                     res["actionId"] = Value::make_str(aid);
                     if (!label.empty()) res["label"] = Value::make_str(label);
                     res["activeTimers"] = timers.list_timers_json();
-                    res["stopSession"] = Value::make_bool(true);
                     return res;
                 }
                 std::string mode_s = args.get("mode") ? args.get("mode")->as_str() : "";
@@ -8855,7 +8862,6 @@ int main(int argc, char** argv) {
                 res["mode"] = Value::make_str(openstation::timer_mode_to_str(tmode));
                 if (!label.empty()) res["label"] = Value::make_str(label);
                 res["activeTimers"] = timers.list_timers_json();
-                res["stopSession"] = Value::make_bool(true);
                 return res;
             }
             if (act == "cancel" || act == "stop") {
@@ -8894,8 +8900,10 @@ int main(int argc, char** argv) {
                 res["removedAlarms"] = Value::make_int(removed_alarms);
                 res["stoppedRinging"] = Value::make_bool(stopped_active);
                 res["activeTimers"] = timers.list_timers_json();
-                if (stopped_active) res["silent"] = Value::make_bool(true);
-                if (changed) res["stopSession"] = Value::make_bool(true);
+                if (stopped_active) {
+                    res["silent"] = Value::make_bool(true);
+                    res["stopSession"] = Value::make_bool(true);
+                }
                 return res;
             }
             DaemonConfig c;
@@ -8959,7 +8967,6 @@ int main(int argc, char** argv) {
             if (!saved.music_query.empty()) res["musicQuery"] = Value::make_str(saved.music_query);
             res["morning"] = Value::make_bool(saved.morning);
             res["replaced"] = Value::make_bool(replaced);
-            res["stopSession"] = Value::make_bool(true);
             return res;
         }
 

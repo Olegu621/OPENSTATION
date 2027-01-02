@@ -438,7 +438,7 @@ static_assert(sizeof(BargeInGate) == 8);
 static_assert(offsetof(EchoTracker, ref_pos) == (sizeof(size_t) == 8 ? 64 : 60));
 #endif
 
-inline constexpr int kWakeLagReserveMs = 1500;
+inline constexpr int kWakeLagReserveMs = 3000;
 #if !defined(OPENSTATION_RUST_WAKE) || defined(OPENSTATION_TIMING_PARITY)
 #ifdef OPENSTATION_TIMING_PARITY
 namespace legacy_timing {

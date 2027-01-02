@@ -393,7 +393,7 @@ int main() {
     const int64_t connect_started = 10000;
     assert(wake_preroll_samples(450, 64000, 64000) == 24000);
     assert(wake_preroll_samples(450, 64000, 56000) == 32000);
-    assert(wake_preroll_samples(450, 64000, 1) == 48000);
+    assert(wake_preroll_samples(450, 64000, 1) == 72000);
     assert(wake_preroll_samples(1800, 64000, 0) == 28800);
     assert(wake_preroll_samples(450, 64000, 64001) == 24000);
     const int64_t input_boundary = connect_started - wake_capture_preroll_ms(450);
