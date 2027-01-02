@@ -149,15 +149,14 @@ impl Host {
             .handle(&record.contract, req, now, can_show, random);
         #[cfg(any(target_os = "android", target_os = "linux"))]
         if reply.status == 200 && req["op"] == "close" {
-            if let Some(entry) = self.extensions.get_mut(id) {
-                if entry
+            if let Some(entry) = self.extensions.get_mut(id)
+                && entry
                     .contract
                     .service
                     .as_ref()
                     .is_some_and(|s| !s.autostart)
-                {
-                    entry.stop_service("onStop");
-                }
+            {
+                entry.stop_service("onStop");
             }
             return reply;
         }

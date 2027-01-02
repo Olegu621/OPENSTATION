@@ -128,10 +128,10 @@ fn key(dir: &Path) -> io::Result<Vec<u8>> {
             .and_then(|_| f.sync_all())
             .and_then(|_| fs::hard_link(&tmp, &path));
         let _ = fs::remove_file(tmp);
-        if let Err(e) = result {
-            if e.kind() != ErrorKind::AlreadyExists {
-                return Err(e);
-            }
+        if let Err(e) = result
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(e);
         }
     }
     let file = OpenOptions::new()

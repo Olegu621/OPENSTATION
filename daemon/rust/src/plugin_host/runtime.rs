@@ -108,10 +108,10 @@ impl Runtime {
         if !entry.enabled {
             return Err("plugin_disabled");
         }
-        if let Some(worker) = &entry.worker {
-            if worker.status() != "stopped" {
-                return Ok(Request(worker.shared.clone()));
-            }
+        if let Some(worker) = &entry.worker
+            && worker.status() != "stopped"
+        {
+            return Ok(Request(worker.shared.clone()));
         }
         let root = self.root.clone().ok_or("host_inactive")?;
         self.tasks.retain(|t| !t.is_finished());

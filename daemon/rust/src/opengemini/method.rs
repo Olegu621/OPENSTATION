@@ -64,10 +64,10 @@ impl Method {
         }
         let directory = File::open(dir)?;
         let tmp = dir.join(".gemini_method.tmp");
-        if let Err(e) = fs::remove_file(&tmp) {
-            if e.kind() != ErrorKind::NotFound {
-                return Err(e);
-            }
+        if let Err(e) = fs::remove_file(&tmp)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e);
         }
         let mut file = OpenOptions::new()
             .create_new(true)

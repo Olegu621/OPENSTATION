@@ -21,10 +21,10 @@ impl Engine {
         use std::{sync::Mutex, time::Instant};
         static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, value)) = *last {
-            if at.elapsed() < Duration::from_secs(5) {
-                return value;
-            }
+        if let Some((at, value)) = *last
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return value;
         }
         let root = super::super::ffi::host().runtime.root.clone();
         let found = root.is_some_and(|root| {
