@@ -174,6 +174,8 @@ struct AssistantConfig {
     std::string routing = "live"; // live, pc, cloud, chatgpt_oauth (offline/hybrid Vosk modes removed)
     std::string pc_address;
     std::string pc_model;
+    std::string search_backend = "auto"; // auto | searxng
+    std::string searxng_url;
     std::string cloud_provider = "deepseek";
     std::string cloud_workspace;
     std::string cloud_base_url;

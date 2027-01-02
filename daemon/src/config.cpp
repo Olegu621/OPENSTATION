@@ -342,6 +342,8 @@ void DaemonConfig::sanitize_and_validate() {
     norm_action(input.remote_play_double, "next", true, false);
 
     if (!is_one_of(assistant.routing, {"live", "pc", "cloud", "chatgpt_oauth", "kvant_local"})) assistant.routing = "live";
+    if (!is_one_of(assistant.search_backend, {"auto", "searxng"})) assistant.search_backend = "auto";
+    utf8_truncate(assistant.searxng_url, 512);
     utf8_truncate(assistant.pc_address, 40);
     utf8_truncate(assistant.pc_model, 128);
     utf8_truncate(assistant.cloud_model, 128);
@@ -869,6 +871,8 @@ json::Value DaemonConfig::to_json() const {
     ast["enabled"] = Value::make_bool(assistant.enabled);
     ast["mode"] = Value::make_str(assistant.mode);
     model_config::write(ast, assistant);
+    ast["searchBackend"] = Value::make_str(assistant.search_backend);
+    ast["searxngUrl"] = Value::make_str(assistant.searxng_url);
     ast["listener"] = Value::make_str(assistant.listener);
     auto names=Value::make_arr();
     names.push(Value::make_str(assistant.listener));
@@ -1297,6 +1301,8 @@ std::string DaemonConfig::from_json(const json::Value& v, bool disk) {
             }
         }
 #endif
+        if (auto* x = ast->get("searchBackend"); x && x->is_str()) assistant.search_backend = x->as_str();
+        if (auto* x = ast->get("searxngUrl"); x && x->is_str()) assistant.searxng_url = x->as_str();
         if (auto* x = ast->get("mode"); x && x->is_str()) assistant.mode = x->as_str();
         if (auto* x = ast->get("quickCommands"); x && x->is_bool()) assistant.quick_commands = x->as_bool();
         if (auto* x = ast->get("quickMusicCommands"); x && x->is_bool()) assistant.quick_music_commands = x->as_bool();

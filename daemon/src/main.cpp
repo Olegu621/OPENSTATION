@@ -86,6 +86,7 @@ extern "C" void os_hdmi_release(char*);
 #include "net/midi_wifi.hpp"
 #include "net/wifi_scan_parser.hpp"
 #include "net/grounded_search.hpp"
+#include "net/searxng_search.hpp"
 #include "ota/ota_health.hpp"
 #include "ota/ota_trial.hpp"
 #include "ota/ota_rust.hpp"
@@ -7238,21 +7239,37 @@ int main(int argc, char** argv) {
             int count = args.get("count") ? args.get("count")->as_int(5) : 5;
             leds.trigger_task_icon("search", 70, 210, 255, 5000);
             SearchOptions options;
+            std::string search_backend = "auto";
+            std::string searxng_url;
             {
                 std::lock_guard<std::mutex> lk(cfg_mu);
                 // A stored key for a different provider is never permission to bill it.
                 if (cfg.assistant.mode == "openai" && cfg.assistant.routing == "live")
                     options.openai_key = cfg.assistant.openai_api_key;
+                search_backend = cfg.assistant.search_backend;
+                searxng_url = cfg.assistant.searxng_url;
             }
             options.provider = "openai";
             options.timeout_ms = 12000;
-            const std::string original = args.get("original_question") ? args.get("original_question")->as_str() : "";
-            auto result = options.openai_key.empty()
-                ? Value::make_obj() : grounded_web_search(options, query, original, count, abort);
-            if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load())) {
-                auto rss_res = tool_web_search(query, count, abort);
-                if (rss_res.get("ok") && rss_res.get("ok")->as_bool()) {
-                    result = std::move(rss_res);
+            Value result;
+            if (search_backend == "searxng") {
+                // SearXNG uses only configured validated base URL (never tool argument URLs),
+                // no redirects, no provider keys; on failure keyless tool_web_search unless cancelled.
+                result = run_searxng_with_fallback(
+                    searxng_url, query, count, abort,
+                    [](const std::string& q, int c, const std::atomic<bool>* a) {
+                        return tool_web_search(q, c, a);
+                    });
+            } else {
+                // Auto search policy unchanged from current upstream (OpenAI-live key gate + keyless RSS fallback).
+                const std::string original = args.get("original_question") ? args.get("original_question")->as_str() : "";
+                result = options.openai_key.empty()
+                    ? Value::make_obj() : grounded_web_search(options, query, original, count, abort);
+                if (!(result.get("ok") && result.get("ok")->as_bool()) && !(abort && abort->load())) {
+                    auto rss_res = tool_web_search(query, count, abort);
+                    if (rss_res.get("ok") && rss_res.get("ok")->as_bool()) {
+                        result = std::move(rss_res);
+                    }
                 }
             }
             LOGI("WebSearch", "Completed: ok=%d engine=%s elapsed_ms=%lld sources=%lld",
@@ -12951,6 +12968,20 @@ fi
                     if (const auto* help = ha->get("helpServices"); help &&
                         (!ha->get("responseServices") || !HomeAssistantConfig::valid_services(*help)))
                         return json_err("Укажите разрешённые сервисы со справкой.");
+                }
+                if (const auto* ast_p = v.get("assistant"); ast_p && ast_p->is_obj()) {
+                    DaemonConfig search_candidate;
+                    {
+                        std::lock_guard<std::mutex> lk(cfg_mu);
+                        search_candidate = cfg;
+                    }
+                    search_candidate.from_json(v);
+                    std::string sp_err;
+                    if (!openstation::validate_search_patch(ast_p, search_candidate.assistant, sp_err)) {
+                        json::Value ev = json::Value::make_obj();
+                        ev["error"] = json::Value::make_str("Параметры поиска: " + sp_err);
+                        return HttpResponse::json(ev.dump(-1), 400);
+                    }
                 }
 #ifdef OPENSTATION_RUST_HA
                 auto validate_ha = [&]() -> uint8_t {

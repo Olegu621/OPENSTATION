@@ -363,6 +363,11 @@
     if (["pc", "cloud", "chatgpt_oauth", "kvant_local"].includes(value)) return { mode:"gemini", routing:value };
     return { mode:value, routing:"live" };
   }
+  function updateSpeechBackendFieldVisibility() {
+    const isPc = $("astMode")?.value === "pc";
+    if ($("astSearchBackendRow")) $("astSearchBackendRow").hidden = isPc;
+    if ($("astSearxngFields")) $("astSearxngFields").hidden = isPc || $("astSearchBackend")?.value !== "searxng";
+  }
   function showRouting() {
     const mode = $("astMode").value;
     $("astCloudFields").hidden = mode !== "cloud";
@@ -376,6 +381,7 @@
       wyoming: "Запросы обрабатывает Home Assistant.",
       off: "Ассистент отключён. Сохранённые ключи останутся на станции."
     })[mode] || "";
+    updateSpeechBackendFieldVisibility();
   }
   function assistantSaveStatus(phase, message) {
     const el = $("astSaveStatus");
@@ -1516,6 +1522,10 @@
         chimeEnabled: $("astChime") ? $("astChime").checked : true
       };
       Object.assign(ast, assistantSelection());
+      if (ast.routing !== "pc") {
+        ast.searchBackend = $("astSearchBackend")?.value === "searxng" ? "searxng" : "auto";
+        ast.searxngUrl = $("astSearxngUrl")?.value.trim() || "";
+      }
       const savedAst = state?.config?.assistant || {};
       const validVoiceFor = (v, vpid) => !!v && voicesForProvider(vpid).some((x) => x.id === v);
       const pickedMainVoice = $("astVoice")?.value || "";
@@ -3079,6 +3089,9 @@
       if (populateInputs || (!saveTimer && !configPushInFlight && !dirtySections.size && !switchingListener)) {
         syncProfiles(c);
         syncCloud(c);
+        if ($("astSearchBackend")) $("astSearchBackend").value = c.searchBackend === "searxng" ? "searxng" : "auto";
+        if ($("astSearxngUrl") && (document.activeElement?.id !== "astSearxngUrl" || populateInputs)) $("astSearxngUrl").value = c.searxngUrl || "";
+        updateSpeechBackendFieldVisibility();
         if (populateInputs || document.activeElement?.id !== "astOauthProxy") {
           if (canSyncAssistantChoice()) syncAssistantChoice(c);
           if (window.osChatGptOptions) {
@@ -4126,7 +4139,8 @@
     "astEnabled", "astOauthRealtimeModel", "astOauthVoice", "astOauthModel", "astOauthProxy", "astVoice", "astModel", "astAgentOrchestrator", "astAgentModel", "astFreeLive", "astFreeAgent", "astGeminiThinking", "astGeminiAffective", "astGeminiProactive",
     "astProxyHost", "astOpenAiModel", "astOpenAiTranscription", "astOpenAiProxyHost",
     "astPrompt", "astWakeEn", "astQuickMusic", "astVoiceVolStep", "astWakeGuard", "astGigaEzhEn", "astGigaEzhThr", "astGigaAmAsrEn", "astChime", "astEchoGuard", "astQuietWhisper", "astSpeakerRecognition",
-    "astMaxSess", "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
+    "astMaxSess", "astSearchBackend", "astSearxngUrl",
+    "otaAutoCheck", "otaSyncBootanim", "otaRepo", "otaBranch"
   ].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", () => scheduleConfigPush(sectionForControlId(id)));
   });
@@ -4394,6 +4408,7 @@
   }
   if ($("btnAstCloudDeletePreset")) $("btnAstCloudDeletePreset").onclick = deleteCustomCloudPreset;
   if ($("btnAstCloudModels")) $("btnAstCloudModels").onclick = () => fetchCloudModelsList();
+  if ($("astSearchBackend")) $("astSearchBackend").addEventListener("change", updateSpeechBackendFieldVisibility);
   if ($("btnAstCloudAddPreset")) $("btnAstCloudAddPreset").onclick = () => addCustomCloudPreset();
   $("astCloudSave").onclick = () => saveCloud(false);
   $("astCloudClear").onclick = () => saveCloud(true);
