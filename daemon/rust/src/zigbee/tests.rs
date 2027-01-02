@@ -63,7 +63,13 @@ fn the_model_of_a_tuya_switch_tells_the_number_of_outputs() {
             assert_eq!(count(model, vendor), expected);
         }
     }
-    for other in [&b"_TZ3000_"[..], b"_TZ3000_5gey1oh", b"_TZ3000_5gey1oh ", b"_TZE200_5gey1ohx", b""] {
+    for other in [
+        &b"_TZ3000_"[..],
+        b"_TZ3000_5gey1oh",
+        b"_TZ3000_5gey1oh ",
+        b"_TZE200_5gey1ohx",
+        b"",
+    ] {
         assert_eq!(count(b"TS0002", other), 1);
     }
 }

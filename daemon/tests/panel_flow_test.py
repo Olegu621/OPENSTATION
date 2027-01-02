@@ -73,6 +73,9 @@ class Panel:
                 return route.fulfill(json=self.hdmi)
             if path == "/api/display/mode" and post and body.get("mode") in self.hdmi["modes"]:
                 self.hdmi["current"] = body["mode"]
+                if "color" in body:
+                    assert body["color"] in self.hdmi["colorFormats"]
+                    self.hdmi["color"] = body["color"]
                 return route.fulfill(json={"ok": True, "appliedNow": True, "activeMode": body["mode"]})
             if path.startswith("/api/yandex-iot/") and self.yiot is not None:
                 if path.endswith("/status"):
@@ -1063,17 +1066,26 @@ def hdmi_modes(browser):
         p.wait_for_function("() => document.querySelector('#hdmiDisplayMode').value === '1080p50hz'")
         assert apply.is_disabled() and "нет 4K" in hint.inner_text()
         ui.navigate("remote")
-        ui.hdmi.update(modes=["1080p50hz", "2160p30hz", "2160p60hz420", "smpte24hz", "3840x2160p50hz"])
+        ui.hdmi.update(modes=["1080p50hz", "2160p30hz", "2160p60hz420", "smpte24hz", "3840x2160p50hz"],
+                       colorFormats=["420,12bit", "rgb,8bit"])
         ui.navigate("system")
         p.wait_for_function("() => document.querySelector('#hdmiDisplayHint').textContent.includes('до 60 Гц')")
         assert sel.locator("option").first.inner_text() == "4K UHD · 60 Гц · 4:2:0"
         assert not ui.writes("display/mode")
+        color = p.locator("#hdmiColorFormat")
+        assert color.input_value() == "" and apply.is_disabled()
         sel.select_option("2160p60hz420")
         assert apply.is_enabled()
         with p.expect_response(lambda r: r.url.endswith("/api/display/modes")):
             apply.click()
         p.wait_for_function("() => document.querySelector('#hdmiDisplayBadge').textContent.includes('4K UHD')")
         assert apply.is_disabled() and ui.writes("display/mode") == [{"mode": "2160p60hz420"}]
+        color.select_option("rgb,8bit")
+        with p.expect_response(lambda r: r.url.endswith("/api/display/modes")):
+            apply.click()
+        p.wait_for_function("() => !document.querySelector('#hdmiColorFormat').disabled")
+        assert ui.writes("display/mode")[-1] == {"mode":"2160p60hz420", "color":"rgb,8bit"}
+        assert color.input_value() == "rgb,8bit" and apply.is_disabled()
         for update, expected in [({"modes": ["1080p60hz"], "edid4k": True}, "драйвер"),
                                  ({"connected": False}, "Подключите телевизор")]:
             ui.hdmi.update(update)
