@@ -4,28 +4,28 @@
   "channel": "midi",
   "device": "cucumber",
   "isBeta": true,
-  "version": "2.0.55",
+  "version": "2.0.56",
   "autonomous": true,
-  "changelog": "Миди (бета). Обновили быстрые фразы, обработку голосовых команд и возобновление радио. Добавили справку для разрешённых сервисов Home Assistant и подсказки при ошибке DNS во время проверки обновлений. Доработали восстановление связи с Zigbee.",
-  "buildTimeUtc": "2027-01-02T01:11:54Z",
+  "changelog": "Миди (бета). Исправили голосовые ответы про будильники в Gemini Live. Доработали контекст диалога, Zigbee, подключение дополнительных серверов MCP и поиск через SearXNG.",
+  "buildTimeUtc": "2027-01-02T08:47:35Z",
   "files": {
     "daemon": {
       "fileName": "openstationd",
-      "size": 23260904,
-      "sha256": "3f3d7c2ca6028a60b8d85393311d613b5c755c84b783ffd0560c30c6e8fc3383",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.55-midi/openstationd"
+      "size": 23469184,
+      "sha256": "c317099c26e1dc7fc5adc28368cf7d260326c89094e98818b0653c7e12d1ba61",
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.56-midi/openstationd"
     },
     "midi_alice_wake": {
       "fileName": "midi_alice_wake",
       "size": 436572,
       "sha256": "ea8b604d3de808ac0d5497149ae48891bc632bcc09d4c067c5aa843bceeed8f4",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.55-midi/midi_alice_wake"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.56-midi/midi_alice_wake"
     },
     "install_script": {
       "fileName": "install_midi.sh",
       "size": 15178,
       "sha256": "53f6a707967ff5c35a0ee350a8dffc6de21f9a6ed6d8ab3d9ce2d48da077cd1d",
-      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.55-midi/install_midi.sh"
+      "url": "https://github.com/Olegu621/OPENSTATION/releases/download/v2.0.56-midi/install_midi.sh"
     }
   }
 }

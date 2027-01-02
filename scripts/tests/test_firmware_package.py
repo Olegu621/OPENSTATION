@@ -81,11 +81,11 @@ class FirmwarePackageTest(unittest.TestCase):
         same_ver = self.manifest["version"] == self.bridge["version"]
         self._check_max_manifest(self.bridge, REQUIRED, 32 * 1024**2, check_local=same_ver,
                                  asset_names={"launcher": "OpenStationLauncherBridge.apk"})
-        self.assertEqual(self.bridge["version"], "2.0.55")
+        self.assertEqual(self.bridge["version"], "2.0.56")
         self.assertEqual(self.bridge["files"]["daemon"]["sha256"],
-                         "d6ee085df23b67925c5f1280c465464f99b7ae9fa77ec261dacfb58fb6390ebf")
+                         "c147a7b588b759a00394e6481181c61e96966dd35e13ce296e077f356070b891")
         self.assertEqual(self.bridge["files"]["launcher"]["sha256"],
-                         "1860601604535a02073f69ca6c34dd0658e5d204843e500fb257c68ba98eb82b")
+                         "afd6e38316ee8393c71ef70c0d0a7d8df7730f34a78f1d18e5a425e2cc15d56e")
         self.assertNotEqual(self.bridge["files"]["launcher"]["sha256"],
                             self.manifest["files"]["launcher"]["sha256"])
         if not same_ver:
@@ -98,7 +98,7 @@ class FirmwarePackageTest(unittest.TestCase):
             # A 2.0.4 daemon can coexist with the latest launcher. Both steps
             # must work on production Android without downgrade permission.
             gradle = (ROOT / "launcher/app/build.gradle.kts").read_text(encoding="utf-8-sig")
-            self.assertRegex(gradle, r"(?m)^\s*versionCode\s*=\s*145\s*$")
+            self.assertRegex(gradle, r"(?m)^\s*versionCode\s*=\s*146\s*$")
             self.assertGreaterEqual(self.manifest["buildTimeUtc"], self.bridge["buildTimeUtc"])
             self.assertEqual(self.bridge["files"].keys(), self.manifest["files"].keys())
             different = {key for key, entry in self.manifest["files"].items()
